@@ -1,0 +1,16 @@
+/build/
+/.deps/
+/install/
+/dist/
+/.venv/
+/CMakeUserPresets.json
+/compile_commands.json
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.dll
+*.pyd
+*.egg-info/
+.vscode/
+.idea/

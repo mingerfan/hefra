@@ -1,0 +1,27 @@
+{
+  "core_targets": ["MLIRIR", "MLIRParser", "MLIRPass"],
+  "dialects": {
+    "arith": {
+      "target": "MLIRArithDialect",
+      "header": "mlir/Dialect/Arith/IR/Arith.h",
+      "type": "mlir::arith::ArithDialect"
+    },
+    "func": {
+      "target": "MLIRFuncDialect",
+      "header": "mlir/Dialect/Func/IR/FuncOps.h",
+      "type": "mlir::func::FuncDialect"
+    }
+  },
+  "passes": {
+    "canonicalize": {
+      "target": "MLIRTransforms",
+      "header": "mlir/Transforms/Passes.h",
+      "factory": "mlir::createCanonicalizerPass"
+    },
+    "cse": {
+      "target": "MLIRTransforms",
+      "header": "mlir/Transforms/Passes.h",
+      "factory": "mlir::createCSEPass"
+    }
+  }
+}

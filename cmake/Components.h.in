@@ -1,0 +1,18 @@
+// Generated from components.json. Do not edit.
+#pragma once
+
+@HEFRA_COMPONENT_INCLUDES@
+
+inline bool registerConfiguredDialects(mlir::DialectRegistry &registry,
+                                      std::string &error) {
+@HEFRA_REGISTER_DIALECTS@
+  return true;
+}
+
+inline bool registerConfiguredPasses(std::string &error) {
+@HEFRA_REGISTER_PASSES@
+  return true;
+}
+
+inline constexpr const char *configuredPassNames[] = {@HEFRA_PASS_NAMES@nullptr};
+inline constexpr const char *componentManifest = R"hefra_json(@HEFRA_COMPONENT_MANIFEST@)hefra_json";
