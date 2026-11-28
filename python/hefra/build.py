@@ -157,7 +157,16 @@ def _build_mlir(manifest: dict, jobs: int) -> bool:
     ])
 
 
+def require_checkout() -> None:
+    if not (ROOT / "CMakeLists.txt").exists() or not (ROOT / "pyproject.toml").exists():
+        raise BuildError(
+            "Hefra requires an editable source checkout for native builds. "
+            "Run 'uv sync' or 'python -m pip install -e .' in the Hefra project."
+        )
+
+
 def build_dependencies(jobs: int = 2) -> None:
+    require_checkout()
     manifest = read_manifest()
     if jobs < 1:
         raise ValueError("jobs must be positive")
@@ -169,10 +178,13 @@ def build_dependencies(jobs: int = 2) -> None:
 def load_native():
     global _native
     if _native is not None:
-        if json.loads(_native.component_manifest) != read_manifest():
-            raise BuildError("components.json changed after native loading. Start a new Python process.")
+        if _native.component_snapshot != read_manifest():
+            raise BuildError("Python component descriptions changed after native loading. Start a new Python process.")
         return _native
+    require_checkout()
     manifest = read_manifest()
+    if importlib.util.find_spec("jinja2") is None:
+        raise BuildError("Jinja2 is required for component generation. Run 'uv sync' or 'python -m pip install -e .'.")
     jobs = int(os.environ.get("HEFRA_JOBS", "2"))
     if jobs < 1:
         raise ValueError("HEFRA_JOBS must be positive")
@@ -182,7 +194,7 @@ def load_native():
     with build_lock():
         # Another thread may have completed preparation while we waited.
         if _native is not None:
-            if json.loads(_native.component_manifest) != manifest:
+            if _native.component_snapshot != manifest:
                 raise BuildError("Component manifest changed while waiting for the build lock.")
             return _native
         status("Checking local MLIR sources before loading native code...")
@@ -190,6 +202,7 @@ def load_native():
         command("[3/4] Configuring the Python extension...", [
             "cmake", "--preset", "release", "-B", str(PROJECT_BUILD),
             f"-DPython3_EXECUTABLE={sys.executable}",
+            f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
             f"-DMLIR_DIR={LLVM_BUILD / 'lib/cmake/mlir'}",
             f"-DLLVM_DIR={LLVM_BUILD / 'lib/cmake/llvm'}",
         ])
@@ -206,8 +219,8 @@ def load_native():
             raise BuildError(f"Cannot load extension: {path}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        if json.loads(module.component_manifest) != manifest:
-            raise BuildError("Component manifest mismatch. Refusing to run with an inconsistent extension.")
+        if getattr(module, "component_snapshot", None) != manifest:
+            raise BuildError("Component snapshot mismatch. Refusing to run with an inconsistent extension.")
         sys.modules["hefra._native"] = module
         _native = module
         status("Build checks passed. Native MLIR is ready.")

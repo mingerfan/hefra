@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hefra"
+dynamic = ["version"]
+description = "Python-managed incremental LLVM/MLIR development demo"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["Jinja2>=3.1.6,<4"]
+
+[project.scripts]
+hefra = "hefra.__main__:main"
+
+[tool.hatch.version]
+path = "python/hefra/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/hefra"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/python",
+  "/cmake",
+  "/src",
+  "/examples",
+  "/scripts",
+  "/tests",
+  "/CMakeLists.txt",
+  "/CMakePresets.json",
+  "/llvm-version.json",
+  "/run.py",
+  "/pyproject.toml",
+  "/uv.lock",
+  "/README.md",
+]

@@ -64,10 +64,10 @@ class BuiltNativeTest(unittest.TestCase):
             native = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(native)
             sys.modules["hefra._native"] = native
-        if not hasattr(native, "run_passes") or not hasattr(native, "component_manifest"):
+        if not hasattr(native, "run_passes") or not hasattr(native, "component_snapshot"):
             raise AssertionError("Existing extension uses the old API; rebuild it before opting in")
-        if json.loads(native.component_manifest) != components.read_manifest():
-            raise AssertionError("Built extension manifest does not match the source manifest")
+        if native.component_snapshot != components.read_manifest():
+            raise AssertionError("Built component snapshot does not match the source descriptions")
         cls.native = native
         cls.wrapper = mock.patch.object(build, "load_native", return_value=native)
         cls.wrapper.start()
@@ -79,6 +79,16 @@ class BuiltNativeTest(unittest.TestCase):
             )
             patcher.start()
             cls.addClassCleanup(patcher.stop)
+
+    def test_component_snapshot_is_a_python_dict(self):
+        snapshot = self.native.component_snapshot
+        self.assertIsInstance(snapshot, dict)
+        expected = components.read_manifest()
+        self.assertEqual(snapshot, expected)
+        self.assertIsNot(snapshot, expected)
+        self.assertIsInstance(snapshot["core_targets"], list)
+        self.assertIsInstance(snapshot["dialects"]["arith"], dict)
+        self.assertIsInstance(snapshot["passes"]["cse"], dict)
 
     def test_hello_ir_is_verified_and_repeatable(self):
         ir = hefra.build_hello_ir()
@@ -142,7 +152,7 @@ class BuiltNativeTest(unittest.TestCase):
             hefra.run_passes("module {")
 
     def test_native_entry_point_also_rejects_unlisted_pass(self):
-        with self.assertRaisesRegex(ValueError, "not in components.json"):
+        with self.assertRaisesRegex(ValueError, "Pass is not in Python component descriptions: not_enabled"):
             self.native.run_passes("module {}", ["not_enabled"])
 
     def test_real_example_prints_unoptimized_and_folded_ir(self):

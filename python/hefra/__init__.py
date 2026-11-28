@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from .components import UnsupportedComponentError, require
 
 __all__ = ["build_hello_ir", "require_dialect", "run_passes", "UnsupportedComponentError"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 @dataclass(frozen=True)

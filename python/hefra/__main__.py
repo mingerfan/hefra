@@ -5,7 +5,7 @@ from pathlib import Path
 import runpy
 import sys
 
-from .build import BuildError, ROOT, load_native, status
+from .build import BuildError, ROOT, load_native, require_checkout, status
 
 
 def main() -> int:
@@ -14,10 +14,11 @@ def main() -> int:
     parser.add_argument("script", nargs="?", default=str(ROOT / "examples" / "hello.py"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    script = Path(args.script).resolve()
-    if not args.build_only and not script.is_file():
-        parser.error(f"Python program does not exist: {script}")
     try:
+        require_checkout()
+        script = Path(args.script).resolve()
+        if not args.build_only and not script.is_file():
+            parser.error(f"Python program does not exist: {script}")
         load_native()
     except (BuildError, OSError, ValueError, ImportError) as error:
         print(f"[hefra] ERROR: {error}", file=sys.stderr, flush=True)

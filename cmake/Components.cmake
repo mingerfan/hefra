@@ -1,61 +1,18 @@
-# This is an entry-point list, not a second dependency graph.
-# Upstream CMake targets own all transitive build dependencies.
-set(_manifest_path "${PROJECT_SOURCE_DIR}/python/hefra/components.json")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_manifest_path}")
-file(READ "${_manifest_path}" HEFRA_COMPONENT_MANIFEST)
+# Python descriptions are the only maintained component list. Both generated
+# outputs use Jinja2; CMake never parses a component JSON file or assembles C++.
+set(_hefra_package "${PROJECT_SOURCE_DIR}/python/hefra")
+file(GLOB_RECURSE _component_inputs CONFIGURE_DEPENDS
+  "${_hefra_package}/components/*.py"
+  "${_hefra_package}/templates/*.j2")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${_component_inputs}
+  "${_hefra_package}/component_spec.py"
+  "${_hefra_package}/generate.py")
 
-set(HEFRA_MLIR_TARGETS)
-string(JSON _count LENGTH "${HEFRA_COMPONENT_MANIFEST}" core_targets)
-if(_count GREATER 0)
-  math(EXPR _last "${_count} - 1")
-  foreach(_index RANGE ${_last})
-    string(JSON _target GET "${HEFRA_COMPONENT_MANIFEST}" core_targets ${_index})
-    list(APPEND HEFRA_MLIR_TARGETS "${_target}")
-  endforeach()
-endif()
-
-set(_headers)
-set(HEFRA_REGISTER_DIALECTS "")
-set(HEFRA_REGISTER_PASSES "")
-set(HEFRA_PASS_NAMES "")
-foreach(_kind dialects passes)
-  string(JSON _count LENGTH "${HEFRA_COMPONENT_MANIFEST}" ${_kind})
-  if(_count EQUAL 0)
-    continue()
-  endif()
-  math(EXPR _last "${_count} - 1")
-  foreach(_index RANGE ${_last})
-    string(JSON _name MEMBER "${HEFRA_COMPONENT_MANIFEST}" ${_kind} ${_index})
-    string(JSON _target GET "${HEFRA_COMPONENT_MANIFEST}" ${_kind} ${_name} target)
-    string(JSON _header GET "${HEFRA_COMPONENT_MANIFEST}" ${_kind} ${_name} header)
-    list(APPEND HEFRA_MLIR_TARGETS "${_target}")
-    list(APPEND _headers "${_header}")
-    if(_kind STREQUAL "dialects")
-      string(JSON _type GET "${HEFRA_COMPONENT_MANIFEST}" ${_kind} ${_name} type)
-      string(APPEND HEFRA_REGISTER_DIALECTS
-        "  if (${_type}::getDialectNamespace() != \"${_name}\") { error = \"Dialect registration mismatch: ${_name}\"; return false; }\n"
-        "  registry.insert<${_type}>();\n")
-    else()
-      string(JSON _factory GET "${HEFRA_COMPONENT_MANIFEST}" ${_kind} ${_name} factory)
-      string(APPEND HEFRA_REGISTER_PASSES
-        "  { auto pass = ${_factory}();\n"
-        "    if (pass->getArgument() != \"${_name}\") { error = \"Pass registration mismatch: ${_name}\"; return false; }\n"
-        "    mlir::registerPass([] { return ${_factory}(); }); }\n")
-      string(APPEND HEFRA_PASS_NAMES "\"${_name}\", ")
-    endif()
-  endforeach()
-endforeach()
-
-list(REMOVE_DUPLICATES HEFRA_MLIR_TARGETS)
-foreach(_target IN LISTS HEFRA_MLIR_TARGETS)
-  if(NOT TARGET "${_target}")
-    message(FATAL_ERROR "components.json references an unavailable upstream target: ${_target}")
-  endif()
-endforeach()
-list(REMOVE_DUPLICATES _headers)
-set(HEFRA_COMPONENT_INCLUDES "")
-foreach(_header IN LISTS _headers)
-  string(APPEND HEFRA_COMPONENT_INCLUDES "#include \"${_header}\"\n")
-endforeach()
-configure_file("${PROJECT_SOURCE_DIR}/cmake/Components.h.in"
-               "${PROJECT_BINARY_DIR}/generated/Components.h" @ONLY)
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
+          "${Python3_EXECUTABLE}" -m hefra.generate
+          --output-dir "${PROJECT_BINARY_DIR}/generated"
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  COMMAND_ERROR_IS_FATAL ANY)
+include("${PROJECT_BINARY_DIR}/generated/components.cmake")

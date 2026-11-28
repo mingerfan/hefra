@@ -74,7 +74,7 @@ PyObject *runPasses(PyObject *, PyObject *args) {
         allowed = true;
     }
     if (!allowed) {
-      PyErr_Format(PyExc_ValueError, "Pass is not in components.json: %s", name);
+      PyErr_Format(PyExc_ValueError, "Pass is not in Python component descriptions: %s", name);
       Py_DECREF(sequence);
       return nullptr;
     }
@@ -133,8 +133,14 @@ PyMODINIT_FUNC PyInit__native() {
   PyObject *module = PyModule_Create(&moduleDefinition);
   if (!module)
     return nullptr;
-  if (PyModule_AddStringConstant(module, "mlir_version", HEFRA_MLIR_VERSION) < 0 ||
-      PyModule_AddStringConstant(module, "component_manifest", componentManifest) < 0) {
+  if (PyModule_AddStringConstant(module, "mlir_version", HEFRA_MLIR_VERSION) < 0) {
+    Py_DECREF(module);
+    return nullptr;
+  }
+  PyObject *snapshot = buildComponentSnapshot();
+  // PyModule_AddObject steals the reference only on success.
+  if (!snapshot || PyModule_AddObject(module, "component_snapshot", snapshot) < 0) {
+    Py_XDECREF(snapshot);
     Py_DECREF(module);
     return nullptr;
   }

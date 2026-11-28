@@ -1,6 +1,7 @@
 """Build orchestration tests: no real compiler, source download or build lock."""
 
 from contextlib import contextmanager, redirect_stdout
+from copy import deepcopy
 import io
 import json
 import os
@@ -23,7 +24,7 @@ class NativeBuildTest(unittest.TestCase):
         self.manifest = components.read_manifest()
         self.events = []
         self.commands = []
-        self.native = SimpleNamespace(component_manifest=json.dumps(self.manifest))
+        self.native = SimpleNamespace(component_snapshot=deepcopy(self.manifest))
         self.loader = mock.Mock()
         self.loader.exec_module.side_effect = lambda module: self.events.append("exec_module")
         self.spec = SimpleNamespace(loader=self.loader)
@@ -39,9 +40,13 @@ class NativeBuildTest(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HEFRA_JOBS": "3"}))
         self.enterContext(mock.patch.object(build, "LLVM_BUILD", Path("/mock/llvm-build")))
         self.enterContext(mock.patch.object(build, "PROJECT_BUILD", Path("/mock/project-build")))
+        self.checkout = self.enterContext(mock.patch.object(build, "require_checkout"))
         self.read_manifest = self.enterContext(
             mock.patch.object(build, "read_manifest", return_value=self.manifest)
         )
+        self.find_spec = self.enterContext(mock.patch.object(
+            build.importlib.util, "find_spec", return_value=SimpleNamespace(name="jinja2")
+        ))
         self.which = self.enterContext(
             mock.patch.object(build.shutil, "which", side_effect=lambda tool: f"/mock/bin/{tool}")
         )
@@ -65,6 +70,9 @@ class NativeBuildTest(unittest.TestCase):
         self.is_file = self.enterContext(mock.patch.object(Path, "is_file", return_value=True))
         self.enterContext(
             mock.patch.object(build.sysconfig, "get_config_var", return_value=".test.so")
+        )
+        self.enterContext(
+            mock.patch.object(build.sysconfig, "get_path", return_value="/mock/python/include")
         )
         self.spec_from_file = self.enterContext(mock.patch.object(
             build.importlib.util, "spec_from_file_location", side_effect=self.make_spec
@@ -102,6 +110,8 @@ class NativeBuildTest(unittest.TestCase):
             "lock_enter", "command:1", "command:2", "command:3", "command:4",
             "spec_from_file_location", "module_from_spec", "exec_module", "lock_exit",
         ])
+        self.checkout.assert_called_once_with()
+        self.find_spec.assert_called_once_with("jinja2")
         self.source.assert_called_once_with()
         self.assertEqual(self.which.call_args_list, [mock.call("cmake"), mock.call("ninja")])
         self.assertEqual(self.commands[0][1][:5], [
@@ -115,6 +125,7 @@ class NativeBuildTest(unittest.TestCase):
         self.assertEqual(self.commands[2][1], [
             "cmake", "--preset", "release", "-B", "/mock/project-build",
             f"-DPython3_EXECUTABLE={sys.executable}",
+            "-DPython3_INCLUDE_DIR=/mock/python/include",
             "-DMLIR_DIR=/mock/llvm-build/lib/cmake/mlir",
             "-DLLVM_DIR=/mock/llvm-build/lib/cmake/llvm",
         ])
@@ -152,7 +163,7 @@ class NativeBuildTest(unittest.TestCase):
         # with caching native code; recompilation/reinitialization is not.
         self.read_manifest.reset_mock()
         for mocked in (
-            self.which, self.lock, self.source, self.command, self.is_file,
+            self.checkout, self.find_spec, self.which, self.lock, self.source, self.command, self.is_file,
             self.spec_from_file, self.module_from_spec, self.loader.exec_module,
         ):
             mocked.reset_mock()
@@ -187,7 +198,7 @@ class NativeBuildTest(unittest.TestCase):
     def test_manifest_change_while_waiting_for_lock_is_rejected(self):
         @contextmanager
         def another_thread_finished():
-            build._native = SimpleNamespace(component_manifest=json.dumps({"different": "manifest"}))
+            build._native = SimpleNamespace(component_snapshot={"different": "snapshot"})
             yield
 
         self.lock.side_effect = another_thread_finished
@@ -266,13 +277,20 @@ class NativeBuildTest(unittest.TestCase):
         self.assertIsNone(build._native)
         self.assertNotIn("hefra._native", sys.modules)
 
-    def test_manifest_mismatch_is_not_published_or_cached(self):
-        self.native.component_manifest = json.dumps({"old": "manifest"})
-        with self.assertRaisesRegex(build.BuildError, "Component manifest mismatch"):
+    def test_snapshot_mismatch_is_not_published_or_cached(self):
+        self.native.component_snapshot["passes"]["cse"]["factory"] = "test::OldFactory"
+        with self.assertRaisesRegex(build.BuildError, "Component snapshot mismatch"):
             build.load_native()
         # CPython may initialize the extension in module_from_spec, before this check.
         self.module_from_spec.assert_called_once()
         self.loader.exec_module.assert_called_once_with(self.native)
+        self.assertIsNone(build._native)
+        self.assertNotIn("hefra._native", sys.modules)
+
+    def test_extension_without_snapshot_is_rejected(self):
+        del self.native.component_snapshot
+        with self.assertRaisesRegex(build.BuildError, "Component snapshot mismatch"):
+            build.load_native()
         self.assertIsNone(build._native)
         self.assertNotIn("hefra._native", sys.modules)
 
@@ -295,8 +313,42 @@ class NativeBuildTest(unittest.TestCase):
         self.command.assert_not_called()
         self.spec_from_file.assert_not_called()
 
+    def test_missing_checkout_blocks_native_before_description_dependency_or_tool_checks(self):
+        self.checkout.side_effect = build.BuildError("editable source checkout required")
+        with self.assertRaisesRegex(build.BuildError, "editable source checkout"):
+            build.load_native()
+        for operation in (self.read_manifest, self.find_spec, self.which, self.lock,
+                          self.source, self.command, self.spec_from_file, self.module_from_spec):
+            operation.assert_not_called()
+        self.assertIsNone(build._native)
+        self.assertNotIn("hefra._native", sys.modules)
+
+    def test_missing_jinja_fails_before_jobs_tools_build_and_native_initialization(self):
+        self.find_spec.return_value = None
+        previous = SimpleNamespace(old=True)
+        sys.modules["hefra._native"] = previous
+        # Dependency availability is checked even before parsing build settings.
+        with mock.patch.dict(os.environ, {"HEFRA_JOBS": "not-an-integer"}):
+            with self.assertRaisesRegex(build.BuildError, "Jinja2 is required.*uv sync"):
+                build.load_native()
+        self.find_spec.assert_called_once_with("jinja2")
+        for operation in (self.which, self.lock, self.source, self.command,
+                          self.spec_from_file, self.module_from_spec, self.loader.exec_module):
+            operation.assert_not_called()
+        self.assertIsNone(build._native)
+        self.assertIs(sys.modules["hefra._native"], previous)
+
+    def test_missing_checkout_blocks_dependency_build_before_any_preparation(self):
+        self.checkout.side_effect = build.BuildError("editable source checkout required")
+        with self.assertRaisesRegex(build.BuildError, "editable source checkout"):
+            build.build_dependencies(jobs=5)
+        for operation in (self.read_manifest, self.lock, self.source, self.command, self.spec_from_file):
+            operation.assert_not_called()
+
     def test_build_dependencies_only_checks_upstream_targets(self):
         build.build_dependencies(jobs=5)
+        self.checkout.assert_called_once_with()
+        self.find_spec.assert_not_called()
         self.assertEqual(len(self.commands), 2)
         self.assertEqual(self.commands[1][1][-2:], ["--parallel", "5"])
         self.spec_from_file.assert_not_called()
@@ -308,6 +360,34 @@ class NativeBuildTest(unittest.TestCase):
                 build.build_dependencies(jobs=jobs)
         self.lock.assert_not_called()
         self.command.assert_not_called()
+
+
+class CheckoutGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path("/mock/noneditable/hefra")
+        self.enterContext(mock.patch.object(build, "ROOT", self.root))
+        self.exists = self.enterContext(mock.patch.object(Path, "exists", autospec=True, return_value=True))
+        for operation in ("command", "source_directory", "build_lock"):
+            self.enterContext(mock.patch.object(
+                build, operation, side_effect=AssertionError("Checkout guard must not prepare a build")
+            ))
+
+    def test_source_checkout_requires_both_project_markers(self):
+        build.require_checkout()
+        self.assertEqual(self.exists.call_args_list, [
+            mock.call(self.root / "CMakeLists.txt"), mock.call(self.root / "pyproject.toml"),
+        ])
+
+    def test_missing_project_marker_explains_editable_installation(self):
+        for missing in ("CMakeLists.txt", "pyproject.toml"):
+            with self.subTest(missing=missing):
+                self.exists.side_effect = lambda path: path != self.root / missing
+                with self.assertRaises(build.BuildError) as error:
+                    build.require_checkout()
+                message = str(error.exception)
+                self.assertIn("editable source checkout", message)
+                self.assertIn("uv sync", message)
+                self.assertIn("python -m pip install -e .", message)
 
 
 class SourceDirectorySafetyTest(unittest.TestCase):
@@ -372,7 +452,6 @@ class BuildLockTest(unittest.TestCase):
         self.mkdir = self.enterContext(mock.patch.object(Path, "mkdir"))
         self.file = mock.MagicMock()
         self.file.__enter__.return_value = self.file
-        self.file.fileno.return_value = 99
         self.open = self.enterContext(mock.patch.object(Path, "open", return_value=self.file))
         self.flock = self.enterContext(mock.patch.object(build.fcntl, "flock"))
         self.status = self.enterContext(mock.patch.object(build, "status"))
@@ -381,12 +460,10 @@ class BuildLockTest(unittest.TestCase):
         self.flock.side_effect = [BlockingIOError(), None, None]
         with build.build_lock():
             self.assertEqual(self.flock.call_count, 2)
-        handle = self.flock.call_args_list[0].args[0]
-        self.assertTrue(handle is self.file or handle == 99)
         self.assertEqual(self.flock.call_args_list, [
-            mock.call(handle, build.fcntl.LOCK_EX | build.fcntl.LOCK_NB),
-            mock.call(handle, build.fcntl.LOCK_EX),
-            mock.call(handle, build.fcntl.LOCK_UN),
+            mock.call(self.file, build.fcntl.LOCK_EX | build.fcntl.LOCK_NB),
+            mock.call(self.file, build.fcntl.LOCK_EX),
+            mock.call(self.file, build.fcntl.LOCK_UN),
         ])
         self.mkdir.assert_called_once_with(exist_ok=True)
         self.open.assert_called_once_with("a")
@@ -396,11 +473,9 @@ class BuildLockTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "body failed"):
             with build.build_lock():
                 raise RuntimeError("body failed")
-        handle = self.flock.call_args_list[0].args[0]
-        self.assertTrue(handle is self.file or handle == 99)
         self.assertEqual(self.flock.call_args_list, [
-            mock.call(handle, build.fcntl.LOCK_EX | build.fcntl.LOCK_NB),
-            mock.call(handle, build.fcntl.LOCK_UN),
+            mock.call(self.file, build.fcntl.LOCK_EX | build.fcntl.LOCK_NB),
+            mock.call(self.file, build.fcntl.LOCK_UN),
         ])
         self.status.assert_not_called()
 
@@ -465,6 +540,8 @@ class CommandTest(unittest.TestCase):
 # parent process's build lock or launch CMake/Ninja.
 _FRESH_PROCESS = textwrap.dedent("""
     from contextlib import ExitStack, nullcontext
+    from copy import deepcopy
+    import importlib
     import json
     from pathlib import Path
     import sys
@@ -476,15 +553,29 @@ _FRESH_PROCESS = textwrap.dedent("""
     mock.patch('urllib.request.urlopen', side_effect=AssertionError('Download forbidden')).start()
     mock.patch('fcntl.flock', side_effect=AssertionError('Real lock forbidden')).start()
     mock.patch.object(Path, 'mkdir', side_effect=AssertionError('Build directory write forbidden')).start()
+    # Direct native loading is forbidden during imports as well as builds.
+    native_spec_guard = mock.patch(
+        'importlib.util.spec_from_file_location',
+        side_effect=AssertionError('Native file loading forbidden during Python imports'),
+    )
+    native_spec_guard.start()
     import hefra
-    import hefra.dialects
     from hefra import build, components
+    with mock.patch.object(build, 'load_native', side_effect=AssertionError('Import must remain lazy')):
+        import hefra.dialects
+        import hefra.generate
+        import hefra.component_spec
+        for path in sorted(components.COMPONENTS_DIR.glob('*.py')):
+            if not path.name.startswith('_'):
+                importlib.import_module('hefra.components.' + path.stem)
+        components.read_manifest()
+    native_spec_guard.stop()
 
     assert 'hefra._native' not in sys.modules, 'Python import eagerly loaded native code'
     assert build._native is None
     events = []
     manifest = components.read_manifest()
-    native = SimpleNamespace(component_manifest=json.dumps(manifest))
+    native = SimpleNamespace(component_snapshot=deepcopy(manifest))
     loader = SimpleNamespace(exec_module=lambda module: events.append('exec_module'))
     spec = SimpleNamespace(loader=loader)
 
@@ -509,6 +600,8 @@ _FRESH_PROCESS = textwrap.dedent("""
         stack.enter_context(mock.patch.object(build, 'build_lock', side_effect=nullcontext))
         stack.enter_context(mock.patch.object(build, 'status'))
         stack.enter_context(mock.patch.object(build.shutil, 'which', return_value='/mock/tool'))
+        stack.enter_context(mock.patch.object(build, 'require_checkout'))
+        stack.enter_context(mock.patch.object(build.importlib.util, 'find_spec', return_value=SimpleNamespace(name='jinja2')))
         stack.enter_context(mock.patch.object(Path, 'is_file', return_value=True))
         stack.enter_context(mock.patch.object(build.importlib.util, 'spec_from_file_location', side_effect=make_spec))
         stack.enter_context(mock.patch.object(build.importlib.util, 'module_from_spec', side_effect=make_module))

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(hefra VERSION 0.2.0 LANGUAGES C CXX)
+project(hefra LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "Use an out-of-source build: cmake --preset release")

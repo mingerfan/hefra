@@ -181,6 +181,30 @@ class LauncherTest(unittest.TestCase):
                 self.assertIn("[hefra] Program was not started.", self.stderr.getvalue())
                 self.assertEqual(sys.argv, ["hefra"])
 
+    def test_missing_checkout_is_reported_before_missing_default_example(self):
+        self.is_file.return_value = False
+        with mock.patch.object(
+            cli, "require_checkout", side_effect=build.BuildError("An editable source checkout is required; run uv sync")
+        ) as checkout:
+            self.assertEqual(cli.main(), 1)
+        checkout.assert_called_once_with()
+        self.is_file.assert_not_called()
+        self.load_native.assert_not_called()
+        self.run_path.assert_not_called()
+        self.assertIn("editable source checkout", self.stderr.getvalue())
+        self.assertIn("Program was not started.", self.stderr.getvalue())
+        self.assertNotIn("Python program does not exist", self.stderr.getvalue())
+
+    def test_help_does_not_require_an_editable_checkout(self):
+        sys.argv = ["hefra", "--help"]
+        with mock.patch.object(cli, "require_checkout") as checkout, redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                cli.main()
+        self.assertEqual(error.exception.code, 0)
+        checkout.assert_not_called()
+        self.load_native.assert_not_called()
+        self.run_path.assert_not_called()
+
     def test_build_only_skips_script_validation_and_execution(self):
         sys.argv = ["hefra", "--build-only", "/does/not/exist.py"]
         self.is_file.return_value = False

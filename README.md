@@ -3,36 +3,45 @@
 一个小型 **Python + C++ + MLIR** Demo。固定使用稳定版 **LLVM/MLIR 23.1.6**，
 由 Python 在运行前调用 CMake/Ninja，确保使用当前本地源码构建的组件。
 
-不实现 MLIR 依赖管理器：内部清单只记录允许的组件、上游 target 和注册入口，
-传递依赖、头文件依赖及增量编译全部交给上游 CMake/Ninja。
+不实现 MLIR 依赖管理器：Python 描述模块只记录允许的组件、上游 target 和注册入口。
+Jinja2 统一生成 CMake 输入和 C++ 注册代码，传递依赖、头文件依赖及增量编译全部交给
+上游 CMake/Ninja。`pyproject.toml` 管理 Python 包、Jinja2 依赖和 `hefra` 命令入口。
 
 ## 环境
 
 - Linux、C/C++17 编译器（GCC 或 Clang）
 - CMake >= 3.25、Ninja
 - Python >= 3.12 及开发头文件，例如 Debian/Ubuntu 的 `python3-dev`
-- 首次下载源码需要网络
+- 推荐使用 uv 管理开发环境；也支持 `python3 -m pip install -e .`
+- 首次安装 Python 依赖、下载 LLVM/MLIR 源码需要网络
 
 ## 一条命令运行
 
 在 `hefra/` 目录中：
 
 ```bash
-python3 run.py
+uv sync
+uv run hefra
 ```
 
-不需要先手动运行 CMake。默认运行 `examples/hello.py`；也可以指定自己的程序：
+`uv sync` 以 editable 方式安装 Python 包和 Jinja2，不编译 LLVM/MLIR。
+`uv run hefra` 才进行运行前的原生构建检查。默认运行 `examples/hello.py`，无需手动调用 CMake：
 
 ```bash
-python3 run.py examples/hello.py
-python3 run.py --build-only
+uv run hefra examples/hello.py
+uv run hefra --build-only
+uv run python -m hefra
 ```
 
-等价的 Python 模块入口：
+也支持普通虚拟环境：
 
 ```bash
-PYTHONPATH="$PWD/python" python3 -m hefra
+python3 -m pip install -e .
+hefra
 ```
+
+兼容原有源码入口：`uv run python run.py`。如果使用未安装依赖的系统 Python，
+请先安装项目，避免在原生构建阶段才发现缺少 Jinja2。
 
 启动器始终先构建检查，再加载原生扩展、运行用户程序。所有构建状态提示使用英文，
 CMake/Ninja 输出实时转发，不等到编译结束才一起显示：
@@ -80,14 +89,42 @@ optimized_ir = run_passes(ir_text, ["canonicalize", "cse"])
 也可以直接使用源包；第一次受支持的 API 调用会自动完成同样的构建检查：
 
 ```bash
-PYTHONPATH="$PWD/python" python3 examples/hello.py
-PYTHONPATH="$PWD/python" python3 -c \
-  'from hefra import build_hello_ir; print(build_hello_ir())'
+uv run python examples/hello.py
+uv run python -c 'from hefra import build_hello_ir; print(build_hello_ir())'
 ```
 
 ## 组件准入与构建粒度
 
-唯一的内部入口清单是 [`python/hefra/components.json`](python/hefra/components.json)：
+组件的唯一维护来源是 [`python/hefra/components/`](python/hefra/components/) 下的 Python 模块：
+
+```text
+components/
+├── core.py          # CoreSpec：直接使用的核心 targets
+├── arith.py         # DialectSpec
+├── func.py          # DialectSpec
+└── transforms.py    # PassSpec：canonicalize、cse
+```
+
+每个公开模块导出 `COMPONENTS` 元组或列表，例如：
+
+```python
+from hefra.component_spec import DialectSpec
+
+COMPONENTS = (
+    DialectSpec(
+        name="arith",
+        target="MLIRArithDialect",
+        header="mlir/Dialect/Arith/IR/Arith.h",
+        cpp_type="mlir::arith::ArithDialect",
+    ),
+)
+```
+
+新增 `.py` 文件会被自动发现，不需要修改模块导入清单。重复名称、缺失 `COMPONENTS`、
+非法 target/头文件/C++ 符号会主动报错。描述文件是可信的 Python 源码，不是沙箱：
+只声明数据，不导入原生扩展、不触发构建或执行其他有副作用的操作。
+
+当前允许的组件：
 
 | 允许的能力 | 直接请求的上游 target |
 | --- | --- |
@@ -115,17 +152,39 @@ run_passes(ir_text, ["symbol-dce"])  # UnsupportedComponentError
 - 不调用 `registerAllDialects()` 或 `registerAllPasses()`。
 - 未知请求在发生时拒绝；任意运行中动态导入无法在程序第一行之前全部预知。
 
-## 清单、CMake 与注册代码的一致性
+## Python 描述、Jinja2 与构建的一致性
 
-CMake 读取同一个 JSON，自动生成链接列表和一小段原生注册代码；不需要另外手写一份
-组件开关或依赖列表。
+Python 收集一份组件快照，两份固定模板渲染出两类产物：
+
+```text
+components/*.py
+    ↓ 同一份数据
+Jinja2 + StrictUndefined
+    ├── build/release/generated/components.cmake
+    └── build/release/generated/Components.h
+```
+
+模板位于 [`python/hefra/templates/`](python/hefra/templates/)，不在 Python 中拼接 CMake/C++
+代码，也不通过 `-D` 传递另一份组件列表。CMake 配置时调用同一个 Python 生成器，再 include
+生成的 `.cmake` 文件；描述和模板的新增、修改、删除由标准 CMake 机制触发重新配置。
+
+生成文件不进入 Git。内容不变就不重写，避免更新时间戳造成无意义重编；模板缺少变量时
+`StrictUndefined` 立即报错。可以只生成文件，不编译：
+
+```bash
+uv run python -m hefra.generate --output-dir build/release/generated
+```
 
 - 无效 target：上游构建或 CMake 配置失败。
 - 无效头文件、类型、Pass 工厂：编译失败。
 - 声明名字与实际方言 namespace / Pass argument 不匹配：原生初始化失败。
-- 扩展内嵌的清单与当前 JSON 不一致：不发布扩展缓存，并拒绝运行用户程序。
+- 扩展内嵌的快照与当前 Python 描述不一致：不发布扩展缓存，并拒绝运行用户程序。
   该检查在扩展初始化后进行，不保证初始化副作用尚未发生。
 - 构建失败：不启动用户程序。
+
+原生扩展从编译时嵌入的值直接构造 Python 字典 `component_snapshot`，运行时按字典内容
+比较，不进行 JSON 序列化或反序列化。`llvm-version.json` 仅固定 LLVM 下载版本和源码
+SHA-256，与组件描述无关。
 
 原生扩展只在首次使用前加载；同一进程后续调用不重复构建。不支持在已加载 MLIR 的
 进程中修改清单、热重载扩展或自动更新源码；修改后请启动新进程。
@@ -133,7 +192,7 @@ CMake 读取同一个 JSON，自动生成链接列表和一小段原生注册代
 ## 修改 MLIR 源码
 
 默认源码在 `.deps/llvm-project-23.1.6.src/`，脚本复用已有源码，绝不自动重置或覆盖它。
-修改已有构建图中的 `.cpp`、`.h` 或 CMake 规则后，再运行 `python3 run.py` 即会增量构建。
+修改已有构建图中的 `.cpp`、`.h` 或 CMake 规则后，再运行 `uv run hefra` 即会增量构建。
 “最新”指当前本地源码，不代表自动下载上游新版本。
 
 长期开发推荐使用自己的 Git checkout / fork：
@@ -142,19 +201,20 @@ CMake 读取同一个 JSON，自动生成链接列表和一小段原生注册代
 # 初次切换源码树时只清理构建产物，不删除源码。
 rm -rf .deps/llvm-build build/release
 
-HEFRA_LLVM_SOURCE=/absolute/path/to/llvm-project python3 run.py
+HEFRA_LLVM_SOURCE=/absolute/path/to/llvm-project uv run hefra
 ```
 
 `HEFRA_LLVM_SOURCE` 指向同时包含 `llvm/`、`mlir/` 等目录的仓库根目录。不存在时直接报错，
 不会偷偷下载替代源码。支持本地未提交修改。LLVM 与 MLIR 必须来自匹配的 23.1.6 源码配置。
 
 如果新增上游 `.cpp`，仍需将它纳入上游 CMake 构建规则；Python 不猜测新文件归属。
-修改组件注册入口时，更新 JSON 中对应的 header/type/factory 即可。
+修改组件注册入口时，更新对应 Python 描述中的 `header`、`cpp_type` 或 `factory` 即可。
+内置组件的实际 source/target 仍由上游 CMake 定义，不需要在描述中复制传递依赖关系。
 
 并行度默认 2，可调整：
 
 ```bash
-HEFRA_JOBS=4 python3 run.py
+HEFRA_JOBS=4 uv run hefra
 ```
 
 构建阶段有文件锁，防止两个构建器同时写同一构建树。不支持一边修改、重建原生扩展，
@@ -164,10 +224,10 @@ HEFRA_JOBS=4 python3 run.py
 
 ```bash
 # 不触发真实构建的标准库单元测试
-PYTHONPATH="$PWD/python" python3 -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 
 # 首次运行完成后，同时检查真实原生扩展与优化结果
-HEFRA_TEST_NATIVE=1 PYTHONPATH="$PWD/python" python3 -m unittest discover -s tests -v
+HEFRA_TEST_NATIVE=1 uv run python -m unittest discover -s tests -v
 # 或：
 ctest --preset release
 ```
@@ -175,8 +235,12 @@ ctest --preset release
 已实际验证：修改上游 `ArithDialect.cpp` 会触发重编及扩展重链；在该文件中注入编译错误时，
 即使旧扩展存在也会阻止 Demo 启动。验证后源码已恢复。无改动运行不会编译或链接。
 
-当前是源码开发模板，不提供 wheel / `pip install`，也不使用旧的构建树 Python 包或安装目录
-作为受支持入口。请从 `run.py` 或源包启动，勿直接加载私有 `_native` 绕过构建检查。
+`pyproject.toml` 使用 Hatchling 构建 Python 包，版本取自 `hefra.__version__`，`uv.lock` 固定
+Python 依赖。描述模块和 Jinja2 模板均包含在 Python 包中。
+
+当前原生构建工作流要求 editable 源码 checkout；支持 `uv sync` / `pip install -e .`。
+`uv build` 可以生成 Python 包，但它不是包含 LLVM/MLIR 的独立二进制 wheel，脱离源码树运行时
+会明确报错，不会在虚拟环境内创建一套错误的构建目录。不要直接加载私有 `_native` 绕过检查。
 
 ## 控制体积与清理
 
