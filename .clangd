@@ -1,0 +1,10 @@
+# Use the same include paths, definitions and language standard as CMake.
+CompileFlags:
+  CompilationDatabase: build/release
+
+---
+# Editable LLVM/MLIR sources and generated headers have their own build tree.
+If:
+  PathMatch: \.deps/.*
+CompileFlags:
+  CompilationDatabase: .deps/llvm-build

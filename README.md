@@ -15,6 +15,19 @@ Jinja2 统一生成 CMake 输入和 C++ 注册代码，传递依赖、头文件�
 - 推荐使用 uv 管理开发环境；也支持 `python3 -m pip install -e .`
 - 首次安装 Python 依赖、下载 LLVM/MLIR 源码需要网络
 
+## Neovim / clangd
+
+项目的 [`.clangd`](.clangd) 将 C++ 语言服务器指向 CMake 的真实编译数据库：
+
+- 本项目源码：`build/release/compile_commands.json`。
+- `.deps/` 下的 LLVM/MLIR 源码及生成头文件：`.deps/llvm-build/compile_commands.json`。
+
+首次使用先执行 `uv sync`、`uv run hefra --build-only`，生成编译数据库及 `Components.h` 等头文件。
+不要手动补一套 `-I` 路径，也不要把缺失头文件的诊断整体关闭。如果已有构建，但编辑器仍显示
+`Python.h` / MLIR 头文件找不到、`mlir` / `PyObject` 未定义，重启语言服务器：
+Neovim 0.12+ 使用 `:lsp restart clangd`；旧版 nvim-lspconfig 使用 `:LspRestart clangd`。
+无需删除构建目录或重编整个 LLVM。
+
 ## 一条命令运行
 
 在 `hefra/` 目录中：
