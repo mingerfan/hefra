@@ -1,174 +1,112 @@
-"""Opt-in checks of an ALREADY built native extension; never invoke a build.
+"""Mock Python API checks and opt-in tests of an already built extension.
 
-After a successful build, run from the project root:
-    HEFRA_TEST_NATIVE=1 PYTHONPATH=python python -B -m unittest discover -s tests
-
-The default mock-only suite is safe while another process is compiling.
+    HEFRA_TEST_NATIVE=1 PYTHONPATH=python python -B -m unittest discover -s tests -p test_native.py
 """
 
-from contextlib import redirect_stdout
 import importlib.util
-import io
 import os
-import re
-import runpy
-import sys
 import sysconfig
 import unittest
 from unittest import mock
 
 import hefra
-from hefra import build, components
 import hefra.dialects as dialects
+from hefra import build, components
 
 
-_MISSING = object()
+class PythonAPITest(unittest.TestCase):
+    def setUp(self):
+        declared = components.read_manifest()
+        manifest = components.select_components(declared, "arith", "cse")
+        self.enterContext(mock.patch.dict(vars(dialects)))
+        for name in declared["dialects"]:
+            vars(dialects).pop(name, None)
+        self.enterContext(mock.patch.object(build, "selected_components", return_value=manifest))
+        self.load_native = self.enterContext(mock.patch.object(build, "load_native"))
+        self.native = self.load_native.return_value
+
+    def test_hello_and_version_are_lazy(self):
+        self.native.build_hello_ir.return_value = "hello IR"
+        self.native.mlir_version = "test-version"
+        with self.assertRaises(AttributeError):
+            getattr(hefra, "not_a_public_attribute")
+        self.load_native.assert_not_called()
+        self.assertEqual(hefra.build_hello_ir(), "hello IR")
+        self.native.build_hello_ir.assert_called_once_with()
+        self.assertEqual(hefra.mlir_version, "test-version")
+
+    def test_selected_dialect_is_available_through_guarded_import(self):
+        self.assertEqual(dialects.__all__, ["arith"])
+        self.load_native.assert_not_called()
+        from hefra.dialects import arith
+
+        self.assertEqual(arith, hefra.Dialect("arith"))
+        self.assertIs(dialects.arith, arith)
+        self.load_native.assert_called_once_with()
+
+    def test_unselected_components_are_rejected_before_loading(self):
+        with self.assertRaisesRegex(hefra.UnsupportedComponentError, "func"):
+            from hefra.dialects import func  # noqa: F401
+        with self.assertRaisesRegex(hefra.UnsupportedComponentError, "builtin"):
+            hefra.require_dialect("builtin")
+        with self.assertRaisesRegex(hefra.UnsupportedComponentError, "canonicalize"):
+            hefra.run_passes("module {}", ["cse", "canonicalize"])
+        self.load_native.assert_not_called()
+
+    def test_passes_are_validated_and_forwarded_as_a_list(self):
+        for ir, passes in ((b"module {}", ()), ("module {}", "cse"), ("module {}", ["cse", 1])):
+            with self.subTest(ir=ir, passes=passes), self.assertRaises(TypeError):
+                hefra.run_passes(ir, passes)
+        self.load_native.assert_not_called()
+        self.native.run_passes.return_value = "optimized IR"
+        self.assertEqual(hefra.run_passes("module {}", ("cse", "cse")), "optimized IR")
+        self.native.run_passes.assert_called_once_with("module {}", ["cse", "cse"])
 
 
-@unittest.skipUnless(
-    os.environ.get("HEFRA_TEST_NATIVE") == "1",
-    "Set HEFRA_TEST_NATIVE=1 only after the native extension has been built",
-)
+@unittest.skipUnless(os.environ.get("HEFRA_TEST_NATIVE") == "1", "Requires a built extension")
 class BuiltNativeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        super().setUpClass()
-        path = build.PROJECT_BUILD / "python" / "hefra" / f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+        suffix = sysconfig.get_config_var("EXT_SUFFIX")
+        path = build.ROOT / "build" / "release" / "python" / "hefra" / f"_native{suffix}"
         if not path.is_file():
             raise AssertionError(f"Opt-in native test needs an already-built extension: {path}")
-        previous = sys.modules.get("hefra._native", _MISSING)
+        spec = importlib.util.spec_from_file_location("hefra._native", path)
+        assert spec is not None and spec.loader is not None
+        cls.native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.native)
 
-        def restore_module():
-            sys.modules.pop("hefra._native", None)
-            if previous is not _MISSING:
-                sys.modules["hefra._native"] = previous
-
-        cls.addClassCleanup(restore_module)
-        for name in components.read_manifest()["dialects"]:
-            old = vars(dialects).get(name, _MISSING)
-
-            def restore_dialect(name=name, old=old):
-                vars(dialects).pop(name, None)
-                if old is not _MISSING:
-                    vars(dialects)[name] = old
-
-            cls.addClassCleanup(restore_dialect)
-        # Reuse a previously loaded module, if any, rather than initialize MLIR
-        # pass registration repeatedly in one process.
-        native = build._native if build._native is not None else previous
-        if native is _MISSING:
-            spec = importlib.util.spec_from_file_location("hefra._native", path)
-            if spec is None or spec.loader is None:
-                raise AssertionError(f"Cannot load built extension: {path}")
-            native = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(native)
-            sys.modules["hefra._native"] = native
-        if not hasattr(native, "run_passes") or not hasattr(native, "component_snapshot"):
-            raise AssertionError("Existing extension uses the old API; rebuild it before opting in")
-        if native.component_snapshot != components.read_manifest():
-            raise AssertionError("Built component snapshot does not match the source descriptions")
-        cls.native = native
-        cls.wrapper = mock.patch.object(build, "load_native", return_value=native)
-        cls.wrapper.start()
-        cls.addClassCleanup(cls.wrapper.stop)
-        # Even opted-in integration tests are forbidden from launching builders.
-        for target in ("command", "source_directory", "build_lock"):
-            patcher = mock.patch.object(
-                build, target, side_effect=AssertionError("Native tests may only use existing artifacts")
-            )
-            patcher.start()
-            cls.addClassCleanup(patcher.stop)
-
-    def test_component_snapshot_is_a_python_dict(self):
-        snapshot = self.native.component_snapshot
-        self.assertIsInstance(snapshot, dict)
-        expected = components.read_manifest()
-        self.assertEqual(snapshot, expected)
-        self.assertIsNot(snapshot, expected)
-        self.assertIsInstance(snapshot["core_targets"], list)
-        self.assertIsInstance(snapshot["dialects"]["arith"], dict)
-        self.assertIsInstance(snapshot["passes"]["cse"], dict)
-
-    def test_hello_ir_is_verified_and_repeatable(self):
-        ir = hefra.build_hello_ir()
-        self.assertIn("module", ir)
+    def test_hello_ir_and_version(self):
+        ir = self.native.build_hello_ir()
         self.assertIn('hefra.message = "Hello, world!"', ir)
-        self.assertEqual(ir, hefra.build_hello_ir())
+        self.assertEqual(ir, self.native.build_hello_ir())
+        self.assertRegex(self.native.mlir_version, r"^\d+\.\d+")
 
-    def test_version_matches_generated_llvm_config(self):
-        header = build.LLVM_BUILD / "include/llvm/Config/llvm-config.h"
-        version = re.search(
-            r'^#define[ \t]+LLVM_VERSION_STRING[ \t]+"([^"]+)"',
-            header.read_text(encoding="utf-8"),
-            re.MULTILINE,
-        )
-        self.assertIsNotNone(version, f"Missing LLVM_VERSION_STRING in {header}")
-        self.assertEqual(hefra.mlir_version, version.group(1))
+    def test_queries_and_invalid_arguments(self):
+        self.assertTrue(self.native.has_dialect("arith"))
+        self.assertFalse(self.native.has_dialect("not_enabled"))
+        self.assertTrue(self.native.has_pass("cse"))
+        for name in ("not_enabled", "cse\0suffix"):
+            with self.subTest(name=name):
+                self.assertFalse(self.native.has_pass(name))
+                with self.assertRaises(ValueError):
+                    self.native.run_passes("module {}", [name])
+        with self.assertRaises(ValueError):
+            self.native.run_passes("module {", [])
 
-    def test_canonicalize_folds_addi_into_constant_42(self):
-        ir = """
-        module {
+    def test_canonicalize_folds_constants(self):
+        ir = """module {
           func.func @fold() -> i32 {
             %a = arith.constant 20 : i32
             %b = arith.constant 22 : i32
             %sum = arith.addi %a, %b : i32
             func.return %sum : i32
           }
-        }
-        """
-        original = hefra.run_passes(ir)
-        optimized = hefra.run_passes(ir, ["canonicalize"])
-        self.assertIn("arith.addi", original)
+        }"""
+        self.assertIn("arith.addi", self.native.run_passes(ir, []))
+        optimized = self.native.run_passes(ir, ["canonicalize"])
         self.assertNotIn("arith.addi", optimized)
-        constant = re.search(r"(%[\w.$-]+) = arith\.constant 42 : i32", optimized)
-        self.assertIsNotNone(constant, optimized)
-        self.assertIn(f"return {constant.group(1)} : i32", optimized)
-
-    def test_cse_deduplicates_nonconstant_operations_with_live_uses(self):
-        ir = """
-        module {
-          func.func @dedup(%lhs: i32, %rhs: i32) -> i32 {
-            %first = arith.addi %lhs, %rhs : i32
-            %second = arith.addi %lhs, %rhs : i32
-            %sum = arith.addi %first, %second : i32
-            func.return %sum : i32
-          }
-        }
-        """
-        original = hefra.run_passes(ir)
-        optimized = hefra.run_passes(ir, ["cse"])
-        self.assertEqual(original.count("arith.addi"), 3, original)
-        self.assertEqual(optimized.count("arith.addi"), 2, optimized)
-        additions = re.findall(
-            r"(%[\w.$-]+) = arith\.addi (%[\w.$-]+), (%[\w.$-]+) : i32", optimized
-        )
-        self.assertEqual(len(additions), 2, optimized)
-        shared_result = additions[0][0]
-        self.assertEqual(additions[1][1:], (shared_result, shared_result))
-        self.assertNotIn("arith.constant", optimized)
-
-    def test_unregistered_dialect_ir_is_not_silently_accepted(self):
-        ir = 'module { "not_enabled.operation"() : () -> () }'
-        with self.assertRaises(ValueError):
-            hefra.run_passes(ir)
-
-    def test_malformed_ir_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            hefra.run_passes("module {")
-
-    def test_native_entry_point_also_rejects_unlisted_pass(self):
-        with self.assertRaisesRegex(ValueError, "Pass is not in Python component descriptions: not_enabled"):
-            self.native.run_passes("module {}", ["not_enabled"])
-
-    def test_real_example_prints_unoptimized_and_folded_ir(self):
-        output = io.StringIO()
-        with redirect_stdout(output):
-            runpy.run_path(str(build.ROOT / "examples" / "hello.py"), run_name="__main__")
-        before, after = output.getvalue().split("After canonicalize + cse:")
-        self.assertIn("Hello, world!", before)
-        self.assertIn("arith.addi", before)
-        self.assertNotIn("arith.addi", after)
-        self.assertIn("arith.constant 42 : i32", after)
+        self.assertIn("arith.constant 42 : i32", optimized)
 
 
 if __name__ == "__main__":

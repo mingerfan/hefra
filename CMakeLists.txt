@@ -7,52 +7,69 @@ endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE MinSizeRel CACHE STRING "Build type" FORCE)
 endif()
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
 # MLIRConfig resolves the matching LLVM package from the local build.
 find_package(MLIR REQUIRED CONFIG)
+find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
 include(cmake/Components.cmake)
+foreach(target IN LISTS HEFRA_MLIR_TARGETS)
+  if(NOT TARGET "${target}")
+    message(FATAL_ERROR "The selected MLIR package does not provide ${target}")
+  endif()
+endforeach()
 
-Python3_add_library(_native MODULE WITH_SOABI src/hello.cpp)
-target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_include_directories(_native SYSTEM PRIVATE ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+add_library(hefraCompiler STATIC
+  src/IR/Context.cpp
+  src/IR/Module.cpp
+  src/Dialect/Registration.cpp
+  src/Transforms/Passes.cpp
+  src/Transforms/PassPipeline.cpp
+  src/Examples/HelloIR.cpp)
+set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(hefraCompiler PUBLIC cxx_std_17)
+target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${HEFRA_COMPONENT_OUTPUT_DIR}")
+target_include_directories(hefraCompiler SYSTEM PUBLIC ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 separate_arguments(_llvm_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
-target_compile_options(_native PRIVATE ${_llvm_definitions})
-target_link_libraries(_native PRIVATE ${HEFRA_MLIR_TARGETS})
+target_compile_options(hefraCompiler PUBLIC ${_llvm_definitions})
+target_link_libraries(hefraCompiler PUBLIC ${HEFRA_MLIR_TARGETS})
 if(NOT LLVM_ENABLE_RTTI)
   if(MSVC)
-    target_compile_options(_native PRIVATE /GR-)
+    target_compile_options(hefraCompiler PUBLIC /GR-)
   else()
-    target_compile_options(_native PRIVATE -fno-rtti)
+    target_compile_options(hefraCompiler PUBLIC -fno-rtti)
   endif()
 endif()
 
-# No debug info or LTO bitcode; discard unused sections in the final extension.
-set_property(TARGET _native PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  target_compile_options(_native PRIVATE -g0 -ffunction-sections -fdata-sections)
-  if(APPLE)
-    target_link_options(_native PRIVATE "LINKER:-S" "LINKER:-dead_strip")
-  elseif(UNIX)
-    target_link_options(_native PRIVATE "LINKER:--strip-debug" "LINKER:--gc-sections")
-  endif()
-endif()
+add_executable(hefra examples/hello.cpp)
+target_link_libraries(hefra PRIVATE hefraCompiler)
 
-set(_python_root "${CMAKE_CURRENT_BINARY_DIR}/python")
+# Bindings are an adapter; the core still has no Python dependency.
+Python3_add_library(_native MODULE WITH_SOABI src/Bindings/NativeModule.cpp)
+target_link_libraries(_native PRIVATE hefraCompiler)
 set_target_properties(_native PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY "${_python_root}/hefra"
-  RUNTIME_OUTPUT_DIRECTORY "${_python_root}/hefra")
+  LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/python/hefra"
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/python/hefra")
 
-# The development launcher always imports the source Python package; do not copy
-# it into the build tree, where an old copy could bypass the build checks.
-file(REMOVE "${_python_root}/hefra/__init__.py" "${_python_root}/hefra/__main__.py")
-enable_testing()
-add_test(NAME hefra.tests
-  COMMAND "${CMAKE_COMMAND}" -E env
-          "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python"
-          "HEFRA_TEST_NATIVE=1"
-          "${Python3_EXECUTABLE}" -m unittest discover
-          -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_*.py")
+# No debug info or LTO bitcode; discard unused sections in the final binaries.
+set_property(TARGET hefraCompiler hefra _native PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(hefraCompiler PRIVATE -g0 -ffunction-sections -fdata-sections)
+  foreach(target IN ITEMS hefra _native)
+    target_compile_options(${target} PRIVATE -g0 -ffunction-sections -fdata-sections)
+    if(APPLE)
+      target_link_options(${target} PRIVATE "LINKER:-S" "LINKER:-dead_strip")
+    elseif(UNIX)
+      target_link_options(${target} PRIVATE "LINKER:--strip-debug" "LINKER:--gc-sections")
+    endif()
+  endforeach()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(hefra-core-tests tests/cpp/CoreTest.cpp)
+  target_link_libraries(hefra-core-tests PRIVATE hefraCompiler)
+  add_test(NAME hefra.core COMMAND hefra-core-tests)
+  add_test(NAME hefra.demo COMMAND hefra)
+endif()

@@ -1,0 +1,24 @@
+// Generated from Python component descriptions using Jinja2. Do not edit.
+#pragma once
+
+{% for header in dialect_headers %}
+#include "{{ header }}"
+{% endfor %}
+{% if dialects %}
+
+#include <string_view>
+{% endif %}
+
+namespace hefra::generated {
+
+inline void registerUpstreamDialects(mlir::DialectRegistry &registry) {
+{% for dialect in dialects %}
+  static_assert(std::string_view({{ dialect.type }}::getDialectNamespace()) == "{{ dialect.name }}",
+                "Dialect registration mismatch: {{ dialect.name }}");
+  registry.insert<{{ dialect.type }}>();
+{% else %}
+  (void)registry;
+{% endfor %}
+}
+
+} // namespace hefra::generated

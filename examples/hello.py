@@ -1,7 +1,7 @@
 """Real arith/func IR and passes, with automatic build checks before loading."""
 
-from hefra.dialects import arith, func
-from hefra import mlir_version, run_passes
+from hefra import build_hello_ir, mlir_version, run_passes
+from hefra.build import selected_components
 
 IR = """
 module {
@@ -21,8 +21,13 @@ module {
 
 if __name__ == "__main__":
     print(f"Hello, world! (Hefra / MLIR {mlir_version})")
-    print(f"Enabled dialects: {arith.name}, {func.name}")
-    print("\nBefore optimization:")
-    print(run_passes(IR))
-    print("\nAfter canonicalize + cse:")
-    print(run_passes(IR, ["canonicalize", "cse"]))
+    components = selected_components()
+    print(f"Enabled dialects: {', '.join(components['dialects']) or '(none)'}")
+    if {"arith", "func"} <= components["dialects"].keys():
+        passes = [name for name in ("canonicalize", "cse") if name in components["passes"]]
+        print("\nBefore optimization:")
+        print(run_passes(IR))
+        print(f"\nAfter {' + '.join(passes) or 'an empty pipeline'}:")
+        print(run_passes(IR, passes))
+    else:
+        print(build_hello_ir())

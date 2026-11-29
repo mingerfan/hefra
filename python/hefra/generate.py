@@ -7,7 +7,7 @@ import tempfile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
-from .components import build_targets, read_manifest
+from .components import build_targets, read_manifest, select_components
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 
@@ -23,14 +23,20 @@ def render(manifest: dict) -> dict[str, str]:
     )
     dialects = [{"name": name, **spec} for name, spec in manifest["dialects"].items()]
     passes = [{"name": name, **spec} for name, spec in manifest["passes"].items()]
-    headers = list(dict.fromkeys(spec["header"] for spec in [*dialects, *passes]))
     context = dict(
-        targets=build_targets(manifest), dialects=dialects, passes=passes,
-        headers=headers, core_targets=manifest["core_targets"],
+        targets=build_targets(manifest),
+        dialects=dialects,
+        passes=passes,
+        dialect_headers=list(dict.fromkeys([
+            "mlir/IR/DialectRegistry.h", *(spec["header"] for spec in dialects),
+        ])),
+        pass_headers=list(dict.fromkeys([
+            "mlir/Pass/Pass.h", *(spec["header"] for spec in passes),
+        ])),
     )
     return {
-        "components.cmake": environment.get_template("components.cmake.j2").render(context),
-        "Components.h": environment.get_template("registrations.h.j2").render(context),
+        name: environment.get_template(f"{name}.j2").render(context)
+        for name in ("components.cmake", "DialectRegistration.inc", "PassRegistration.inc")
     }
 
 
@@ -51,7 +57,8 @@ def write_if_changed(path: Path, content: str) -> bool:
 
 
 def generate(output_dir: Path, manifest: dict | None = None) -> list[Path]:
-    # Render both outputs before changing either file; template errors fail closed.
+    """Generate all declared components, or use the given selection as-is."""
+    # Render all outputs before changing any file; template errors fail closed.
     rendered = render(manifest if manifest is not None else read_manifest())
     changed = []
     for name, content in rendered.items():
@@ -61,12 +68,17 @@ def generate(output_dir: Path, manifest: dict | None = None) -> list[Path]:
     return changed
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
-    args = parser.parse_args()
+    for kind in ("dialects", "passes"):
+        parser.add_argument(
+            f"--{kind}", help=f"Comma-separated {kind}, or 'none' (default: all declared {kind}).",
+        )
+    args = parser.parse_args(argv)
     try:
-        changed = generate(args.output_dir)
+        manifest = select_components(read_manifest(), dialects=args.dialects, passes=args.passes)
+        changed = generate(args.output_dir, manifest)
     except (ValueError, OSError, TemplateError) as error:
         parser.exit(1, f"[hefra] Component generation failed: {error}\n")
     if changed:

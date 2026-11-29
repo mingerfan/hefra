@@ -86,3 +86,24 @@ def require(kind: str, names: list[str], manifest: dict | None = None) -> None:
             f"Allowed: {', '.join(entries) or '(none)'}. "
             "Add a supported Python description under hefra/components/ before using it."
         )
+
+
+def select_components(
+    manifest: dict, dialects: str | None = None, passes: str | None = None,
+) -> dict:
+    """Select entries in declaration order; omitted lists keep all entries."""
+    selected = {"core_targets": list(manifest["core_targets"])}
+    for kind, selection in (("dialects", dialects), ("passes", passes)):
+        names = None
+        if selection is not None:
+            names = {} if selection.strip() == "none" else dict.fromkeys(
+                name.strip() for name in selection.split(",")
+            )
+            if "" in names:
+                raise ValueError(f"Empty name in {kind} selection; use 'none' to select no components.")
+            require(kind, list(names), manifest)
+        selected[kind] = {
+            name: spec.copy() for name, spec in manifest[kind].items()
+            if names is None or name in names
+        }
+    return selected

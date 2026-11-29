@@ -1,7 +1,9 @@
-"""Build selected targets from a local LLVM/MLIR tree before loading MLIR."""
+"""Build the local MLIR targets and Hefra executable before launching a program."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -9,164 +11,170 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import time
+from threading import RLock
+from types import ModuleType
 
-from .components import build_targets, read_manifest
+from .components import read_manifest, select_components
 
 ROOT = Path(__file__).resolve().parents[2]
-BUILD_ROOT = ROOT / "build"
-LLVM_BUILD = BUILD_ROOT / "llvm"
-PROJECT_BUILD = BUILD_ROOT / "release"
-_native = None
 
 
 class BuildError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class PreparedBuild:
+    executable: Path
+    dialects: str | None
+    passes: str | None
+    components: dict
+
+
+_native_lock = RLock()
+_prepared: PreparedBuild | None = None
+_native: ModuleType | None = None
+
+
+def selected_components() -> dict:
+    """Return the active component selection, even before the first build."""
+    with _native_lock:
+        return _prepared.components if _prepared else read_manifest()
+
+
 def status(message: str) -> None:
     print(f"[hefra] {message}", flush=True)
 
 
-def command(label: str, args: list[str]) -> bool:
-    """Stream real tool output; return whether Ninja reported no work."""
+def command(label: str, args: list[str]) -> None:
     status(label)
-    started = time.monotonic()
-    env = dict(os.environ, NINJA_STATUS="[build %f/%t | %p] ", LC_ALL="C")
-    no_work = False
+    env = dict(os.environ, LC_ALL="C", NINJA_STATUS="[build %f/%t | %p] ")
     try:
-        with subprocess.Popen(
-            args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, errors="replace",
-        ) as process:
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                no_work |= "no work to do" in line.lower()
-            code = process.wait()
+        result = subprocess.run(args, cwd=ROOT, env=env)
     except OSError as error:
         raise BuildError(f"Could not start {args[0]}: {error}") from error
-    if code:
-        raise BuildError(f"{label} failed (exit {code}). Refusing to load an old extension.")
-    status(f"Completed in {time.monotonic() - started:.1f}s.")
-    return no_work
+    if result.returncode:
+        raise BuildError(f"{label} failed (exit {result.returncode}).")
 
 
 @contextmanager
-def build_lock():
-    BUILD_ROOT.mkdir(exist_ok=True)
-    with (BUILD_ROOT / "hefra.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            status("Waiting for another build to finish...")
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+def build_lock(build_root: Path):
+    build_root.mkdir(exist_ok=True)
+    with (build_root / "hefra.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def source_directory() -> Path:
     override = os.environ.get("HEFRA_LLVM_SOURCE")
     source = (Path(override).expanduser() if override else ROOT / "llvm-project").resolve()
-    required = ("llvm/CMakeLists.txt", "mlir/CMakeLists.txt")
-    missing = [name for name in required if not (source / name).is_file()]
+    missing = [name for name in ("llvm", "mlir") if not (source / name / "CMakeLists.txt").is_file()]
     if missing:
         raise BuildError(
-            f"Missing or incomplete local LLVM/MLIR source tree: {source}\n"
-            f"Missing: {', '.join(missing)}. "
-            f"Place your maintained source tree at {ROOT / 'llvm-project'} "
-            "or set HEFRA_LLVM_SOURCE to its root."
+            f"Incomplete local LLVM/MLIR checkout at {source} (missing: {', '.join(missing)}). "
+            f"Place the checkout at {ROOT / 'llvm-project'} or set HEFRA_LLVM_SOURCE."
         )
     return source
 
 
-def _build_mlir(source: Path, manifest: dict, jobs: int) -> bool:
-    status(f"Using local LLVM/MLIR sources: {source}")
-    command("[1/4] Configuring LLVM/MLIR...", [
-        "cmake", "-S", str(source / "llvm"), "-B", str(LLVM_BUILD), "-G", "Ninja",
-        "-DCMAKE_BUILD_TYPE=MinSizeRel",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
-        "-DCMAKE_C_FLAGS_MINSIZEREL=-Os -DNDEBUG -g0 -ffunction-sections -fdata-sections",
-        "-DCMAKE_CXX_FLAGS_MINSIZEREL=-Os -DNDEBUG -g0 -ffunction-sections -fdata-sections",
-        "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--strip-debug -Wl,--gc-sections",
-        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--strip-debug -Wl,--gc-sections",
-        "-DCMAKE_MODULE_LINKER_FLAGS=-Wl,--strip-debug -Wl,--gc-sections",
-        "-DLLVM_ENABLE_PROJECTS=mlir", "-DLLVM_TARGETS_TO_BUILD=Native",
-        "-DLLVM_ENABLE_ASSERTIONS=OFF", "-DLLVM_ENABLE_LTO=OFF",
-        "-DLLVM_BUILD_LLVM_DYLIB=OFF", "-DLLVM_LINK_LLVM_DYLIB=OFF",
-        "-DLLVM_BUILD_TOOLS=OFF", "-DLLVM_INCLUDE_TESTS=OFF",
-        "-DLLVM_INCLUDE_EXAMPLES=OFF", "-DLLVM_INCLUDE_BENCHMARKS=OFF",
-        "-DLLVM_INCLUDE_DOCS=OFF", "-DLLVM_PARALLEL_LINK_JOBS=1",
-        "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF", "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
-        "-DMLIR_ENABLE_PDL_IN_PATTERNMATCH=OFF", "-DMLIR_INCLUDE_TESTS=OFF",
-        "-DMLIR_INCLUDE_DOCS=OFF", "-DMLIR_INSTALL_AGGREGATE_OBJECTS=OFF",
-        "-DMLIR_BUILD_MLIR_C_DYLIB=OFF", "-DMLIR_LINK_MLIR_DYLIB=OFF",
-    ])
-    targets = build_targets(manifest)
-    status("Requested upstream targets: " + ", ".join(targets))
-    return command("[2/4] Building MLIR components (incremental)...", [
-        "cmake", "--build", str(LLVM_BUILD), "--target", *targets, "--parallel", str(jobs),
-    ])
+def build_native(*, dialects: str | None = None, passes: str | None = None) -> Path:
+    """Refresh both build trees and make the selected extension available."""
+    global _prepared
+    with _native_lock:
+        if _native is not None:
+            raise BuildError("Start a new process to rebuild an already loaded Hefra extension.")
+        _prepared = None
+        _prepared = _build_native(dialects, passes)
+        return _prepared.executable
 
 
-def require_checkout() -> None:
-    if not (ROOT / "CMakeLists.txt").exists() or not (ROOT / "pyproject.toml").exists():
-        raise BuildError(
-            "Hefra requires an editable source checkout for native builds. "
-            "Run 'uv sync' or 'python -m pip install -e .' in the Hefra project."
-        )
-
-
-def load_native():
-    global _native
-    if _native is not None:
-        if _native.component_snapshot != read_manifest():
-            raise BuildError("Python component descriptions changed after native loading. Start a new Python process.")
-        return _native
-    require_checkout()
-    manifest = read_manifest()
-    if importlib.util.find_spec("jinja2") is None:
-        raise BuildError("Jinja2 is required for component generation. Run 'uv sync' or 'python -m pip install -e .'.")
-    jobs = int(os.environ.get("HEFRA_JOBS", "2"))
-    if jobs < 1:
-        raise ValueError("HEFRA_JOBS must be positive")
+def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
+    if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
+        raise BuildError("Run 'uv run hefra' from an editable Hefra checkout, not a standalone wheel.")
+    try:
+        jobs = int(os.environ.get("HEFRA_JOBS", "2"))
+        if jobs < 1:
+            raise ValueError
+    except ValueError:
+        raise BuildError("HEFRA_JOBS must be a positive integer.") from None
     for tool in ("cmake", "ninja"):
         if not shutil.which(tool):
             raise BuildError(f"Required build tool not found: {tool}")
+
+    selection = select_components(read_manifest(), dialects, passes)
     source = source_directory()
-    with build_lock():
-        # Another thread may have completed preparation while we waited.
-        if _native is not None:
-            if _native.component_snapshot != manifest:
-                raise BuildError("Component manifest changed while waiting for the build lock.")
-            return _native
-        status("Checking local MLIR sources before loading native code...")
-        mlir_no_work = _build_mlir(source, manifest, jobs)
-        command("[3/4] Configuring the Python extension...", [
-            "cmake", "--preset", "release", "-B", str(PROJECT_BUILD),
+    build_root = ROOT / "build"
+    llvm_build = build_root / "llvm"
+    project_build = build_root / "release"
+    if dialects is not None or passes is not None:
+        # Explicit selections get their own binary; another selection cannot
+        # replace a program that a running Python script is about to invoke.
+        profile = hashlib.sha256(repr((dialects, passes)).encode()).hexdigest()[:16]
+        project_build = build_root / "profiles" / profile
+    with build_lock(build_root):
+        configure_llvm = ["cmake", "-S", str(source / "llvm"), "-B", str(llvm_build), "-G", "Ninja"]
+        if not (llvm_build / "CMakeCache.txt").is_file():
+            configure_llvm += [
+                "-DCMAKE_BUILD_TYPE=MinSizeRel",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+                "-DLLVM_ENABLE_PROJECTS=mlir",
+                "-DLLVM_TARGETS_TO_BUILD=Native",
+                "-DLLVM_INCLUDE_TESTS=OFF",
+                "-DMLIR_INCLUDE_TESTS=OFF",
+                "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF",
+                "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
+            ]
+        command("[1/4] Configuring LLVM/MLIR", configure_llvm)
+        command("[2/4] Configuring Hefra and selecting MLIR components", [
+            "cmake", "--preset", "release", "-B", str(project_build),
+            f"-DMLIR_DIR={llvm_build / 'lib/cmake/mlir'}",
+            f"-DLLVM_DIR={llvm_build / 'lib/cmake/llvm'}",
             f"-DPython3_EXECUTABLE={sys.executable}",
-            f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
-            f"-DMLIR_DIR={LLVM_BUILD / 'lib/cmake/mlir'}",
-            f"-DLLVM_DIR={LLVM_BUILD / 'lib/cmake/llvm'}",
+            f"-DHEFRA_DIALECTS={dialects or ''}", f"-DHEFRA_PASSES={passes or ''}",
         ])
-        extension_no_work = command("[4/4] Building the Python extension (incremental)...", [
-            "cmake", "--build", str(PROJECT_BUILD), "--target", "_native", "--parallel", str(jobs),
+        command("[3/4] Building required MLIR targets", [
+            "cmake", f"-DLLVM_BUILD_DIR={llvm_build}", f"-DHEFRA_BUILD_DIR={project_build}", f"-DJOBS={jobs}",
+            "-P", str(ROOT / "cmake" / "BuildMLIR.cmake"),
         ])
-        if mlir_no_work and extension_no_work:
-            status("No compilation needed.")
-        path = PROJECT_BUILD / "python" / "hefra" / f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
-        if not path.is_file():
-            raise BuildError(f"Built extension not found for this Python ABI: {path}")
+        command("[4/4] Building Hefra", [
+            "cmake", "--build", str(project_build), "--parallel", str(jobs),
+            "--target", "hefra", "_native",
+        ])
+        executable = project_build / "hefra"
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise BuildError(f"Expected executable is missing or not executable: {executable}")
+        if not extension_path(project_build).is_file():
+            raise BuildError(f"Expected Python extension is missing: {extension_path(project_build)}")
+        if selection != select_components(read_manifest(), dialects, passes):
+            raise BuildError("Component descriptions changed during the build; run Hefra again.")
+        return PreparedBuild(executable, dialects, passes, selection)
+
+
+def extension_path(build_dir: Path) -> Path:
+    return build_dir / "python" / "hefra" / f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+
+
+def load_native() -> ModuleType:
+    """Build before the first direct Python API use, unless the launcher did it."""
+    global _native
+    with _native_lock:
+        if _prepared is None:
+            build_native()
+        assert _prepared is not None
+        if _prepared.components != select_components(read_manifest(), _prepared.dialects, _prepared.passes):
+            raise BuildError("Component descriptions changed; start a new Python process.")
+        if _native is not None:
+            return _native
+        path = extension_path(_prepared.executable.parent)
         spec = importlib.util.spec_from_file_location("hefra._native", path)
         if spec is None or spec.loader is None:
-            raise BuildError(f"Cannot load extension: {path}")
+            raise BuildError(f"Could not load the Hefra extension at {path}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        if getattr(module, "component_snapshot", None) != manifest:
-            raise BuildError("Component snapshot mismatch. Refusing to run with an inconsistent extension.")
-        sys.modules["hefra._native"] = module
+        if (not all(module.has_dialect(name) for name in _prepared.components["dialects"])
+                or not all(module.has_pass(name) for name in _prepared.components["passes"])):
+            raise BuildError("Built extension does not match the selected MLIR components.")
+        sys.modules[spec.name] = module
         _native = module
-        status("Build checks passed. Native MLIR is ready.")
-    return _native
+        return module

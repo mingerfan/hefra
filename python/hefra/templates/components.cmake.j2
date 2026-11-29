@@ -5,8 +5,3 @@ set(HEFRA_MLIR_TARGETS
   "{{ target }}"
 {% endfor %}
 )
-foreach(_target IN LISTS HEFRA_MLIR_TARGETS)
-  if(NOT TARGET "${_target}")
-    message(FATAL_ERROR "Python component descriptions reference an unavailable upstream target: ${_target}")
-  endif()
-endforeach()

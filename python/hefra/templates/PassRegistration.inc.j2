@@ -1,0 +1,26 @@
+// Generated from Python component descriptions using Jinja2. Do not edit.
+#pragma once
+
+{% for header in pass_headers %}
+#include "{{ header }}"
+{% endfor %}
+
+#include <array>
+#include <memory>
+
+namespace hefra::generated {
+
+struct PassEntry {
+  const char *name;
+  std::unique_ptr<mlir::Pass> (*create)();
+};
+
+inline constexpr std::array<PassEntry, {{ passes | length }}> upstreamPasses = {
+{% for pass_spec in passes %}
+    PassEntry{"{{ pass_spec.name }}", []() -> std::unique_ptr<mlir::Pass> {
+      return {{ pass_spec.factory }}();
+    }},
+{% endfor %}
+};
+
+} // namespace hefra::generated
