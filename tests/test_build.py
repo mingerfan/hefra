@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import textwrap
 from types import SimpleNamespace
 import unittest
@@ -51,7 +52,7 @@ class NativeBuildTest(unittest.TestCase):
             mock.patch.object(build.shutil, "which", side_effect=lambda tool: f"/mock/bin/{tool}")
         )
         self.source = self.enterContext(
-            mock.patch.object(build, "source_directory", return_value=Path("/mock/llvm-source"))
+            mock.patch.object(build, "source_directory", side_effect=self.select_source)
         )
 
         @contextmanager
@@ -84,12 +85,16 @@ class NativeBuildTest(unittest.TestCase):
         self.enterContext(mock.patch.object(
             build.subprocess, "Popen", side_effect=AssertionError("Real build forbidden in unit tests")
         ))
-        self.enterContext(mock.patch.object(
-            build.urllib.request, "urlopen", side_effect=AssertionError("Download forbidden in unit tests")
+        self.enterContext(mock.patch(
+            "urllib.request.urlopen", side_effect=AssertionError("Download forbidden in unit tests")
         ))
         self.enterContext(mock.patch.object(
             build.fcntl, "flock", side_effect=AssertionError("Real build lock forbidden in unit tests")
         ))
+
+    def select_source(self):
+        self.events.append("source")
+        return Path("/mock/llvm-source")
 
     def record_command(self, label, args):
         self.events.append(f"command:{len(self.commands) + 1}")
@@ -107,7 +112,7 @@ class NativeBuildTest(unittest.TestCase):
     def test_builds_explicit_targets_before_any_native_initialization(self):
         self.assertIs(build.load_native(), self.native)
         self.assertEqual(self.events, [
-            "lock_enter", "command:1", "command:2", "command:3", "command:4",
+            "source", "lock_enter", "command:1", "command:2", "command:3", "command:4",
             "spec_from_file_location", "module_from_spec", "exec_module", "lock_exit",
         ])
         self.checkout.assert_called_once_with()
@@ -191,8 +196,8 @@ class NativeBuildTest(unittest.TestCase):
 
         self.lock.side_effect = another_thread_finished
         self.assertIs(build.load_native(), self.native)
+        self.source.assert_called_once_with()
         self.command.assert_not_called()
-        self.source.assert_not_called()
         self.module_from_spec.assert_not_called()
 
     def test_manifest_change_while_waiting_for_lock_is_rejected(self):
@@ -299,6 +304,7 @@ class NativeBuildTest(unittest.TestCase):
             with self.subTest(jobs=jobs), mock.patch.dict(os.environ, {"HEFRA_JOBS": jobs}):
                 with self.assertRaises(ValueError):
                     build.load_native()
+        self.source.assert_not_called()
         self.lock.assert_not_called()
         self.command.assert_not_called()
         self.spec_from_file.assert_not_called()
@@ -309,6 +315,7 @@ class NativeBuildTest(unittest.TestCase):
                 self.which.side_effect = lambda tool: None if tool == missing else f"/mock/{tool}"
                 with self.assertRaisesRegex(build.BuildError, f"not found: {missing}"):
                     build.load_native()
+        self.source.assert_not_called()
         self.lock.assert_not_called()
         self.command.assert_not_called()
         self.spec_from_file.assert_not_called()
@@ -337,29 +344,6 @@ class NativeBuildTest(unittest.TestCase):
             operation.assert_not_called()
         self.assertIsNone(build._native)
         self.assertIs(sys.modules["hefra._native"], previous)
-
-    def test_missing_checkout_blocks_dependency_build_before_any_preparation(self):
-        self.checkout.side_effect = build.BuildError("editable source checkout required")
-        with self.assertRaisesRegex(build.BuildError, "editable source checkout"):
-            build.build_dependencies(jobs=5)
-        for operation in (self.read_manifest, self.lock, self.source, self.command, self.spec_from_file):
-            operation.assert_not_called()
-
-    def test_build_dependencies_only_checks_upstream_targets(self):
-        build.build_dependencies(jobs=5)
-        self.checkout.assert_called_once_with()
-        self.find_spec.assert_not_called()
-        self.assertEqual(len(self.commands), 2)
-        self.assertEqual(self.commands[1][1][-2:], ["--parallel", "5"])
-        self.spec_from_file.assert_not_called()
-        self.assertIsNone(build._native)
-
-    def test_build_dependencies_rejects_nonpositive_jobs(self):
-        for jobs in (0, -1):
-            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
-                build.build_dependencies(jobs=jobs)
-        self.lock.assert_not_called()
-        self.command.assert_not_called()
 
 
 class CheckoutGuardTest(unittest.TestCase):
@@ -392,69 +376,116 @@ class CheckoutGuardTest(unittest.TestCase):
 
 class SourceDirectorySafetyTest(unittest.TestCase):
     def setUp(self):
-        self.pin = json.loads((build.ROOT / "llvm-version.json").read_text())
-        self.enterContext(mock.patch.dict(os.environ, {"HEFRA_LLVM_SOURCE": "/mock/editable llvm"}))
-        self.enterContext(mock.patch.object(Path, "read_text", return_value=json.dumps(self.pin)))
-        self.exists = self.enterContext(mock.patch.object(Path, "exists", return_value=True))
-        self.is_symlink = self.enterContext(mock.patch.object(Path, "is_symlink", return_value=False))
-        self.is_file = self.enterContext(mock.patch.object(Path, "is_file", return_value=True))
-        self.enterContext(mock.patch.object(build, "status"))
-        self.download = self.enterContext(mock.patch.object(
-            build.urllib.request, "urlopen", side_effect=AssertionError("No downloads in tests")
-        ))
-        # Exercise source selection, but fail before any write/removal/extraction.
-        for method in ("open", "mkdir", "unlink", "write_text", "write_bytes"):
+        self.workspace = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.root = self.workspace / "hefra"
+        self.root.mkdir()
+        self.default_source = self.root / "llvm-project"
+        self.enterContext(mock.patch.object(build, "ROOT", self.root))
+        self.enterContext(mock.patch.dict(os.environ, {"HEFRA_JOBS": "2"}))
+        os.environ.pop("HEFRA_LLVM_SOURCE", None)
+
+    def make_source(self, source, projects=("llvm", "mlir")):
+        for project in projects:
+            marker = source / project / "CMakeLists.txt"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+
+    def forbid_source_side_effects(self):
+        # Install guards after writing the fixtures. Selection must be read-only
+        # and must not invoke Git, other subprocesses, or a downloader.
+        for target in ("subprocess.Popen", "urllib.request.urlopen", "shutil.rmtree"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError(f"Unexpected {target}")))
+        for method in ("open", "mkdir", "touch", "unlink", "write_text", "write_bytes"):
             self.enterContext(mock.patch.object(
                 Path, method, side_effect=AssertionError(f"Source selection must not call Path.{method}")
             ))
-        self.enterContext(mock.patch.object(
-            build.shutil, "rmtree", side_effect=AssertionError("Never remove editable sources")
-        ))
-        self.enterContext(mock.patch.object(
-            build.tarfile, "open", side_effect=AssertionError("No source extraction in tests")
-        ))
 
-    def test_existing_override_is_used_without_touching_editable_sources(self):
-        self.assertEqual(build.source_directory(), Path("/mock/editable llvm").resolve())
-        self.download.assert_not_called()
+    def assert_source_error(self, error, source, *missing_markers):
+        message = str(error)
+        self.assertRegex(message.lower(), r"missing|incomplete")
+        self.assertIn(str(source), message)
+        self.assertIn("set HEFRA_LLVM_SOURCE", message)
+        for marker in missing_markers:
+            self.assertIn(marker, message)
 
-    def test_existing_default_source_is_reused_without_download_or_clean_check(self):
-        with mock.patch.dict(os.environ, {"HEFRA_LLVM_SOURCE": ""}):
-            self.assertEqual(
-                build.source_directory(), build.DEPS / f"llvm-project-{self.pin['version']}.src"
-            )
-        self.download.assert_not_called()
+    def test_existing_default_source_is_used(self):
+        self.make_source(self.default_source)
+        self.forbid_source_side_effects()
+        self.assertEqual(build.source_directory(), self.default_source)
 
-    def test_missing_explicit_source_is_not_downloaded_or_created(self):
-        self.exists.return_value = False
-        with self.assertRaisesRegex(build.BuildError, "HEFRA_LLVM_SOURCE does not exist"):
+    def test_override_is_expanded_and_resolved(self):
+        source = self.workspace / "editable llvm"
+        self.make_source(source)
+        (self.workspace / "source-link").symlink_to(source, target_is_directory=True)
+        os.environ.update(HOME=str(self.workspace), HEFRA_LLVM_SOURCE="~/source-link")
+        self.forbid_source_side_effects()
+        self.assertEqual(build.source_directory(), source)
+
+    def test_missing_override_does_not_fall_back_to_default(self):
+        self.make_source(self.default_source)
+        missing_source = self.workspace / "missing llvm"
+        os.environ["HEFRA_LLVM_SOURCE"] = str(missing_source)
+        self.forbid_source_side_effects()
+        with self.assertRaises(build.BuildError) as error:
             build.source_directory()
-        self.download.assert_not_called()
+        self.assert_source_error(error.exception, missing_source, "llvm/CMakeLists.txt", "mlir/CMakeLists.txt")
+        self.assertFalse(missing_source.exists())
 
-    def test_incomplete_existing_source_is_not_overwritten(self):
-        self.is_file.return_value = False
-        with self.assertRaisesRegex(build.BuildError, "It will not be overwritten"):
+    def test_incomplete_source_requires_mlir_in_addition_to_llvm(self):
+        self.make_source(self.default_source, projects=("llvm",))
+        self.forbid_source_side_effects()
+        with self.assertRaises(build.BuildError) as error:
             build.source_directory()
-        self.download.assert_not_called()
+        self.assert_source_error(error.exception, self.default_source, "mlir/CMakeLists.txt")
+        self.assertNotIn("llvm/CMakeLists.txt", str(error.exception))
+
+    def test_missing_default_source_fails_before_lock_or_build_directory_creation(self):
+        for marker in ("CMakeLists.txt", "pyproject.toml"):
+            (self.root / marker).touch()
+        build_root = self.root / "build"
+        self.enterContext(mock.patch.object(build, "BUILD_ROOT", build_root))
+        self.enterContext(mock.patch.object(build, "_native", None))
+        self.enterContext(mock.patch.object(build, "read_manifest", return_value=components.read_manifest()))
+        self.enterContext(mock.patch.object(
+            build.importlib.util, "find_spec", return_value=mock.sentinel.jinja2,
+        ))
+        self.enterContext(mock.patch.object(build.shutil, "which", return_value="/mock/tool"))
+        lock = self.enterContext(mock.patch.object(
+            build, "build_lock", side_effect=AssertionError("Missing source must fail before taking the build lock")
+        ))
+        self.forbid_source_side_effects()
+        with self.assertRaises(build.BuildError) as error:
+            build.load_native()
+        self.assert_source_error(
+            error.exception, self.default_source, "llvm/CMakeLists.txt", "mlir/CMakeLists.txt",
+        )
+        lock.assert_not_called()
+        self.assertFalse(build_root.exists())
+        self.assertFalse(self.default_source.exists())
 
     def test_dangling_default_source_symlink_is_not_replaced(self):
-        self.exists.return_value = False
-        self.is_symlink.return_value = True
-        self.is_file.return_value = False
-        with mock.patch.dict(os.environ, {"HEFRA_LLVM_SOURCE": ""}):
-            with self.assertRaisesRegex(build.BuildError, "It will not be overwritten"):
-                build.source_directory()
-        self.download.assert_not_called()
+        target = self.workspace / "missing llvm"
+        self.default_source.symlink_to(target, target_is_directory=True)
+        self.forbid_source_side_effects()
+        with self.assertRaises(build.BuildError) as error:
+            build.source_directory()
+        self.assert_source_error(error.exception, target)
+        self.assertTrue(self.default_source.is_symlink())
 
 
 class BuildLockTest(unittest.TestCase):
     def setUp(self):
-        self.mkdir = self.enterContext(mock.patch.object(Path, "mkdir"))
+        self.mkdir = self.enterContext(mock.patch.object(Path, "mkdir", autospec=True))
         self.file = mock.MagicMock()
         self.file.__enter__.return_value = self.file
-        self.open = self.enterContext(mock.patch.object(Path, "open", return_value=self.file))
+        self.open = self.enterContext(mock.patch.object(Path, "open", autospec=True, return_value=self.file))
         self.flock = self.enterContext(mock.patch.object(build.fcntl, "flock"))
         self.status = self.enterContext(mock.patch.object(build, "status"))
+
+    def test_build_directories_are_checkout_relative(self):
+        self.assertEqual(build.BUILD_ROOT, build.ROOT / "build")
+        self.assertEqual(build.LLVM_BUILD, build.BUILD_ROOT / "llvm")
+        self.assertEqual(build.PROJECT_BUILD, build.BUILD_ROOT / "release")
 
     def test_wait_and_unlock_use_mocked_lock_not_a_child_process(self):
         self.flock.side_effect = [BlockingIOError(), None, None]
@@ -465,8 +496,8 @@ class BuildLockTest(unittest.TestCase):
             mock.call(self.file, build.fcntl.LOCK_EX),
             mock.call(self.file, build.fcntl.LOCK_UN),
         ])
-        self.mkdir.assert_called_once_with(exist_ok=True)
-        self.open.assert_called_once_with("a")
+        self.mkdir.assert_called_once_with(build.BUILD_ROOT, exist_ok=True)
+        self.open.assert_called_once_with(build.BUILD_ROOT / "hefra.lock", "a")
         self.status.assert_called_once_with("Waiting for another build to finish...")
 
     def test_body_failure_still_unlocks(self):
@@ -605,9 +636,6 @@ _FRESH_PROCESS = textwrap.dedent("""
         stack.enter_context(mock.patch.object(Path, 'is_file', return_value=True))
         stack.enter_context(mock.patch.object(build.importlib.util, 'spec_from_file_location', side_effect=make_spec))
         stack.enter_context(mock.patch.object(build.importlib.util, 'module_from_spec', side_effect=make_module))
-        stack.enter_context(mock.patch.object(build.subprocess, 'Popen', side_effect=AssertionError('Real build forbidden')))
-        stack.enter_context(mock.patch.object(build.urllib.request, 'urlopen', side_effect=AssertionError('Download forbidden')))
-        stack.enter_context(mock.patch.object(build.fcntl, 'flock', side_effect=AssertionError('Real lock forbidden')))
         first = build.load_native()
         first_events = list(events)
         assert build.load_native() is first

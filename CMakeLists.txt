@@ -11,15 +11,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/llvm-version.json" _llvm_version)
-string(JSON HEFRA_MLIR_VERSION GET "${_llvm_version}" version)
 find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+# MLIRConfig resolves the matching LLVM package from the local build.
 find_package(MLIR REQUIRED CONFIG)
-if(NOT LLVM_PACKAGE_VERSION VERSION_EQUAL HEFRA_MLIR_VERSION)
-  message(FATAL_ERROR
-    "Expected LLVM/MLIR ${HEFRA_MLIR_VERSION}, found ${LLVM_PACKAGE_VERSION}. "
-    "Run python3 run.py with matching editable LLVM/MLIR sources.")
-endif()
 include(cmake/Components.cmake)
 
 Python3_add_library(_native MODULE WITH_SOABI src/hello.cpp)
@@ -27,7 +21,6 @@ target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generate
 target_include_directories(_native SYSTEM PRIVATE ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 separate_arguments(_llvm_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(_native PRIVATE ${_llvm_definitions})
-target_compile_definitions(_native PRIVATE HEFRA_MLIR_VERSION="${HEFRA_MLIR_VERSION}")
 target_link_libraries(_native PRIVATE ${HEFRA_MLIR_TARGETS})
 if(NOT LLVM_ENABLE_RTTI)
   if(MSVC)

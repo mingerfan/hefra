@@ -11,7 +11,8 @@
         "CMAKE_BUILD_TYPE": "MinSizeRel",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION": false,
-        "MLIR_DIR": "${sourceDir}/.deps/llvm-build/lib/cmake/mlir"
+        "MLIR_DIR": "${sourceDir}/build/llvm/lib/cmake/mlir",
+        "LLVM_DIR": "${sourceDir}/build/llvm/lib/cmake/llvm"
       }
     }
   ],

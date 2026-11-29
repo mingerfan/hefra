@@ -43,9 +43,12 @@ class ProjectMetadataTest(unittest.TestCase):
     def test_source_distribution_keeps_native_checkout_inputs(self):
         include = self.metadata["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
         for path in ("/python", "/cmake", "/src", "/examples", "/tests",
-                     "/CMakeLists.txt", "/CMakePresets.json", "/llvm-version.json", "/pyproject.toml"):
+                     "/CMakeLists.txt", "/CMakePresets.json", "/pyproject.toml"):
             with self.subTest(path=path):
                 self.assertIn(path, include)
+        for path in ("/llvm-version.json", "/scripts"):
+            with self.subTest(legacy_path=path):
+                self.assertNotIn(path, include)
 
 
 if __name__ == "__main__":

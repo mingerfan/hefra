@@ -9,7 +9,6 @@ The default mock-only suite is safe while another process is compiling.
 from contextlib import redirect_stdout
 import importlib.util
 import io
-import json
 import os
 import re
 import runpy
@@ -96,9 +95,15 @@ class BuiltNativeTest(unittest.TestCase):
         self.assertIn('hefra.message = "Hello, world!"', ir)
         self.assertEqual(ir, hefra.build_hello_ir())
 
-    def test_version_matches_llvm_pin(self):
-        pin = json.loads((build.ROOT / "llvm-version.json").read_text())
-        self.assertEqual(hefra.mlir_version, pin["version"])
+    def test_version_matches_generated_llvm_config(self):
+        header = build.LLVM_BUILD / "include/llvm/Config/llvm-config.h"
+        version = re.search(
+            r'^#define[ \t]+LLVM_VERSION_STRING[ \t]+"([^"]+)"',
+            header.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(version, f"Missing LLVM_VERSION_STRING in {header}")
+        self.assertEqual(hefra.mlir_version, version.group(1))
 
     def test_canonicalize_folds_addi_into_constant_42(self):
         ir = """

@@ -12,6 +12,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <string>
@@ -133,7 +134,7 @@ PyMODINIT_FUNC PyInit__native() {
   PyObject *module = PyModule_Create(&moduleDefinition);
   if (!module)
     return nullptr;
-  if (PyModule_AddStringConstant(module, "mlir_version", HEFRA_MLIR_VERSION) < 0) {
+  if (PyModule_AddStringConstant(module, "mlir_version", LLVM_VERSION_STRING) < 0) {
     Py_DECREF(module);
     return nullptr;
   }
