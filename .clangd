@@ -3,8 +3,8 @@ CompileFlags:
   CompilationDatabase: build/release
 
 ---
-# Editable LLVM/MLIR sources and generated headers have their own build tree.
+# The default LLVM/MLIR checkout and generated headers share a build tree.
 If:
-  PathMatch: \.deps/.*
+  PathMatch: (llvm-project|build/llvm)/.*
 CompileFlags:
-  CompilationDatabase: .deps/llvm-build
+  CompilationDatabase: build/llvm

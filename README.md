@@ -1,7 +1,7 @@
 # Hefra
 
-一个小型 **Python + C++ + MLIR** Demo。固定使用稳定版 **LLVM/MLIR 23.1.6**，
-由 Python 在运行前调用 CMake/Ninja，确保使用当前本地源码构建的组件。
+一个小型 **Python + C++ + MLIR** Demo。LLVM/MLIR 源码由团队独立维护，基线是
+**23.1.6**。Hefra 运行前用 CMake/Ninja 构建本地源码，不负责获取或更新 LLVM。
 
 不实现 MLIR 依赖管理器：Python 描述模块只记录允许的组件、上游 target 和注册入口。
 Jinja2 统一生成 CMake 输入和 C++ 注册代码，传递依赖、头文件依赖及增量编译全部交给
@@ -13,14 +13,15 @@ Jinja2 统一生成 CMake 输入和 C++ 注册代码，传递依赖、头文件�
 - CMake >= 3.25、Ninja
 - Python >= 3.12 及开发头文件，例如 Debian/Ubuntu 的 `python3-dev`
 - 推荐使用 uv 管理开发环境；也支持 `python3 -m pip install -e .`
-- 首次安装 Python 依赖、下载 LLVM/MLIR 源码需要网络
+- 由团队提供本地 LLVM/MLIR 源码；首次安装 Python 依赖可能需要网络
 
 ## Neovim / clangd
 
 项目的 [`.clangd`](.clangd) 将 C++ 语言服务器指向 CMake 的真实编译数据库：
 
 - 本项目源码：`build/release/compile_commands.json`。
-- `.deps/` 下的 LLVM/MLIR 源码及生成头文件：`.deps/llvm-build/compile_commands.json`。
+- `llvm-project/` 下的 LLVM/MLIR 源码及生成头文件：`build/llvm/compile_commands.json`。
+  如果源码在工程外部，请让该 checkout 的 clangd 指向这个编译数据库。
 
 首次使用先执行 `uv sync`、`uv run hefra --build-only`，生成编译数据库及 `Components.h` 等头文件。
 不要手动补一套 `-I` 路径，也不要把缺失头文件的诊断整体关闭。如果已有构建，但编辑器仍显示
@@ -30,7 +31,8 @@ Neovim 0.12+ 使用 `:lsp restart clangd`；旧版 nvim-lspconfig 使用 `:LspRe
 
 ## 一条命令运行
 
-在 `hefra/` 目录中：
+先把内部 LLVM/MLIR checkout 放到 `hefra/llvm-project/`，或设置 `HEFRA_LLVM_SOURCE`
+指向它。然后在 `hefra/` 目录中运行：
 
 ```bash
 uv sync
@@ -196,29 +198,28 @@ uv run python -m hefra.generate --output-dir build/release/generated
 - 构建失败：不启动用户程序。
 
 原生扩展从编译时嵌入的值直接构造 Python 字典 `component_snapshot`，运行时按字典内容
-比较，不进行 JSON 序列化或反序列化。`llvm-version.json` 仅固定 LLVM 下载版本和源码
-SHA-256，与组件描述无关。
+比较，不进行 JSON 序列化或反序列化。
 
 原生扩展只在首次使用前加载；同一进程后续调用不重复构建。不支持在已加载 MLIR 的
 进程中修改清单、热重载扩展或自动更新源码；修改后请启动新进程。
 
 ## 修改 MLIR 源码
 
-默认源码在 `.deps/llvm-project-23.1.6.src/`，脚本复用已有源码，绝不自动重置或覆盖它。
-修改已有构建图中的 `.cpp`、`.h` 或 CMake 规则后，再运行 `uv run hefra` 即会增量构建。
-“最新”指当前本地源码，不代表自动下载上游新版本。
-
-长期开发推荐使用自己的 Git checkout / fork：
+默认源码在 `hefra/llvm-project/`，由内部 LLVM 仓库单独管理，不纳入 Hefra 的 Git 或 Python 包。
+也可以直接使用另一个本地 checkout：
 
 ```bash
-# 初次切换源码树时只清理构建产物，不删除源码。
-rm -rf .deps/llvm-build build/release
-
-HEFRA_LLVM_SOURCE=/absolute/path/to/llvm-project uv run hefra
+HEFRA_LLVM_SOURCE=/absolute/path/to/internal/llvm-project uv run hefra
 ```
 
-`HEFRA_LLVM_SOURCE` 指向同时包含 `llvm/`、`mlir/` 等目录的仓库根目录。不存在时直接报错，
-不会偷偷下载替代源码。支持本地未提交修改。LLVM 与 MLIR 必须来自匹配的 23.1.6 源码配置。
+必须指向同时包含 `llvm/` 和 `mlir/` 的仓库根目录，不是 `llvm/` 子目录。源码缺失或不完整会直接
+报错，Hefra 不下载、解压、克隆、切换或覆盖源码。版本由源码维护方决定，Demo 显示实际编译所用的
+版本；若升级 LLVM/MLIR，需确认 Hefra 所需的 C++ API 和 CMake targets 仍兼容。
+
+LLVM/MLIR 产物在 `build/llvm/`，Hefra 扩展在 `build/release/`。修改已有构建图中的 `.cpp`、`.h`、
+`.td` 或 CMake 规则后，重新运行 `uv run hefra` 即可增量构建。有未提交的本地源码修改也可以。
+如果 `HEFRA_LLVM_SOURCE` 切换到另一棵源码树，请先清理 `build/llvm`、`build/release`，
+不要删除源码。若已有旧流程留下的 `.deps/llvm-project-23.1.6.src/`，也可手动移入默认位置。
 
 如果新增上游 `.cpp`，仍需将它纳入上游 CMake 构建规则；Python 不猜测新文件归属。
 修改组件注册入口时，更新对应 Python 描述中的 `header`、`cpp_type` 或 `factory` 即可。
@@ -262,17 +263,11 @@ Python 依赖。描述模块和 Jinja2 模板均包含在 Python 包中。
 - 只构建清单所列 targets 及其传递依赖，不构建 `all`、`mlir-opt`、全量 Python bindings
   或单体 `libMLIR.so`。
 - 不复制完整安装 SDK，不安装 aggregate objects。
-- 首次下载校验 SHA-256，解压后删除压缩包；跳过无关子项目、测试、示例和基准源码。
-- `.deps/`、`build/`、`install/` 和二进制文件不进入 Git。
+- `llvm-project/`、`build/`、`install/` 和二进制文件不进入 Hefra 的 Git。
 
 ```bash
-du -sh .deps/* build/release
+du -sh llvm-project build/llvm build/release
 
-# 仅清理项目产物
-rm -rf build
-
-# 清理依赖构建产物，保留修改过的 MLIR 源码
-rm -rf .deps/llvm-build build
+# 只清理构建产物，保留 LLVM/MLIR 源码（请先结束其他构建进程）
+rm -rf build/llvm build/release
 ```
-
-不要随意删除 `.deps/`：默认可编辑源码也位于其中。删除整个目录前，请先保存自己的源码修改。
