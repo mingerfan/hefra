@@ -1,8 +1,6 @@
 """Build the local MLIR targets and Hefra executable before launching a program."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import importlib.util
 import os
@@ -15,6 +13,7 @@ from threading import RLock
 from types import ModuleType
 
 from .components import read_manifest, select_components
+from .dependencies import DependencyError, build_lock, require_ready
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,26 +56,6 @@ def command(label: str, args: list[str]) -> None:
         raise BuildError(f"{label} failed (exit {result.returncode}).")
 
 
-@contextmanager
-def build_lock(build_root: Path):
-    build_root.mkdir(exist_ok=True)
-    with (build_root / "hefra.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def source_directory() -> Path:
-    override = os.environ.get("HEFRA_LLVM_SOURCE")
-    source = (Path(override).expanduser() if override else ROOT / "llvm-project").resolve()
-    missing = [name for name in ("llvm", "mlir") if not (source / name / "CMakeLists.txt").is_file()]
-    if missing:
-        raise BuildError(
-            f"Incomplete local LLVM/MLIR checkout at {source} (missing: {', '.join(missing)}). "
-            f"Place the checkout at {ROOT / 'llvm-project'} or set HEFRA_LLVM_SOURCE."
-        )
-    return source
-
-
 def build_native(*, dialects: str | None = None, passes: str | None = None) -> Path:
     """Refresh both build trees and make the selected extension available."""
     global _prepared
@@ -102,7 +81,6 @@ def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
             raise BuildError(f"Required build tool not found: {tool}")
 
     selection = select_components(read_manifest(), dialects, passes)
-    source = source_directory()
     build_root = ROOT / "build"
     llvm_build = build_root / "llvm"
     project_build = build_root / "release"
@@ -112,32 +90,23 @@ def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
         profile = hashlib.sha256(repr((dialects, passes)).encode()).hexdigest()[:16]
         project_build = build_root / "profiles" / profile
     with build_lock(build_root):
-        configure_llvm = ["cmake", "-S", str(source / "llvm"), "-B", str(llvm_build), "-G", "Ninja"]
-        if not (llvm_build / "CMakeCache.txt").is_file():
-            configure_llvm += [
-                "-DCMAKE_BUILD_TYPE=MinSizeRel",
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-                "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
-                "-DLLVM_ENABLE_PROJECTS=mlir",
-                "-DLLVM_TARGETS_TO_BUILD=Native",
-                "-DLLVM_INCLUDE_TESTS=OFF",
-                "-DMLIR_INCLUDE_TESTS=OFF",
-                "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF",
-                "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
-            ]
-        command("[1/4] Configuring LLVM/MLIR", configure_llvm)
-        command("[2/4] Configuring Hefra and selecting MLIR components", [
+        try:
+            require_ready(ROOT)
+        except DependencyError as error:
+            raise BuildError(str(error)) from error
+        command("[1/3] Configuring Hefra and selecting MLIR components", [
             "cmake", "--preset", "release", "-B", str(project_build),
             f"-DMLIR_DIR={llvm_build / 'lib/cmake/mlir'}",
             f"-DLLVM_DIR={llvm_build / 'lib/cmake/llvm'}",
             f"-DPython3_EXECUTABLE={sys.executable}",
+            f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
             f"-DHEFRA_DIALECTS={dialects or ''}", f"-DHEFRA_PASSES={passes or ''}",
         ])
-        command("[3/4] Building required MLIR targets", [
+        command("[2/3] Building required MLIR targets", [
             "cmake", f"-DLLVM_BUILD_DIR={llvm_build}", f"-DHEFRA_BUILD_DIR={project_build}", f"-DJOBS={jobs}",
             "-P", str(ROOT / "cmake" / "BuildMLIR.cmake"),
         ])
-        command("[4/4] Building Hefra", [
+        command("[3/3] Building Hefra", [
             "cmake", "--build", str(project_build), "--parallel", str(jobs),
             "--target", "hefra", "_native",
         ])

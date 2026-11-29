@@ -3,8 +3,8 @@ CompileFlags:
   CompilationDatabase: build/release
 
 ---
-# The default LLVM/MLIR checkout and generated headers share a build tree.
+# The bootstrapped LLVM/MLIR sources and generated headers share a build tree.
 If:
-  PathMatch: (llvm-project|build/llvm)/.*
+  PathMatch: (\.deps/llvm-project-[^/]+|build/llvm)/.*
 CompileFlags:
   CompilationDatabase: build/llvm

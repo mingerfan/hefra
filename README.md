@@ -1,27 +1,43 @@
 # Hefra
 
-一个小型 **Python + C++ + MLIR** Demo。Hefra 使用团队维护的本地 LLVM/MLIR 源码（当前基线
-23.1.6），不下载或更新上游源码。Python 管理组件、启动增量构建，并通过薄绑定调用 C++；
-方言、IR 和 Pass 的实际逻辑仍然是 C++。
+一个小型 **Python + C++ + MLIR** Demo。LLVM/MLIR 由 [`deps.lock`](deps.lock) 固定为
+23.1.6，初始化时下载源码，日常运行只走本地增量构建。Python 管理组件选择和程序启动；
+方言、IR 和 Pass 的实际逻辑仍是 C++。
 
 ## 自动构建与运行
 
-需要 C/C++17 编译器、CMake ≥ 3.25、Ninja、Python ≥ 3.12 及其开发头文件。先把团队的
-LLVM checkout 放到 `hefra/llvm-project/`，或把 `HEFRA_LLVM_SOURCE` 指向同时包含 `llvm/`
-和 `mlir/` 的源码树根目录。在 `hefra/` 中运行：
+需要 C/C++17 编译器、CMake ≥ 3.25、Ninja、Python ≥ 3.12 及其开发头文件，以及 uv。
+在 `hefra/` 中运行：
 
 ```bash
-uv sync
-uv run hefra                     # 增量构建，再运行 Python Demo
-uv run hefra --native-demo       # 改为运行原生 C++ Demo
-uv run hefra path/to/script.py   # 构建后运行指定脚本
-uv run hefra --build-only        # 只构建，不运行
+./scripts/init                                  # 首次使用或依赖变化时
+./scripts/init --check && uv run --locked hefra  # 先检查初始化凭据，再构建并运行
+```
+
+也可以直接运行 `uv run --locked hefra`；Hefra 会在调用 CMake 前做同样的检查。其他用法：
+
+```bash
+uv run --locked hefra --native-demo       # 运行原生 C++ Demo
+uv run --locked hefra path/to/script.py   # 构建后运行指定脚本
+uv run --locked hefra --build-only        # 只构建，不运行
 ```
 
 脚本可通过 `HEFRA_EXECUTABLE` 获取本次构建的原生可执行文件路径。直接调用 `uv run python`
 不会在脚本启动前构建，但首次使用 `hefra` 的原生 API 会自动触发同样的构建检查。Ninja 在
 没有改动时不重复编译，构建失败不启动程序或加载旧扩展。`HEFRA_JOBS` 可设置并行度（默认 2）。
-切换 LLVM 源码树时，请先移走现有 `build/llvm`。
+
+### 初始化和锁文件
+
+- `./scripts/init` 调用 CMake 下载并校验官方归档，解包所需源码到 `.deps/llvm-project-23.1.6/`，
+  首次配置 `build/llvm/`。它不构建整个 LLVM；具体 targets 仍由启动时选择。
+- `.deps/ready.lock` 只在初始化全部成功后原子写入，记录已应用的 `deps.lock` 摘要，不提交到 Git。
+  `--check` 只比较这两个小文件；缺失或不匹配直接拒绝启动，不扫描源码、不下载、不重新配置 LLVM。
+  `uv.lock` 只负责 Python 依赖，和这两份文件分开。
+- 凭据只表示成功初始化过，不验证之后的本地修改。Ninja 仍会处理源码变化和增量编译。手动清理
+  `build/llvm/` 后重跑 `./scripts/init`；如果托管源码损坏，先把 `.deps/llvm-project-23.1.6/`
+  移开再重跑。不要手工补写凭据。初始化规则变更且需要重新初始化时，在 `deps.lock` 中提升 `recipe`。
+- 从旧的 `llvm-project/` 流程迁移，或切换到另一个 LLVM 源码版本时，先把旧的 `build/llvm/`
+  移开：CMake 缓存含原有绝对路径。初始化不会覆盖旧源码或原有构建树。
 
 ## 选择 MLIR 组件
 
@@ -71,12 +87,13 @@ src/
 
 ## 手动构建与测试
 
-已有 `build/llvm` 时，可用以下命令显式配置、构建和测试。可在配置时传入
+已运行 `./scripts/init` 时，可用以下命令显式配置、构建和测试。可在配置时传入
 `-DHEFRA_DIALECTS=arith,func -DHEFRA_PASSES=cse`，选择规则与启动器一致；空值恢复全选。
 
 ```bash
-uv sync
-uv run cmake --preset release -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
+./scripts/init --check
+uv sync --locked
+uv run --locked cmake --preset release -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
 cmake -DLLVM_BUILD_DIR=build/llvm -DHEFRA_BUILD_DIR=build/release -DJOBS=2 -P cmake/BuildMLIR.cmake
 cmake --build --preset release
 ctest --preset release
@@ -85,7 +102,7 @@ uv run python -m unittest discover -s tests
 HEFRA_TEST_NATIVE=1 uv run python -m unittest discover -s tests
 ```
 
-如果还没配置上游，推荐先用 `uv run hefra --build-only`，它会配置本地源码并构建所需 targets。
-默认 `release` preset 从 `build/llvm` 寻找 LLVM/MLIR CMake 包；使用其他构建目录时可覆盖
+如果还没配置上游，请先运行 `./scripts/init`。默认 `release` preset 从 `build/llvm`
+寻找 LLVM/MLIR CMake 包；手动调用 CMake 使用其他构建目录时可覆盖
 `LLVM_DIR` 和 `MLIR_DIR`。clangd 默认使用 `build/release/compile_commands.json` 和
 `build/llvm/compile_commands.json`。

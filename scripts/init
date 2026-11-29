@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Prepare the locked LLVM/MLIR sources and the initial Ninja build tree."""
+
+import argparse
+import hashlib
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+
+from hefra.dependencies import DependencyError, build_lock, lock_digest, require_ready
+
+
+def configure_source(cache: Path) -> Path | None:
+    if not cache.is_file():
+        return None
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            return Path(line.partition("=")[2]).resolve()
+    raise DependencyError(f"Cannot identify LLVM's source tree from {cache}. Move its parent directory aside.")
+
+
+def has_build_files(build: Path) -> bool:
+    return all((build / name).is_file() for name in (
+        "build.ninja", "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/mlir/MLIRConfig.cmake",
+    ))
+
+
+def extract_source(archive: Path, staging: Path, version: str) -> Path:
+    name = f"llvm-project-{version}.src"
+
+    def wanted(member: tarfile.TarInfo) -> bool:
+        parts = PurePosixPath(member.name).parts
+        return (len(parts) > 1 and parts[0] == name and ".." not in parts
+                and parts[1] in {"llvm", "mlir", "cmake", "third-party", "libc"}
+                and not {"test", "unittests", "examples", "benchmarks"}.intersection(parts))
+
+    print("[hefra] Extracting the required LLVM/MLIR sources...", flush=True)
+    with tarfile.open(archive, "r:xz") as tar:
+        tar.extractall(staging, members=(member for member in tar if wanted(member)), filter="data")
+    source = staging / name
+    if not all((source / name / "CMakeLists.txt").is_file() for name in ("llvm", "mlir")):
+        raise DependencyError("The locked archive did not contain the expected LLVM/MLIR source tree.")
+    return source
+
+
+def read_lock(root: Path) -> tuple[str, str, str, str]:
+    contents = (root / "deps.lock").read_bytes()
+    try:
+        lock = tomllib.loads(contents.decode("utf-8"))
+        version, url, sha256 = (lock["llvm"][key] for key in ("version", "url", "sha256"))
+        if (type(lock["schema"]) is not int or lock["schema"] != 1
+                or type(lock["recipe"]) is not int or lock["recipe"] < 1
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                or not url.startswith("https://") or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise DependencyError("Invalid deps.lock: expected schema 1, a positive recipe, and a locked HTTPS LLVM archive.") from error
+    return version, url, sha256, hashlib.sha256(contents).hexdigest()
+
+
+def initialize(root: Path) -> None:
+    build = root / "build"
+    deps = root / ".deps"
+    receipt = deps / "ready.lock"
+    with build_lock(build):
+        version, url, sha256, digest = read_lock(root)
+        source = deps / f"llvm-project-{version}"
+        llvm_build = build / "llvm"
+        source_stamp = source / ".hefra-source-sha256"
+        source_digest = sha256.encode("ascii") + b"\n"
+        source_verified = (not source.is_symlink() and source_stamp.is_file()
+                           and source_stamp.read_bytes() == source_digest
+                           and all((source / name / "CMakeLists.txt").is_file() for name in ("llvm", "mlir")))
+        expected_source = (source / "llvm").resolve()
+        if (source_verified and receipt.is_file() and receipt.read_bytes() == digest.encode("ascii") + b"\n"
+                and has_build_files(llvm_build)
+                and configure_source(llvm_build / "CMakeCache.txt") == expected_source):
+            print(f"[hefra] LLVM/MLIR {version} is already initialized.")
+            return
+
+        # A failed or interrupted repair must not leave a valid receipt behind.
+        receipt.unlink(missing_ok=True)
+        cached_source = configure_source(llvm_build / "CMakeCache.txt")
+        if cached_source is not None and cached_source != expected_source:
+            raise DependencyError(f"{llvm_build} uses {cached_source}. Move that build directory aside, then run ./scripts/init again.")
+        if source.is_symlink() or (source.exists() and not source_verified):
+            raise DependencyError(f"{source} is not a verified source tree. Move it aside, then run ./scripts/init again.")
+        for tool in ("cmake", "ninja"):
+            if not shutil.which(tool):
+                raise DependencyError(f"Required build tool not found: {tool}")
+        deps.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="init-", dir=deps) as directory:
+            staging = Path(directory)
+            if not source_verified:
+                archive = staging / "llvm-project.tar.xz"
+                print(f"[hefra] Downloading and verifying LLVM/MLIR {version}...", flush=True)
+                subprocess.run([
+                    "cmake", f"-DURL={url}", f"-DSHA256={sha256}", f"-DARCHIVE={archive}",
+                    "-P", str(root / "cmake" / "DownloadLLVM.cmake"),
+                ], check=True)
+                extracted = extract_source(archive, staging, version)
+                (extracted / source_stamp.name).write_bytes(source_digest)
+                extracted.rename(source)
+                archive.unlink()
+
+            print(f"[hefra] Configuring LLVM/MLIR in {llvm_build}...", flush=True)
+            subprocess.run([
+                "cmake", "-S", str(source / "llvm"), "-B", str(llvm_build), "-G", "Ninja",
+                "-C", str(root / "cmake" / "LLVMInitCache.cmake"),
+            ], check=True)
+            if not has_build_files(llvm_build):
+                raise DependencyError(f"LLVM/MLIR configuration did not generate its build files in {llvm_build}.")
+            if lock_digest(root) != digest:
+                raise DependencyError("deps.lock changed during initialization. Run ./scripts/init again.")
+            temporary_receipt = staging / "ready.lock"
+            temporary_receipt.write_text(digest + "\n", encoding="ascii")
+            temporary_receipt.replace(receipt)
+        print(f"[hefra] LLVM/MLIR {version} is ready. Run uv run --locked hefra.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Check only the readiness receipt; never download or configure")
+    args = parser.parse_args()
+    try:
+        if args.check:
+            require_ready(ROOT)
+            print("[hefra] LLVM/MLIR initialization matches deps.lock.")
+        else:
+            initialize(ROOT)
+    except (DependencyError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        print(f"[hefra] {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

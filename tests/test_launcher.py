@@ -1,6 +1,8 @@
+import hashlib
 import os
 import signal
 import sys
+import sysconfig
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -120,13 +122,15 @@ class NativeBuildTests(unittest.TestCase):
         self.enterContext(mock.patch.object(build.shutil, "which", return_value="/fake/tool"))
         self.command = self.enterContext(mock.patch.object(build, "command"))
 
-        for filename in (
-            "CMakeLists.txt", "CMakePresets.json",
-            "llvm-project/llvm/CMakeLists.txt", "llvm-project/mlir/CMakeLists.txt",
-        ):
-            path = self.root / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+        for filename in ("CMakeLists.txt", "CMakePresets.json"):
+            (self.root / filename).touch()
+        lock_contents = b"# Test dependency lock\n"
+        self.deps_lock = self.root / "deps.lock"
+        self.deps_lock.write_bytes(lock_contents)
+        self.ready_lock = self.root / ".deps" / "ready.lock"
+        self.ready_lock.parent.mkdir()
+        self.ready_lock.write_text(hashlib.sha256(lock_contents).hexdigest() + "\n", encoding="ascii")
+        # Leave the LLVM source tree and build cache absent.
         self.llvm_build = self.root / "build" / "llvm"
         self.release_build = self.root / "build" / "release"
         self.executable = self.release_build / "hefra"
@@ -139,23 +143,19 @@ class NativeBuildTests(unittest.TestCase):
         extension.parent.mkdir(parents=True)
         extension.touch()
 
-    def test_build_order_and_llvm_cache_reuse(self):
+    def test_build_order_with_receipt_and_no_llvm_source_or_cache(self):
         self.make_executable()
         self.assertEqual(build.build_native(), self.executable)
 
-        configure = [
-            "cmake", "-S", str(self.root / "llvm-project" / "llvm"),
-            "-B", str(self.llvm_build), "-G", "Ninja",
-        ]
         commands = [call.args[1] for call in self.command.call_args_list]
-        self.assertEqual(commands[0][:len(configure)], configure)
-        self.assertIn("-DLLVM_ENABLE_PROJECTS=mlir", commands[0][len(configure):])
-        self.assertEqual(commands[1:], [
+        self.assertEqual(commands, [
             [
                 "cmake", "--preset", "release", "-B", str(self.release_build),
                 f"-DMLIR_DIR={self.llvm_build / 'lib/cmake/mlir'}",
                 f"-DLLVM_DIR={self.llvm_build / 'lib/cmake/llvm'}",
-                f"-DPython3_EXECUTABLE={sys.executable}", "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=",
+                f"-DPython3_EXECUTABLE={sys.executable}",
+                f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
+                "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=",
             ],
             [
                 "cmake", f"-DLLVM_BUILD_DIR={self.llvm_build}",
@@ -165,18 +165,23 @@ class NativeBuildTests(unittest.TestCase):
             ["cmake", "--build", str(self.release_build), "--parallel", "5", "--target", "hefra", "_native"],
         ])
 
-        self.llvm_build.mkdir()
-        cache = self.llvm_build / "CMakeCache.txt"
-        cache_contents = "CMAKE_BUILD_TYPE:STRING=Debug\n"
-        cache.write_text(cache_contents, encoding="utf-8")
-        self.command.reset_mock()
+    def test_missing_receipt_fails_before_cmake_despite_existing_executable(self):
+        self.make_executable()
+        self.ready_lock.unlink()
 
-        self.assertEqual(build.build_native(), self.executable)
+        with self.assertRaisesRegex(build.BuildError, r"\./scripts/init"):
+            build.build_native()
 
-        self.assertEqual(
-            [call.args[1] for call in self.command.call_args_list], [configure, *commands[1:]]
-        )
-        self.assertEqual(cache.read_text(encoding="utf-8"), cache_contents)
+        self.command.assert_not_called()
+
+    def test_stale_receipt_fails_before_cmake_despite_existing_executable(self):
+        self.make_executable()
+        self.deps_lock.write_bytes(self.deps_lock.read_bytes() + b"\n")
+
+        with self.assertRaisesRegex(build.BuildError, r"\./scripts/init"):
+            build.build_native()
+
+        self.command.assert_not_called()
 
     def test_unknown_selection_fails_before_cmake(self):
         with self.assertRaisesRegex(ValueError, "not_declared"):
@@ -185,13 +190,13 @@ class NativeBuildTests(unittest.TestCase):
 
     def test_failed_rebuild_does_not_launch_existing_executable(self):
         self.make_executable()
-        self.command.side_effect = [None, None, build.BuildError("MLIR build failed")]
+        self.command.side_effect = [None, build.BuildError("MLIR build failed")]
 
         stderr = StringIO()
         with mock.patch.object(launcher.subprocess, "run") as run, redirect_stderr(stderr):
-            self.assertEqual(launcher.main([]), 1)
+            self.assertEqual(launcher.main(["--native-demo"]), 1)
 
-        self.assertEqual(self.command.call_count, 3)
+        self.assertEqual(self.command.call_count, 2)
         self.assertTrue(os.access(self.executable, os.X_OK))
         run.assert_not_called()
         self.assertIn("MLIR build failed", stderr.getvalue())

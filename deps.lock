@@ -1,0 +1,8 @@
+# Bump recipe when initialization behavior changes in a way that requires reinitialization.
+schema = 1
+recipe = 1
+
+[llvm]
+version = "23.1.6"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/llvm-project-23.1.6.src.tar.xz"
+sha256 = "d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da"
