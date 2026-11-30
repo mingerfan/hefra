@@ -81,38 +81,44 @@ with create_context():
 
 ### 生成代码的边界
 
-[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -m hefra.generate`。
-Jinja2 根据当前选择只生成三份文件到构建目录的 `generated/`，内容不变不重写：
+[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra.generate`。
+Jinja2 根据当前组件与扩展选择生成文件到构建目录的 `generated/`，内容不变不重写：
 
-- `components.cmake`：同一份上游 target 列表，用于增量构建 LLVM/MLIR 和链接 Hefra。
+- `components.cmake`：上游 target 与选中方言列表，用于增量构建 LLVM/MLIR 和链接 Hefra。
 - `DialectRegistration.inc`：上游方言的类型引用及注册入口。
 - `PassRegistration.inc`：上游 Pass 名称和工厂函数表，用于注册和准入检查。
+- `extensions.cmake`、`ext/<slug>/Bindings.cpp`、`ext_python/<pkg>/<name>/__init__.py`：选中扩展的独立 `OBJECT` 编译规则、源码与 `nm` 符号隔离检查目标、薄 nanobind 注册胶水以及 Python 子模块包装。
 
-生成物不包含 Python 绑定、IR 实现或 Pass 算法，也不提交到 Git。上游 LLVM/MLIR 的 TableGen
-产物是另一条生成链，不受此变动影响。
+生成物不包含 IR 实现或 Pass 算法，也不提交到 Git。上游 LLVM/MLIR 的 TableGen 产物是另一条生成链，不受此变动影响。
 
-## 示例与 Benchmarks
+## 示例、扩展与 Benchmarks
 
-[`examples/cse_demo/`](examples/cse_demo/README.md) 展示如何把上游 `cse`、案例专用 C++ Pass
-`hefra-mark` 和案例本地 Python Pass 放进同一条流水线：
+[`examples/cse_demo/`](examples/cse_demo/README.md) 展示如何把上游 `cse`、目录内自动发现的 C++ Pass
+`cse-demo-mark` 和本地 Python Pass 放进同一条流水线：
 
 ```bash
-uv run --locked hefra --example-passes --dialects arith,func --passes cse examples/cse_demo/run.py
+uv run --locked hefra --dialects arith,func --passes cse examples/cse_demo/run.py
 ```
 
-C++ 示例 Pass 默认不构建、不注册；`--example-passes` 使用独立构建配置，脚本仍须显式注册。
-Python Pass 只加入当前 `PassManager`。这个示例验证两条 `arith.muli` 合并成一条，但不计时。
-[`benchmarks/`](benchmarks/README.md) 留给可重复、可比较的测量；自动回归检查放在 `tests/`。
+扩展按三层结构自动发现，无需手改 CMake 或传 `-D` 开关（详见 [`AGENTS.md`](AGENTS.md)）：
+
+- [`extensions/`](extensions/README.md)：Hoist 沉淀下来的公共优化，默认自动发现并映射为 `hefra.ext.<name>`。
+- [`benchmarks/`](benchmarks/README.md) 与 `examples/` 并列：默认不进入基础构建；通过 `hefra <layer>/<name>/run.py` 运行时自动发现并在独立 Profile 中编译本目录扩展，分别映射为 `hefra.bench.<name>` 与 `hefra.example.<name>`。可用 `--extensions all` / `--extensions none` 或 `--extra-ext` 覆盖选择。
+
+C++ 扩展使用 [`include/hefra/Extension.h`](include/hefra/Extension.h) 的 `HEFRA_REGISTER_PASSES(registry)` 注册，
+构建期自动生成 nanobind 绑定并执行源码与 `nm` 符号隔离检查；脚本仍须显式调用 `register_passes()` 才会注册到全局 `PassRegistry`。
+自动回归检查放在 `tests/`。
 
 ## 手写代码组织
 
-源码在 `python-core/`，安装后仍通过 `import hefra` 使用。CMake 生成组件注册代码时也使用该项目的 editable 安装，所以手动配置前应先 `uv sync --locked`。
+源码在 `python-core/`，安装后仍通过 `import hefra` 使用。CMake 生成组件和扩展注册代码时也使用该项目的 editable 安装，所以手动配置前应先 `uv sync --locked`。
 
 ```text
-python-core/                   # 构建、组件配置、官方 MLIR 入口；导入名为 hefra
-examples/                      # 功能展示、示例 Pass 和说明
-benchmarks/                    # 正式测量用例
-include/hefra/                 # C++ 接口
+python-core/                   # 构建、组件/扩展自动发现与代码生成、官方 MLIR 入口；导入名为 hefra
+extensions/                    # Hoist 公共优化扩展（默认自动发现 -> hefra.ext.<name>）
+benchmarks/                    # 正式测量用例与并行优化工作负载（作用域自动发现 -> hefra.bench.<name>）
+examples/                      # 轻量级用法展示（与 benchmarks 并列 -> hefra.example.<name>）
+include/hefra/                 # C++ 核心接口与 Extension.h 扩展注册宏
 src/
 ├── Bindings/                  # 只提供方言和 Pass 注册桥接
 ├── IR/                        # 上下文、解析、验证和文本输出
