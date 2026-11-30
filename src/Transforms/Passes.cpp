@@ -12,9 +12,12 @@ llvm::Error registerPasses() {
   // Validate the generated table before changing the global registry.
   // Function-local static initialization is thread-safe and idempotent.
   static const std::string registrationError = []() -> std::string {
-    for (const auto &entry : generated::upstreamPasses)
+    for (const auto &entry : generated::upstreamPasses) {
       if (entry.create()->getArgument() != entry.name)
         return std::string("Pass registration mismatch: ") + entry.name;
+      if (mlir::PassInfo::lookup(entry.name) != nullptr)
+        return std::string("Pass registration conflict: ") + entry.name;
+    }
     for (const auto &entry : generated::upstreamPasses)
       mlir::registerPass(entry.create);
     return {};

@@ -1,0 +1,17 @@
+// Generated from Hefra extension descriptions using Jinja2. Do not edit.
+#include "mlir-c/Support.h"
+#include "mlir/Bindings/Python/Nanobind.h"
+
+#include <stdexcept>
+
+extern "C" MLIR_CAPI_EXPORTED const char *{{ ext.register_symbol }}();
+
+NB_MODULE({{ ext.native_module }}, module) {
+  module.attr("__hefra_extension__") = "{{ ext.id }}";
+  module.attr("__hefra_module__") = "{{ ext.python_module }}";
+  module.attr("__hefra_pass_prefix__") = "{{ ext.pass_prefix }}";
+  module.def("register_passes", [] {
+    if (const char *error = {{ ext.register_symbol }}())
+      throw std::runtime_error(error);
+  });
+}

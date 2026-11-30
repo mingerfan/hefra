@@ -1,0 +1,19 @@
+# Generated from Hefra extension descriptions using Jinja2. Do not edit.
+"""Auto-generated Hefra extension package for {{ ext.id }}."""
+
+{% if ext.sources %}
+from importlib import import_module as _import_module
+
+_native = _import_module("hefra._mlir._mlir_libs.{{ ext.native_module }}")
+register_passes = _native.register_passes
+
+{% endif %}
+__hefra_extension__ = {{ ext.id | py_repr }}
+__hefra_module__ = {{ ext.python_module | py_repr }}
+__hefra_pass_prefix__ = {{ ext.pass_prefix | py_repr }}
+__hefra_derived_from__ = {{ ext.derived_from | py_repr }}
+__all__ = [
+{% if ext.sources %}
+    "register_passes",
+{% endif %}
+]

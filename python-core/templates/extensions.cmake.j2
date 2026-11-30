@@ -1,0 +1,169 @@
+# Generated from Hefra extension descriptions using Jinja2. Do not edit.
+set(hefra_extension_objects)
+set(hefra_extension_link_libs)
+set(hefra_extension_check_targets)
+set(hefra_extension_python_outputs)
+set(hefra_extension_bundle_key "{{ bundle_key }}")
+
+set(_hefra_ext_bundle_file "${PROJECT_BINARY_DIR}/generated/extension-bundle.txt")
+if(EXISTS "${_hefra_ext_bundle_file}")
+  file(READ "${_hefra_ext_bundle_file}" _hefra_prev_ext_bundle)
+  if(NOT "${_hefra_prev_ext_bundle}" STREQUAL "${hefra_extension_bundle_key}\n")
+    file(REMOVE_RECURSE
+      "${PROJECT_BINARY_DIR}/mlir-python/hefra/ext"
+      "${PROJECT_BINARY_DIR}/mlir-python/hefra/bench"
+      "${PROJECT_BINARY_DIR}/mlir-python/hefra/example")
+  endif()
+endif()
+file(CONFIGURE OUTPUT "${_hefra_ext_bundle_file}" CONTENT "${hefra_extension_bundle_key}\n")
+file(MAKE_DIRECTORY
+  "${PROJECT_BINARY_DIR}/mlir-python/hefra/ext"
+  "${PROJECT_BINARY_DIR}/mlir-python/hefra/bench"
+  "${PROJECT_BINARY_DIR}/mlir-python/hefra/example")
+
+separate_arguments(_hefra_ext_llvm_defs NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+if(CMAKE_HOST_WIN32)
+  set(_hefra_ext_link_or_copy copy_if_different)
+else()
+  set(_hefra_ext_link_or_copy create_symlink)
+endif()
+
+{% for ext in extensions %}
+# Extension: {{ ext.id }} -> {{ ext.python_module }}
+{% for target in ext.mlir_targets %}
+if(NOT TARGET "{{ target }}")
+  message(FATAL_ERROR "The selected MLIR package does not provide {{ target }} (required by {{ ext.id }})")
+endif()
+list(APPEND hefra_extension_link_libs "{{ target }}")
+{% endfor %}
+{% if ext.sources %}
+add_library(HefraExtObj_{{ ext.slug }} OBJECT
+{% for src in ext.sources %}
+  "{{ ext.root_dir }}/{{ src }}"
+{% endfor %}
+)
+set_target_properties(HefraExtObj_{{ ext.slug }} PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  INTERPROCEDURAL_OPTIMIZATION FALSE)
+target_compile_features(HefraExtObj_{{ ext.slug }} PRIVATE cxx_std_17)
+target_include_directories(HefraExtObj_{{ ext.slug }} PRIVATE
+  "{{ ext.root_dir }}"
+  "${PROJECT_SOURCE_DIR}/include")
+target_include_directories(HefraExtObj_{{ ext.slug }} SYSTEM PRIVATE
+  ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_compile_options(HefraExtObj_{{ ext.slug }} PRIVATE ${_hefra_ext_llvm_defs})
+if(NOT LLVM_ENABLE_RTTI)
+  if(MSVC)
+    target_compile_options(HefraExtObj_{{ ext.slug }} PRIVATE /GR-)
+  else()
+    target_compile_options(HefraExtObj_{{ ext.slug }} PRIVATE -fno-rtti)
+  endif()
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(HefraExtObj_{{ ext.slug }} PRIVATE
+    -g0 -fno-exceptions -ffunction-sections -fdata-sections)
+endif()
+target_compile_definitions(HefraExtObj_{{ ext.slug }} PRIVATE
+  HEFRA_EXT_REGISTER_SYMBOL={{ ext.register_symbol }}
+  HEFRA_EXT_ID="{{ ext.id }}"
+  HEFRA_EXT_NAMESPACE={{ ext.cpp_namespace }}
+  HEFRA_EXT_PASS_PREFIX="{{ ext.pass_prefix }}")
+
+set(_hefra_ext_preproc_args_{{ ext.slug }})
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  list(APPEND _hefra_ext_preproc_args_{{ ext.slug }}
+    --compiler "${CMAKE_CXX_COMPILER}"
+    --project-root "${PROJECT_SOURCE_DIR}"
+    --include-dir "{{ ext.root_dir }}"
+    --include-dir "${PROJECT_SOURCE_DIR}/include")
+  foreach(_hefra_sys_inc IN LISTS MLIR_INCLUDE_DIRS LLVM_INCLUDE_DIRS)
+    list(APPEND _hefra_ext_preproc_args_{{ ext.slug }} --system-include-dir "${_hefra_sys_inc}")
+  endforeach()
+  list(APPEND _hefra_ext_preproc_args_{{ ext.slug }}
+    --define "HEFRA_EXT_REGISTER_SYMBOL={{ ext.register_symbol }}"
+    --define "HEFRA_EXT_ID=\"{{ ext.id }}\""
+    --define "HEFRA_EXT_NAMESPACE={{ ext.cpp_namespace }}"
+    --define "HEFRA_EXT_PASS_PREFIX=\"{{ ext.pass_prefix }}\"")
+endif()
+
+add_custom_command(
+  OUTPUT "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked"
+  COMMAND "${Python3_EXECUTABLE}" -B -m hefra.check_extension
+          --extension-id "{{ ext.id }}"
+          --register-symbol "{{ ext.register_symbol }}"
+          --namespace "{{ ext.cpp_namespace }}"
+          --nm "${CMAKE_NM}"
+          --source-root "{{ ext.root_dir }}"
+          ${_hefra_ext_preproc_args_{{ ext.slug }}}
+{% for src in ext.sources %}
+          --source "{{ src }}"
+{% endfor %}
+{% for hdr in ext.headers %}
+          --header "{{ hdr }}"
+{% endfor %}
+          --stamp "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked"
+          $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
+  DEPENDS HefraExtObj_{{ ext.slug }} $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
+          "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
+          "${PROJECT_SOURCE_DIR}/include/hefra/Extension.h"
+          "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake"
+{% for src in ext.sources %}
+          "{{ ext.root_dir }}/{{ src }}"
+{% endfor %}
+{% for hdr in ext.headers %}
+          "{{ ext.root_dir }}/{{ hdr }}"
+{% endfor %}
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  COMMAND_EXPAND_LISTS
+  COMMENT "Checking hygiene and symbol isolation for {{ ext.id }}")
+add_custom_target(HefraExtCheck_{{ ext.slug }}
+  DEPENDS "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked")
+list(APPEND hefra_extension_check_targets HefraExtCheck_{{ ext.slug }})
+list(APPEND hefra_extension_objects $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>)
+
+declare_mlir_python_extension(HefraExt_{{ ext.slug }}
+  MODULE_NAME {{ ext.native_module }}
+  ROOT_DIR "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}"
+  SOURCES Bindings.cpp)
+list(APPEND groups HefraExt_{{ ext.slug }})
+{% endif %}
+
+set(_hefra_ext_py_dest_dir "${PROJECT_BINARY_DIR}/mlir-python/hefra/{{ ext.package }}/{{ ext.name }}")
+file(MAKE_DIRECTORY "${_hefra_ext_py_dest_dir}")
+add_custom_command(
+  OUTPUT "${_hefra_ext_py_dest_dir}/__init__.py"
+  COMMAND "${CMAKE_COMMAND}" -E ${_hefra_ext_link_or_copy}
+          "${HEFRA_COMPONENT_OUTPUT_DIR}/ext_python/{{ ext.package }}/{{ ext.name }}/__init__.py"
+          "${_hefra_ext_py_dest_dir}/__init__.py"
+  DEPENDS "${HEFRA_COMPONENT_OUTPUT_DIR}/ext_python/{{ ext.package }}/{{ ext.name }}/__init__.py"
+  COMMENT "Staging extension module {{ ext.python_module }}")
+list(APPEND hefra_extension_python_outputs "${_hefra_ext_py_dest_dir}/__init__.py")
+install(
+  FILES "${HEFRA_COMPONENT_OUTPUT_DIR}/ext_python/{{ ext.package }}/{{ ext.name }}/__init__.py"
+  DESTINATION "python/hefra/{{ ext.package }}/{{ ext.name }}"
+  COMPONENT HefraPythonModules)
+{% for py_src in ext.python_sources %}
+get_filename_component(_hefra_ext_py_parent "${_hefra_ext_py_dest_dir}/{{ py_src }}" DIRECTORY)
+file(MAKE_DIRECTORY "${_hefra_ext_py_parent}")
+add_custom_command(
+  OUTPUT "${_hefra_ext_py_dest_dir}/{{ py_src }}"
+  COMMAND "${CMAKE_COMMAND}" -E ${_hefra_ext_link_or_copy}
+          "{{ ext.root_dir }}/{{ py_src }}"
+          "${_hefra_ext_py_dest_dir}/{{ py_src }}"
+  DEPENDS "{{ ext.root_dir }}/{{ py_src }}"
+  COMMENT "Staging extension source {{ ext.id }}/{{ py_src }}")
+list(APPEND hefra_extension_python_outputs "${_hefra_ext_py_dest_dir}/{{ py_src }}")
+get_filename_component(_hefra_ext_py_install_sub "{{ py_src }}" DIRECTORY)
+if(_hefra_ext_py_install_sub)
+  set(_hefra_ext_py_install_dir "python/hefra/{{ ext.package }}/{{ ext.name }}/${_hefra_ext_py_install_sub}")
+else()
+  set(_hefra_ext_py_install_dir "python/hefra/{{ ext.package }}/{{ ext.name }}")
+endif()
+install(
+  FILES "{{ ext.root_dir }}/{{ py_src }}"
+  DESTINATION "${_hefra_ext_py_install_dir}"
+  COMPONENT HefraPythonModules)
+{% endfor %}
+
+{% endfor %}
+list(REMOVE_DUPLICATES hefra_extension_link_libs)

@@ -1,18 +1,26 @@
-"""Render CMake inputs and C++ registrations from the same Python descriptions."""
+"""Render CMake inputs, C++ registrations, and extension bindings from Python descriptions."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
+from .check_extension import check_extension_sources
 from .components import build_targets, read_manifest, select_components
+from .extensions import (
+    merge_extension_components,
+    resolve_and_load_extensions,
+    validate_extension_component_requirements,
+)
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 
 
-def render(manifest: dict) -> dict[str, str]:
+def _template_env() -> Environment:
     environment = Environment(
         loader=FileSystemLoader(TEMPLATES_DIR),
         undefined=StrictUndefined,
@@ -21,6 +29,12 @@ def render(manifest: dict) -> dict[str, str]:
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
+    environment.filters["py_repr"] = repr
+    return environment
+
+
+def render(manifest: dict) -> dict[str, str]:
+    environment = _template_env()
     dialects = [{"name": name, **spec} for name, spec in manifest["dialects"].items()]
     passes = [{"name": name, **spec} for name, spec in manifest["passes"].items()]
     context = dict(
@@ -40,6 +54,38 @@ def render(manifest: dict) -> dict[str, str]:
     }
 
 
+def render_extensions(selected_extensions: dict[str, dict]) -> dict[str, str]:
+    """Validate extension source hygiene and render CMake/C++/Python glue."""
+    source_errors: list[str] = []
+    for entry in selected_extensions.values():
+        source_errors.extend(check_extension_sources(entry))
+    if source_errors:
+        details = "\n  - ".join(source_errors)
+        raise ValueError(f"Extension source hygiene check failed:\n  - {details}")
+
+    environment = _template_env()
+    entries = list(selected_extensions.values())
+    bundle_payload = [
+        (ext["id"], ext["sources"], ext["python_sources"], ext["pass_prefix"])
+        for ext in entries
+    ]
+    bundle_key = hashlib.sha256(repr(bundle_payload).encode("utf-8")).hexdigest()[:16]
+
+    rendered: dict[str, str] = {
+        "extensions.cmake": environment.get_template("extensions.cmake.j2").render(
+            extensions=entries,
+            bundle_key=bundle_key,
+        ),
+    }
+    bindings_template = environment.get_template("ExtensionBindings.cpp.j2")
+    module_template = environment.get_template("extension_module.py.j2")
+    for ext in entries:
+        if ext["sources"]:
+            rendered[f"ext/{ext['slug']}/Bindings.cpp"] = bindings_template.render(ext=ext)
+        rendered[f"ext_python/{ext['package']}/{ext['name']}/__init__.py"] = module_template.render(ext=ext)
+    return rendered
+
+
 def write_if_changed(path: Path, content: str) -> bool:
     if path.is_file() and path.read_text(encoding="utf-8") == content:
         return False
@@ -56,6 +102,32 @@ def write_if_changed(path: Path, content: str) -> bool:
     return True
 
 
+def _prune_stale_extension_outputs(output_dir: Path, selected_extensions: dict[str, dict]) -> None:
+    active_slugs = {ext["slug"] for ext in selected_extensions.values() if ext["sources"]}
+    ext_dir = output_dir / "ext"
+    if ext_dir.is_dir():
+        for child in ext_dir.iterdir():
+            if child.name not in active_slugs:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+
+    active_py = {(ext["package"], ext["name"]) for ext in selected_extensions.values()}
+    ext_py_dir = output_dir / "ext_python"
+    if ext_py_dir.is_dir():
+        for pkg_dir in ext_py_dir.iterdir():
+            if not pkg_dir.is_dir():
+                pkg_dir.unlink()
+                continue
+            for child in pkg_dir.iterdir():
+                if (pkg_dir.name, child.name) not in active_py:
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+
+
 def generate(output_dir: Path, manifest: dict | None = None) -> list[Path]:
     """Generate all declared components, or use the given selection as-is."""
     # Render all outputs before changing any file; template errors fail closed.
@@ -68,6 +140,19 @@ def generate(output_dir: Path, manifest: dict | None = None) -> list[Path]:
     return changed
 
 
+def generate_extensions(output_dir: Path, selected_extensions: dict[str, dict]) -> list[Path]:
+    """Generate CMake rules, nanobind bindings, and Python wrappers for extensions."""
+    rendered = render_extensions(selected_extensions)
+    output_root = Path(output_dir)
+    changed = []
+    for relative_name, content in rendered.items():
+        path = output_root / relative_name
+        if write_if_changed(path, content):
+            changed.append(path)
+    _prune_stale_extension_outputs(output_root, selected_extensions)
+    return changed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -75,15 +160,52 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(
             f"--{kind}", help=f"Comma-separated {kind}, or 'none' (default: all declared {kind}).",
         )
+    parser.add_argument(
+        "--project-root", type=Path,
+        help="Project root for auto-discovering extensions/, benchmarks/, and examples/.",
+    )
+    parser.add_argument(
+        "--extensions",
+        help="Comma-separated extension IDs, 'hoisted', 'all', or 'none' (default: hoisted extensions/).",
+    )
     args = parser.parse_args(argv)
     try:
-        manifest = select_components(read_manifest(), dialects=args.dialects, passes=args.passes)
-        changed = generate(args.output_dir, manifest)
+        include_extensions = args.project_root is not None or args.extensions is not None
+        manifest = read_manifest()
+        selected_exts: dict[str, dict] | None = None
+        if include_extensions:
+            selected_exts = resolve_and_load_extensions(
+                args.project_root, selection=args.extensions,
+            )
+            manifest = merge_extension_components(manifest, selected_exts)
+        selected_manifest = select_components(manifest, dialects=args.dialects, passes=args.passes)
+        if selected_exts is not None:
+            validate_extension_component_requirements(
+                selected_manifest,
+                selected_exts,
+                dialects_arg=args.dialects,
+                passes_arg=args.passes,
+            )
+        # Render everything before touching disk so any failure fails closed.
+        rendered_components = render(selected_manifest)
+        rendered_exts = render_extensions(selected_exts) if selected_exts is not None else None
+
+        changed: list[Path] = []
+        for name, content in rendered_components.items():
+            path = args.output_dir / name
+            if write_if_changed(path, content):
+                changed.append(path)
+        if rendered_exts is not None and selected_exts is not None:
+            for name, content in rendered_exts.items():
+                path = args.output_dir / name
+                if write_if_changed(path, content):
+                    changed.append(path)
+            _prune_stale_extension_outputs(args.output_dir, selected_exts)
     except (ValueError, OSError, TemplateError) as error:
         parser.exit(1, f"[hefra] Component generation failed: {error}\n")
     if changed:
         for path in changed:
-            print(f"[hefra] Generated {path.name} from Python descriptions + Jinja2.", flush=True)
+            print(f"[hefra] Generated {path.relative_to(args.output_dir)} from Python descriptions + Jinja2.", flush=True)
     else:
         print("[hefra] Generated component files are already up to date.", flush=True)
     return 0
