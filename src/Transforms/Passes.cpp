@@ -1,6 +1,5 @@
 #include "hefra/Transforms/Passes.h"
 
-#include "MarkModule.h"
 #include "PassRegistration.inc"
 #include "mlir/Pass/PassRegistry.h"
 
@@ -18,7 +17,6 @@ llvm::Error registerPasses() {
         return std::string("Pass registration mismatch: ") + entry.name;
     for (const auto &entry : generated::upstreamPasses)
       mlir::registerPass(entry.create);
-    registerMarkModulePass();
     return {};
   }();
   if (!registrationError.empty())

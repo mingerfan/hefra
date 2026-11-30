@@ -36,7 +36,7 @@ class LauncherTests(unittest.TestCase):
             steps.attach_mock(run, "run")
             self.assertEqual(launcher.main([]), 0)
         self.assertEqual(steps.mock_calls, [
-            mock.call.build(dialects=None, passes=None),
+            mock.call.build(dialects=None, passes=None, example_passes=False),
             mock.call.run(str(launcher.ROOT / "examples" / "hello.py"), run_name="__main__"),
         ])
         self.run_program.assert_not_called()
@@ -49,7 +49,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(launcher.main(["--native-demo"]), 0)
 
         self.assertEqual(steps.mock_calls, [
-            mock.call.build(dialects=None, passes=None),
+            mock.call.build(dialects=None, passes=None, example_passes=False),
             mock.call.run([str(self.executable)], env=self.child_env),
         ])
         self.assertEqual(dict(os.environ), self.env)
@@ -67,10 +67,11 @@ class LauncherTests(unittest.TestCase):
 
         with mock.patch.object(launcher.runpy, "run_path", side_effect=run_script) as run:
             self.assertEqual(launcher.main([
-                "--dialects", "arith,func", "--passes", "cse", os.path.relpath(script), *arguments,
+                "--example-passes", "--dialects", "arith,func", "--passes", "cse",
+                os.path.relpath(script), *arguments,
             ]), 0)
         run.assert_called_once()
-        self.build_native.assert_called_once_with(dialects="arith,func", passes="cse")
+        self.build_native.assert_called_once_with(dialects="arith,func", passes="cse", example_passes=True)
         self.run_program.assert_not_called()
         self.assertEqual(dict(os.environ), self.env)
 
@@ -87,7 +88,7 @@ class LauncherTests(unittest.TestCase):
     def test_build_only_does_not_run_program(self):
         self.assertEqual(launcher.main(["--build-only"]), 0)
 
-        self.build_native.assert_called_once_with(dialects=None, passes=None)
+        self.build_native.assert_called_once_with(dialects=None, passes=None, example_passes=False)
         self.run_program.assert_not_called()
 
     def test_build_oserror_does_not_run_program(self):
@@ -155,7 +156,7 @@ class NativeBuildTests(unittest.TestCase):
                 f"-DLLVM_DIR={self.llvm_build / 'lib/cmake/llvm'}",
                 f"-DPython3_EXECUTABLE={sys.executable}",
                 f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
-                "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=",
+                "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=", "-DHEFRA_BUILD_EXAMPLE_PASSES=OFF",
             ],
             [
                 "cmake", f"-DLLVM_BUILD_DIR={self.llvm_build}",
@@ -164,6 +165,15 @@ class NativeBuildTests(unittest.TestCase):
             ],
             ["cmake", "--build", str(self.release_build), "--parallel", "5", "--target", "hefra", "HefraPythonModules"],
         ])
+
+    def test_example_pass_build_uses_separate_profile(self):
+        self.make_executable()
+        with self.assertRaisesRegex(build.BuildError, "Expected executable is missing"):
+            build.build_native(example_passes=True)
+        configure = self.command.call_args_list[0].args[1]
+        build_path = Path(configure[configure.index("-B") + 1])
+        self.assertEqual(build_path.parent, self.root / "build" / "profiles")
+        self.assertIn("-DHEFRA_BUILD_EXAMPLE_PASSES=ON", configure)
 
     def test_missing_receipt_fails_before_cmake_despite_existing_executable(self):
         self.make_executable()

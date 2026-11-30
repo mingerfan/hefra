@@ -28,6 +28,9 @@ function(hefra_add_python_bindings)
     ROOT_DIR "${PROJECT_SOURCE_DIR}/src/Bindings"
     SOURCES PythonRegistration.cpp RegistrationCAPI.h)
   list(APPEND groups HefraPythonRegistration)
+  if(HEFRA_BUILD_EXAMPLE_PASSES)
+    include("${PROJECT_SOURCE_DIR}/examples/cse_demo/PythonPasses.cmake")
+  endif()
 
   _flatten_mlir_python_targets(flat_groups ${groups})
   cmake_path(SET llvm_build NORMALIZE "${LLVM_DIR}/../../..")
@@ -84,7 +87,8 @@ function(hefra_add_python_bindings)
   cmake_path(GET mlir_include PARENT_PATH mlir_source)
   target_sources(HefraPythonCAPI PRIVATE
     "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
-    "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp")
+    "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp"
+    ${hefra_example_pass_sources})
   target_link_libraries(HefraPythonCAPI PRIVATE hefraCompiler MLIRTransformUtils)
   add_mlir_python_modules(HefraPythonModules
     ROOT_PREFIX "${package_dir}"

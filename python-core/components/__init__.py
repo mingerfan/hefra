@@ -5,7 +5,7 @@ import sys
 from threading import RLock
 from types import ModuleType
 
-from hefra.component_spec import CoreSpec, DialectSpec, PassSpec
+from ..component_spec import CoreSpec, DialectSpec, PassSpec
 
 COMPONENTS_DIR = Path(__file__).resolve().parent
 _description_lock = RLock()

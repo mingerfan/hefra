@@ -1,5 +1,4 @@
 #include "hefra/Dialect/Registration.h"
-#include "hefra/Examples/HelloIR.h"
 #include "hefra/IR/Context.h"
 #include "hefra/IR/Module.h"
 #include "hefra/Transforms/PassPipeline.h"
@@ -121,11 +120,8 @@ module {
               2,
           "CSE must remove a duplicate operation with live uses");
 
-  const std::string hello = requireText(hefra::buildHelloIR());
-  check(hello.find("hefra.message = \"Hello, world!\"") != std::string::npos,
-        "Hello IR must retain its message attribute");
-  check(hello == requireText(hefra::buildHelloIR()),
-        "Hello IR must be repeatable");
+  check(!mlir::PassInfo::lookup("hefra-mark"),
+        "Example passes must not be registered by the native core");
 
   // Validate the entire pass request before even parsing malformed input.
   auto rejected = hefra::runPasses("module {", {"not_enabled"});

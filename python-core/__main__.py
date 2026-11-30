@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dialects", help="Comma-separated upstream dialects (default: all; none disables all)")
     parser.add_argument("--passes", help="Comma-separated upstream passes (default: all; none disables all)")
     parser.add_argument("--native-demo", action="store_true", help="Run the native demo instead of Python")
+    parser.add_argument("--example-passes", action="store_true", help="Build optional C++ example passes for Python")
     parser.add_argument("script", nargs="?", type=Path, help="Python script (default: examples/hello.py)")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to the Python script")
     args = parser.parse_args(argv)
@@ -26,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"Python script does not exist: {script}")
 
     try:
-        executable = build_native(dialects=args.dialects, passes=args.passes)
+        executable = build_native(dialects=args.dialects, passes=args.passes, example_passes=args.example_passes)
     except (BuildError, OSError, ValueError) as error:
         print(f"[hefra] Build failed: {error}\n[hefra] Program was not started.", file=sys.stderr)
         return 1

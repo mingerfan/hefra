@@ -2,7 +2,7 @@
 set(HEFRA_DIALECTS "" CACHE STRING "Comma-separated dialect names; empty = all, none = disable all")
 set(HEFRA_PASSES "" CACHE STRING "Comma-separated pass names; empty = all, none = disable all")
 
-set(_hefra_package "${PROJECT_SOURCE_DIR}/python/hefra")
+set(_hefra_package "${PROJECT_SOURCE_DIR}/python-core")
 file(GLOB_RECURSE _hefra_component_inputs CONFIGURE_DEPENDS
   "${_hefra_package}/components/*.py"
   "${_hefra_package}/templates/*.j2")
@@ -20,8 +20,7 @@ if(NOT "${HEFRA_PASSES}" STREQUAL "")
   list(APPEND _hefra_selection "--passes=${HEFRA_PASSES}")
 endif()
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
-          "${Python3_EXECUTABLE}" -B -m hefra.generate
+  COMMAND "${Python3_EXECUTABLE}" -B -m hefra.generate
           --output-dir "${HEFRA_COMPONENT_OUTPUT_DIR}" ${_hefra_selection}
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)

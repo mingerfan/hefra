@@ -15,7 +15,7 @@ from types import ModuleType
 from .components import read_manifest, select_components
 from .dependencies import DependencyError, build_lock, require_ready
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildError(RuntimeError):
@@ -56,18 +56,20 @@ def command(label: str, args: list[str]) -> None:
         raise BuildError(f"{label} failed (exit {result.returncode}).")
 
 
-def build_native(*, dialects: str | None = None, passes: str | None = None) -> Path:
+def build_native(
+    *, dialects: str | None = None, passes: str | None = None, example_passes: bool = False,
+) -> Path:
     """Refresh both build trees and make the selected extension available."""
     global _prepared
     with _native_lock:
         if _native is not None:
             raise BuildError("Start a new process to rebuild an already loaded Hefra extension.")
         _prepared = None
-        _prepared = _build_native(dialects, passes)
+        _prepared = _build_native(dialects, passes, example_passes)
         return _prepared.executable
 
 
-def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
+def _build_native(dialects: str | None, passes: str | None, example_passes: bool) -> PreparedBuild:
     if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
         raise BuildError("Run 'uv run hefra' from an editable Hefra checkout, not a standalone wheel.")
     try:
@@ -84,10 +86,10 @@ def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
     build_root = ROOT / "build"
     llvm_build = build_root / "llvm"
     project_build = build_root / "release"
-    if dialects is not None or passes is not None:
-        # Explicit selections get their own binary; another selection cannot
-        # replace a program that a running Python script is about to invoke.
-        profile = hashlib.sha256(repr((dialects, passes)).encode()).hexdigest()[:16]
+    if dialects is not None or passes is not None or example_passes:
+        # Keep opt-in builds away from the default and other active profiles.
+        profile_key = (dialects, passes, "example-passes") if example_passes else (dialects, passes)
+        profile = hashlib.sha256(repr(profile_key).encode()).hexdigest()[:16]
         project_build = build_root / "profiles" / profile
     with build_lock(build_root):
         try:
@@ -101,6 +103,7 @@ def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
             f"-DPython3_EXECUTABLE={sys.executable}",
             f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
             f"-DHEFRA_DIALECTS={dialects or ''}", f"-DHEFRA_PASSES={passes or ''}",
+            f"-DHEFRA_BUILD_EXAMPLE_PASSES={'ON' if example_passes else 'OFF'}",
         ])
         command("[2/3] Building required MLIR targets", [
             "cmake", f"-DLLVM_BUILD_DIR={llvm_build}", f"-DHEFRA_BUILD_DIR={project_build}", f"-DJOBS={jobs}",

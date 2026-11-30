@@ -4,7 +4,8 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 
-namespace hefra {
+#include <mutex>
+
 namespace {
 class MarkModulePass final
     : public mlir::PassWrapper<MarkModulePass,
@@ -22,5 +23,7 @@ public:
 };
 } // namespace
 
-void registerMarkModulePass() { mlir::PassRegistration<MarkModulePass>(); }
-} // namespace hefra
+void hefraRegisterMarkModulePass() {
+  static std::once_flag registered;
+  std::call_once(registered, [] { mlir::PassRegistration<MarkModulePass>(); });
+}

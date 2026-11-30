@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -14,9 +15,23 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
 
-from hefra.dependencies import DependencyError, build_lock, lock_digest, require_ready
+try:
+    from hefra.dependencies import DependencyError, build_lock, lock_digest, require_ready
+except ModuleNotFoundError as error:
+    if error.name != "hefra":
+        raise
+    # Keep standalone init usable before uv sync; the source directory is not an import name.
+    path = ROOT / "python-core" / "dependencies.py"
+    spec = importlib.util.spec_from_file_location("_hefra_dependencies", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load Hefra dependencies from {path}")
+    dependencies = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dependencies)
+    DependencyError = dependencies.DependencyError
+    build_lock = dependencies.build_lock
+    lock_digest = dependencies.lock_digest
+    require_ready = dependencies.require_ready
 
 
 def configure_source(cache: Path) -> Path | None:

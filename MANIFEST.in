@@ -1,0 +1,8 @@
+include CMakeLists.txt CMakePresets.json deps.lock run.py uv.lock
+recursive-include cmake *.cmake
+recursive-include include *.h
+recursive-include src *.cpp *.h
+recursive-include benchmarks *.py *.mlir *.md
+recursive-include examples *.cmake *.cpp *.h *.py *.mlir *.md
+include scripts/init
+recursive-include tests *.cpp *.py

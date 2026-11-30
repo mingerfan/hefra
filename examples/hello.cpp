@@ -1,8 +1,11 @@
 #include "hefra/Dialect/Registration.h"
-#include "hefra/Examples/HelloIR.h"
+#include "hefra/IR/Context.h"
+#include "hefra/IR/Module.h"
 #include "hefra/Transforms/PassPipeline.h"
 #include "hefra/Transforms/Passes.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/MLIRContext.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/raw_ostream.h"
@@ -28,6 +31,19 @@ module {
 }
 )mlir";
 
+llvm::Expected<std::string> buildHelloIR() {
+  mlir::MLIRContext context;
+  hefra::configureContext(context);
+  mlir::OpBuilder builder(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::ModuleOp::create(builder.getUnknownLoc());
+  module->getOperation()->setAttr("hefra.message",
+                                  builder.getStringAttr("Hello, world!"));
+  if (auto error = hefra::verifyModule(*module))
+    return error;
+  return hefra::printModule(*module);
+}
+
 int reportError(llvm::Error error) {
   llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "hefra: ");
   return 1;
@@ -41,7 +57,7 @@ int main() {
   llvm::outs() << "Hello, world! (Hefra / MLIR " LLVM_VERSION_STRING ")\n";
   if (!registry.getDialectAllocator("arith") ||
       !registry.getDialectAllocator("func")) {
-    auto hello = hefra::buildHelloIR();
+    auto hello = buildHelloIR();
     if (!hello)
       return reportError(hello.takeError());
     llvm::outs() << *hello << '\n';

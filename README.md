@@ -42,7 +42,7 @@ uv run --locked hefra --build-only        # 只构建，不运行
 
 ## 选择 MLIR 组件
 
-在 [`python/hefra/components/`](python/hefra/components/) 中维护上游方言、Pass 的声明，内容只包括
+在 [`python-core/components/`](python-core/components/) 中维护上游方言、Pass 的声明，内容只包括
 名称、上游 CMake target、头文件以及 C++ 类型或工厂函数。新增符合规范的描述模块会被自动发现；
 不需要在 C++ 中再维护一份上游注册名单。默认启用全部已声明项，也可以按次选择：
 
@@ -62,22 +62,22 @@ uv run hefra --dialects none --passes none --build-only
 
 从 `hefra.mlir` 导入官方 `ir` 和 `passmanager`。它们来自同一个受当前组件配置控制的构建包，
 不使用环境中其它独立安装的 `mlir`，也不要在两套运行时之间交换原生对象。`create_context()`
-为 Context 附加 Hefra 方言；同一 Python 进程只加载一个组件配置。已有的 `hefra.run_passes()`
-仍然收发 IR 文本，但内部也使用这套官方 API。需要所选方言的官方 Python 构造器时，例如可用
-`from hefra.mlir import dialect_module` 后调用 `dialect_module("arith").ConstantOp`。
+为 Context 附加所选方言；同一 Python 进程只加载一个组件配置。解析、打印和执行 Pass 直接使用
+官方 API。需要官方方言构造器时，可以调用
+`hefra.mlir.dialect_module("arith").ConstantOp`。
 
 ```python
 from hefra.mlir import create_context, ir, passmanager
 
 with create_context():
     module = ir.Module.parse("module {}")
-    passmanager.PassManager.parse("builtin.module(hefra-mark)").run(module.operation)
-    assert "hefra.marked" in module.operation.attributes
+    passmanager.PassManager.parse("builtin.module(cse)").run(module.operation)
+    print(module)
 ```
 
-`hefra-mark` 是随 Hefra 提供的 C++ 示例 Pass，不属于可选的上游 Pass。两侧的 Python 扩展
-`_mlir` 和 `_hefraRegistration` 都依赖同一个 `libHefraPythonCAPI`，因此共享注册表。只打包
-官方核心和所选方言的包装，不构建或加载上游 `RegisterEverything`。这不影响独立进程中的 C++ CLI。
+这段代码需要启用 `cse`（默认启用）。`_mlir` 和 `_hefraRegistration` 都依赖同一个
+`libHefraPythonCAPI`，因此共享注册表。只打包官方核心和所选方言的包装，不构建或加载上游
+`RegisterEverything`。这不影响独立进程中的 C++ CLI。
 
 ### 生成代码的边界
 
@@ -91,18 +91,35 @@ Jinja2 根据当前选择只生成三份文件到构建目录的 `generated/`，
 生成物不包含 Python 绑定、IR 实现或 Pass 算法，也不提交到 Git。上游 LLVM/MLIR 的 TableGen
 产物是另一条生成链，不受此变动影响。
 
+## 示例与 Benchmarks
+
+[`examples/cse_demo/`](examples/cse_demo/README.md) 展示如何把上游 `cse`、案例专用 C++ Pass
+`hefra-mark` 和案例本地 Python Pass 放进同一条流水线：
+
+```bash
+uv run --locked hefra --example-passes --dialects arith,func --passes cse examples/cse_demo/run.py
+```
+
+C++ 示例 Pass 默认不构建、不注册；`--example-passes` 使用独立构建配置，脚本仍须显式注册。
+Python Pass 只加入当前 `PassManager`。这个示例验证两条 `arith.muli` 合并成一条，但不计时。
+[`benchmarks/`](benchmarks/README.md) 留给可重复、可比较的测量；自动回归检查放在 `tests/`。
+
 ## 手写代码组织
 
+源码在 `python-core/`，安装后仍通过 `import hefra` 使用。CMake 生成组件注册代码时也使用该项目的 editable 安装，所以手动配置前应先 `uv sync --locked`。
+
 ```text
+python-core/                   # 构建、组件配置、官方 MLIR 入口；导入名为 hefra
+examples/                      # 功能展示、示例 Pass 和说明
+benchmarks/                    # 正式测量用例
 include/hefra/                 # C++ 接口
 src/
-├── Bindings/                 # 只注册 Hefra 方言和 Pass，不再手写 IR 或 PassManager 绑定
+├── Bindings/                  # 只提供方言和 Pass 注册桥接
 ├── IR/                        # 上下文、解析、验证和文本输出
-├── Dialect/Registration.cpp   # 调用生成的上游注册入口，亦可手写注册本地方言
-├── Transforms/
-│   ├── Passes.cpp             # 调用生成的表注册上游 Pass
-│   └── PassPipeline.cpp       # 校验请求，执行 MLIR PassManager
-└── Examples/HelloIR.cpp       # 构造最小 Hello World IR
+├── Dialect/Registration.cpp   # 调用生成的上游注册入口，亦可注册本地方言
+└── Transforms/
+    ├── Passes.cpp             # 调用生成的表注册上游 Pass
+    └── PassPipeline.cpp       # C++ 流水线入口
 ```
 
 新增 Hefra 自己的 Dialect 时，在 `src/Dialect/` 实现，并在手写的 `registerDialects()` 中额外

@@ -8,6 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE MinSizeRel CACHE STRING "Build type" FORCE)
 endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
+option(HEFRA_BUILD_EXAMPLE_PASSES "Build the optional Python-accessible example passes" OFF)
 
 # MLIRConfig resolves the matching LLVM package from the local build.
 find_package(MLIR REQUIRED CONFIG)
@@ -24,9 +25,7 @@ add_library(hefraCompiler STATIC
   src/IR/Module.cpp
   src/Dialect/Registration.cpp
   src/Transforms/Passes.cpp
-  src/Transforms/MarkModule.cpp
-  src/Transforms/PassPipeline.cpp
-  src/Examples/HelloIR.cpp)
+  src/Transforms/PassPipeline.cpp)
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(hefraCompiler PUBLIC cxx_std_17)
 target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"

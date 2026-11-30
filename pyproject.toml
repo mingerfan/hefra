@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.27,<2"]
-build-backend = "hatchling.build"
+requires = ["setuptools>=77,<83"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "hefra"
@@ -13,23 +13,10 @@ dependencies = ["Jinja2>=3.1.6,<4", "nanobind>=2.9,<3", "numpy>=1.26,<3"]
 [project.scripts]
 hefra = "hefra.__main__:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["python/hefra"]
+[tool.setuptools]
+package-dir = {hefra = "python-core"}
+packages = ["hefra", "hefra.components"]
+include-package-data = false
 
-[tool.hatch.build.targets.sdist]
-include = [
-  "/python",
-  "/cmake",
-  "/include",
-  "/src",
-  "/examples",
-  "/scripts",
-  "/tests",
-  "/CMakeLists.txt",
-  "/CMakePresets.json",
-  "/deps.lock",
-  "/run.py",
-  "/pyproject.toml",
-  "/uv.lock",
-  "/README.md",
-]
+[tool.setuptools.package-data]
+hefra = ["templates/*.j2"]

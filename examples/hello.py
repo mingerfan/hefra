@@ -1,11 +1,12 @@
-"""Optimize arith/func IR with the text API backed by the official bindings.
+"""Optimize arith/func IR with the official MLIR Python bindings.
 
-Run with the Hefra launcher to select dialects and passes. A profile without
-arith and func instead prints a verified, empty module with a greeting.
+Run with the Hefra launcher to select dialects and passes. If either arith or
+func is missing, print a verified, empty module with a greeting instead.
 """
 
-from hefra import build_hello_ir, mlir_version, run_passes
+from hefra import mlir_version
 from hefra.build import selected_components
+from hefra.mlir import create_context, ir, passmanager
 
 IR = """
 module {
@@ -23,15 +24,29 @@ module {
 }
 """
 
+
+def greeting_module() -> ir.Module:
+    module = ir.Module.create(loc=ir.Location.unknown())
+    module.operation.attributes["hefra.message"] = ir.StringAttr.get("Hello, world!")
+    module.operation.verify()
+    return module
+
+
 if __name__ == "__main__":
     print(f"Hello, world! (Hefra / MLIR {mlir_version})")
     components = selected_components()
     print(f"Enabled dialects: {', '.join(components['dialects']) or '(none)'}")
-    if {"arith", "func"} <= components["dialects"].keys():
-        passes = [name for name in ("canonicalize", "cse") if name in components["passes"]]
-        print("\nBefore optimization:")
-        print(run_passes(IR))
-        print(f"\nAfter {' + '.join(passes) or 'an empty pipeline'}:")
-        print(run_passes(IR, passes))
-    else:
-        print(build_hello_ir())
+    with create_context():
+        if {"arith", "func"} <= components["dialects"].keys():
+            passes = [name for name in ("canonicalize", "cse") if name in components["passes"]]
+            module = ir.Module.parse(IR)
+            print("\nBefore optimization:")
+            print(module)
+
+            manager = passmanager.PassManager.parse(f"builtin.module({','.join(passes)})")
+            manager.run(module.operation)
+            module.operation.verify()
+            print(f"\nAfter {' + '.join(passes) or 'an empty pipeline'}:")
+            print(module)
+        else:
+            print(greeting_module())
