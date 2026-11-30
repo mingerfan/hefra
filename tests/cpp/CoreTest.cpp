@@ -120,7 +120,7 @@ module {
               2,
           "CSE must remove a duplicate operation with live uses");
 
-  check(!mlir::PassInfo::lookup("hefra-mark"),
+  check(!mlir::PassInfo::lookup("cse-demo-mark"),
         "Example passes must not be registered by the native core");
 
   // Validate the entire pass request before even parsing malformed input.

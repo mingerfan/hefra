@@ -1,10 +1,7 @@
-#include "MarkModule.h"
+#include "hefra/Extension.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Pass/PassRegistry.h"
-
-#include <mutex>
 
 namespace {
 class MarkModulePass final
@@ -13,9 +10,9 @@ class MarkModulePass final
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MarkModulePass)
 
-  llvm::StringRef getArgument() const override { return "hefra-mark"; }
+  llvm::StringRef getArgument() const override { return "cse-demo-mark"; }
   llvm::StringRef getDescription() const override {
-    return "Mark a module so callers can verify Hefra pass registration";
+    return "Mark a module so callers can verify Hefra extension registration";
   }
   void runOnOperation() override {
     getOperation()->setAttr("hefra.marked", mlir::UnitAttr::get(&getContext()));
@@ -23,7 +20,4 @@ public:
 };
 } // namespace
 
-void hefraRegisterMarkModulePass() {
-  static std::once_flag registered;
-  std::call_once(registered, [] { mlir::PassRegistration<MarkModulePass>(); });
-}
+HEFRA_REGISTER_PASSES(registry) { registry.add<MarkModulePass>(); }

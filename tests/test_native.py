@@ -3,7 +3,7 @@
 Use the launcher to prepare a profile in the same process, for example:
     HEFRA_TEST_NATIVE=1 uv run hefra --passes cse tests/test_native.py
     HEFRA_TEST_NATIVE=1 uv run hefra --dialects none --passes none tests/test_native.py
-    HEFRA_TEST_NATIVE=1 uv run hefra --example-passes tests/test_native.py
+    HEFRA_TEST_NATIVE=1 uv run hefra --extensions examples/cse_demo tests/test_native.py
 Or test the default profile through normal bootstrap:
     HEFRA_TEST_NATIVE=1 uv run --locked python -B -m unittest discover -s tests -p test_native.py
 """
@@ -34,6 +34,8 @@ class PythonAPITest(unittest.TestCase):
         self.assertEqual(package.__version__, hefra.__version__)
         self.assertIs(package.UnsupportedComponentError,
                       import_module("hefra.components").UnsupportedComponentError)
+        self.assertIs(package.UnsupportedExtensionError,
+                      import_module("hefra.extensions").UnsupportedExtensionError)
 
     def test_mlir_version_is_lazy(self):
         load_native = self.enterContext(mock.patch.object(build, "load_native"))
@@ -105,24 +107,29 @@ class BuiltNativeTest(unittest.TestCase):
             self.assertIsInstance(attribute, ir.StringAttr)
             self.assertEqual(attribute.value, "module data")
 
-    def test_hefra_mark_requires_explicit_example_registration(self):
+    def test_cse_demo_extension_requires_explicit_registration(self):
         from hefra.mlir import create_context, ir, passmanager
 
-        extension = "hefra._mlir._mlir_libs._hefraExamplePasses"
-        spec = find_spec(extension)
-        pipeline = "builtin.module(hefra-mark)"
+        selected = build.selected_extensions()
+        pipeline = "builtin.module(cse-demo-mark)"
         parse = passmanager.PassManager.parse
         with create_context():
-            with self.assertRaisesRegex(ValueError, "hefra-mark"):
+            with self.assertRaisesRegex(ValueError, "cse-demo-mark"):
                 parse(pipeline)
-            if spec is None:
+            if "examples/cse_demo" not in selected:
+                with self.assertRaises(ModuleNotFoundError):
+                    import_module("hefra.example.cse_demo")
                 return
 
-            example_passes = import_module(extension)
-            with self.assertRaisesRegex(ValueError, "hefra-mark"):
+            cse_demo = import_module("hefra.example.cse_demo")
+            self.assertEqual(cse_demo.__hefra_extension__, "examples/cse_demo")
+            self.assertEqual(cse_demo.__hefra_pass_prefix__, "cse-demo-")
+            with self.assertRaisesRegex(ValueError, "cse-demo-mark"):
                 parse(pipeline)
 
-            example_passes.register_passes()
+            cse_demo.register_passes()
+            # Repeated registration must remain idempotent.
+            cse_demo.register_passes()
             module = ir.Module.parse("module {}")
             self.assertNotIn("hefra.marked", module.operation.attributes)
             parse(pipeline).run(module.operation)
