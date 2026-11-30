@@ -1,4 +1,4 @@
-"""Build the local MLIR targets and Hefra executable before launching a program."""
+"""Build the local MLIR targets, extensions, and Hefra executable before launching."""
 
 from dataclasses import dataclass
 import hashlib
@@ -14,6 +14,11 @@ from types import ModuleType
 
 from .components import read_manifest, select_components
 from .dependencies import DependencyError, build_lock, require_ready
+from .extensions import (
+    merge_extension_components,
+    resolve_and_load_extensions,
+    validate_extension_component_requirements,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,7 +32,11 @@ class PreparedBuild:
     executable: Path
     dialects: str | None
     passes: str | None
+    extensions_arg: str | None
+    script_extension: str | None
+    extra_extensions: tuple[str, ...]
     components: dict
+    extensions: dict
 
 
 _native_lock = RLock()
@@ -35,10 +44,47 @@ _prepared: PreparedBuild | None = None
 _native: ModuleType | None = None
 
 
+def _current_selection(
+    *,
+    dialects: str | None = None,
+    passes: str | None = None,
+    extensions: str | None = None,
+    script_extension: str | None = None,
+    extra_extensions: tuple[str, ...] = (),
+) -> tuple[dict, dict]:
+    selected_exts = resolve_and_load_extensions(
+        ROOT,
+        selection=extensions,
+        script_extension=script_extension,
+        extra_extensions=extra_extensions,
+    )
+    merged = merge_extension_components(read_manifest(), selected_exts)
+    selected_comps = select_components(merged, dialects, passes)
+    validate_extension_component_requirements(
+        selected_comps,
+        selected_exts,
+        dialects_arg=dialects,
+        passes_arg=passes,
+    )
+    return selected_comps, selected_exts
+
+
 def selected_components() -> dict:
     """Return the active component selection, even before the first build."""
     with _native_lock:
-        return _prepared.components if _prepared else read_manifest()
+        if _prepared is not None:
+            return _prepared.components
+        components_sel, _ = _current_selection()
+        return components_sel
+
+
+def selected_extensions() -> dict:
+    """Return the active extension selection, even before the first build."""
+    with _native_lock:
+        if _prepared is not None:
+            return _prepared.extensions
+        _, exts_sel = _current_selection()
+        return exts_sel
 
 
 def status(message: str) -> None:
@@ -57,19 +103,51 @@ def command(label: str, args: list[str]) -> None:
 
 
 def build_native(
-    *, dialects: str | None = None, passes: str | None = None, example_passes: bool = False,
+    *,
+    dialects: str | None = None,
+    passes: str | None = None,
+    extensions: str | None = None,
+    script_extension: str | None = None,
+    extra_extensions: tuple[str, ...] = (),
 ) -> Path:
-    """Refresh both build trees and make the selected extension available."""
+    """Refresh both build trees and make the selected extension bundle available."""
     global _prepared
     with _native_lock:
         if _native is not None:
             raise BuildError("Start a new process to rebuild an already loaded Hefra extension.")
         _prepared = None
-        _prepared = _build_native(dialects, passes, example_passes)
+        _prepared = _build_native(
+            dialects, passes, extensions, script_extension, tuple(extra_extensions),
+        )
         return _prepared.executable
 
 
-def _build_native(dialects: str | None, passes: str | None, example_passes: bool) -> PreparedBuild:
+def _cmake_extensions_arg(
+    extensions: str | None,
+    script_extension: str | None,
+    extra_extensions: tuple[str, ...],
+    selected_exts: dict,
+) -> str:
+    if extensions is None and script_extension is None and not extra_extensions:
+        return ""
+    if extensions is not None:
+        stripped = extensions.strip()
+        if stripped == "all":
+            return "all"
+        if stripped == "hoisted" and not extra_extensions:
+            return "hoisted"
+    if not selected_exts:
+        return "none"
+    return ",".join(selected_exts)
+
+
+def _build_native(
+    dialects: str | None,
+    passes: str | None,
+    extensions: str | None,
+    script_extension: str | None,
+    extra_extensions: tuple[str, ...],
+) -> PreparedBuild:
     if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
         raise BuildError("Run 'uv run hefra' from an editable Hefra checkout, not a standalone wheel.")
     try:
@@ -82,13 +160,30 @@ def _build_native(dialects: str | None, passes: str | None, example_passes: bool
         if not shutil.which(tool):
             raise BuildError(f"Required build tool not found: {tool}")
 
-    selection = select_components(read_manifest(), dialects, passes)
+    selection, selected_exts = _current_selection(
+        dialects=dialects,
+        passes=passes,
+        extensions=extensions,
+        script_extension=script_extension,
+        extra_extensions=extra_extensions,
+    )
+    cmake_extensions = _cmake_extensions_arg(
+        extensions, script_extension, extra_extensions, selected_exts,
+    )
+
     build_root = ROOT / "build"
     llvm_build = build_root / "llvm"
     project_build = build_root / "release"
-    if dialects is not None or passes is not None or example_passes:
-        # Keep opt-in builds away from the default and other active profiles.
-        profile_key = (dialects, passes, "example-passes") if example_passes else (dialects, passes)
+    is_custom_profile = (
+        dialects is not None
+        or passes is not None
+        or extensions is not None
+        or script_extension is not None
+        or bool(extra_extensions)
+    )
+    if is_custom_profile:
+        # Keep scoped/opt-in builds physically isolated from default and other profiles.
+        profile_key = (dialects, passes, cmake_extensions, tuple(selected_exts))
         profile = hashlib.sha256(repr(profile_key).encode()).hexdigest()[:16]
         project_build = build_root / "profiles" / profile
     with build_lock(build_root):
@@ -102,8 +197,9 @@ def _build_native(dialects: str | None, passes: str | None, example_passes: bool
             f"-DLLVM_DIR={llvm_build / 'lib/cmake/llvm'}",
             f"-DPython3_EXECUTABLE={sys.executable}",
             f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
-            f"-DHEFRA_DIALECTS={dialects or ''}", f"-DHEFRA_PASSES={passes or ''}",
-            f"-DHEFRA_BUILD_EXAMPLE_PASSES={'ON' if example_passes else 'OFF'}",
+            f"-DHEFRA_DIALECTS={dialects or ''}",
+            f"-DHEFRA_PASSES={passes or ''}",
+            f"-DHEFRA_EXTENSIONS={cmake_extensions}",
         ])
         command("[2/3] Building required MLIR targets", [
             "cmake", f"-DLLVM_BUILD_DIR={llvm_build}", f"-DHEFRA_BUILD_DIR={project_build}", f"-DJOBS={jobs}",
@@ -118,9 +214,25 @@ def _build_native(dialects: str | None, passes: str | None, example_passes: bool
             raise BuildError(f"Expected executable is missing or not executable: {executable}")
         if not registration_path(project_build).is_file():
             raise BuildError(f"Expected registration extension is missing: {registration_path(project_build)}")
-        if selection != select_components(read_manifest(), dialects, passes):
-            raise BuildError("Component descriptions changed during the build; run Hefra again.")
-        return PreparedBuild(executable, dialects, passes, selection)
+        latest_selection, latest_exts = _current_selection(
+            dialects=dialects,
+            passes=passes,
+            extensions=extensions,
+            script_extension=script_extension,
+            extra_extensions=extra_extensions,
+        )
+        if selection != latest_selection or selected_exts != latest_exts:
+            raise BuildError("Component or extension descriptions changed during the build; run Hefra again.")
+        return PreparedBuild(
+            executable=executable,
+            dialects=dialects,
+            passes=passes,
+            extensions_arg=extensions,
+            script_extension=script_extension,
+            extra_extensions=extra_extensions,
+            components=selection,
+            extensions=selected_exts,
+        )
 
 
 def registration_path(build_dir: Path) -> Path:
@@ -133,14 +245,21 @@ def bundle_root(build_dir: Path) -> Path:
 
 
 def load_native() -> ModuleType:
-    """Load the registration adapter from the same bundle as the upstream bindings."""
+    """Load the registration adapter and register selected upstream passes immediately."""
     global _native
     with _native_lock:
         if _prepared is None:
             build_native()
         assert _prepared is not None
-        if _prepared.components != select_components(read_manifest(), _prepared.dialects, _prepared.passes):
-            raise BuildError("Component descriptions changed; start a new Python process.")
+        latest_components, latest_exts = _current_selection(
+            dialects=_prepared.dialects,
+            passes=_prepared.passes,
+            extensions=_prepared.extensions_arg,
+            script_extension=_prepared.script_extension,
+            extra_extensions=_prepared.extra_extensions,
+        )
+        if _prepared.components != latest_components or _prepared.extensions != latest_exts:
+            raise BuildError("Component or extension descriptions changed; start a new Python process.")
         if _native is not None:
             return _native
         build_dir = _prepared.executable.parent
@@ -154,6 +273,9 @@ def load_native() -> ModuleType:
             module = importlib.import_module(f"{private_package}._mlir_libs._hefraRegistration")
             if Path(module.__file__).resolve() != registration_path(build_dir).resolve():
                 raise BuildError("Loaded the wrong Hefra MLIR bundle; start a new Python process.")
+            # Register upstream passes before any extension can register passes,
+            # so name conflicts raise Python RuntimeError instead of aborting later.
+            module.register_passes()
         except ImportError as error:
             raise BuildError(f"Could not import the Hefra MLIR bundle at {package_root}: {error}") from error
         finally:
@@ -163,3 +285,10 @@ def load_native() -> ModuleType:
                 package_path.remove(package_root)
         _native = module
         return module
+
+
+def extension_package_dir(package: str) -> Path:
+    """Ensure the active MLIR bundle is loaded and return the staged subpackage path."""
+    load_native()
+    assert _prepared is not None
+    return bundle_root(_prepared.executable.parent) / package

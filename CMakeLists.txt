@@ -8,7 +8,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE MinSizeRel CACHE STRING "Build type" FORCE)
 endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
-option(HEFRA_BUILD_EXAMPLE_PASSES "Build the optional Python-accessible example passes" OFF)
 
 # MLIRConfig resolves the matching LLVM package from the local build.
 find_package(MLIR REQUIRED CONFIG)

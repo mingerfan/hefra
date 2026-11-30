@@ -4,8 +4,9 @@ Importing Hefra alone does not build or load the selected MLIR profile.
 """
 
 from .components import UnsupportedComponentError
+from .extensions import UnsupportedExtensionError
 
-__all__ = ["UnsupportedComponentError"]
+__all__ = ["UnsupportedComponentError", "UnsupportedExtensionError"]
 __version__ = "0.4.0"
 
 

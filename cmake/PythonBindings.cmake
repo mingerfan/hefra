@@ -28,9 +28,7 @@ function(hefra_add_python_bindings)
     ROOT_DIR "${PROJECT_SOURCE_DIR}/src/Bindings"
     SOURCES PythonRegistration.cpp RegistrationCAPI.h)
   list(APPEND groups HefraPythonRegistration)
-  if(HEFRA_BUILD_EXAMPLE_PASSES)
-    include("${PROJECT_SOURCE_DIR}/examples/cse_demo/PythonPasses.cmake")
-  endif()
+  include("${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake")
 
   _flatten_mlir_python_targets(flat_groups ${groups})
   cmake_path(SET llvm_build NORMALIZE "${LLVM_DIR}/../../..")
@@ -49,7 +47,7 @@ function(hefra_add_python_bindings)
       list(APPEND upstream_targets ${libs})
     endif()
   endforeach()
-  list(APPEND upstream_targets MLIRTransformUtils ${HEFRA_MLIR_TARGETS})
+  list(APPEND upstream_targets MLIRTransformUtils ${HEFRA_MLIR_TARGETS} ${hefra_extension_link_libs})
   list(REMOVE_DUPLICATES upstream_targets)
   file(GENERATE OUTPUT "${HEFRA_COMPONENT_OUTPUT_DIR}/python-targets.cmake"
     CONTENT "set(HEFRA_PYTHON_MLIR_TARGETS \"${upstream_targets}\")\n")
@@ -88,12 +86,20 @@ function(hefra_add_python_bindings)
   target_sources(HefraPythonCAPI PRIVATE
     "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
     "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp"
-    ${hefra_example_pass_sources})
-  target_link_libraries(HefraPythonCAPI PRIVATE hefraCompiler MLIRTransformUtils)
+    ${hefra_extension_objects})
+  if(hefra_extension_check_targets)
+    add_dependencies(HefraPythonCAPI ${hefra_extension_check_targets})
+  endif()
+  target_link_libraries(HefraPythonCAPI PRIVATE
+    hefraCompiler MLIRTransformUtils ${hefra_extension_link_libs})
   add_mlir_python_modules(HefraPythonModules
     ROOT_PREFIX "${package_dir}"
     INSTALL_PREFIX "${package_install}"
     MLIR_BINDINGS_PYTHON_NB_DOMAIN hefra
     COMMON_CAPI_LINK_LIBS HefraPythonCAPI
     DECLARED_SOURCES ${groups})
+  if(hefra_extension_python_outputs)
+    add_custom_target(HefraExtensionPythonSources DEPENDS ${hefra_extension_python_outputs})
+    add_dependencies(HefraPythonModules HefraExtensionPythonSources)
+  endif()
 endfunction()
