@@ -5,12 +5,12 @@ if(NOT DEFINED LLVM_BUILD_DIR OR NOT DEFINED HEFRA_BUILD_DIR OR
 endif()
 
 # Consume the exact same selection that Hefra's configuration will link.
-include("${HEFRA_BUILD_DIR}/generated/components.cmake")
-if(NOT HEFRA_MLIR_TARGETS)
+include("${HEFRA_BUILD_DIR}/generated/python-targets.cmake")
+if(NOT HEFRA_PYTHON_MLIR_TARGETS)
   message(FATAL_ERROR "No MLIR targets selected; configure Hefra first")
 endif()
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}" --build "${LLVM_BUILD_DIR}"
-          --parallel "${JOBS}" --target ${HEFRA_MLIR_TARGETS}
+          --parallel "${JOBS}" --target ${HEFRA_PYTHON_MLIR_TARGETS}
   COMMAND_ERROR_IS_FATAL ANY)

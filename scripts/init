@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import tomllib
@@ -96,6 +97,10 @@ def initialize(root: Path) -> None:
         for tool in ("cmake", "ninja"):
             if not shutil.which(tool):
                 raise DependencyError(f"Required build tool not found: {tool}")
+        try:
+            import nanobind
+        except ImportError:
+            raise DependencyError("Run uv sync --locked, then uv run --locked ./scripts/init.") from None
         deps.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="init-", dir=deps) as directory:
             staging = Path(directory)
@@ -115,6 +120,10 @@ def initialize(root: Path) -> None:
             subprocess.run([
                 "cmake", "-S", str(source / "llvm"), "-B", str(llvm_build), "-G", "Ninja",
                 "-C", str(root / "cmake" / "LLVMInitCache.cmake"),
+                f"-DPython3_EXECUTABLE={sys.executable}", f"-DPython_EXECUTABLE={sys.executable}",
+                f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
+                f"-DPython_INCLUDE_DIR={sysconfig.get_path('include')}",
+                f"-Dnanobind_DIR={nanobind.cmake_dir()}",
             ], check=True)
             if not has_build_files(llvm_build):
                 raise DependencyError(f"LLVM/MLIR configuration did not generate its build files in {llvm_build}.")

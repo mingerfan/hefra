@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
-import importlib.util
+import importlib
 import os
 from pathlib import Path
 import shutil
@@ -108,24 +108,29 @@ def _build_native(dialects: str | None, passes: str | None) -> PreparedBuild:
         ])
         command("[3/3] Building Hefra", [
             "cmake", "--build", str(project_build), "--parallel", str(jobs),
-            "--target", "hefra", "_native",
+            "--target", "hefra", "HefraPythonModules",
         ])
         executable = project_build / "hefra"
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise BuildError(f"Expected executable is missing or not executable: {executable}")
-        if not extension_path(project_build).is_file():
-            raise BuildError(f"Expected Python extension is missing: {extension_path(project_build)}")
+        if not registration_path(project_build).is_file():
+            raise BuildError(f"Expected registration extension is missing: {registration_path(project_build)}")
         if selection != select_components(read_manifest(), dialects, passes):
             raise BuildError("Component descriptions changed during the build; run Hefra again.")
         return PreparedBuild(executable, dialects, passes, selection)
 
 
-def extension_path(build_dir: Path) -> Path:
-    return build_dir / "python" / "hefra" / f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+def registration_path(build_dir: Path) -> Path:
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    return bundle_root(build_dir) / "_mlir" / "_mlir_libs" / f"_hefraRegistration{suffix}"
+
+
+def bundle_root(build_dir: Path) -> Path:
+    return build_dir / "mlir-python" / "hefra"
 
 
 def load_native() -> ModuleType:
-    """Build before the first direct Python API use, unless the launcher did it."""
+    """Load the registration adapter from the same bundle as the upstream bindings."""
     global _native
     with _native_lock:
         if _prepared is None:
@@ -135,15 +140,23 @@ def load_native() -> ModuleType:
             raise BuildError("Component descriptions changed; start a new Python process.")
         if _native is not None:
             return _native
-        path = extension_path(_prepared.executable.parent)
-        spec = importlib.util.spec_from_file_location("hefra._native", path)
-        if spec is None or spec.loader is None:
-            raise BuildError(f"Could not load the Hefra extension at {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        if (not all(module.has_dialect(name) for name in _prepared.components["dialects"])
-                or not all(module.has_pass(name) for name in _prepared.components["passes"])):
-            raise BuildError("Built extension does not match the selected MLIR components.")
-        sys.modules[spec.name] = module
+        build_dir = _prepared.executable.parent
+        package_root = str(bundle_root(build_dir))
+        private_package = "hefra._mlir"
+        if private_package in sys.modules:
+            raise BuildError("An MLIR bundle was already imported; start a new Python process.")
+        package_path = sys.modules["hefra"].__path__
+        package_path.insert(0, package_root)
+        try:
+            module = importlib.import_module(f"{private_package}._mlir_libs._hefraRegistration")
+            if Path(module.__file__).resolve() != registration_path(build_dir).resolve():
+                raise BuildError("Loaded the wrong Hefra MLIR bundle; start a new Python process.")
+        except ImportError as error:
+            raise BuildError(f"Could not import the Hefra MLIR bundle at {package_root}: {error}") from error
+        finally:
+            # The loaded namespace package has its own search path, but leave
+            # this parent entry in place so namespace recomputation works.
+            if private_package not in sys.modules:
+                package_path.remove(package_root)
         _native = module
         return module

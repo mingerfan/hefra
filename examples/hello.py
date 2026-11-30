@@ -1,4 +1,8 @@
-"""Real arith/func IR and passes, with automatic build checks before loading."""
+"""Optimize arith/func IR with the text API backed by the official bindings.
+
+Run with the Hefra launcher to select dialects and passes. A profile without
+arith and func instead prints a verified, empty module with a greeting.
+"""
 
 from hefra import build_hello_ir, mlir_version, run_passes
 from hefra.build import selected_components

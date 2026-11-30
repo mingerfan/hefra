@@ -1,6 +1,6 @@
 # Bump recipe when initialization behavior changes in a way that requires reinitialization.
 schema = 1
-recipe = 1
+recipe = 2
 
 [llvm]
 version = "23.1.6"

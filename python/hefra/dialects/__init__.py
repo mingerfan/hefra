@@ -1,4 +1,9 @@
-"""Guarded dialect imports; this is not the full upstream ODS Python API."""
+"""Guarded descriptors for the selected dialects, not upstream ODS modules.
+
+Names outside the active profile raise ``hefra.UnsupportedComponentError``.
+Use ``hefra.mlir.create_context()`` for the selected dialects in an official
+MLIR context.
+"""
 
 from .. import require_dialect
 

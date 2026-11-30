@@ -1,0 +1,95 @@
+# Reuse upstream MLIR's source groups, without its RegisterEverything target.
+function(hefra_add_python_bindings)
+  if(NOT TARGET MLIRPythonSources.Core OR NOT MLIR_INSTALL_AGGREGATE_OBJECTS)
+    message(FATAL_ERROR "The MLIR build lacks Python source groups or aggregate objects. Run uv run --locked ./scripts/init.")
+  endif()
+  list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}" "${MLIR_CMAKE_DIR}")
+  include(AddLLVM)
+  include(AddMLIR)
+  set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
+  set(Python_INCLUDE_DIR "${Python3_INCLUDE_DIRS}")
+  find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE nanobind_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  find_package(nanobind 2.9 CONFIG REQUIRED)
+  include(AddMLIRPython)
+
+  # Build only core Python APIs and the selected dialect source groups.
+  set(groups MLIRPythonSources.Core)
+  set(upstream_targets)
+  foreach(dialect IN LISTS HEFRA_SELECTED_DIALECTS)
+    set(group "MLIRPythonSources.Dialects.${dialect}")
+    if(TARGET "${group}")
+      list(APPEND groups "${group}")
+    endif()
+  endforeach()
+  declare_mlir_python_extension(HefraPythonRegistration
+    MODULE_NAME _hefraRegistration
+    ROOT_DIR "${PROJECT_SOURCE_DIR}/src/Bindings"
+    SOURCES PythonRegistration.cpp RegistrationCAPI.h)
+  list(APPEND groups HefraPythonRegistration)
+
+  _flatten_mlir_python_targets(flat_groups ${groups})
+  cmake_path(SET llvm_build NORMALIZE "${LLVM_DIR}/../../..")
+  foreach(group IN LISTS flat_groups)
+    # Imported generated sources have no dependency edges across the two Ninja
+    # trees. Build every generated file explicitly (including enum bindings).
+    get_target_property(sources "${group}" INTERFACE_SOURCES)
+    foreach(source IN LISTS sources)
+      cmake_path(IS_PREFIX llvm_build "${source}" NORMALIZE generated_upstream)
+      if(generated_upstream)
+        list(APPEND upstream_targets "${source}")
+      endif()
+    endforeach()
+    get_target_property(libs "${group}" mlir_python_EMBED_CAPI_LINK_LIBS)
+    if(libs)
+      list(APPEND upstream_targets ${libs})
+    endif()
+  endforeach()
+  list(APPEND upstream_targets MLIRTransformUtils ${HEFRA_MLIR_TARGETS})
+  list(REMOVE_DUPLICATES upstream_targets)
+  file(GENERATE OUTPUT "${HEFRA_COMPONENT_OUTPUT_DIR}/python-targets.cmake"
+    CONTENT "set(HEFRA_PYTHON_MLIR_TARGETS \"${upstream_targets}\")\n")
+
+  # Keep the managed import path separate from any legacy _native artifacts.
+  set(package_dir "${PROJECT_BINARY_DIR}/mlir-python/hefra/_mlir")
+  # Manual CMake reconfiguration may reuse a build directory with a different
+  # selection. Do not leave Python wrappers for previously selected dialects.
+  set(package_groups "${PROJECT_BINARY_DIR}/generated/python-source-groups.txt")
+  if(EXISTS "${package_groups}")
+    file(READ "${package_groups}" previous_groups)
+    if(NOT "${previous_groups}" STREQUAL "${flat_groups}\n")
+      file(REMOVE_RECURSE "${package_dir}")
+    endif()
+  endif()
+  file(CONFIGURE OUTPUT "${package_groups}" CONTENT "${flat_groups}\n")
+  set(package_install "python/hefra/_mlir")
+  set(MLIR_BINDINGS_PYTHON_NB_DOMAIN hefra)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(LLVM_COMPILER_IS_GCC_COMPATIBLE ON)
+  endif()
+  # Imported upstream bindings expect this compile definition when embedded.
+  add_compile_definitions(MLIR_PYTHON_PACKAGE_PREFIX=hefra._mlir.)
+  include_directories(SYSTEM ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+  add_mlir_python_common_capi_library(HefraPythonCAPI
+    INSTALL_COMPONENT HefraPythonModules
+    INSTALL_DESTINATION "${package_install}/_mlir_libs"
+    OUTPUT_DIRECTORY "${package_dir}/_mlir_libs"
+    DECLARED_SOURCES ${groups})
+  # The upstream core Python module includes Rewrite.cpp. The upstream
+  # MLIRCAPITransforms target bundles its C API together with all standard
+  # pass registration entry points. Use just the unmodified rewrite C API
+  # source so a no-pass profile need not link MLIRTransforms.
+  list(GET MLIR_INCLUDE_DIRS 0 mlir_include)
+  cmake_path(GET mlir_include PARENT_PATH mlir_source)
+  target_sources(HefraPythonCAPI PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
+    "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp")
+  target_link_libraries(HefraPythonCAPI PRIVATE hefraCompiler MLIRTransformUtils)
+  add_mlir_python_modules(HefraPythonModules
+    ROOT_PREFIX "${package_dir}"
+    INSTALL_PREFIX "${package_install}"
+    MLIR_BINDINGS_PYTHON_NB_DOMAIN hefra
+    COMMON_CAPI_LINK_LIBS HefraPythonCAPI
+    DECLARED_SOURCES ${groups})
+endfunction()

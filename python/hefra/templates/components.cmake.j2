@@ -5,3 +5,8 @@ set(HEFRA_MLIR_TARGETS
   "{{ target }}"
 {% endfor %}
 )
+set(HEFRA_SELECTED_DIALECTS
+{% for dialect in dialects %}
+  "{{ dialect.name }}"
+{% endfor %}
+)

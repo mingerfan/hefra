@@ -8,7 +8,7 @@ version = "0.4.0"
 description = "Build-first Python and C++ MLIR development demo"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["Jinja2>=3.1.6,<4"]
+dependencies = ["Jinja2>=3.1.6,<4", "nanobind>=2.9,<3", "numpy>=1.26,<3"]
 
 [project.scripts]
 hefra = "hefra.__main__:main"

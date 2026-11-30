@@ -22,11 +22,11 @@ def require_ready(root: Path) -> None:
     try:
         actual = (root / ".deps" / "ready.lock").read_bytes()
     except FileNotFoundError:
-        raise DependencyError("LLVM/MLIR is not initialized. Run ./scripts/init.") from None
+        raise DependencyError("LLVM/MLIR is not initialized. Run uv run --locked ./scripts/init.") from None
     except OSError as error:
-        raise DependencyError(f"Cannot read .deps/ready.lock: {error}. Run ./scripts/init.") from error
+        raise DependencyError(f"Cannot read .deps/ready.lock: {error}. Run uv run --locked ./scripts/init.") from error
     if actual != expected:
-        raise DependencyError("LLVM/MLIR initialization no longer matches deps.lock. Run ./scripts/init.")
+        raise DependencyError("LLVM/MLIR initialization no longer matches deps.lock. Run uv run --locked ./scripts/init.")
 
 
 @contextmanager

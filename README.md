@@ -10,8 +10,9 @@
 在 `hefra/` 中运行：
 
 ```bash
-./scripts/init                                  # 首次使用或依赖变化时
-./scripts/init --check && uv run --locked hefra  # 先检查初始化凭据，再构建并运行
+uv sync --locked
+uv run --locked ./scripts/init                  # 首次使用或依赖变化时
+uv run --locked hefra                           # 检查初始化凭据，增量构建并运行
 ```
 
 也可以直接运行 `uv run --locked hefra`；Hefra 会在调用 CMake 前做同样的检查。其他用法：
@@ -34,8 +35,8 @@ uv run --locked hefra --build-only        # 只构建，不运行
   `--check` 只比较这两个小文件；缺失或不匹配直接拒绝启动，不扫描源码、不下载、不重新配置 LLVM。
   `uv.lock` 只负责 Python 依赖，和这两份文件分开。
 - 凭据只表示成功初始化过，不验证之后的本地修改。Ninja 仍会处理源码变化和增量编译。手动清理
-  `build/llvm/` 后重跑 `./scripts/init`；如果托管源码损坏，先把 `.deps/llvm-project-23.1.6/`
-  移开再重跑。不要手工补写凭据。初始化规则变更且需要重新初始化时，在 `deps.lock` 中提升 `recipe`。
+  `build/llvm/` 后重跑 `uv run --locked ./scripts/init`；如果托管源码损坏，先把
+  `.deps/llvm-project-23.1.6/` 移开再重跑。不要手工补写凭据。初始化规则变更且需要重新初始化时，在 `deps.lock` 中提升 `recipe`。
 - 从旧的 `llvm-project/` 流程迁移，或切换到另一个 LLVM 源码版本时，先把旧的 `build/llvm/`
   移开：CMake 缓存含原有绝对路径。初始化不会覆盖旧源码或原有构建树。
 
@@ -54,6 +55,29 @@ uv run hefra --dialects none --passes none --build-only
 `build/release/`，显式选择的构建放在 `build/profiles/`，共用 `build/llvm` 的增量构建缓存。
 组件开关控制 Hefra 的**直接依赖和注册**，不重写上游库的内部构建粒度。例如 `canonicalize`
 和 `cse` 共用 `MLIRTransforms`，只选 `cse` 时仍会构建该 target，但不会注册 `canonicalize`。
+官方核心绑定还需要少量固定的基础库（如 `MLIRCAPIFunc` 和 `MLIRTransformUtils`），但链接到的
+库不等于开启的方言或 Pass：不选 `func` 时不会注册它，也不会打包它的 Python 方言包装。
+
+## 使用官方 MLIR Python API
+
+从 `hefra.mlir` 导入官方 `ir` 和 `passmanager`。它们来自同一个受当前组件配置控制的构建包，
+不使用环境中其它独立安装的 `mlir`，也不要在两套运行时之间交换原生对象。`create_context()`
+为 Context 附加 Hefra 方言；同一 Python 进程只加载一个组件配置。已有的 `hefra.run_passes()`
+仍然收发 IR 文本，但内部也使用这套官方 API。需要所选方言的官方 Python 构造器时，例如可用
+`from hefra.mlir import dialect_module` 后调用 `dialect_module("arith").ConstantOp`。
+
+```python
+from hefra.mlir import create_context, ir, passmanager
+
+with create_context():
+    module = ir.Module.parse("module {}")
+    passmanager.PassManager.parse("builtin.module(hefra-mark)").run(module.operation)
+    assert "hefra.marked" in module.operation.attributes
+```
+
+`hefra-mark` 是随 Hefra 提供的 C++ 示例 Pass，不属于可选的上游 Pass。两侧的 Python 扩展
+`_mlir` 和 `_hefraRegistration` 都依赖同一个 `libHefraPythonCAPI`，因此共享注册表。只打包
+官方核心和所选方言的包装，不构建或加载上游 `RegisterEverything`。这不影响独立进程中的 C++ CLI。
 
 ### 生成代码的边界
 
@@ -72,7 +96,7 @@ Jinja2 根据当前选择只生成三份文件到构建目录的 `generated/`，
 ```text
 include/hefra/                 # C++ 接口
 src/
-├── Bindings/NativeModule.cpp  # Python 绑定，不再单独嵌套 Python/ 目录
+├── Bindings/                 # 只注册 Hefra 方言和 Pass，不再手写 IR 或 PassManager 绑定
 ├── IR/                        # 上下文、解析、验证和文本输出
 ├── Dialect/Registration.cpp   # 调用生成的上游注册入口，亦可手写注册本地方言
 ├── Transforms/
@@ -83,7 +107,8 @@ src/
 
 新增 Hefra 自己的 Dialect 时，在 `src/Dialect/` 实现，并在手写的 `registerDialects()` 中额外
 `registry.insert<YourDialect>()`；对应源文件或 target 加到 CMake。上游注册生成器不负责实现或
-生成本地方言。`hefraCompiler` 不包含 Python 头文件；原生 Demo 和 Python 扩展都链接它。
+生成本地方言。`hefraCompiler` 不包含 Python 头文件，由原生 Demo 和 Python 共享运行时使用；
+Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静态 MLIR。
 
 ## 手动构建与测试
 
@@ -102,7 +127,14 @@ uv run python -m unittest discover -s tests
 HEFRA_TEST_NATIVE=1 uv run python -m unittest discover -s tests
 ```
 
-如果还没配置上游，请先运行 `./scripts/init`。默认 `release` preset 从 `build/llvm`
+还可以从独立进程验证两个精简配置：
+
+```bash
+uv run --locked hefra --passes cse tests/check_mlir_profile.py
+uv run --locked hefra --dialects none --passes none tests/check_mlir_profile.py
+```
+
+如果还没配置上游，请先运行 `uv run --locked ./scripts/init`。默认 `release` preset 从 `build/llvm`
 寻找 LLVM/MLIR CMake 包；手动调用 CMake 使用其他构建目录时可覆盖
 `LLVM_DIR` 和 `MLIR_DIR`。clangd 默认使用 `build/release/compile_commands.json` 和
 `build/llvm/compile_commands.json`。

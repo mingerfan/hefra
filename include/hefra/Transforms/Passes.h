@@ -5,11 +5,10 @@
 
 namespace hefra {
 
-/// Register configured pass factories once per process. Safe to call
-/// repeatedly.
+/// Register selected upstream passes and Hefra's own passes once per process.
 llvm::Error registerPasses();
 
-/// Query the same pass table used for registration.
+/// Query the selected upstream passes allowed by the text pipeline API.
 bool isConfiguredPass(llvm::StringRef name);
 
 } // namespace hefra

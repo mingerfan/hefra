@@ -17,13 +17,17 @@ from hefra import components, generate
 OUTPUT_NAMES = ("components.cmake", "DialectRegistration.inc", "PassRegistration.inc")
 
 
-def targets(text):
-    # The file is also included by cmake -P and must contain no other commands.
+def cmake_lists(text):
+    # The file must contain only the target and selected dialect declarations.
     body = "\n".join(line for line in text.splitlines() if not line.startswith("#"))
-    match = re.fullmatch(r'set\(HEFRA_MLIR_TARGETS(\n  "[^"\n]+")*\n\)', body)
+    match = re.fullmatch(
+        r'set\(HEFRA_MLIR_TARGETS((?:\n  "[^"\n]+")*)\n\)\n'
+        r'set\(HEFRA_SELECTED_DIALECTS((?:\n  "[^"\n]+")*)\n\)',
+        body,
+    )
     if not match:
         raise AssertionError(f"Unexpected CMake content: {text}")
-    return re.findall(r'^  "([^"]+)"$', body, re.M)
+    return tuple(re.findall(r'^  "([^"]+)"$', group, re.M) for group in match.groups())
 
 
 class GenerateTest(unittest.TestCase):
@@ -54,9 +58,9 @@ class GenerateTest(unittest.TestCase):
             ]), 0)
         rendered = {path.name: path.read_text(encoding="utf-8") for path in self.output.iterdir()}
         self.assertEqual(set(rendered), set(OUTPUT_NAMES))
-        self.assertEqual(targets(rendered["components.cmake"]), [
+        self.assertEqual(cmake_lists(rendered["components.cmake"]), ([
             "MLIRIR", "MLIRParser", "MLIRPass", "MLIRFuncDialect", "MLIRTransforms",
-        ])
+        ], ["func"]))
         dialects = rendered["DialectRegistration.inc"]
         self.assertIn('#include "mlir/IR/DialectRegistry.h"', dialects)
         self.assertIn('registry.insert<mlir::func::FuncDialect>();', dialects)
@@ -78,7 +82,9 @@ class GenerateTest(unittest.TestCase):
             entry["header"] = header
             entry["target"] = "MLIRTransforms"
         cmake, dialects, passes = generate.render(selection).values()
-        self.assertEqual(targets(cmake), ["MLIRIR", "MLIRParser", "MLIRPass", "MLIRTransforms"])
+        self.assertEqual(cmake_lists(cmake), (
+            ["MLIRIR", "MLIRParser", "MLIRPass", "MLIRTransforms"], ["arith", "func"],
+        ))
         for contents in (dialects, passes):
             self.assertEqual(contents.count(f'#include "{header}"'), 1)
         self.assertEqual(dialects.count("registry.insert<"), 2)
@@ -87,7 +93,7 @@ class GenerateTest(unittest.TestCase):
     def test_empty_selection_keeps_core_targets_and_empty_registrations(self):
         selection = generate.select_components(self.manifest, dialects="none", passes="none")
         cmake, dialects, passes = generate.render(selection).values()
-        self.assertEqual(targets(cmake), ["MLIRIR", "MLIRParser", "MLIRPass"])
+        self.assertEqual(cmake_lists(cmake), (["MLIRIR", "MLIRParser", "MLIRPass"], []))
         self.assertIn("inline void registerUpstreamDialects(mlir::DialectRegistry &registry)", dialects)
         self.assertNotIn("registry.insert<", dialects)
         self.assertIn("std::unique_ptr<mlir::Pass> (*create)();", passes)

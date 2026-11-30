@@ -24,6 +24,7 @@ add_library(hefraCompiler STATIC
   src/IR/Module.cpp
   src/Dialect/Registration.cpp
   src/Transforms/Passes.cpp
+  src/Transforms/MarkModule.cpp
   src/Transforms/PassPipeline.cpp
   src/Examples/HelloIR.cpp)
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -45,25 +46,19 @@ endif()
 add_executable(hefra examples/hello.cpp)
 target_link_libraries(hefra PRIVATE hefraCompiler)
 
-# Bindings are an adapter; the core still has no Python dependency.
-Python3_add_library(_native MODULE WITH_SOABI src/Bindings/NativeModule.cpp)
-target_link_libraries(_native PRIVATE hefraCompiler)
-set_target_properties(_native PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/python/hefra"
-  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/python/hefra")
+include(cmake/PythonBindings.cmake)
+hefra_add_python_bindings()
 
 # No debug info or LTO bitcode; discard unused sections in the final binaries.
-set_property(TARGET hefraCompiler hefra _native PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+set_property(TARGET hefraCompiler hefra PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hefraCompiler PRIVATE -g0 -ffunction-sections -fdata-sections)
-  foreach(target IN ITEMS hefra _native)
-    target_compile_options(${target} PRIVATE -g0 -ffunction-sections -fdata-sections)
-    if(APPLE)
-      target_link_options(${target} PRIVATE "LINKER:-S" "LINKER:-dead_strip")
-    elseif(UNIX)
-      target_link_options(${target} PRIVATE "LINKER:--strip-debug" "LINKER:--gc-sections")
-    endif()
-  endforeach()
+  target_compile_options(hefra PRIVATE -g0 -ffunction-sections -fdata-sections)
+  if(APPLE)
+    target_link_options(hefra PRIVATE "LINKER:-S" "LINKER:-dead_strip")
+  elseif(UNIX)
+    target_link_options(hefra PRIVATE "LINKER:--strip-debug" "LINKER:--gc-sections")
+  endif()
 endif()
 
 include(CTest)

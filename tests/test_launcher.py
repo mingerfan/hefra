@@ -139,7 +139,7 @@ class NativeBuildTests(unittest.TestCase):
     def make_executable(self):
         self.executable.write_text("fake native executable", encoding="utf-8")
         self.executable.chmod(0o700)
-        extension = build.extension_path(self.release_build)
+        extension = build.registration_path(self.release_build)
         extension.parent.mkdir(parents=True)
         extension.touch()
 
@@ -162,7 +162,7 @@ class NativeBuildTests(unittest.TestCase):
                 f"-DHEFRA_BUILD_DIR={self.release_build}", "-DJOBS=5",
                 "-P", str(self.root / "cmake" / "BuildMLIR.cmake"),
             ],
-            ["cmake", "--build", str(self.release_build), "--parallel", "5", "--target", "hefra", "_native"],
+            ["cmake", "--build", str(self.release_build), "--parallel", "5", "--target", "hefra", "HefraPythonModules"],
         ])
 
     def test_missing_receipt_fails_before_cmake_despite_existing_executable(self):
