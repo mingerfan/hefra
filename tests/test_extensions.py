@@ -74,7 +74,7 @@ class ExtensionDiscoveryAndSelectionTest(unittest.TestCase):
         return path
 
     def test_discovers_all_three_layers_including_zero_config_pure_python_l1(self):
-        self.write("examples/hello.cpp", "int main() { return 0; }\n")
+        self.write("examples/loose.cpp", "int main() { return 0; }\n")
         self.write("examples/_hidden/Pass.cpp", _VALID_CPP)
         self.write("examples/cse_demo/MarkModule.cpp", _VALID_CPP)
         self.write("examples/cse_demo/run.py", "print('demo')\n")
@@ -201,12 +201,12 @@ class ExtensionDiscoveryAndSelectionTest(unittest.TestCase):
         self.write("benchmarks/bench_b/Pass.cpp", _VALID_CPP)
         self.write("examples/cse_demo/MarkModule.cpp", _VALID_CPP)
         run_demo = self.write("examples/cse_demo/run.py", "")
-        hello = self.write("examples/hello.py", "")
+        loose = self.write("examples/loose.py", "")
 
         catalog = extensions.discover_extensions(self.root)
         self.assertEqual(extensions.extension_for_script(run_a, self.root, catalog), "benchmarks/bench_a")
         self.assertEqual(extensions.extension_for_script(run_demo, self.root, catalog), "examples/cse_demo")
-        self.assertIsNone(extensions.extension_for_script(hello, self.root, catalog))
+        self.assertIsNone(extensions.extension_for_script(loose, self.root, catalog))
 
         sel_a = extensions.select_extensions(catalog, script_extension="benchmarks/bench_a")
         self.assertEqual(list(sel_a), ["extensions/shared_opt", "benchmarks/bench_a"])

@@ -147,7 +147,7 @@ def initialize(root: Path) -> None:
             temporary_receipt = staging / "ready.lock"
             temporary_receipt.write_text(digest + "\n", encoding="ascii")
             temporary_receipt.replace(receipt)
-        print(f"[hefra] LLVM/MLIR {version} is ready. Run uv run --locked hefra.")
+        print(f"[hefra] LLVM/MLIR {version} is ready. Run uv run --locked hefra --build-only.")
 
 
 def main() -> int:

@@ -547,12 +547,3 @@ def validate_extension_component_requirements(
                     f"Extension {ext_id} requires {kind} ({names}) declared in its hefra_ext.py, "
                     f"but --{kind}={cli_arg!r} excluded them."
                 )
-
-
-def extension_mlir_targets(selected_extensions: dict[str, dict]) -> list[str]:
-    targets: list[str] = []
-    for entry in selected_extensions.values():
-        targets.extend(entry["mlir_targets"])
-        targets.extend(spec["target"] for spec in entry["dialects"].values())
-        targets.extend(spec["target"] for spec in entry["passes"].values())
-    return list(dict.fromkeys(targets))

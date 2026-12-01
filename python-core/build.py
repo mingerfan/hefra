@@ -1,4 +1,4 @@
-"""Build the local MLIR targets, extensions, and Hefra executable before launching."""
+"""Build the local MLIR targets, extensions, and Python bindings before launching."""
 
 from dataclasses import dataclass
 import hashlib
@@ -29,7 +29,7 @@ class BuildError(RuntimeError):
 
 @dataclass(frozen=True)
 class PreparedBuild:
-    executable: Path
+    build_dir: Path
     dialects: str | None
     passes: str | None
     extensions_arg: str | None
@@ -119,7 +119,7 @@ def build_native(
         _prepared = _build_native(
             dialects, passes, extensions, script_extension, tuple(extra_extensions),
         )
-        return _prepared.executable
+        return _prepared.build_dir
 
 
 def _cmake_extensions_arg(
@@ -149,7 +149,10 @@ def _build_native(
     extra_extensions: tuple[str, ...],
 ) -> PreparedBuild:
     if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
-        raise BuildError("Run 'uv run hefra' from an editable Hefra checkout, not a standalone wheel.")
+        raise BuildError(
+            "Run 'uv run hefra <script.py>' or 'uv run hefra --build-only' "
+            "from an editable Hefra checkout, not a standalone wheel."
+        )
     try:
         jobs = int(os.environ.get("HEFRA_JOBS", "2"))
         if jobs < 1:
@@ -207,11 +210,8 @@ def _build_native(
         ])
         command("[3/3] Building Hefra", [
             "cmake", "--build", str(project_build), "--parallel", str(jobs),
-            "--target", "hefra", "HefraPythonModules",
+            "--target", "HefraPythonModules",
         ])
-        executable = project_build / "hefra"
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            raise BuildError(f"Expected executable is missing or not executable: {executable}")
         if not registration_path(project_build).is_file():
             raise BuildError(f"Expected registration extension is missing: {registration_path(project_build)}")
         latest_selection, latest_exts = _current_selection(
@@ -224,7 +224,7 @@ def _build_native(
         if selection != latest_selection or selected_exts != latest_exts:
             raise BuildError("Component or extension descriptions changed during the build; run Hefra again.")
         return PreparedBuild(
-            executable=executable,
+            build_dir=project_build,
             dialects=dialects,
             passes=passes,
             extensions_arg=extensions,
@@ -262,7 +262,7 @@ def load_native() -> ModuleType:
             raise BuildError("Component or extension descriptions changed; start a new Python process.")
         if _native is not None:
             return _native
-        build_dir = _prepared.executable.parent
+        build_dir = _prepared.build_dir
         package_root = str(bundle_root(build_dir))
         private_package = "hefra._mlir"
         if private_package in sys.modules:
@@ -291,4 +291,4 @@ def extension_package_dir(package: str) -> Path:
     """Ensure the active MLIR bundle is loaded and return the staged subpackage path."""
     load_native()
     assert _prepared is not None
-    return bundle_root(_prepared.executable.parent) / package
+    return bundle_root(_prepared.build_dir) / package

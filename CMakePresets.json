@@ -18,12 +18,5 @@
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release", "jobs": 2 }
-  ],
-  "testPresets": [
-    {
-      "name": "release",
-      "configurePreset": "release",
-      "output": { "outputOnFailure": true }
-    }
   ]
 }

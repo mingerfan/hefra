@@ -1,4 +1,4 @@
-include CMakeLists.txt CMakePresets.json AGENTS.md deps.lock run.py uv.lock
+include CMakeLists.txt CMakePresets.json AGENTS.md deps.lock uv.lock
 recursive-include cmake *.cmake
 recursive-include include *.h
 recursive-include src *.cpp *.h
@@ -6,4 +6,4 @@ recursive-include extensions *.cpp *.h *.hpp *.py *.md
 recursive-include benchmarks *.cpp *.h *.hpp *.py *.mlir *.md
 recursive-include examples *.cpp *.h *.hpp *.py *.mlir *.md
 include scripts/init scripts/check_merge_gate.py
-recursive-include tests *.cpp *.py
+recursive-include tests *.py

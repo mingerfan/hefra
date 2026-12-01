@@ -1,9 +1,10 @@
 """Official MLIR bindings from Hefra's selected build profile.
 
-Importing this module bootstraps the profile and registers its passes with
-MLIR's process-wide pass registry. Use :func:`create_context` rather than a
-bare ``ir.Context()`` to make the profile's dialects available. ``ir`` and
-``passmanager`` are the vendored upstream modules, not Hefra wrappers.
+Importing this module bootstraps the profile via :func:`hefra.build.load_native`,
+which registers the selected upstream passes with MLIR's process-wide pass
+registry. Use :func:`create_context` rather than a bare ``ir.Context()`` to make
+the profile's dialects available. ``ir`` and ``passmanager`` are the vendored
+upstream modules, not Hefra wrappers.
 """
 
 from importlib import import_module
@@ -15,9 +16,6 @@ _registration = load_native()
 from ._mlir import ir, passmanager
 
 __all__ = ["ir", "passmanager", "create_context", "dialect_module"]
-
-# Native registration is idempotent, including when reloading this façade.
-_registration.register_passes()
 
 
 def create_context() -> ir.Context:

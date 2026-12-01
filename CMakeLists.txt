@@ -20,11 +20,8 @@ foreach(target IN LISTS HEFRA_MLIR_TARGETS)
 endforeach()
 
 add_library(hefraCompiler STATIC
-  src/IR/Context.cpp
-  src/IR/Module.cpp
   src/Dialect/Registration.cpp
-  src/Transforms/Passes.cpp
-  src/Transforms/PassPipeline.cpp)
+  src/Transforms/Passes.cpp)
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(hefraCompiler PUBLIC cxx_std_17)
 target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -41,28 +38,11 @@ if(NOT LLVM_ENABLE_RTTI)
   endif()
 endif()
 
-add_executable(hefra examples/hello.cpp)
-target_link_libraries(hefra PRIVATE hefraCompiler)
-
 include(cmake/PythonBindings.cmake)
 hefra_add_python_bindings()
 
-# No debug info or LTO bitcode; discard unused sections in the final binaries.
-set_property(TARGET hefraCompiler hefra PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+# No debug info or LTO bitcode; keep object files ready for section GC.
+set_property(TARGET hefraCompiler PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hefraCompiler PRIVATE -g0 -ffunction-sections -fdata-sections)
-  target_compile_options(hefra PRIVATE -g0 -ffunction-sections -fdata-sections)
-  if(APPLE)
-    target_link_options(hefra PRIVATE "LINKER:-S" "LINKER:-dead_strip")
-  elseif(UNIX)
-    target_link_options(hefra PRIVATE "LINKER:--strip-debug" "LINKER:--gc-sections")
-  endif()
-endif()
-
-include(CTest)
-if(BUILD_TESTING)
-  add_executable(hefra-core-tests tests/cpp/CoreTest.cpp)
-  target_link_libraries(hefra-core-tests PRIVATE hefraCompiler)
-  add_test(NAME hefra.core COMMAND hefra-core-tests)
-  add_test(NAME hefra.demo COMMAND hefra)
 endif()

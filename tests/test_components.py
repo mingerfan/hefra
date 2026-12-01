@@ -114,7 +114,7 @@ class ComponentsTest(unittest.TestCase):
                     components.require(kind, names, manifest)
                 self.assertIn("not_enabled", str(error.exception))
                 self.assertIn("Allowed:", str(error.exception))
-                self.assertIn("Python description under hefra/components/", str(error.exception))
+                self.assertIn("Python description under python-core/components/", str(error.exception))
                 for name in manifest[kind]:
                     self.assertIn(name, str(error.exception))
 

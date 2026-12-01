@@ -28,11 +28,4 @@ llvm::Error registerPasses() {
   return llvm::Error::success();
 }
 
-bool isConfiguredPass(llvm::StringRef name) {
-  for (const auto &entry : generated::upstreamPasses)
-    if (name == entry.name)
-      return true;
-  return false;
-}
-
 } // namespace hefra

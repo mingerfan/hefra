@@ -1,11 +1,11 @@
 """Mock API checks and opt-in end-to-end tests of the official bindings.
 
 Use the launcher to prepare a profile in the same process, for example:
-    HEFRA_TEST_NATIVE=1 uv run hefra --passes cse tests/test_native.py
-    HEFRA_TEST_NATIVE=1 uv run hefra --dialects none --passes none tests/test_native.py
-    HEFRA_TEST_NATIVE=1 uv run hefra --extensions examples/cse_demo tests/test_native.py
+    HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=cse uv run --locked hefra --passes cse tests/test_native.py
+    HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=empty uv run --locked hefra --dialects none --passes none tests/test_native.py
+    HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=example uv run --locked hefra --extensions examples/cse_demo tests/test_native.py
 Or test the default profile through normal bootstrap:
-    HEFRA_TEST_NATIVE=1 uv run --locked python -B -m unittest discover -s tests -p test_native.py
+    HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=default uv run --locked python -B -m unittest discover -s tests -p test_native.py
 """
 
 from importlib import import_module
@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 import hefra
-from hefra import build, components
+from hefra import build
 
 
 class PythonAPITest(unittest.TestCase):
@@ -73,7 +73,8 @@ class PythonAPITest(unittest.TestCase):
         context_a.load_all_available_dialects.assert_called_once_with()
         context_b.append_dialect_registry.assert_called_once_with(registry_b)
         context_b.load_all_available_dialects.assert_called_once_with()
-        native.register_passes.assert_called_once_with()
+        # Upstream pass registration happens in build.load_native(), not again in mlir.py.
+        native.register_passes.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("HEFRA_TEST_NATIVE") == "1", "Requires the native profile")
@@ -85,12 +86,43 @@ class BuiltNativeTest(unittest.TestCase):
         cls.mlir = mlir
         cls.components = build.selected_components()
 
+    def test_expected_profile_selection(self):
+        expected = os.environ.get("HEFRA_EXPECT_PROFILE")
+        if not expected:
+            return
+        dialects = set(self.components["dialects"])
+        passes = set(self.components["passes"])
+        extensions = set(build.selected_extensions())
+        if expected == "default":
+            self.assertEqual(dialects, {"arith", "func"})
+            self.assertEqual(passes, {"canonicalize", "cse"})
+            self.assertNotIn("examples/cse_demo", extensions)
+        elif expected == "cse":
+            self.assertEqual(dialects, {"arith", "func"})
+            self.assertEqual(passes, {"cse"})
+        elif expected == "empty":
+            self.assertEqual(dialects, set())
+            self.assertEqual(passes, set())
+        elif expected == "example":
+            self.assertIn("examples/cse_demo", extensions)
+        else:
+            self.fail(f"Unknown HEFRA_EXPECT_PROFILE={expected!r}")
+
     def test_official_modules(self):
         from hefra._mlir import ir, passmanager
 
         self.assertIs(self.mlir.ir, ir)
         self.assertIs(self.mlir.passmanager, passmanager)
         self.assertRegex(hefra.mlir_version, r"^\d+\.\d+")
+
+    def test_repeated_native_pass_registration_is_idempotent(self):
+        registration = build.load_native()
+        registration.register_passes()
+        with self.mlir.create_context():
+            module = self.mlir.ir.Module.parse("module {}")
+            self.mlir.passmanager.PassManager.parse("builtin.module()").run(module.operation)
+            self.assertTrue(module.operation.verify())
+        registration.register_passes()
 
     def test_object_api_round_trips_module_with_attribute(self):
         ir = self.mlir.ir
@@ -153,27 +185,38 @@ class BuiltNativeTest(unittest.TestCase):
     def test_dialect_registry_matches_selected_profile(self):
         ir = self.mlir.ir
         snippets = {
-            "arith": "module { %v = arith.constant 1 : i32 }",
-            "func": "module { func.func @f() { func.return } }",
+            "arith": ("module { %v = arith.constant 1 : i32 }",),
+            "func": (
+                "module { func.func @f() { func.return } }",
+                "module { func.func private @x() }",
+            ),
         }
-        for name, source in snippets.items():
-            with self.subTest(name=name), self.mlir.create_context():
-                if name in self.components["dialects"]:
-                    module = ir.Module.parse(source)
-                    self.assertTrue(module.operation.verify())
-                else:
-                    with self.assertRaisesRegex(ir.MLIRError, name):
-                        ir.Module.parse(source)
+        for name, sources in snippets.items():
+            for source in sources:
+                with self.subTest(name=name, source=source), self.mlir.create_context():
+                    if name in self.components["dialects"]:
+                        module = ir.Module.parse(source)
+                        self.assertTrue(module.operation.verify())
+                    else:
+                        with self.assertRaisesRegex(ir.MLIRError, name):
+                            ir.Module.parse(source)
 
     def test_official_dialect_wrapper_follows_component_selection(self):
         from hefra.mlir import create_context, dialect_module, ir
 
+        for name in ("arith", "func"):
+            with self.subTest(dialect=name):
+                if name not in self.components["dialects"]:
+                    self.assertIsNone(find_spec(f"hefra._mlir.dialects.{name}"))
+                    with self.assertRaisesRegex(hefra.UnsupportedComponentError, name):
+                        dialect_module(name)
+                else:
+                    wrapper = dialect_module(name)
+                    self.assertIs(wrapper, import_module(f"hefra._mlir.dialects.{name}"))
+
         if "arith" not in self.components["dialects"]:
-            with self.assertRaisesRegex(hefra.UnsupportedComponentError, "arith"):
-                dialect_module("arith")
             return
         arith = dialect_module("arith")
-        self.assertIs(arith, import_module("hefra._mlir.dialects.arith"))
         with create_context(), ir.Location.unknown():
             module = ir.Module.create()
             with ir.InsertionPoint(module.body):
@@ -187,6 +230,55 @@ class BuiltNativeTest(unittest.TestCase):
             for source in ('module {', 'module { "hefra_not_a_dialect.op"() : () -> () }'):
                 with self.subTest(source=source), self.assertRaises(ir.MLIRError):
                     ir.Module.parse(source)
+
+    def test_verifier_rejects_corrupted_ir_after_construction(self):
+        if "arith" not in self.components["dialects"]:
+            self.skipTest("Requires arith")
+        ir = self.mlir.ir
+        with self.mlir.create_context():
+            module = ir.Module.parse("module { %c = arith.constant 42 : i32 }")
+            self.assertTrue(module.operation.verify())
+            const_op = next(iter(module.body.operations))
+            const_op.attributes["value"] = ir.StringAttr.get("invalid")
+            with self.assertRaisesRegex(ir.MLIRError, "arith.constant"):
+                module.operation.verify()
+
+    def test_empty_pipeline_preserves_ir_without_optimizing(self):
+        if not ({"arith", "func"} <= self.components["dialects"].keys()):
+            self.skipTest("Requires arith and func")
+        text = """module {
+          func.func @fold() -> i32 {
+            %a = arith.constant 20 : i32
+            %b = arith.constant 22 : i32
+            %sum = arith.addi %a, %b : i32
+            func.return %sum : i32
+          }
+        }"""
+        with self.mlir.create_context():
+            module = self.mlir.ir.Module.parse(text)
+            manager = self.mlir.passmanager.PassManager.parse("builtin.module()")
+            manager.run(module.operation)
+            self.assertTrue(module.operation.verify())
+            self.assertIn("arith.addi", str(module))
+
+    def test_cse_deduplicates_live_operations(self):
+        if not ({"arith", "func"} <= self.components["dialects"].keys()
+                and "cse" in self.components["passes"]):
+            self.skipTest("Requires arith, func and cse")
+        text = """module {
+          func.func @dedup(%x: i32, %y: i32) -> (i32, i32) {
+            %a = arith.muli %x, %y : i32
+            %b = arith.muli %x, %y : i32
+            return %a, %b : i32, i32
+          }
+        }"""
+        with self.mlir.create_context():
+            module = self.mlir.ir.Module.parse(text)
+            self.assertEqual(str(module).count("arith.muli"), 2)
+            manager = self.mlir.passmanager.PassManager.parse("builtin.module(cse)")
+            manager.run(module.operation)
+            self.assertTrue(module.operation.verify())
+            self.assertEqual(str(module).count("arith.muli"), 1)
 
     def test_canonicalize_folds_constants(self):
         if not ({"arith", "func"} <= self.components["dialects"].keys()

@@ -1,8 +1,8 @@
 # Hefra
 
-一个小型 **Python + C++ + MLIR** Demo。LLVM/MLIR 由 [`deps.lock`](deps.lock) 固定为
-23.1.6，初始化时下载源码，日常运行只走本地增量构建。Python 管理组件选择和程序启动；
-方言、IR 和 Pass 的实际逻辑仍是 C++。
+基于 **Python + C++ + 官方 MLIR Python 绑定** 的轻量级编译器实验与扩展框架。LLVM/MLIR 由 [`deps.lock`](deps.lock) 固定为
+23.1.6，初始化时下载源码，日常运行只走本地增量构建。Python 负责组件选择、扩展自动发现和程序启动；
+方言注册、Pass 实现与官方 MLIR 运行时仍是 C++。
 
 ## 自动构建与运行
 
@@ -12,19 +12,19 @@
 ```bash
 uv sync --locked
 uv run --locked ./scripts/init                  # 首次使用或依赖变化时
-uv run --locked hefra                           # 检查初始化凭据，增量构建并运行
+uv run --locked hefra --build-only              # 检查初始化凭据并增量构建默认 Profile
+uv run --locked hefra examples/cse_demo/run.py  # 构建并运行示例脚本
 ```
 
-也可以直接运行 `uv run --locked hefra`；Hefra 会在调用 CMake 前做同样的检查。其他用法：
+`hefra` 启动器要求显式传入脚本路径或 `--build-only`（无参数时会输出用法并以状态码 2 退出）。其他用法：
 
 ```bash
-uv run --locked hefra --native-demo       # 运行原生 C++ Demo
-uv run --locked hefra path/to/script.py   # 构建后运行指定脚本
-uv run --locked hefra --build-only        # 只构建，不运行
+uv run --locked hefra path/to/script.py         # 构建后在同进程运行指定脚本
+uv run --locked hefra --build-only              # 只构建，不运行
+uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的独立扩展 Profile
 ```
 
-脚本可通过 `HEFRA_EXECUTABLE` 获取本次构建的原生可执行文件路径。直接调用 `uv run python`
-不会在脚本启动前构建，但首次使用 `hefra` 的原生 API 会自动触发同样的构建检查。Ninja 在
+直接调用 `uv run python` 不会在脚本启动前构建，但首次使用 `hefra.mlir` 或扩展子包会自动触发默认 Profile 的构建检查。Ninja 在
 没有改动时不重复编译，构建失败不启动程序或加载旧扩展。`HEFRA_JOBS` 可设置并行度（默认 2）。
 
 ### 初始化和锁文件
@@ -47,8 +47,8 @@ uv run --locked hefra --build-only        # 只构建，不运行
 不需要在 C++ 中再维护一份上游注册名单。默认启用全部已声明项，也可以按次选择：
 
 ```bash
-uv run hefra --dialects arith,func --passes cse examples/hello.py
-uv run hefra --dialects none --passes none --build-only
+uv run --locked hefra --dialects arith,func --passes cse examples/cse_demo/run.py
+uv run --locked hefra --dialects none --passes none --build-only
 ```
 
 省略选项表示该类别全选；`none` 表示不选。未知名称在启动构建前被拒绝。默认产物在
@@ -77,7 +77,7 @@ with create_context():
 
 这段代码需要启用 `cse`（默认启用）。`_mlir` 和 `_hefraRegistration` 都依赖同一个
 `libHefraPythonCAPI`，因此共享注册表。只打包官方核心和所选方言的包装，不构建或加载上游
-`RegisterEverything`。这不影响独立进程中的 C++ CLI。
+`RegisterEverything`。
 
 ### 生成代码的边界
 
@@ -118,19 +118,16 @@ python-core/                   # 构建、组件/扩展自动发现与代码生�
 extensions/                    # Hoist 公共优化扩展（默认自动发现 -> hefra.ext.<name>）
 benchmarks/                    # 正式测量用例与并行优化工作负载（作用域自动发现 -> hefra.bench.<name>）
 examples/                      # 轻量级用法展示（与 benchmarks 并列 -> hefra.example.<name>）
-include/hefra/                 # C++ 核心接口与 Extension.h 扩展注册宏
+include/hefra/                 # C++ 注册接口与 Extension.h 扩展注册宏
 src/
-├── Bindings/                  # 只提供方言和 Pass 注册桥接
-├── IR/                        # 上下文、解析、验证和文本输出
+├── Bindings/                  # 官方 MLIR Python 绑定的方言与 Pass 注册桥接
 ├── Dialect/Registration.cpp   # 调用生成的上游注册入口，亦可注册本地方言
-└── Transforms/
-    ├── Passes.cpp             # 调用生成的表注册上游 Pass
-    └── PassPipeline.cpp       # C++ 流水线入口
+└── Transforms/Passes.cpp      # 调用生成的表注册上游 Pass
 ```
 
 新增 Hefra 自己的 Dialect 时，在 `src/Dialect/` 实现，并在手写的 `registerDialects()` 中额外
 `registry.insert<YourDialect>()`；对应源文件或 target 加到 CMake。上游注册生成器不负责实现或
-生成本地方言。`hefraCompiler` 不包含 Python 头文件，由原生 Demo 和 Python 共享运行时使用；
+生成本地方言。`hefraCompiler` 不包含 Python 头文件，由共享运行时 `libHefraPythonCAPI` 链接；
 Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静态 MLIR。
 
 ## 手动构建与测试
@@ -144,17 +141,17 @@ uv sync --locked
 uv run --locked cmake --preset release -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
 cmake -DLLVM_BUILD_DIR=build/llvm -DHEFRA_BUILD_DIR=build/release -DJOBS=2 -P cmake/BuildMLIR.cmake
 cmake --build --preset release
-ctest --preset release
-uv run python -m unittest discover -s tests
+uv run --locked python -B -m unittest discover -s tests
 # 在默认（全选）构建后同时检查真实 Python 扩展：
-HEFRA_TEST_NATIVE=1 uv run python -m unittest discover -s tests
+HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=default uv run --locked python -B -m unittest discover -s tests -p test_native.py
 ```
 
-还可以从独立进程验证两个精简配置：
+还可以从独立进程验证精简配置与示例扩展：
 
 ```bash
-uv run --locked hefra --passes cse tests/check_mlir_profile.py
-uv run --locked hefra --dialects none --passes none tests/check_mlir_profile.py
+HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=cse uv run --locked hefra --passes cse tests/test_native.py
+HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=empty uv run --locked hefra --dialects none --passes none tests/test_native.py
+HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=example uv run --locked hefra --extensions examples/cse_demo tests/test_native.py
 ```
 
 如果还没配置上游，请先运行 `uv run --locked ./scripts/init`。默认 `release` preset 从 `build/llvm`

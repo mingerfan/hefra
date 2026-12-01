@@ -84,7 +84,7 @@ def require(kind: str, names: list[str], manifest: dict | None = None) -> None:
         raise UnsupportedComponentError(
             f"Unsupported {kind}: {', '.join(map(str, unknown))}. "
             f"Allowed: {', '.join(entries) or '(none)'}. "
-            "Add a supported Python description under hefra/components/ before using it."
+            "Add a supported Python description under python-core/components/ before using it."
         )
 
 

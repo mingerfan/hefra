@@ -1,4 +1,4 @@
-"""Direct targets used by Hefra's IR parser and pass runner."""
+"""Core upstream MLIR targets linked by Hefra's registration library and Python runtime."""
 
 from hefra.component_spec import CoreSpec
 
