@@ -181,4 +181,21 @@ install(
 {% endfor %}
 
 {% endfor %}
+
+set(_hefra_bundle_manifest_out "${PROJECT_BINARY_DIR}/mlir-python/hefra/_mlir/_bundle_manifest.json")
+add_custom_command(
+  OUTPUT "${_hefra_bundle_manifest_out}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_BINARY_DIR}/mlir-python/hefra/_mlir"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "${HEFRA_COMPONENT_OUTPUT_DIR}/bundle_manifest.json"
+          "${_hefra_bundle_manifest_out}"
+  DEPENDS "${HEFRA_COMPONENT_OUTPUT_DIR}/bundle_manifest.json"
+  COMMENT "Staging Hefra bundle manifest")
+list(APPEND hefra_extension_python_outputs "${_hefra_bundle_manifest_out}")
+install(
+  FILES "${HEFRA_COMPONENT_OUTPUT_DIR}/bundle_manifest.json"
+  DESTINATION "python/hefra/_mlir"
+  RENAME "_bundle_manifest.json"
+  COMPONENT HefraPythonModules)
+
 list(REMOVE_DUPLICATES hefra_extension_link_libs)

@@ -1,10 +1,12 @@
-"""Build the local MLIR targets, extensions, and Python bindings before launching."""
+"""Build or load the local MLIR targets, extensions, and Python bindings."""
 
 from dataclasses import dataclass
 import hashlib
 import importlib
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,13 +16,16 @@ from types import ModuleType
 
 from .components import read_manifest, select_components
 from .dependencies import DependencyError, build_lock, require_ready
+from .extension_spec import validate_derived_from
 from .extensions import (
     merge_extension_components,
     resolve_and_load_extensions,
     validate_extension_component_requirements,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_DIR = Path(__file__).resolve().parent
+ROOT = PACKAGE_DIR.parent
+BUNDLE_MANIFEST_NAME = "_bundle_manifest.json"
 
 
 class BuildError(RuntimeError):
@@ -37,11 +42,204 @@ class PreparedBuild:
     extra_extensions: tuple[str, ...]
     components: dict
     extensions: dict
+    packaged: bool = False
 
 
 _native_lock = RLock()
 _prepared: PreparedBuild | None = None
 _native: ModuleType | None = None
+
+
+def _registration_filename() -> str:
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    return f"_hefraRegistration{suffix}"
+
+
+def installed_bundle_root(package_dir: Path | None = None) -> Path | None:
+    """Return the package directory if Hefra is installed with a prebuilt native bundle.
+
+    Detects the bundled manifest, a matching registration binary, or any
+    foreign-ABI ``_hefraRegistration*`` binary so an incomplete or
+    ABI-mismatched wheel is diagnosed as a broken installation rather than
+    falling back to editable CMake builds.
+    """
+    base = Path(package_dir) if package_dir is not None else PACKAGE_DIR
+    manifest_path = base / "_mlir" / BUNDLE_MANIFEST_NAME
+    if manifest_path.is_file():
+        return base
+    libs_dir = base / "_mlir" / "_mlir_libs"
+    if libs_dir.is_dir() and any(p.is_file() for p in libs_dir.glob("_hefraRegistration*")):
+        return base
+    return None
+
+
+def is_packaged_install(package_dir: Path | None = None) -> bool:
+    """Return True when running from a prebuilt (non-editable) wheel installation."""
+    return installed_bundle_root(package_dir) is not None
+
+
+def _validate_unique_str_list(value: object, field: str, source: Path | str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise BuildError(f"Malformed '{field}' list in Hefra bundle manifest: {source}")
+    if len(set(value)) != len(value):
+        raise BuildError(f"Duplicate entries in '{field}' of Hefra bundle manifest: {source}")
+    return list(value)
+
+
+def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dict:
+    """Strictly validate a parsed ``_bundle_manifest.json`` payload."""
+    if not isinstance(payload, dict):
+        raise BuildError(f"Malformed Hefra bundle manifest (expected JSON object): {source}")
+    if type(payload.get("schema")) is not int or payload.get("schema") != 1:
+        raise BuildError(f"Unsupported Hefra bundle manifest schema in {source}.")
+
+    python_meta = payload.get("python")
+    if not isinstance(python_meta, dict):
+        raise BuildError(f"Missing 'python' ABI metadata in Hefra bundle manifest: {source}")
+    for key in ("version", "py_tag", "abi_tag", "ext_suffix"):
+        val = python_meta.get(key)
+        if not isinstance(val, str) or not val:
+            raise BuildError(f"Invalid python.{key} in Hefra bundle manifest: {source}")
+    ver_match = re.fullmatch(r"(\d+)\.(\d+)", python_meta["version"])
+    if not ver_match:
+        raise BuildError(f"Invalid python.version {python_meta['version']!r} in Hefra bundle manifest: {source}")
+    major, minor = ver_match.group(1), ver_match.group(2)
+    expected_py_tag = f"cp{major}{minor}"
+    if python_meta["py_tag"] != expected_py_tag:
+        raise BuildError(
+            f"Mismatched python.py_tag {python_meta['py_tag']!r} for version {python_meta['version']!r} "
+            f"(expected {expected_py_tag!r}) in Hefra bundle manifest: {source}"
+        )
+    if python_meta["abi_tag"] not in (expected_py_tag, f"{expected_py_tag}t"):
+        raise BuildError(
+            f"Mismatched python.abi_tag {python_meta['abi_tag']!r} for version {python_meta['version']!r} "
+            f"in Hefra bundle manifest: {source}"
+        )
+    ext_suffix = python_meta["ext_suffix"]
+    valid_suffix_prefixes = (f".cpython-{major}{minor}", f".cp{major}{minor}")
+    if not ext_suffix.startswith(valid_suffix_prefixes) or not ext_suffix.endswith((".so", ".pyd")):
+        raise BuildError(
+            f"Mismatched python.ext_suffix {ext_suffix!r} for version {python_meta['version']!r} "
+            f"in Hefra bundle manifest: {source}"
+        )
+
+    dialects = _validate_unique_str_list(payload.get("dialects"), "dialects", source)
+    passes = _validate_unique_str_list(payload.get("passes"), "passes", source)
+
+    raw_layers = payload.get("layers")
+    if not isinstance(raw_layers, list) or not raw_layers:
+        raise BuildError(f"Malformed 'layers' list in Hefra bundle manifest: {source}")
+    layers_by_dir: dict[str, dict] = {}
+    seen_pkgs: set[str] = set()
+    validated_layers: list[dict] = []
+    for item in raw_layers:
+        if not isinstance(item, dict):
+            raise BuildError(f"Invalid layer entry in Hefra bundle manifest: {source}")
+        directory = item.get("directory")
+        package = item.get("package")
+        default_enabled = item.get("default_enabled")
+        packaged = item.get("packaged")
+        if (
+            not isinstance(directory, str) or not directory
+            or not isinstance(package, str) or not package
+            or type(default_enabled) is not bool
+            or type(packaged) is not bool
+        ):
+            raise BuildError(f"Invalid layer fields in Hefra bundle manifest: {source}")
+        if directory in layers_by_dir or package in seen_pkgs:
+            raise BuildError(f"Duplicate layer directory/package in Hefra bundle manifest: {source}")
+        clean_layer = {
+            "directory": directory,
+            "package": package,
+            "default_enabled": default_enabled,
+            "packaged": packaged,
+        }
+        layers_by_dir[directory] = clean_layer
+        seen_pkgs.add(package)
+        validated_layers.append(clean_layer)
+
+    raw_exts = payload.get("extensions")
+    if not isinstance(raw_exts, dict):
+        raise BuildError(f"Malformed 'extensions' map in Hefra bundle manifest: {source}")
+    validated_exts: dict[str, dict] = {}
+    for ext_id, entry in raw_exts.items():
+        if not isinstance(ext_id, str) or not isinstance(entry, dict):
+            raise BuildError(f"Malformed extension entry {ext_id!r} in Hefra bundle manifest: {source}")
+        entry_id = entry.get("id")
+        layer = entry.get("layer")
+        package = entry.get("package")
+        name = entry.get("name")
+        python_module = entry.get("python_module")
+        pass_prefix = entry.get("pass_prefix")
+        has_native = entry.get("has_native")
+        packaged = entry.get("packaged")
+        derived_from = entry.get("derived_from")
+        if (
+            not isinstance(entry_id, str) or entry_id != ext_id
+            or not isinstance(layer, str) or layer not in layers_by_dir
+            or not isinstance(package, str) or package != layers_by_dir[layer]["package"]
+            or not isinstance(name, str) or not name
+            or entry_id != f"{layer}/{name}"
+            or not isinstance(python_module, str) or python_module != f"hefra.{package}.{name}"
+            or not isinstance(pass_prefix, str) or not pass_prefix
+            or type(has_native) is not bool
+            or type(packaged) is not bool
+            or packaged != layers_by_dir[layer]["packaged"]
+        ):
+            raise BuildError(
+                f"Invalid metadata for extension {ext_id!r} in Hefra bundle manifest: {source}"
+            )
+        if derived_from is not None:
+            try:
+                validate_derived_from(derived_from)
+            except ValueError as error:
+                raise BuildError(
+                    f"Invalid derived_from for extension {ext_id!r} in Hefra bundle manifest {source}: {error}"
+                ) from error
+        validated_exts[ext_id] = {
+            "id": entry_id,
+            "layer": layer,
+            "package": package,
+            "name": name,
+            "python_module": python_module,
+            "pass_prefix": pass_prefix,
+            "has_native": has_native,
+            "packaged": packaged,
+            "derived_from": derived_from,
+        }
+
+    return {
+        "schema": 1,
+        "python": dict(python_meta),
+        "dialects": dialects,
+        "passes": passes,
+        "layers": validated_layers,
+        "extensions": validated_exts,
+    }
+
+
+def read_bundle_manifest_raw(bundle_dir: Path) -> dict:
+    """Read and strictly validate ``_bundle_manifest.json`` under ``bundle_dir``."""
+    manifest_path = Path(bundle_dir) / "_mlir" / BUNDLE_MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise BuildError(f"Prebuilt Hefra bundle manifest is missing: {manifest_path}")
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise BuildError(f"Could not read Hefra bundle manifest {manifest_path}: {error}") from error
+    return validate_bundle_manifest_payload(payload, manifest_path)
+
+
+def read_bundle_manifest(bundle_dir: Path) -> tuple[dict, dict]:
+    """Load packaged component and extension metadata from ``_bundle_manifest.json``."""
+    payload = read_bundle_manifest_raw(bundle_dir)
+    components_sel = {
+        "core_targets": [],
+        "dialects": {name: {} for name in payload["dialects"]},
+        "passes": {name: {} for name in payload["passes"]},
+    }
+    extensions_sel = {ext_id: dict(entry) for ext_id, entry in payload["extensions"].items()}
+    return components_sel, extensions_sel
 
 
 def _current_selection(
@@ -70,19 +268,27 @@ def _current_selection(
 
 
 def selected_components() -> dict:
-    """Return the active component selection, even before the first build."""
+    """Return the active component selection, even before the first build/load."""
     with _native_lock:
         if _prepared is not None:
             return _prepared.components
+        installed_root = installed_bundle_root()
+        if installed_root is not None:
+            components_sel, _ = read_bundle_manifest(installed_root)
+            return components_sel
         components_sel, _ = _current_selection()
         return components_sel
 
 
 def selected_extensions() -> dict:
-    """Return the active extension selection, even before the first build."""
+    """Return the active extension selection, even before the first build/load."""
     with _native_lock:
         if _prepared is not None:
             return _prepared.extensions
+        installed_root = installed_bundle_root()
+        if installed_root is not None:
+            _, exts_sel = read_bundle_manifest(installed_root)
+            return exts_sel
         _, exts_sel = _current_selection()
         return exts_sel
 
@@ -109,15 +315,21 @@ def build_native(
     extensions: str | None = None,
     script_extension: str | None = None,
     extra_extensions: tuple[str, ...] = (),
+    install_prefix: Path | None = None,
 ) -> Path:
     """Refresh both build trees and make the selected extension bundle available."""
     global _prepared
     with _native_lock:
+        if is_packaged_install():
+            raise BuildError(
+                "Hefra is running from a prebuilt package; native C++ rebuilds "
+                "require an editable source checkout."
+            )
         if _native is not None:
             raise BuildError("Start a new process to rebuild an already loaded Hefra extension.")
         _prepared = None
         _prepared = _build_native(
-            dialects, passes, extensions, script_extension, tuple(extra_extensions),
+            dialects, passes, extensions, script_extension, tuple(extra_extensions), install_prefix,
         )
         return _prepared.build_dir
 
@@ -149,6 +361,7 @@ def _build_native(
     extensions: str | None,
     script_extension: str | None,
     extra_extensions: tuple[str, ...],
+    install_prefix: Path | None = None,
 ) -> PreparedBuild:
     if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
         raise BuildError(
@@ -187,8 +400,14 @@ def _build_native(
         or bool(extra_extensions)
     )
     if is_custom_profile:
-        # Keep scoped/opt-in builds physically isolated from default and other profiles.
-        profile_key = (dialects, passes, cmake_extensions, tuple(selected_exts))
+        # Keep scoped/opt-in and per-ABI builds physically isolated from default and other profiles.
+        profile_key = (
+            _registration_filename(),
+            dialects,
+            passes,
+            cmake_extensions,
+            tuple(selected_exts),
+        )
         profile = hashlib.sha256(repr(profile_key).encode()).hexdigest()[:16]
         project_build = build_root / "profiles" / profile
     with build_lock(build_root):
@@ -216,6 +435,12 @@ def _build_native(
         ])
         if not registration_path(project_build).is_file():
             raise BuildError(f"Expected registration extension is missing: {registration_path(project_build)}")
+        if install_prefix is not None:
+            command("Installing Hefra Python modules for packaging", [
+                "cmake", "--install", str(project_build),
+                "--component", "HefraPythonModules",
+                "--prefix", str(install_prefix),
+            ])
         latest_selection, latest_exts = _current_selection(
             dialects=dialects,
             passes=passes,
@@ -234,22 +459,114 @@ def _build_native(
             extra_extensions=extra_extensions,
             components=selection,
             extensions=selected_exts,
+            packaged=False,
         )
 
 
 def registration_path(build_dir: Path) -> Path:
-    suffix = sysconfig.get_config_var("EXT_SUFFIX")
-    return bundle_root(build_dir) / "_mlir" / "_mlir_libs" / f"_hefraRegistration{suffix}"
+    return bundle_root(build_dir) / "_mlir" / "_mlir_libs" / _registration_filename()
 
 
 def bundle_root(build_dir: Path) -> Path:
     return build_dir / "mlir-python" / "hefra"
 
 
+def _check_existing_mlir_modules(expected_mlir_dir: Path, expected_reg: Path) -> ModuleType | None:
+    """Validate any pre-existing ``hefra._mlir`` entries in ``sys.modules``.
+
+    Allows harmless namespace-package probes (e.g. ``find_spec("hefra._mlir.ir")``)
+    that point at the expected ``_mlir`` directory, while rejecting conflicting
+    native runtimes from another build or installation.
+    """
+    expected_mlir_resolved = expected_mlir_dir.resolve()
+    expected_reg_resolved = expected_reg.resolve()
+    expected_libs_resolved = expected_reg_resolved.parent
+
+    reg_mod = sys.modules.get("hefra._mlir._mlir_libs._hefraRegistration")
+    if reg_mod is not None:
+        reg_file = getattr(reg_mod, "__file__", None)
+        if not reg_file or Path(reg_file).resolve() != expected_reg_resolved:
+            raise BuildError("Loaded the wrong Hefra MLIR bundle; start a new Python process.")
+        return reg_mod
+
+    core_mod = sys.modules.get("hefra._mlir._mlir_libs._mlir")
+    if core_mod is not None:
+        core_file = getattr(core_mod, "__file__", None)
+        if not core_file or Path(core_file).resolve().parent != expected_libs_resolved:
+            raise BuildError("An MLIR bundle was already imported; start a new Python process.")
+
+    ns_mod = sys.modules.get("hefra._mlir")
+    if ns_mod is not None:
+        ns_path = getattr(ns_mod, "__path__", None)
+        if ns_path is None:
+            raise BuildError("An MLIR bundle was already imported; start a new Python process.")
+        resolved_entries = [Path(entry).resolve() for entry in ns_path]
+        if not resolved_entries or any(entry != expected_mlir_resolved for entry in resolved_entries):
+            raise BuildError("An MLIR bundle was already imported; start a new Python process.")
+
+    return None
+
+
+def _load_packaged_native(installed_root: Path) -> ModuleType:
+    global _prepared, _native
+    if _native is not None:
+        return _native
+    raw_manifest = read_bundle_manifest_raw(installed_root)
+    expected_reg = installed_root / "_mlir" / "_mlir_libs" / _registration_filename()
+    if not expected_reg.is_file():
+        built_abi = raw_manifest["python"]["abi_tag"]
+        built_suffix = raw_manifest["python"]["ext_suffix"]
+        raise BuildError(
+            f"Broken prebuilt Hefra installation at {installed_root}: missing native module "
+            f"'{expected_reg.name}' (bundle was built for {built_abi} / '{built_suffix}', "
+            f"current interpreter expects '{sysconfig.get_config_var('EXT_SUFFIX') or ''}')."
+        )
+    components_sel = {
+        "core_targets": [],
+        "dialects": {name: {} for name in raw_manifest["dialects"]},
+        "passes": {name: {} for name in raw_manifest["passes"]},
+    }
+    exts_sel = {ext_id: dict(entry) for ext_id, entry in raw_manifest["extensions"].items()}
+
+    existing_reg = _check_existing_mlir_modules(installed_root / "_mlir", expected_reg)
+    try:
+        module = (
+            existing_reg
+            if existing_reg is not None
+            else importlib.import_module("hefra._mlir._mlir_libs._hefraRegistration")
+        )
+        reg_file = getattr(module, "__file__", None)
+        if not reg_file or Path(reg_file).resolve() != expected_reg.resolve():
+            raise BuildError("Loaded the wrong Hefra MLIR bundle; start a new Python process.")
+        module.register_passes()
+    except (ImportError, RuntimeError) as error:
+        if existing_reg is None:
+            sys.modules.pop("hefra._mlir._mlir_libs._hefraRegistration", None)
+        raise BuildError(
+            f"Could not load the prebuilt Hefra MLIR bundle at {installed_root}: {error}"
+        ) from error
+    _prepared = PreparedBuild(
+        build_dir=installed_root,
+        dialects=None,
+        passes=None,
+        extensions_arg=None,
+        script_extension=None,
+        extra_extensions=(),
+        components=components_sel,
+        extensions=exts_sel,
+        packaged=True,
+    )
+    _native = module
+    return module
+
+
 def load_native() -> ModuleType:
     """Load the registration adapter and register selected upstream passes immediately."""
     global _native
     with _native_lock:
+        installed_root = installed_bundle_root()
+        if installed_root is not None:
+            return _load_packaged_native(installed_root)
         if _prepared is None:
             build_native()
         assert _prepared is not None
@@ -266,14 +583,20 @@ def load_native() -> ModuleType:
             return _native
         build_dir = _prepared.build_dir
         package_root = str(bundle_root(build_dir))
-        private_package = "hefra._mlir"
-        if private_package in sys.modules:
-            raise BuildError("An MLIR bundle was already imported; start a new Python process.")
+        expected_reg = registration_path(build_dir)
+        existing_reg = _check_existing_mlir_modules(bundle_root(build_dir) / "_mlir", expected_reg)
         package_path = sys.modules["hefra"].__path__
-        package_path.insert(0, package_root)
+        added_path = package_root not in package_path
+        if added_path:
+            package_path.insert(0, package_root)
         try:
-            module = importlib.import_module(f"{private_package}._mlir_libs._hefraRegistration")
-            if Path(module.__file__).resolve() != registration_path(build_dir).resolve():
+            module = (
+                existing_reg
+                if existing_reg is not None
+                else importlib.import_module("hefra._mlir._mlir_libs._hefraRegistration")
+            )
+            reg_file = getattr(module, "__file__", None)
+            if not reg_file or Path(reg_file).resolve() != expected_reg.resolve():
                 raise BuildError("Loaded the wrong Hefra MLIR bundle; start a new Python process.")
             # Register upstream passes before any extension can register passes,
             # so name conflicts raise Python RuntimeError instead of aborting later.
@@ -283,14 +606,17 @@ def load_native() -> ModuleType:
         finally:
             # The loaded namespace package has its own search path, but leave
             # this parent entry in place so namespace recomputation works.
-            if private_package not in sys.modules:
+            if added_path and "hefra._mlir" not in sys.modules:
                 package_path.remove(package_root)
         _native = module
         return module
 
 
-def extension_package_dir(package: str) -> Path:
-    """Ensure the active MLIR bundle is loaded and return the staged subpackage path."""
+def extension_package_dir(package: str) -> Path | None:
+    """Ensure the active MLIR bundle is loaded and return the staged/installed subpackage path."""
     load_native()
     assert _prepared is not None
+    if _prepared.packaged:
+        candidate = _prepared.build_dir / package
+        return candidate if candidate.is_dir() else None
     return bundle_root(_prepared.build_dir) / package

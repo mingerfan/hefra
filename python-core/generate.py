@@ -2,9 +2,12 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
+import sys
+import sysconfig
 import tempfile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
@@ -17,7 +20,7 @@ from .extensions import (
     resolve_and_load_extensions,
     validate_extension_component_requirements,
 )
-from .layers import layer_packages
+from .layers import get_layers, layer_packages
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 
@@ -101,6 +104,56 @@ def render_extension_watches(
     environment = _template_env()
     watch_plan = compute_watch_plan(selection, selected_extensions)
     return environment.get_template("extensions-watch.cmake.j2").render(watch_plan=watch_plan)
+
+
+def _python_abi_metadata() -> dict[str, str]:
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    soabi = sysconfig.get_config_var("SOABI") or ""
+    abi_tag = f"{py_tag}t" if ("t-" in soabi or soabi.endswith("t")) else py_tag
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    return {
+        "version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "py_tag": py_tag,
+        "abi_tag": abi_tag,
+        "ext_suffix": ext_suffix,
+    }
+
+
+def render_bundle_manifest(
+    selected_components: dict,
+    selected_extensions: dict[str, dict],
+) -> str:
+    """Render portable runtime metadata (no host paths) for packaged wheel installs."""
+    payload = {
+        "schema": 1,
+        "python": _python_abi_metadata(),
+        "dialects": list(selected_components["dialects"]),
+        "passes": list(selected_components["passes"]),
+        "layers": [
+            {
+                "directory": layer.directory,
+                "package": layer.package,
+                "default_enabled": layer.default_enabled,
+                "packaged": layer.packaged,
+            }
+            for layer in get_layers()
+        ],
+        "extensions": {
+            ext_id: {
+                "id": entry["id"],
+                "layer": entry["layer"],
+                "package": entry["package"],
+                "name": entry["name"],
+                "python_module": entry["python_module"],
+                "pass_prefix": entry["pass_prefix"],
+                "has_native": bool(entry["sources"]),
+                "packaged": bool(entry.get("packaged", False)),
+                "derived_from": entry.get("derived_from"),
+            }
+            for ext_id, entry in selected_extensions.items()
+        },
+    }
+    return json.dumps(payload, indent=2) + "\n"
 
 
 def write_if_changed(path: Path, content: str) -> bool:
@@ -210,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
             rendered_exts = render_extensions(selected_exts)
             rendered_exts["extensions-watch.cmake"] = render_extension_watches(
                 args.extensions, selected_exts,
+            )
+            rendered_exts["bundle_manifest.json"] = render_bundle_manifest(
+                selected_manifest, selected_exts,
             )
 
         changed: list[Path] = []

@@ -13,9 +13,9 @@ from .build import load_native, selected_components
 from .components import require
 
 _registration = load_native()
-from ._mlir import ir, passmanager
+from ._mlir import ir, passmanager, rewrite
 
-__all__ = ["ir", "passmanager", "create_context", "dialect_module"]
+__all__ = ["ir", "passmanager", "rewrite", "create_context", "dialect_module"]
 
 
 def create_context() -> ir.Context:

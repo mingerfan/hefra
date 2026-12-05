@@ -50,6 +50,7 @@ class PythonAPITest(unittest.TestCase):
         bindings = ModuleType("hefra._mlir")
         bindings.ir = ModuleType("hefra._mlir.ir")
         bindings.passmanager = ModuleType("hefra._mlir.passmanager")
+        bindings.rewrite = ModuleType("hefra._mlir.rewrite")
         registry_a, registry_b = mock.Mock(), mock.Mock()
         context_a, context_b = mock.Mock(), mock.Mock()
         bindings.ir.DialectRegistry = mock.Mock(side_effect=[registry_a, registry_b])
@@ -64,6 +65,7 @@ class PythonAPITest(unittest.TestCase):
         mlir = import_module("hefra.mlir")
         self.assertIs(mlir.ir, bindings.ir)
         self.assertIs(mlir.passmanager, bindings.passmanager)
+        self.assertIs(mlir.rewrite, bindings.rewrite)
         self.assertIs(mlir.create_context(), context_a)
         self.assertIs(mlir.create_context(), context_b)
         self.assertEqual(native.register_dialects.call_args_list, [
@@ -109,11 +111,47 @@ class BuiltNativeTest(unittest.TestCase):
             self.fail(f"Unknown HEFRA_EXPECT_PROFILE={expected!r}")
 
     def test_official_modules(self):
-        from hefra._mlir import ir, passmanager
+        from hefra._mlir import ir, passmanager, rewrite
 
         self.assertIs(self.mlir.ir, ir)
         self.assertIs(self.mlir.passmanager, passmanager)
+        self.assertIs(self.mlir.rewrite, rewrite)
         self.assertRegex(hefra.mlir_version, r"^\d+\.\d+")
+
+    def test_python_lowering_with_rewrite_api(self):
+        if not ({"arith", "func"} <= self.components["dialects"].keys()):
+            self.skipTest("Requires arith and func")
+        ir = self.mlir.ir
+        rewrite = self.mlir.rewrite
+        arith = self.mlir.dialect_module("arith")
+        text = """module {
+          func.func @lower_me(%x: i32, %y: i32) -> i32 {
+            %sum = arith.addi %x, %y : i32
+            func.return %sum : i32
+          }
+        }"""
+        with self.mlir.create_context() as ctx:
+            ctx.enable_multithreading(False)
+            module = ir.Module.parse(text)
+            patterns = rewrite.RewritePatternSet(ctx)
+
+            def lower_addi(op, rewriter):
+                with ir.InsertionPoint(op), op.location:
+                    sub = arith.SubIOp(op.lhs, op.rhs)
+                rewriter.replace_op(op, sub)
+                return False
+
+            patterns.add(arith.AddIOp, lower_addi)
+            target = rewrite.ConversionTarget(ctx)
+            target.add_illegal_op(arith.AddIOp)
+            target.add_legal_op(arith.SubIOp)
+            target.add_legal_dialect("func")
+            target.add_legal_dialect("builtin")
+            rewrite.apply_partial_conversion(module.operation, target, patterns.freeze())
+            self.assertTrue(module.operation.verify())
+            lowered = str(module)
+            self.assertIn("arith.subi", lowered)
+            self.assertNotIn("arith.addi", lowered)
 
     def test_repeated_native_pass_registration_is_idempotent(self):
         registration = build.load_native()

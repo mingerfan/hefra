@@ -60,16 +60,16 @@ uv run --locked hefra --dialects none --passes none --build-only
 
 ## 使用官方 MLIR Python API
 
-从 `hefra.mlir` 导入官方 `ir` 和 `passmanager`。它们来自同一个受当前组件配置控制的构建包，
+从 `hefra.mlir` 导入官方 `ir`、`passmanager` 和 `rewrite`。它们来自同一个受当前组件配置控制的构建包，
 不使用环境中其它独立安装的 `mlir`，也不要在两套运行时之间交换原生对象。`create_context()`
 为 Context 附加所选方言；同一 Python 进程只加载一个组件配置。解析、打印和执行 Pass 直接使用
 官方 API。需要官方方言构造器时，可以调用
 `hefra.mlir.dialect_module("arith").ConstantOp`。
 
 ```python
-from hefra.mlir import create_context, ir, passmanager
+from hefra.mlir import create_context, ir, passmanager, rewrite
 
-with create_context():
+with create_context() as ctx:
     module = ir.Module.parse("module {}")
     passmanager.PassManager.parse("builtin.module(cse)").run(module.operation)
     print(module)
@@ -79,15 +79,25 @@ with create_context():
 `libHefraPythonCAPI`，因此共享注册表。只打包官方核心和所选方言的包装，不构建或加载上游
 `RegisterEverything`。
 
+纯 Python 下降（Lowering）可直接使用 `hefra.mlir.rewrite` 暴露的 `RewritePatternSet`、`PatternRewriter`、
+`ConversionTarget`、`TypeConverter`、`apply_patterns_and_fold_greedily`、`apply_partial_conversion`
+与 `apply_full_conversion`，并通过 `PassManager.add(py_pass)` 与内置 C++ Pass 混排（注意 MLIR 23.1.6
+不支持克隆 Python Pass，含 Python Pass 的流水线需 `ctx.enable_multithreading(False)` 并在顶层模块运行）。
+
+### 公共库 API 稳定性边界
+
+- **Public API（作为库对外稳定）**：`hefra.__version__`、`hefra.mlir`（`ir`、`passmanager`、`rewrite`、`create_context`、`dialect_module`）、`hefra.ext.<name>`（含 C++ 源码的扩展提供 `register_passes()`，纯 Python 扩展直接导出其 Python 子模块）、`UnsupportedComponentError`、`UnsupportedExtensionError`。
+- **Internal API（仅开发态/内部使用）**：`hefra.build`、`hefra.generate`、`hefra.check_extension`、`hefra._mlir` 内部布局，以及未标记 `packaged=True` 的层（如 `benchmarks/`、`examples/`）。
+
 ### 生成代码的边界
 
 [`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra.generate`。
-Jinja2 根据当前组件与扩展选择生成文件到构建目录的 `generated/`，内容不变不重写：
+Jinja2 根据当前组件、扩展层注册表与扩展选择生成文件到构建目录的 `generated/`，内容不变不重写：
 
 - `components.cmake`：上游 target 与选中方言列表，用于增量构建 LLVM/MLIR 和链接 Hefra。
 - `DialectRegistration.inc`：上游方言的类型引用及注册入口。
 - `PassRegistration.inc`：上游 Pass 名称和工厂函数表，用于注册和准入检查。
-- `extensions.cmake`、`ext/<slug>/Bindings.cpp`、`ext_python/<pkg>/<name>/__init__.py`：选中扩展的独立 `OBJECT` 编译规则、源码与 `nm` 符号隔离检查目标、薄 nanobind 注册胶水以及 Python 子模块包装。
+- `extensions.cmake`、`extensions-watch.cmake`、`bundle_manifest.json`、`ext/<slug>/Bindings.cpp`、`ext_python/<pkg>/<name>/__init__.py`：选中扩展的独立 `OBJECT` 编译规则、按层作用域生成的 `CONFIGURE_DEPENDS` 目录监听、供安装态读取的可移植 `_bundle_manifest.json`、源码与 `nm` 符号隔离检查目标、薄 nanobind 注册胶水以及 Python 子模块包装。
 
 生成物不包含 IR 实现或 Pass 算法，也不提交到 Git。上游 LLVM/MLIR 的 TableGen 产物是另一条生成链，不受此变动影响。
 
@@ -100,10 +110,10 @@ Jinja2 根据当前组件与扩展选择生成文件到构建目录的 `generate
 uv run --locked hefra --dialects arith,func --passes cse examples/cse_demo/run.py
 ```
 
-扩展按三层结构自动发现，无需手改 CMake 或传 `-D` 开关（详见 [`AGENTS.md`](AGENTS.md)）：
+扩展按单一注册表 [`python-core/layers.py`](python-core/layers.py) 中的 `LAYERS`（`LayerSpec`）自动发现并动态映射为 `hefra.<package>.<name>`，无需手改 CMake、静态子包壳子或传 `-D` 开关（详见 [`AGENTS.md`](AGENTS.md)）。如需给仓库内新的顶层固定目录（如 `experiments/`）提供自动发现与自动编译能力，只需在 `python-core/layers.py` 中追加一行 `LayerSpec(...)`（若该目录也需纳入源码分发 `sdist`，再同步加到 [`MANIFEST.in`](MANIFEST.in)）：
 
-- [`extensions/`](extensions/README.md)：Hoist 沉淀下来的公共优化，默认自动发现并映射为 `hefra.ext.<name>`。
-- [`benchmarks/`](benchmarks/README.md) 与 `examples/` 并列：默认不进入基础构建；通过 `hefra <layer>/<name>/run.py` 运行时自动发现并在独立 Profile 中编译本目录扩展，分别映射为 `hefra.bench.<name>` 与 `hefra.example.<name>`。可用 `--extensions all` / `--extensions none` 或 `--extra-ext` 覆盖选择。
+- [`extensions/`](extensions/README.md)：Hoist 沉淀下来的公共优化（`default_enabled=True, packaged=True`），默认自动发现、随发布 Wheel 打包，并映射为 `hefra.ext.<name>`。
+- [`benchmarks/`](benchmarks/README.md) 与 `examples/` 并列（`default_enabled=False, packaged=False`）：默认不进入基础构建与发布包；通过 `hefra <layer>/<name>/run.py` 运行时自动发现并在独立 Profile 中编译本目录扩展，分别映射为 `hefra.bench.<name>` 与 `hefra.example.<name>`。可用 `--extensions all` / `--extensions packaged` / `--extensions none` 或 `--extra-ext` 覆盖选择。
 
 C++ 扩展使用 [`include/hefra/Extension.h`](include/hefra/Extension.h) 的 `HEFRA_REGISTER_PASSES(registry)` 注册，
 构建期自动生成 nanobind 绑定并执行源码与 `nm` 符号隔离检查；脚本仍须显式调用 `register_passes()` 才会注册到全局 `PassRegistry`。
@@ -158,3 +168,18 @@ HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=example uv run --locked hefra --extensi
 寻找 LLVM/MLIR CMake 包；手动调用 CMake 使用其他构建目录时可覆盖
 `LLVM_DIR` 和 `MLIR_DIR`。clangd 默认使用 `build/release/compile_commands.json` 和
 `build/llvm/compile_commands.json`。
+
+## 本地 Wheel 打包与安装态验证
+
+面向 PyPI 分发时，Hefra 区分两种运行态：
+
+- **开发态（Editable Checkout）**：自动检查 `.deps/ready.lock` 并按需触发 CMake/Ninja 增量编译。
+- **安装态（Prebuilt Wheel）**：检测到包内已自带 `_mlir/_mlir_libs/_hefraRegistration*.so` 与 `_mlir/_bundle_manifest.json` 时，直接加载预编译运行时，不依赖源码树、CMake 或 Ninja（禁用 C++ 重编参数，用户可通过 `hefra.mlir.{ir, passmanager, rewrite}` 编写纯 Python 下降与 Pass 编排）。
+
+使用 [`scripts/build_wheel.py`](scripts/build_wheel.py) 可在本地构建仅包含 `packaged=True` 层与第三方许可证声明（LLVM/MLIR、nanobind）的 PEP 427 二进制 Wheel，并在发布到 `dist/` 前完成 `RECORD`、符号链接、ELF `RPATH/DT_NEEDED` 与隔离环境（无源码树、空 `PATH`）纯 Python Lowering 冒烟校验；同时 [`_build_backend.py`](_build_backend.py) 保留极速 editable 安装，并阻止通用 `pip wheel .` / `python -m build` 误产出不含原生运行时的空壳纯 Python Wheel：
+
+```bash
+uv run --locked python scripts/build_wheel.py --verify
+```
+
+注意：`--verify` 负责**本机完整性与隔离运行验证**，不等价于 PyPI 跨发行版便携认证。正式发布 Linux PyPI Wheel 时，请在 `manylinux_2_28` 容器环境中构建本机标签 Wheel，再通过 `auditwheel repair` 审计依赖并签发 `manylinux` 标签（或先在发布构建中关闭 `LLVM_ENABLE_ZSTD=OFF` 消除 `libzstd.so.1` 依赖，并用 `--check-manylinux-deps` 预检）。

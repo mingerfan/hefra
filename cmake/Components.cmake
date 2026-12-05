@@ -40,4 +40,5 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${HEFRA_COMPONENT_OUTPUT_DIR}/DialectRegistration.inc"
   "${HEFRA_COMPONENT_OUTPUT_DIR}/PassRegistration.inc"
   "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake"
-  "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions-watch.cmake")
+  "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions-watch.cmake"
+  "${HEFRA_COMPONENT_OUTPUT_DIR}/bundle_manifest.json")
