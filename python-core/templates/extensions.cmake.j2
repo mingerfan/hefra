@@ -6,20 +6,34 @@ set(hefra_extension_python_outputs)
 set(hefra_extension_bundle_key "{{ bundle_key }}")
 
 set(_hefra_ext_bundle_file "${PROJECT_BINARY_DIR}/generated/extension-bundle.txt")
+set(_hefra_ext_packages_file "${PROJECT_BINARY_DIR}/generated/extension-packages.txt")
+set(_hefra_ext_current_packages
+{% for pkg in layer_packages %}
+  "{{ pkg }}"
+{% endfor %}
+)
 if(EXISTS "${_hefra_ext_bundle_file}")
   file(READ "${_hefra_ext_bundle_file}" _hefra_prev_ext_bundle)
   if(NOT "${_hefra_prev_ext_bundle}" STREQUAL "${hefra_extension_bundle_key}\n")
-    file(REMOVE_RECURSE
-      "${PROJECT_BINARY_DIR}/mlir-python/hefra/ext"
-      "${PROJECT_BINARY_DIR}/mlir-python/hefra/bench"
-      "${PROJECT_BINARY_DIR}/mlir-python/hefra/example")
+    set(_hefra_ext_cleanup_packages ${_hefra_ext_current_packages})
+    if(EXISTS "${_hefra_ext_packages_file}")
+      file(STRINGS "${_hefra_ext_packages_file}" _hefra_prev_ext_packages)
+      list(APPEND _hefra_ext_cleanup_packages ${_hefra_prev_ext_packages})
+    endif()
+    list(REMOVE_DUPLICATES _hefra_ext_cleanup_packages)
+    foreach(_hefra_pkg IN LISTS _hefra_ext_cleanup_packages)
+      if(_hefra_pkg)
+        file(REMOVE_RECURSE "${PROJECT_BINARY_DIR}/mlir-python/hefra/${_hefra_pkg}")
+      endif()
+    endforeach()
   endif()
 endif()
 file(CONFIGURE OUTPUT "${_hefra_ext_bundle_file}" CONTENT "${hefra_extension_bundle_key}\n")
-file(MAKE_DIRECTORY
-  "${PROJECT_BINARY_DIR}/mlir-python/hefra/ext"
-  "${PROJECT_BINARY_DIR}/mlir-python/hefra/bench"
-  "${PROJECT_BINARY_DIR}/mlir-python/hefra/example")
+string(JOIN "\n" _hefra_ext_packages_content ${_hefra_ext_current_packages})
+file(CONFIGURE OUTPUT "${_hefra_ext_packages_file}" CONTENT "${_hefra_ext_packages_content}\n")
+foreach(_hefra_pkg IN LISTS _hefra_ext_current_packages)
+  file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/mlir-python/hefra/${_hefra_pkg}")
+endforeach()
 
 separate_arguments(_hefra_ext_llvm_defs NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(CMAKE_HOST_WIN32)
@@ -105,6 +119,7 @@ add_custom_command(
           $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
   DEPENDS HefraExtObj_{{ ext.slug }} $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
           "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
+          "${PROJECT_SOURCE_DIR}/python-core/layers.py"
           "${PROJECT_SOURCE_DIR}/include/hefra/Extension.h"
           "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake"
 {% for src in ext.sources %}

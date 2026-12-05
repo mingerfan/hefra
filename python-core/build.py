@@ -134,8 +134,10 @@ def _cmake_extensions_arg(
         stripped = extensions.strip()
         if stripped == "all":
             return "all"
-        if stripped == "hoisted" and not extra_extensions:
-            return "hoisted"
+        if stripped in ("hoisted", "packaged") and not extra_extensions:
+            return stripped
+        if stripped and stripped != "none" and not extra_extensions and selected_exts:
+            return stripped
     if not selected_exts:
         return "none"
     return ",".join(selected_exts)

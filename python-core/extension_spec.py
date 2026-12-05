@@ -33,6 +33,33 @@ def _check_tuple(value: object, field: str) -> tuple:
     return value
 
 
+def validate_derived_from(value: object) -> str:
+    """Validate repository-relative POSIX provenance strings."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid extension derived_from: {value!r}")
+    raw_derived = value.strip()
+    if (
+        raw_derived != value
+        or "\\" in raw_derived
+        or "\n" in raw_derived
+        or "\r" in raw_derived
+        or ":" in raw_derived
+    ):
+        raise ValueError(
+            f"Extension derived_from must be a clean repository-relative POSIX path: {value!r}"
+        )
+    derived_path = PurePosixPath(raw_derived)
+    if (
+        not derived_path.parts
+        or derived_path.is_absolute()
+        or any(part in ("", ".", "..") for part in raw_derived.split("/"))
+    ):
+        raise ValueError(
+            f"Extension derived_from must be repository-relative without '..': {value!r}"
+        )
+    return raw_derived
+
+
 @dataclass(frozen=True)
 class ExtensionSpec:
     """Declarative metadata for a self-contained extension directory.
@@ -82,5 +109,4 @@ class ExtensionSpec:
         if self.pass_prefix is not None:
             _check_pattern(self.pass_prefix, r"[A-Za-z][A-Za-z0-9_.-]*", "pass_prefix")
         if self.derived_from is not None:
-            if not isinstance(self.derived_from, str) or not self.derived_from.strip():
-                raise ValueError(f"Invalid extension derived_from: {self.derived_from!r}")
+            validate_derived_from(self.derived_from)

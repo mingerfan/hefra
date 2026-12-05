@@ -57,6 +57,10 @@ class ExtensionSpecTest(unittest.TestCase):
             {"pass_prefix": ""},
             {"pass_prefix": "1bad-"},
             {"derived_from": "   "},
+            {"derived_from": "/abs/other/Pass.cpp"},
+            {"derived_from": "../escape/Pass.cpp"},
+            {"derived_from": "benchmarks\\other\\Pass.cpp"},
+            {"derived_from": "C:/drive/Pass.cpp"},
         ]
         for kwargs in invalid_kwargs:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

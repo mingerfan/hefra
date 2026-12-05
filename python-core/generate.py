@@ -12,10 +12,12 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 from .check_extension import check_extension_sources
 from .components import build_targets, read_manifest, select_components
 from .extensions import (
+    compute_watch_plan,
     merge_extension_components,
     resolve_and_load_extensions,
     validate_extension_component_requirements,
 )
+from .layers import layer_packages
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 
@@ -65,16 +67,21 @@ def render_extensions(selected_extensions: dict[str, dict]) -> dict[str, str]:
 
     environment = _template_env()
     entries = list(selected_extensions.values())
-    bundle_payload = [
-        (ext["id"], ext["sources"], ext["python_sources"], ext["pass_prefix"])
-        for ext in entries
-    ]
+    active_packages = layer_packages()
+    bundle_payload = (
+        active_packages,
+        [
+            (ext["id"], ext["sources"], ext["python_sources"], ext["pass_prefix"])
+            for ext in entries
+        ],
+    )
     bundle_key = hashlib.sha256(repr(bundle_payload).encode("utf-8")).hexdigest()[:16]
 
     rendered: dict[str, str] = {
         "extensions.cmake": environment.get_template("extensions.cmake.j2").render(
             extensions=entries,
             bundle_key=bundle_key,
+            layer_packages=active_packages,
         ),
     }
     bindings_template = environment.get_template("ExtensionBindings.cpp.j2")
@@ -84,6 +91,16 @@ def render_extensions(selected_extensions: dict[str, dict]) -> dict[str, str]:
             rendered[f"ext/{ext['slug']}/Bindings.cpp"] = bindings_template.render(ext=ext)
         rendered[f"ext_python/{ext['package']}/{ext['name']}/__init__.py"] = module_template.render(ext=ext)
     return rendered
+
+
+def render_extension_watches(
+    selection: str | None,
+    selected_extensions: dict[str, dict],
+) -> str:
+    """Render scoped CMake CONFIGURE_DEPENDS watches derived from the active layer registry."""
+    environment = _template_env()
+    watch_plan = compute_watch_plan(selection, selected_extensions)
+    return environment.get_template("extensions-watch.cmake.j2").render(watch_plan=watch_plan)
 
 
 def write_if_changed(path: Path, content: str) -> bool:
@@ -162,11 +179,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     parser.add_argument(
         "--project-root", type=Path,
-        help="Project root for auto-discovering extensions/, benchmarks/, and examples/.",
+        help="Project root for auto-discovering extensions across registered layers.",
     )
     parser.add_argument(
         "--extensions",
-        help="Comma-separated extension IDs, 'hoisted', 'all', or 'none' (default: hoisted extensions/).",
+        help="Comma-separated extension IDs, 'hoisted', 'packaged', 'all', or 'none' (default: default-enabled layers).",
     )
     args = parser.parse_args(argv)
     try:
@@ -188,7 +205,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         # Render everything before touching disk so any failure fails closed.
         rendered_components = render(selected_manifest)
-        rendered_exts = render_extensions(selected_exts) if selected_exts is not None else None
+        rendered_exts: dict[str, str] | None = None
+        if selected_exts is not None:
+            rendered_exts = render_extensions(selected_exts)
+            rendered_exts["extensions-watch.cmake"] = render_extension_watches(
+                args.extensions, selected_exts,
+            )
 
         changed: list[Path] = []
         for name, content in rendered_components.items():

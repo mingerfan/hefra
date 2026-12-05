@@ -16,7 +16,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--passes", help="Comma-separated upstream passes (default: all; none disables all)")
     parser.add_argument(
         "--extensions",
-        help="Comma-separated extension IDs, 'hoisted', 'all', or 'none' (default: extensions/ plus the script's own extension)",
+        help="Comma-separated extension IDs, 'hoisted', 'packaged', 'all', or 'none' (default: default-enabled layers plus the script's own extension)",
     )
     parser.add_argument(
         "--extra-ext",
@@ -29,13 +29,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.script is None and not args.build_only:
         parser.error("Provide a Python script path or pass --build-only.")
-    script = args.script.resolve() if args.script is not None else None
+    raw_script = args.script
+    script = raw_script.resolve() if raw_script is not None else None
     if script is not None and not args.build_only and not script.is_file():
         parser.error(f"Python script does not exist: {script}")
 
     try:
         script_extension = (
-            None if args.extensions is not None else extension_for_script(script, ROOT)
+            None if args.extensions is not None else extension_for_script(raw_script, ROOT)
         )
         build_dir = build_native(
             dialects=args.dialects,

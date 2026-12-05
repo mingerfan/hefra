@@ -1,0 +1,54 @@
+# Generated from Hefra layer and extension selection using Jinja2. Do not edit.
+{% for layer in watch_plan.layers %}
+file(GLOB _hefra_watch_root_{{ layer.package }} CONFIGURE_DEPENDS
+  "${PROJECT_SOURCE_DIR}/{{ layer.directory }}")
+if(EXISTS "${PROJECT_SOURCE_DIR}/{{ layer.directory }}")
+  file(GLOB_RECURSE _hefra_watch_layer_{{ layer.package }}_manifests CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*/hefra_ext.py")
+  if(_hefra_watch_layer_{{ layer.package }}_manifests)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      ${_hefra_watch_layer_{{ layer.package }}_manifests})
+  endif()
+  file(GLOB_RECURSE _hefra_watch_layer_{{ layer.package }}_sources CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.cpp"
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.h"
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.hpp"
+{% if layer.auto_expose_py %}
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.py"
+{% endif %}
+  )
+endif()
+{% endfor %}
+{% for ext in watch_plan.extensions %}
+if(EXISTS "{{ ext.root_dir }}")
+  file(GLOB _hefra_watch_ext_{{ ext.slug }}_manifest CONFIGURE_DEPENDS
+    "{{ ext.root_dir }}/hefra_ext.py")
+  if(_hefra_watch_ext_{{ ext.slug }}_manifest)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      ${_hefra_watch_ext_{{ ext.slug }}_manifest})
+  endif()
+  file(GLOB_RECURSE _hefra_watch_ext_{{ ext.slug }}_sources CONFIGURE_DEPENDS
+    "{{ ext.root_dir }}/*.cpp"
+    "{{ ext.root_dir }}/*.h"
+    "{{ ext.root_dir }}/*.hpp"
+{% if ext.auto_expose_py %}
+    "{{ ext.root_dir }}/*.py"
+{% endif %}
+  )
+endif()
+{% endfor %}
+{% for item in watch_plan.bare_candidates %}
+file(GLOB _hefra_watch_bare_root_{{ item.id }} CONFIGURE_DEPENDS
+  "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}")
+if(EXISTS "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}")
+  file(GLOB_RECURSE _hefra_watch_bare_sources_{{ item.id }} CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/hefra_ext.py"
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.cpp"
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.h"
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.hpp"
+{% if item.auto_expose_py %}
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.py"
+{% endif %}
+  )
+endif()
+{% endfor %}

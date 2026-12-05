@@ -1,44 +1,42 @@
-"""Discover and lazily select self-contained Hefra extensions across L1/L2 layers."""
+"""Discover and lazily select self-contained Hefra extensions across registered layers."""
 
-import keyword
+import os
 from pathlib import Path
-import re
 import sys
 from threading import RLock
 from types import ModuleType
 
 from .extension_spec import ExtensionSpec
+from .layers import (
+    LAYERS as _DEFAULT_LAYERS,
+    LayerSpec,
+    default_enabled_layers,
+    get_layers,
+    is_valid_identifier,
+    layer_by_dir,
+    layer_by_package,
+    layer_directories,
+    layer_order,
+    packaged_layers,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# (repo subdirectory, Python subpackage under hefra, default_enabled)
-LAYERS: tuple[tuple[str, str, bool], ...] = (
-    ("extensions", "ext", True),
-    ("benchmarks", "bench", False),
-    ("examples", "example", False),
+# Backwards-compatible snapshots derived from the single registry in hefra.layers.
+LAYERS: tuple[tuple[str, str, bool], ...] = tuple(
+    (layer.directory, layer.package, layer.default_enabled) for layer in _DEFAULT_LAYERS
 )
-LAYER_ORDER = {directory: idx for idx, (directory, _, _) in enumerate(LAYERS)}
+LAYER_ORDER = layer_order()
 LAYER_INFO = {
-    directory: {"package": package, "default_enabled": default_enabled}
-    for directory, package, default_enabled in LAYERS
+    layer.directory: {
+        "package": layer.package,
+        "default_enabled": layer.default_enabled,
+        "packaged": layer.packaged,
+        "auto_expose_py": layer.auto_expose_py,
+    }
+    for layer in _DEFAULT_LAYERS
 }
-PACKAGE_TO_LAYER = {package: directory for directory, package, _ in LAYERS}
-
-_CPP_KEYWORDS = frozenset({
-    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
-    "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
-    "class", "compl", "concept", "const", "consteval", "constexpr", "constinit",
-    "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype",
-    "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
-    "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
-    "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept",
-    "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private",
-    "protected", "public", "register", "reinterpret_cast", "requires", "return",
-    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
-    "struct", "switch", "template", "this", "thread_local", "throw", "true",
-    "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
-    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
-})
+PACKAGE_TO_LAYER = {layer.package: layer.directory for layer in _DEFAULT_LAYERS}
 
 _extension_lock = RLock()
 _missing = object()
@@ -69,11 +67,7 @@ def _ensure_within(path: Path, ext_dir: Path, ext_id: str, rel: str) -> Path:
 
 
 def _validate_extension_name(name: str, path: Path) -> None:
-    if (
-        not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name)
-        or keyword.iskeyword(name)
-        or name in _CPP_KEYWORDS
-    ):
+    if not is_valid_identifier(name):
         raise ValueError(
             f"Invalid extension directory name {name!r} at {path}: "
             "must be a valid non-keyword Python and C++ identifier (use underscores, not hyphens)."
@@ -121,7 +115,7 @@ def _discover_files(
     return tuple(found)
 
 
-def _is_candidate_dir(layer: str, child: Path) -> bool:
+def _is_candidate_dir(layer_spec: LayerSpec, child: Path) -> bool:
     """Cheaply detect whether ``child`` is an extension candidate without executing code."""
     try:
         if not child.is_dir() or child.name.startswith("_") or child.name.startswith("."):
@@ -130,7 +124,7 @@ def _is_candidate_dir(layer: str, child: Path) -> bool:
             return True
         if _discover_files(child, (".cpp",)):
             return True
-        if layer == "extensions" and _discover_files(
+        if layer_spec.auto_expose_py and _discover_files(
             child, (".py",), exclude_names={"hefra_ext.py", "__init__.py"},
         ):
             return True
@@ -147,11 +141,35 @@ def _canonical_qualified_id(token: str) -> str | None:
     prefix, _, rest = cleaned.partition("/")
     if not rest or "/" in rest:
         return None
-    if prefix in LAYER_INFO:
+    by_dir = layer_by_dir()
+    if prefix in by_dir:
         return f"{prefix}/{rest}"
-    if prefix in PACKAGE_TO_LAYER:
-        return f"{PACKAGE_TO_LAYER[prefix]}/{rest}"
+    by_pkg = layer_by_package()
+    if prefix in by_pkg:
+        return f"{by_pkg[prefix].directory}/{rest}"
     return None
+
+
+def _validate_layer_dir(project_root: Path, layer: str) -> Path | None:
+    """Return ``project_root / layer`` if it is a real non-symlink directory, else None."""
+    layer_dir = project_root / layer
+    if layer_dir.is_symlink():
+        raise ValueError(
+            f"Extension layer directory {layer!r} must not be a symlink; "
+            "cross-directory symlinks are forbidden."
+        )
+    if not layer_dir.exists():
+        return None
+    if not layer_dir.is_dir():
+        return None
+    resolved_layer = layer_dir.resolve()
+    expected_layer = project_root.resolve() / layer
+    if resolved_layer != expected_layer:
+        raise ValueError(
+            f"Extension layer directory {layer!r} resolves outside project root ({resolved_layer}); "
+            "cross-directory symlinks are forbidden."
+        )
+    return layer_dir
 
 
 def list_extension_candidates(
@@ -161,44 +179,49 @@ def list_extension_candidates(
 ) -> dict[str, dict]:
     """Phase 1: enumerate candidate extension IDs without executing any hefra_ext.py."""
     project_root = Path(root).resolve() if root is not None else ROOT
-    scan_layers = layers if layers is not None else tuple(layer for layer, _, _ in LAYERS)
+    by_dir = layer_by_dir()
+    scan_layers = layers if layers is not None else tuple(by_dir)
     candidates: dict[str, dict] = {}
     for layer in scan_layers:
-        layer_dir = project_root / layer
-        if not layer_dir.is_dir():
+        layer_spec = by_dir.get(layer)
+        if layer_spec is None:
+            raise ValueError(f"Unknown extension layer: {layer!r}")
+        layer_dir = _validate_layer_dir(project_root, layer)
+        if layer_dir is None:
             continue
-        package = LAYER_INFO[layer]["package"]
-        default_enabled = LAYER_INFO[layer]["default_enabled"]
         for child in sorted(layer_dir.iterdir()):
-            if not _is_candidate_dir(layer, child):
+            if not _is_candidate_dir(layer_spec, child):
                 continue
             ext_id = f"{layer}/{child.name}"
             candidates[ext_id] = {
                 "id": ext_id,
                 "layer": layer,
-                "package": package,
+                "package": layer_spec.package,
                 "name": child.name,
                 "root_dir": child.resolve().as_posix(),
                 "has_manifest": (child / "hefra_ext.py").is_file(),
-                "default_enabled": default_enabled,
+                "default_enabled": layer_spec.default_enabled,
+                "packaged": layer_spec.packaged,
             }
     return candidates
 
 
 def _default_pass_prefix(layer: str, name: str) -> str:
-    hyphen = name.replace("_", "-")
-    if layer == "benchmarks":
-        return f"bench-{hyphen}-"
-    return f"{hyphen}-"
+    return layer_by_dir()[layer].default_pass_prefix(name)
 
 
-def _spec_to_entry(layer: str, name: str, ext_dir: Path, spec: ExtensionSpec, has_manifest: bool) -> dict:
+def _spec_to_entry(
+    layer_spec: LayerSpec, name: str, ext_dir: Path, spec: ExtensionSpec, has_manifest: bool,
+) -> dict:
     from .check_extension import check_directory_symlinks
 
     ext_dir = ext_dir.resolve()
-    package = LAYER_INFO[layer]["package"]
+    layer = layer_spec.directory
+    package = layer_spec.package
     ext_id = f"{layer}/{name}"
-    symlink_errors = check_directory_symlinks(ext_dir, ext_id)
+    symlink_errors = check_directory_symlinks(
+        ext_dir, ext_id, forbid_all=layer_spec.packaged,
+    )
     if symlink_errors:
         raise ValueError("; ".join(symlink_errors))
     slug = f"{package}__{name}"
@@ -210,7 +233,7 @@ def _spec_to_entry(layer: str, name: str, ext_dir: Path, spec: ExtensionSpec, ha
         _ensure_within(ext_dir / rel, ext_dir, ext_id, rel)
 
     if spec.python_sources is None:
-        if layer == "extensions":
+        if layer_spec.auto_expose_py:
             python_sources = _discover_files(
                 ext_dir, (".py",), exclude_names={"hefra_ext.py", "__init__.py"},
             )
@@ -230,7 +253,7 @@ def _spec_to_entry(layer: str, name: str, ext_dir: Path, spec: ExtensionSpec, ha
     for rel in headers:
         _ensure_within(ext_dir / rel, ext_dir, ext_id, rel)
 
-    pass_prefix = spec.pass_prefix if spec.pass_prefix is not None else _default_pass_prefix(layer, name)
+    pass_prefix = spec.pass_prefix if spec.pass_prefix is not None else layer_spec.default_pass_prefix(name)
     return {
         "id": ext_id,
         "layer": layer,
@@ -239,7 +262,9 @@ def _spec_to_entry(layer: str, name: str, ext_dir: Path, spec: ExtensionSpec, ha
         "slug": slug,
         "root_dir": ext_dir.as_posix(),
         "has_manifest": has_manifest,
-        "default_enabled": LAYER_INFO[layer]["default_enabled"],
+        "default_enabled": layer_spec.default_enabled,
+        "packaged": layer_spec.packaged,
+        "auto_expose_py": layer_spec.auto_expose_py,
         "sources": sources,
         "headers": headers,
         "python_sources": python_sources,
@@ -264,19 +289,24 @@ def _spec_to_entry(layer: str, name: str, ext_dir: Path, spec: ExtensionSpec, ha
 def load_extension(ext_id: str, root: Path | None = None) -> dict:
     """Phase 2: validate and load a single extension directory by ``layer/name``."""
     project_root = Path(root).resolve() if root is not None else ROOT
+    by_dir = layer_by_dir()
     layer, sep, name = ext_id.partition("/")
-    if not sep or layer not in LAYER_INFO or "/" in name or not name:
+    if not sep or layer not in by_dir or "/" in name or not name:
         raise UnsupportedExtensionError(f"Unsupported extension: {ext_id}.")
-    child = project_root / layer / name
+    layer_spec = by_dir[layer]
+    layer_dir = _validate_layer_dir(project_root, layer)
+    if layer_dir is None:
+        raise UnsupportedExtensionError(f"Unsupported extension: {ext_id}.")
+    child = layer_dir / name
     if child.is_symlink():
         raise ValueError(
             f"Extension directory {ext_id} must not be a symlink; "
             "cross-directory symlinks are forbidden."
         )
-    if not _is_candidate_dir(layer, child):
+    if not _is_candidate_dir(layer_spec, child):
         raise UnsupportedExtensionError(f"Unsupported extension: {ext_id}.")
     resolved_child = child.resolve()
-    expected_child = (project_root / layer).resolve() / name
+    expected_child = layer_dir.resolve() / name
     if resolved_child != expected_child:
         raise ValueError(
             f"Extension {ext_id} directory resolves outside {layer}/{name} ({resolved_child}); "
@@ -291,14 +321,14 @@ def load_extension(ext_id: str, root: Path | None = None) -> dict:
             if has_manifest
             else ExtensionSpec()
         )
-        entry = _spec_to_entry(layer, name, resolved_child, spec, has_manifest)
+        entry = _spec_to_entry(layer_spec, name, resolved_child, spec, has_manifest)
     if not entry:
         raise ValueError(f"Extension {ext_id} declares neither C++ nor Python sources.")
     return entry
 
 
 def discover_extensions(root: Path | None = None) -> dict[str, dict]:
-    """Eagerly load all discovered extensions across extensions/, benchmarks/, and examples/."""
+    """Eagerly load all discovered extensions across all registered layers."""
     project_root = Path(root).resolve() if root is not None else ROOT
     candidates = list_extension_candidates(project_root)
     return {ext_id: load_extension(ext_id, project_root) for ext_id in candidates}
@@ -313,6 +343,21 @@ def extension_for_script(
     if script is None:
         return None
     project_root = Path(root).resolve() if root is not None else ROOT
+    by_dir = layer_by_dir()
+    # Check lexical path first so a script invoked via a symlinked layer root fails loudly.
+    lexical = Path(os.path.abspath(str(script)))
+    try:
+        lex_rel = lexical.relative_to(project_root)
+    except ValueError:
+        lex_rel = None
+    if lex_rel is not None and len(lex_rel.parts) >= 2 and lex_rel.parts[0] in by_dir:
+        _validate_layer_dir(project_root, lex_rel.parts[0])
+        if (project_root / lex_rel.parts[0] / lex_rel.parts[1]).is_symlink():
+            raise ValueError(
+                f"Extension directory {lex_rel.parts[0]}/{lex_rel.parts[1]} must not be a symlink; "
+                "cross-directory symlinks are forbidden."
+            )
+
     resolved = Path(script).resolve()
     try:
         relative = resolved.relative_to(project_root)
@@ -321,16 +366,26 @@ def extension_for_script(
     if len(relative.parts) < 2:
         return None
     layer, name = relative.parts[0], relative.parts[1]
-    if layer not in LAYER_INFO:
+    layer_spec = by_dir.get(layer)
+    if layer_spec is None:
         return None
     ext_id = f"{layer}/{name}"
     if catalog is not None:
         return ext_id if ext_id in catalog else None
-    return ext_id if _is_candidate_dir(layer, project_root / layer / name) else None
+    layer_dir = _validate_layer_dir(project_root, layer)
+    if layer_dir is None:
+        return None
+    child = layer_dir / name
+    if child.is_symlink():
+        raise ValueError(
+            f"Extension directory {ext_id} must not be a symlink; "
+            "cross-directory symlinks are forbidden."
+        )
+    return ext_id if _is_candidate_dir(layer_spec, child) else None
 
 
 def resolve_extension_token(token: str, catalog: dict[str, dict]) -> str:
-    """Resolve an extension selector ('layer/name' or unambiguous bare 'name')."""
+    """Resolve an extension selector ('layer/name', 'package/name', or unambiguous bare 'name')."""
     cleaned = token.strip().strip("/")
     if not cleaned:
         raise ValueError("Empty name in extensions selection; use 'none' to select no extensions.")
@@ -338,8 +393,9 @@ def resolve_extension_token(token: str, catalog: dict[str, dict]) -> str:
         return cleaned
     if "/" in cleaned:
         prefix, _, rest = cleaned.partition("/")
-        if prefix in PACKAGE_TO_LAYER:
-            mapped = f"{PACKAGE_TO_LAYER[prefix]}/{rest}"
+        by_pkg = layer_by_package()
+        if prefix in by_pkg:
+            mapped = f"{by_pkg[prefix].directory}/{rest}"
             if mapped in catalog:
                 return mapped
     else:
@@ -381,6 +437,10 @@ def _select_candidate_ids(
             for ext_id, entry in candidates.items():
                 if entry["default_enabled"]:
                     chosen[ext_id] = None
+        elif stripped == "packaged":
+            for ext_id, entry in candidates.items():
+                if entry.get("packaged", False):
+                    chosen[ext_id] = None
         elif stripped == "":
             for ext_id, entry in candidates.items():
                 if entry["default_enabled"]:
@@ -417,6 +477,14 @@ def select_extensions(
     return selected
 
 
+def _sort_extension_ids(chosen_ids: dict[str, None]) -> list[str]:
+    order = layer_order()
+    return sorted(
+        chosen_ids,
+        key=lambda item: (order[item.partition("/")[0]], item.partition("/")[2]),
+    )
+
+
 def resolve_and_load_extensions(
     root: Path | None = None,
     *,
@@ -426,7 +494,7 @@ def resolve_and_load_extensions(
 ) -> dict[str, dict]:
     """Lazily resolve and load ONLY the selected extensions.
 
-    Unselected benchmark/example directories are never executed, validated, or
+    Unselected non-default layer directories are never executed, validated, or
     traversed when explicit layer-qualified IDs are provided.
     """
     project_root = Path(root).resolve() if root is not None else ROOT
@@ -436,20 +504,21 @@ def resolve_and_load_extensions(
 
     # Fast path: explicit layer-qualified tokens never traverse unselected sibling dirs.
     extra_tokens = [tok.strip() for extra in extra_extensions for tok in extra.split(",")]
-    if stripped in (None, "", "hoisted"):
-        direct_tokens = ([script_extension] if (stripped != "hoisted" and script_extension is not None) else []) + extra_tokens
+    if stripped in (None, "", "hoisted", "packaged"):
+        direct_tokens = (
+            ([script_extension] if (stripped not in ("hoisted", "packaged") and script_extension is not None) else [])
+            + extra_tokens
+        )
         if all(tok and _canonical_qualified_id(tok) is not None for tok in direct_tokens):
+            base_layers = packaged_layers() if stripped == "packaged" else default_enabled_layers()
             chosen_ids: dict[str, None] = {}
-            for ext_id in list_extension_candidates(project_root, layers=("extensions",)):
+            for ext_id in list_extension_candidates(project_root, layers=base_layers):
                 chosen_ids[ext_id] = None
             for tok in direct_tokens:
                 qualified = _canonical_qualified_id(tok)
                 assert qualified is not None
                 chosen_ids[qualified] = None
-            ordered_ids = sorted(
-                chosen_ids,
-                key=lambda item: (LAYER_ORDER[item.partition("/")[0]], item.partition("/")[2]),
-            )
+            ordered_ids = _sort_extension_ids(chosen_ids)
             selected = {ext_id: load_extension(ext_id, project_root) for ext_id in ordered_ids}
             _check_prefix_collisions(selected)
             return selected
@@ -460,10 +529,7 @@ def resolve_and_load_extensions(
                 qualified = _canonical_qualified_id(tok)
                 assert qualified is not None
                 chosen_ids[qualified] = None
-            ordered_ids = sorted(
-                chosen_ids,
-                key=lambda item: (LAYER_ORDER[item.partition("/")[0]], item.partition("/")[2]),
-            )
+            ordered_ids = _sort_extension_ids(chosen_ids)
             selected = {ext_id: load_extension(ext_id, project_root) for ext_id in ordered_ids}
             _check_prefix_collisions(selected)
             return selected
@@ -475,10 +541,7 @@ def resolve_and_load_extensions(
                 qualified = _canonical_qualified_id(tok)
                 assert qualified is not None
                 chosen_ids[qualified] = None
-            ordered_ids = sorted(
-                chosen_ids,
-                key=lambda item: (LAYER_ORDER[item.partition("/")[0]], item.partition("/")[2]),
-            )
+            ordered_ids = _sort_extension_ids(chosen_ids)
             selected = {ext_id: load_extension(ext_id, project_root) for ext_id in ordered_ids}
             _check_prefix_collisions(selected)
             return selected
@@ -493,6 +556,74 @@ def resolve_and_load_extensions(
     selected = {ext_id: load_extension(ext_id, project_root) for ext_id in chosen_list}
     _check_prefix_collisions(selected)
     return selected
+
+
+def compute_watch_plan(
+    selection: str | None,
+    selected_extensions: dict[str, dict],
+) -> dict[str, list[dict]]:
+    """Return scoped CMake directory/extension watch entries matching ``selection``."""
+    stripped = "" if selection is None else selection.strip()
+    by_dir = layer_by_dir()
+    watch_layers: list[dict] = []
+    watch_extensions: list[dict] = []
+    bare_candidates: list[dict] = []
+
+    if stripped == "none":
+        return {"layers": watch_layers, "extensions": watch_extensions, "bare_candidates": bare_candidates}
+
+    if stripped in ("", "hoisted"):
+        layer_names = default_enabled_layers()
+    elif stripped == "packaged":
+        layer_names = packaged_layers()
+    elif stripped == "all":
+        layer_names = layer_directories()
+    else:
+        layer_names = ()
+
+    if layer_names:
+        for name in layer_names:
+            spec = by_dir[name]
+            watch_layers.append({
+                "directory": spec.directory,
+                "package": spec.package,
+                "auto_expose_py": spec.auto_expose_py,
+            })
+        return {"layers": watch_layers, "extensions": watch_extensions, "bare_candidates": bare_candidates}
+
+    for entry in selected_extensions.values():
+        spec = by_dir[entry["layer"]]
+        watch_extensions.append({
+            "slug": entry["slug"],
+            "root_dir": entry["root_dir"],
+            "has_manifest": entry["has_manifest"],
+            "auto_expose_py": spec.auto_expose_py,
+        })
+
+    # For bare selectors (e.g. HEFRA_EXTENSIONS=foo), watch matching paths across
+    # every layer so introducing an ambiguous sibling triggers reconfiguration.
+    seen_bare: set[tuple[str, str]] = set()
+    for raw_tok in stripped.split(","):
+        tok = raw_tok.strip().strip("/")
+        if not tok or "/" in tok or not is_valid_identifier(tok):
+            continue
+        for spec in get_layers():
+            key = (spec.directory, tok)
+            if key in seen_bare:
+                continue
+            seen_bare.add(key)
+            bare_candidates.append({
+                "id": f"{spec.package}__{tok}",
+                "directory": spec.directory,
+                "name": tok,
+                "auto_expose_py": spec.auto_expose_py,
+            })
+
+    return {
+        "layers": watch_layers,
+        "extensions": watch_extensions,
+        "bare_candidates": bare_candidates,
+    }
 
 
 def _check_prefix_collisions(selected: dict[str, dict]) -> None:

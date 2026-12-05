@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from .layers import layer_directories
+
 _FORBIDDEN_CL_OPT = re.compile(r"\b(?:llvm\s*::\s*)?cl\s*::\s*(?:opt|list|bits|alias)\b")
 _FORBIDDEN_USING_CL = re.compile(r"\busing\s+(?:namespace\s+)?llvm\s*::\s*cl\b")
 _FORBIDDEN_STATIC_PASS_REG = re.compile(r"\b(?:mlir\s*::\s*)?Pass(?:Pipeline)?Registration\s*<")
@@ -21,7 +23,10 @@ _REGISTER_MACRO = re.compile(r"\bHEFRA_REGISTER_PASSES\s*\(")
 
 _INCLUDE_LINE = re.compile(r'^\s*#\s*include(_next)?\s*([<"])([^>"]+)[>"]', re.M)
 _LINEMARKER = re.compile(r'^#\s+(\d+)\s+"((?:\\.|[^"\\])*)"')
-_FORBIDDEN_INCLUDE_ROOTS = frozenset({"benchmarks", "examples", "extensions"})
+
+
+def _forbidden_include_roots() -> frozenset[str]:
+    return frozenset(layer_directories())
 
 _STRONG_GLOBAL_TYPES = frozenset({"T", "D", "B", "R", "C", "G", "S"})
 _WEAK_GLOBAL_TYPES = frozenset({"W", "V", "u"})
@@ -189,8 +194,10 @@ def _line_number(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
-def check_directory_symlinks(ext_root: Path, ext_id: str) -> list[str]:
-    """Reject any file or directory symlink inside ``ext_root`` escaping ``ext_root``."""
+def check_directory_symlinks(
+    ext_root: Path, ext_id: str, *, forbid_all: bool = False,
+) -> list[str]:
+    """Reject symlinks escaping ``ext_root`` (or all symlinks when ``forbid_all`` is set)."""
     errors: list[str] = []
     resolved_root = ext_root.resolve()
     for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
@@ -209,6 +216,11 @@ def check_directory_symlinks(ext_root: Path, ext_id: str) -> list[str]:
                 errors.append(
                     f"{ext_id} ({rel}): symlink resolves outside extension directory ({target}); "
                     "cross-directory symlinks are forbidden."
+                )
+            elif forbid_all:
+                errors.append(
+                    f"{ext_id} ({rel}): symlinks are forbidden in packaged extension layers; "
+                    "replace with a regular file."
                 )
     return errors
 
@@ -229,7 +241,7 @@ def _check_includes(no_comments: str, file_path: Path, ext_root: Path, ext_id: s
                 "include only headers inside this extension, include/hefra/, or MLIR/LLVM."
             )
             continue
-        if inc_path.parts and inc_path.parts[0] in _FORBIDDEN_INCLUDE_ROOTS:
+        if inc_path.parts and inc_path.parts[0] in _forbidden_include_roots():
             errors.append(
                 f"{ext_id} ({rel}:{lineno}): include '{raw_inc}' references another extension layer."
             )
@@ -342,7 +354,15 @@ def audit_preprocessed_sources(
     """Run the C++ preprocessor (-E) to catch macro-obfuscated violations and cross-layer includes."""
     ext_root = source_root.resolve()
     proj_root = project_root.resolve()
-    forbidden_layer_roots = tuple(proj_root / layer for layer in _FORBIDDEN_INCLUDE_ROOTS)
+    forbidden_layer_roots: list[Path] = []
+    for layer in _forbidden_include_roots():
+        layer_path = proj_root / layer
+        forbidden_layer_roots.append(layer_path)
+        if layer_path.exists():
+            resolved_layer = layer_path.resolve()
+            if resolved_layer != layer_path:
+                forbidden_layer_roots.append(resolved_layer)
+    forbidden_layer_roots_tuple = tuple(dict.fromkeys(forbidden_layer_roots))
 
     flags: list[str] = ["-E", "-std=c++17"]
     for inc in include_dirs:
@@ -393,12 +413,17 @@ def audit_preprocessed_sources(
                     current_rel = resolved.relative_to(ext_root).as_posix()
                 else:
                     current_in_ext = False
-                    if any(resolved.is_relative_to(layer_root) for layer_root in forbidden_layer_roots):
+                    if any(resolved.is_relative_to(layer_root) for layer_root in forbidden_layer_roots_tuple):
                         if resolved not in seen_forbidden_includes:
                             seen_forbidden_includes.add(resolved)
+                            display_path = (
+                                resolved.relative_to(proj_root).as_posix()
+                                if resolved.is_relative_to(proj_root)
+                                else resolved.as_posix()
+                            )
                             errors.append(
                                 f"{extension_id} ({rel}): preprocessor included file outside "
-                                f"this extension ({resolved.relative_to(proj_root).as_posix()})."
+                                f"this extension ({display_path})."
                             )
                 continue
 
