@@ -62,10 +62,13 @@
 
 ## 四、离线 AOT 三级缓存：怎么防止“改了东西却错误命中旧产物”？
 
-离线 AOT 要同时兼顾“部署端零编译”和“改拓扑/调亲和性只需毫秒~秒级重编”，靠的是三级内容寻址缓存：
-1. **Stage 1 Cache（`model.s1/`）**：只看前端源码与 FHE 密码学契约——换卡、换拓扑、调多卡放置 100% 命中，完全跳过密码学下降与离线明文编码；
-2. **Kernel Cache（CPU `.so` / CUDA `.cubin`）**：按单个核 IR + 目标精确 SM/triple 独立缓存——改调度顺序或显存打包时完全跳过 LLVM/NVPTX/`ptxas` 编译；
-3. **Stage 2 / Plan Cache（`.hefra`）**：按 Stage 1 根摘要 + 规范化拓扑/放置/预算缓存最终部署包。
+离线 AOT 要同时兼顾“部署端零编译”和“改拓扑/换明文编码策略/调亲和性只需毫秒~秒级重编”，靠的是清晰切分内容身份、派生参数身份与计划身份的内容寻址缓存：
+1. **Stage 1 Cache（`model.s1/`，仅存紧凑 `raw_blobs/`）**：只看前端源码、原始权重真实字节与 FHE 密码学契约——换卡、换拓扑、切换 `--plain-encode` 策略（`offline_rns / coeff_gpu / online_gpu / auto`）或调多卡放置 **100% 命中**，完全跳过密码学下降；
+2. **派生参数与 Kernel Cache（`coeff` / `pt` 派生块 + CPU `.so` / CUDA `.cubin`）**：
+   - 派生 `coeff`（`i64[N]`）仅绑定 `(raw_sha256, ctx, scale, encoder_ver)`，可跨不同多卡 `Q_slice` 共享复用；
+   - 派生 `pt` 绑定具体有序 `Q_slice`；
+   - 单个核 IR + 目标精确 SM/triple 独立进 Kernel Cache，改调度或打包策略时完全跳过 LLVM/NVPTX/`ptxas` 编译；
+3. **Stage 2 / Plan Cache（`.hefra`）**：按 Stage 1 根摘要 + 规范化拓扑/放置/编码策略/预算缓存最终部署包（Fat Bundle 按内容摘要去重共享，只打包所选 Plan 实际需要的 blob，绝不强制把 `raw`、`coeff`、`pt` 三份全塞进去）。
 
 **最容易踩的缓存大坑不是 miss，而是“伪 hit（命中错误旧产物）”**：
 - 如果你改了磁盘上权重文件 `w0.f64` 的内容但文件名和 shape 没变，或者替换了同名的手写 `.cubin`，或者更新了某个 Pass 的实现代码——只拼路径字符串当缓存 Key 就会把旧产物糊涂地直接复用出来！
@@ -91,8 +94,8 @@
 ## 六、为什么 v0 内部要立 M0 / M1 / M2 三步真机门禁？
 
 再漂亮的蓝图，不落到真机和独立参考库上对拍都只是纸上谈兵。所以我们把 v0 的发布红线拆成层层递进、**全部属于 v0 必过验收**的三个里程碑：
-- **M0（CPU 黄金闭环）**：先拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、Scale 对齐、`x⁴+x`、Stage 1 磁盘重载、VM 所有权和 host-only Wheel 全部验证透；
-- **M1（单卡 GPU 闭环）**：把 CUDA Dispatch ABI、精确 SM、对齐/别名拒绝、延迟 D2H 不早读、事件池远超 256 次提交和注入故障无泄漏全部打穿，结果与 M0 逐 limb 一致；
-- **M2（单机多卡异步闭环）**：在 **≥2 张真实 GPU** 上强制同一条密文走 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀切片、紧槽预算与强制 `host-staged` 回退），逐系数对齐 M0。**CPU 回退成功绝不抵扣多卡验收，只有 M2 通过才算发布 Hefra v0。**
+- **M0（CPU 黄金闭环）**：删源码与源权重后重载同一紧凑 `model.s1/`，拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、Scale 对齐、`x⁴+x`、同 raw 多 scale 复用与 `i64` 越界回退、VM 所有权和 host-only Wheel 全部验证透；
+- **M1（单卡 GPU 闭环）**：把 CUDA Dispatch ABI、精确 SM、对齐/别名拒绝、`offline_rns` vs `coeff_gpu` 逐系数一致（含负数与舍入边界）+ `online_gpu` 误差契约、延迟 D2H 不早读、事件池远超 256 次提交和注入故障无泄漏全部打穿，结果与 M0 逐 limb 一致；
+- **M2（单机多卡异步闭环）**：在 **≥2 张真实 GPU** 上强制同一条密文走 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 `Q_slice`、紧槽预算、同图混用 `offline_rns` 与 `coeff_gpu` 以及强制 `host-staged` 回退），逐系数对齐 M0 并实测报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。**CPU 回退成功绝不抵扣多卡验收，只有 M2 通过才算发布 Hefra v0。**
 
 具体修改触点、JSON Schema、API 签名与完整验收条目见 [05-compiler-system-spec.md](./05-compiler-system-spec.md)。

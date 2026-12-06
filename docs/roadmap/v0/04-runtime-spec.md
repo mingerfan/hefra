@@ -37,16 +37,16 @@ typedef struct HefraTocEntry {
 ```
 
 - 所有段引用仅使用整数 `id / offset / length`，严禁写入 `void*`、`size_t` 或编译器相关 struct padding；
-- `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数与有理数 Scale 统一用规范字符串）；
-- 外部 `@pt` / `@evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
+- `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数与有理数 Scale 统一用规范字符串）；`PARAM_INDEX` 显式区分 4 类参数 scope：`raw`（紧凑原始权重）、`coeff`（`i64[N]` 舍入整数系数）、`pt`（RNS/NTT 明文）与 `evk`（评估密钥），部署包仅交付所选 Plan 实际用到的内容（Fat Bundle 按内容 SHA-256 共享，不强制同时打包三份表示）；
+- 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
 - 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
 
 ### 1.2 4 步启动体检（任一步失败绝不发布可用 Session）
 
 1. **格式与字节码验证**：校验文件长度、TOC/段 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
 2. **真机探测与逻辑设备绑定**：枚举可见设备，建立逻辑设备 `@gpu0..@gpuN` 到物理 UUID/实例的 1:1 映射（不假定 ordinal 等于 rank）；核对 CPU ISA / CUDA **精确 SM 与 feature suffix**、驱动版本、队列数、domain 成员、NCCL 能力；对要求 P2P 的链路实测 `cudaDeviceCanAccessPeer` 并实际执行 `cudaDeviceEnablePeerAccess`（声称 NVLink 却无法验证则直接跳过该 Plan）。
-3. **I/O、导入函数与参数仓校验**：校验 `context_id`、`keyset_id`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、每条 Span 越界与摘要；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
-4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena、预取槽、workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
+3. **I/O、导入函数与参数仓校验**：按 `PARAM_INDEX` 声明的表示类型（`raw / coeff / pt / evk`）逐项校验描述符、`context_id`、`keyset_id`、`encoder_convention`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、每条 Span 越界与内容 SHA-256；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
+4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena（含在线编码 workspace 与 PT 输出缓冲）、预取槽、库 workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 FFT/NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
 
 ---
 
@@ -169,12 +169,14 @@ public:
 
 ---
 
-## 四、外部参数仓 `HefraParamStore`（多 Span + 单一所有权预取）
+## 四、外部参数仓 `HefraParamStore`（多 Scope + 多 Span + 单一所有权预取）
+
+支持 `scope ∈ {"raw", "coeff", "pt", "evk"}`，**严格只负责异步搬运字节，绝不在 `ParamStore` 内部调用编码器**（所有 `coeff_gpu` / `online_gpu` 编码均作为常规 `HefraExecutable` Dispatch 经现有 `CommandBuffer` 与 `Fence` 执行，零新增 HAL 对象或 VM opcode）：
 
 ```cpp
 struct HefraParamSpan {
   uint64_t src_byte_offset;
-  uint64_t dst_byte_offset; // 写入目标显存槽的偏移（用于拼装 Q 前缀 + P 尾部！）
+  uint64_t dst_byte_offset; // 写入目标显存槽的偏移（用于拼装 EVK 的 Q 前缀 + P 尾部，或单个 raw/coeff/pt 块）
   uint64_t byte_length;
 };
 

@@ -27,17 +27,18 @@
 在 `python-core/__main__.py` 的旧解析器前拦截保留子命令 `compile / inspect / run`（兼容 `hefra [旧选项] script.py`、`--extra-ext` 与 `--build-only`）：
 
 ```bash
-# 1. Stage 1：产出硬件无关且可跨进程独立重载的 RNS 工件目录
+# 1. Stage 1：产出硬件无关、仅存紧凑 raw_blobs/ 且可跨进程独立重载的 RNS 工件目录
 hefra compile model.py --stage1-only -o build/model.s1/
 
-# 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle（部署端无需编译工具链）
+# 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle（按需选明文编码策略，不用含义模糊的 hybrid）
 hefra compile build/model.s1/ \
   --plan targets/2gpu_nvlink.json \
   --plan targets/2gpu_staged.json \
   --placement placement.json \
+  --plain-encode=auto \   # 可选：offline_rns | coeff_gpu | online_gpu | auto
   -o build/model.hefra
 
-# 3. 检查离线包 TOC、所需设备/显存预算、EVK/PT 需求与导入符号
+# 3. 检查离线包 TOC、各明文编码路线、各卡 H2D 字节与显存/workspace 峰值、EVK 需求与导入符号
 hefra inspect build/model.hefra
 
 # 4. 运行离线包（可指定 plan 或按本机实测自动选择首个达标 Plan）
@@ -50,15 +51,16 @@ hefra run build/model.hefra --plan 2gpu_nvlink --params params.json
 
 ---
 
-## 三、完备三级缓存键（带字段标签与长度前缀的规范 SHA-256）
+## 三、完备内容寻址缓存键（分开内容身份、派生参数身份与计划身份）
 
-全部采用“写临时文件 → 校验完整性 → 原子重命名”发布，杜绝改内容后误命中旧产物：
+全部采用带字段标签与长度前缀的规范 SHA-256，“写临时文件 → 校验完整性 → 原子重命名”发布，**换编码策略只失效 Stage 2，换权重字节绝不能命中旧产物**：
 
 | 缓存级别 | 必须覆盖的完整 Key 字段 |
 | :--- | :--- |
-| **Stage 1 Cache** | 规范源 IR、**原始 raw 权重真实内容 SHA-256 / shape / dtype**、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、编码器/近似表/舍入版本、Stage 1 Pass 顺序与选项、参与的扩展实现摘要、编译器/MLIR/schema 版本 |
+| **Stage 1 Cache（内容身份）** | 规范源 IR、**全部被引用 raw 权重的真实字节 SHA-256 / shape / dtype**、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、`encoder_convention`/近似表版本、Stage 1 Pass 顺序与选项、参与的扩展实现摘要、编译器/MLIR/schema 版本 |
+| **Derived Param Cache（派生编码身份）** | **派生 `coeff`**：`(raw_sha256, raw_dtype/shape, context_id, slot_map, exact_scale, encoder_ver, coeff_format=i64)`（与 `Q_slice` 无关，可跨多卡共享）；**派生 `pt`**：在 `coeff` 身份基础上追加 `(ordered_prime_ids, domain, physical_layout)` |
 | **Kernel Cache** | 单个 `executable` 完整 IR（或手写 `.cu` 源码及依赖/最终 `.cubin` 摘要）、Dispatch ABI 版本、binding/alias/launch 契约、精确 `triple/ISA/SM/feature_flags`、Codegen 选项、LLVM/CUDA/`ptxas`/linker 与设备库版本、构建 Profile |
-| **Stage 2 / Plan Cache** | **整个 Stage 1 工件根摘要**、规范化 `target/topology/domain rank order`、`placement/profile`、显存预算与在途槽配置、分片通信算法、调度/打包/VM 版本、所选 kernel 与 import 实现/签名摘要、工具链与 ABI 版本 |
+| **Stage 2 / Plan Cache（计划身份）** | **整个 Stage 1 工件根摘要**、规范化 `target/topology/domain rank order`、`placement/profile`、**`--plain-encode` 策略与规划器版本**、显存/workspace/在途槽预算、分片通信算法、调度/打包/VM 版本、所选 kernel/派生 blob 与 import 实现/签名摘要、工具链与 ABI 版本 |
 
 ---
 
@@ -160,9 +162,9 @@ def pipeline(x_ct, plain_meta):
 
 | 里程碑 | 必过真机/端到端验收（不可用上一层或合成拓扑替代） |
 | :--- | :--- |
-| **M0：CPU 黄金闭环** | Stage 1 跨进程落盘重载 + 无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、共享/克隆 `encode`、末层翻倍越界输入被拒编、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
-| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；小事件池压力测试远超 256 次提交、持旧 fence 晚 wait、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
-| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **Limb 切分 + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 limb / 尾部不满块 digit、紧槽预算与判环），与 M0 对固定输入逐系数核对；同时实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收。 |
+| **M0：CPU 黄金闭环** | **删除前端源码与原始权重文件后**跨进程重载同一紧凑 `model.s1/`，无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、**同 raw 权重多 scale 克隆编码与 `coeff_gpu` 的 `i64` 越界回退/拒编**、末层翻倍越界输入被拒编、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
+| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；对含负数与舍入边界的常量强制分别跑 `offline_rns` 与 `coeff_gpu` 验收逐 limb bit-exact 一致，并验证 `online_gpu` 满足显式 ±1 LSB 误差契约；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；小事件池压力测试远超 256 次提交、持旧 fence 晚 wait、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
+| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **Limb 切分 + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 `Q_slice` / 尾部不满块 digit、紧槽预算与判环，并**在同图内混用 `offline_rns` 与 `coeff_gpu` 按素数 ID 拼回与 M0 逐系数核对**）；同时实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收；并报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。 |
 | **L0 扩展与打包门禁** | 干净环境分别验证 `aot-cpu` 与 `aot-cuda` 构建；验证一个**只有 host function、没有 pass** 的扩展能通过源码/预处理/`nm` 审计、打入 Wheel、在无源码无工具链环境安装并成功链接调用；通过 `tests/test_packaging.py`、`scripts/build_wheel.py --verify` 与 `manylinux` `auditwheel` 检查。 |
 
 > **发布红线**：只有 M0、M1、M2 与 L0 打包门禁全部通过，才可发布“Hefra v0 单机多卡完备版”；CPU 回退通过不抵扣多卡验收。

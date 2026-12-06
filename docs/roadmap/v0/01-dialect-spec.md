@@ -18,6 +18,7 @@
 | `ntt_convention` | 对每个素数 $m$ 固定 $2N$ 次本原单位根 $\psi_m$（满足 $\psi_m^N \equiv -1 \pmod m$）或确定性选根算法；正变换 $A_j = \sum_i a_i \psi_m^{(2j+1)i}$，逆变换含 $N^{-1}$；统一固定 bit-reversed 物理序 |
 | `arith_convention` | **模块级固定单一种边界规约**：所有 RNS 算子输入与输出均为标准规范余数 `[0, m)`（即 `range = 1`）；核内可自由采用 128 位宽乘、Barrett 或 Montgomery 局部计算 |
 | `slot_map` / `rotation_order` | 槽 $i$ 对应复根指数 $5^i \bmod 2N$；`rotate(+k)` 定义为 `out[i] = in[(i+k) mod S]`，$g = 5^k \bmod 2N$；**唯一固定 `switch-first`**（先 KS 后施 $\sigma_g$） |
+| `encoder_convention` | 固定 raw 字节解释、复槽排列与共轭补全、逆 canonical embedding 归一化、精确有理数 `num/den` 缩放与舍入规则（nearest / ties-to-even）及编码器语义版本号；`offline_rns` 与 `coeff_gpu` 严格共用该参考规约，`online_gpu` 需声明显式舍入误差契约 |
 | `ks_gadget` | CRT 幂等元 Hybrid Gadget：$b_j + a_j s_{\text{dst}} = |P| I_j s_{\text{src}} + e_j \pmod{|Q_{\max}||P|}$（仅此类满足低层投影恒等式的 EVK 允许切片） |
 | `security_profile` | 秘密密钥分布、噪声标准差及审定 128-bit 安全参数表（按总公开模数 $\log_2(|Q_{\max}||P|)$ 校验） |
 | `default_input_bound` | 默认输入槽幅值上界 $M_{\text{default}}$（可在 `interface.json` 中按单个输入覆盖） |
@@ -51,7 +52,7 @@
 #### 编码、多项式与管理
 | Op | 签名 | 说明 |
 | :--- | :--- | :--- |
-| `fhe.const_raw` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ...} -> tensor<Sxf64>` | 离线大型明文权重声明（携带内容摘要；仅存在于 Stage 1 前半段，离线预编码后彻底消失） |
+| `fhe.const_raw` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ...} -> tensor<Sxf64>` | 离线大型明文权重声明（携带内容摘要；仅存在于 Stage 1 前半段，在 `convert-fhe-to-rns` 时转为 `rns.raw_ref` 后彻底消失） |
 | `fhe.encode` | `(%raw: tensor<Sxf64>) {level: i32?, scale: StringAttr?} -> !fhe.pt` | 显式明文编码。规划前 `level/scale` 可留空由规划器精确反解；共享 `encode` 按消费点克隆去重 |
 | `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 多项式求值原语（v0 展开为带精确系数表的明文加乘序列） |
 | `fhe.relu` / `gelu` / `exp` / `inv_sqrt` | `(%x: !fhe.ct) {domain: [f64, f64], profile: StringAttr} -> !fhe.ct` | 受审定近似表驱动的非线性原语（v0 仅接受已注册近似 profile，未知配置直接拒编） |
@@ -93,9 +94,10 @@
 | `rns.mod_reduce` | `(%in_u64: tensor<...>) {basis: #rns.basis} -> !rns.poly` | 用于将多卡无溢出 `ncclSum` 后的非规范 `uint64_t` 累加结果规约回 canonical `!rns.poly` |
 | `rns.ct_pack` / `ct_unpack` | `(!rns.poly...) <-> !rns.ct` | 密文与底层多项式分量间的受检拆装 |
 | `rns.pt_unpack` | `(!rns.pt) -> !rns.poly` | 明文到多项式的受检拆包（杜绝 `poly_add(c0, pt)` 类型错误） |
-| `rns.pt_ref` | `() {pt_id: StringAttr, sha256: StringAttr, byte_len: i64} -> !rns.pt` | 引用 Stage 1 离线预编码写入的内容寻址 `@pt` blob（完全硬件无关） |
+| `rns.raw_ref` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ..., dtype: ..., byte_len: i64} -> tensor<...>` | 引用 `model.s1/raw_blobs/<sha256>.bin` 中的不可变紧凑原始权重（不含 `basis/scale`，同一 raw 可被多次不同 `(level, scale)` 的 `rns.encode_ckks` 共享！） |
+| `rns.encode_ckks` | `(%raw: tensor<...>) -> !rns.pt<ctx, basis, ntt, scale>` | 统一表达**常量（源为 `rns.raw_ref`）与动态入参明文**的精确数学编码（`basis` 与精确有理数 `scale` 直接承载于返回类型）；Stage 1 仅冻结数学语义，不提前膨胀为 RNS 文件 |
+| `rns.pt_ref` | `() {pt_id: StringAttr, sha256: StringAttr, byte_len: i64} -> !rns.pt` | 仅用于确有的外部预编码明文输入（不再是离线常量的必经形态） |
 | `rns.evk_ref` | `() {key_name: StringAttr, kind, dir, galois_elt?, active_digits, basis} -> !rns.evk` | 声明引用外部 `@evk` 密钥在当前层的合法逻辑视图（Stage 2 按布局展开为多 Span 切片） |
-| `rns.encode_ckks` | `(%raw: tensor<Sxf64>) {basis, scale} -> !rns.pt` | 动态输入明文编码（仅保留给运行期动态明文入参；离线常量在 Stage 1 全部折叠为 `rns.pt_ref`） |
 
 ---
 
@@ -123,7 +125,8 @@
 | `flow.executable` | `symbol @exe { flow.executable.export @entry ...; func.func @entry(...) }` | 融合后的纯设备计算体 |
 | `flow.dispatch` | `flow.dispatch @exe::@entry grid[%gx,%gy,%gz] block[%bx,%by,%bz] smem(%smem) (%inputs...) {affinity} -> (%outputs...)` | **显式携带 `grid[3]`、`block[3]` 与 `dynamic_shared_bytes`**（0 不再兼任待推断！） |
 | `flow.extern_kernel` | `flow.extern_kernel @sym grid[...] block[...] smem(...) (%inputs...) {manifest_ref, affinity} -> (%outputs...)` | 调用离线编好的手写 `.cubin`/CPU 核（绑定受校验的契约 sidecar，只替换实现不替换语义） |
-| `flow.param.ref` | `() {scope: "pt"\|"evk", key, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**（精确表达 EVK 每行的 Q 前缀 + P 尾部，或单个 `@pt` 连续块） |
+| `flow.param.ref` | `() {scope: "raw"\|"coeff"\|"pt"\|"evk", key, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**与 4 类参数 scope（精确表达 EVK 的 Q 前缀 + P 尾部、紧凑 `@raw`/`@coeff` 或预编码 `@pt`） |
+| `flow.encode_plain` | `(%raw: tensor<...>) {basis: #rns.basis, scale: StringAttr, dist_layout: Attr?, is_const: bool} -> tensor<...>` | 纯值语义逻辑编码节点：结果携带多卡 `dist_layout`（标记各卡负责的 `Q_slice`），延迟至 `stream` 层决定具体物化路线（`offline_rns / coeff_gpu / online_gpu`）；动态输入（`is_const=false`）只能走在线编码 |
 | `flow.ext_call` | `flow.ext_call @bench_foo(%args...) {side_effect: "none"\|"io"} -> (%outs...)` | **v0 仅同步宿主 C++ 外调**（由独立宿主编排层引入，收发普通主机标量/张量） |
 | `flow.tensor.transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 显式跨卡/主机搬运（含已规划的传输路线） |
 | `flow.dist.split` / `gather` / `reshard` | `(%in) {src_layout, dst_layout} -> tensor<...>` | 在多卡分布布局间做显式切分/拼装/重分布（Verifier 检查下标覆盖且不交叠） |
@@ -138,9 +141,11 @@
 ### 6.1 Types
 - `!stream.resource<external>`：函数 I/O
 - `!stream.resource<persistent>`：常驻表（如 `vm.initializer` 派生的 NTT 旋转因子表）
-- `!stream.resource<slot>`：**编译器静态管理的显式预取槽（用于 `@evk` / 大 `@pt` 的 N 槽 Ring Buffer，单一所有权，消灭 Runtime 动态 LRU 驱逐竞态！）**
-- `!stream.resource<transient>`：函数内临时中间结果（打入每卡 Arena）
+- `!stream.resource<slot>`：**编译器静态管理的显式预取槽（用于 `@evk` 以及 `@raw / @coeff / @pt` 明文流式预取的 N 槽 Ring Buffer，单一所有权，消灭 Runtime 动态 LRU 驱逐竞态！）**
+- `!stream.resource<transient>`：函数内临时中间结果（打入每卡 Arena，涵盖密文中间值与在线编码的临时 FFT/NTT workspace）
 - `!stream.timepoint`：异步因果完成点
+
+> **注**：`stream` **不新增**专门的 `stream.encode` Op；`flow.encode_plain` 在 `stream` 前置步骤中直接展开为现有的 `stream.param.load`（加载 `@pt / @coeff / @raw`）+ `stream.cmd.dispatch`（执行 GPU/CPU 编码或 `mod_q+NTT` 核），全部纳入同一提交图判环与显存峰值账本。
 
 ### 6.2 核心 Ops
 

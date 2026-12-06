@@ -14,7 +14,7 @@
 1. **进门真机体检**：校验 `.hefra` 离线包完整性与字节码安全、实测本机多卡与 P2P 连通、**真刀真枪预留出显存**，选中首个达标的离线 Plan；
 2. **极简 2 槽 VM 听话跑脚本**：只维护 `i64` 和真正原子引用计数的 `HefraVmRef` 两类槽位，按字节码顺序发命令、调同步宿主函数；
 3. **单机多卡并发与集合通信**：用无回绕独占事件池实现单机本地向量时钟 `Fence`，用集中式成组提交管好单进程多卡 NCCL；
-4. **大参数安全异步搬运**：按编译器算好的多 Span 切片，把静态 `@pt` 和租户专属的 `@evk` 经 Copy 队列异步倒腾进指定显存槽。
+4. **大参数安全异步搬运**：按编译器算好的多 Span 切片，把只读模型参数（`@raw` / `@coeff` / `@pt`，由各 Plan 决定交付哪种表示）和租户专属的 `@evk` 经 Copy 队列异步倒腾进指定显存槽。**参数仓本身只搬字节、绝不在 Runtime 里偷偷跑编码器。**
 
 ---
 
@@ -32,14 +32,14 @@ IREE 的 HAL 非常全面但接口很重。Hefra v0 只保留 FHE 真正绕不�
 
 ---
 
-## 三、为什么数据必须“三分天下”：`vm.rodata` / `@pt` / `@evk`？
+## 三、为什么数据必须“三分天下”：`vm.rodata` / 模型明文参数（`@raw/@coeff/@pt`）/ `@evk`？
 
 FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态数据混在一起会立刻踩爆显存和部署安全：
 
 | 数据类别 | 典型体量 | 归属与生命周期 | Hefra 的处理方式 |
 | :--- | :--- | :--- | :--- |
-| **RNS 素数种子 & NTT 旋转因子表** | 种子仅几 KB；展开表几 MB~几十 MB | 跟随 `CryptoContext`，全会话只读常驻 | 只把几 KB 素数与原根规范放进 `vm.rodata`；启动时由 `vm.initializer` 按版本化确定性算法**现场派生并校验**常驻显存表，既让离线包极小，又避免运行时每次重算 |
-| **预编码静态明文 `@pt`** | 几十 MB ~ 数 GB | 属于模型/程序，多用户共享 | Stage 1 离线编好存为内容寻址只读文件（支持 mmap），通过固定容量的 **Pinned Staging Ring Buffer** 异步分块搬运进 GPU |
+| **RNS 素数种子 & FFT/NTT 旋转因子表** | 种子仅几 KB；展开表几 MB~几十 MB | 跟随 `CryptoContext`，全会话只读常驻 | 只把几 KB 素数与原根规范放进 `vm.rodata`；启动时由 `vm.initializer` 按版本化确定性算法**现场派生并校验**常驻显存表，既让离线包极小，又避免运行时每次重算 |
+| **模型明文权重（`@raw` / `@coeff` / `@pt`）** | 原始 `@raw` 为 $4N$；`@coeff` 为 $8N$；全量 `@pt` 为 $8NL$ | 属于模型/程序，多用户共享 | 由 Stage 2 的 `stream` 编码规划按明文决定离线交付哪种表示（部署只打包该 Plan 实际需要的那一份，绝不冗余带三份！），统一以内容寻址只读文件挂载（支持 mmap + 固定容量 **Pinned Staging Ring Buffer** 异步分块搬运进显存槽）；在线编码核作为普通 `Executable` Dispatch 跑在计算队列上，**`ParamStore` 永远只管搬字节，不调编码器** |
 | **用户评估密钥 `@evk`**（Relin / Rot / Conj） | **数 GB ~ 数十 GB**（远超单卡显存！） | **属于具体加密用户/租户**，绝不能打进通用模型包！ | 独立挂载为 `@evk` 参数仓（换用户请求只换挂载的 keyset 句柄，不重加载模型），由 Copy 队列按 **Q 前缀 + P 尾部多 Span** 异步搬入编译器指定的预取槽 |
 
 ---
@@ -83,7 +83,7 @@ FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态
 
 ### 暗雷 4：离线 AOT 启动体检绝不能“纸上谈兵”
 - 离线包落盘必须用纯小端定长 64B Header + 64B TOC（全相对 `offset/length` + SHA-256，canonical JSON META，零 C 指针）；
-- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `@pt/@evk` 的 `context_id/keyset_id/方向/每个 Span`、并**真机实际分配预留出每卡 Arena、预取槽、workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
+- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `@raw/@coeff/@pt/@evk` 的描述符、`context_id/keyset_id/方向/每个 Span` 与摘要、并**真机实际分配预留出每卡 Arena（含在线编码 workspace）、预取槽、library workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
 
 ---
 

@@ -16,11 +16,11 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 
 我们在讨论离线 AOT 和多卡硬件感知时已经把边界划得非常清楚：
 
-1. **Stage 1（`fhe → rns` + 离线明文预编码）：纯密码学世界，100% 硬件无关。**
-   - 解决：非线性怎么展开成多项式、全图乘法深度有多深、真实 60 位以内素数链怎么选、每条边的精确有理数 Scale 怎么严丝合缝对齐、输入幅值 headroom 和总模数安全够不够、静态大明文权重怎么离线编码成 `@pt` blobs。
-   - **关键产出**：一个**可独立落盘、可跨进程重载**的自包含工件目录 `model.s1/`（`program.rns.mlirbc` + `interface.json` + 内容寻址 `@pt` blobs）。删掉 Python 前端和原始权重，换台机器照样能直接进 Stage 2！改显卡、换 NVLink/PCIe 拓扑、调多卡亲和性，**Stage 1 一毫秒都不用重跑**。
+1. **Stage 1（`fhe → rns` + 收集紧凑 `raw` 权重）：纯密码学世界，100% 硬件无关。**
+   - 解决：非线性怎么展开成多项式、全图乘法深度有多深、真实 60 位以内素数链怎么选、每条边的精确有理数 Scale 怎么严丝合缝对齐、输入幅值 headroom 和总模数安全够不够，以及把静态大权重校验去重为紧凑的 `raw_blobs/`。
+   - **关键产出**：一个**可独立落盘、可跨进程重载**且**极度紧凑**的自包含工件目录 `model.s1/`（`program.rns.mlirbc` + `interface.json` + 内容寻址 `raw_blobs/`）。删掉 Python 前端和原始权重文件，换台机器照样能直接进 Stage 2！改显卡、换 NVLink/PCIe 拓扑、换明文编码策略或调多卡亲和性，**Stage 1 一毫秒都不用重跑**。
 2. **Stage 2（`rns → flow → stream → hal → vm` + Native Codegen）：纯系统与单机多卡执行世界，100% 不改密码学语义。**
-   - 解决：按 Limb/Digit/Batch 把大密文切到多张 GPU、做无溢出的跨卡集合通信、合并连续逐元素算子、用静态 N 槽 Ring Buffer 排双队列 `@evk` 预取并判环、做每卡显存峰值校验与 Arena 打包、生成 CPU/CUDA 可执行包。
+   - 解决：按 Limb/Digit/Batch 把大密文切到多张 GPU、做无溢出的跨卡集合通信、合并连续逐元素算子、在 `stream` 阶段按明文选定最划算的编码物化路线（`offline_rns / coeff_gpu / online_gpu`）、用静态 N 槽 Ring Buffer 排双队列预取并判环、做每卡显存峰值校验与 Arena 打包、生成 CPU/CUDA 可执行包。
 
 ---
 
@@ -66,22 +66,43 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 
 ---
 
-### 3. 为什么必须把“离线明文预编码”留在 Stage 1，并把验证门禁拆成 Gate 1A + Gate 1B？
+### 3. 为什么 Stage 1 只存紧凑 `raw`（冻结数学语义），而把“离线 / 混合 / 在线编码”推迟到 Stage 2 的 `stream` 层？
 
-早期草稿曾犯过两个很隐蔽的逻辑打架：
-1. **“先把证据烧了再查案”**：如果把验证门禁全放在 `rns` 之后，此时 `fhe.add` 早就被拆成了 `rns.poly_add`，而 `!rns.poly` 上根本没有 Scale，你也分不清一个 `poly_add` 是密文加还是 KeySwitch 内部的累加！
-2. **“门禁禁了 `fhe.*`，Stage 2 却还在找 `fhe.const_raw`”**：如果把离线明文预编码放进 Stage 2，就会逼着 `fhe.const_raw` 穿透 Stage 1 出口，甚至出现用 `tensor` 替换 `!rns.pt` 的类型错乱。
+这里要拆开两件原本容易混为一谈的事：**“明文在数学上等于什么值”** 和 **“明文在磁盘/PCIe 上怎么存、在哪儿编”**。
 
-**现在的干净解法**：
-- **Gate 1A（还在 `fhe` 擦除之前）**：在密文语义完整时，独立核查所有精确有理数 Scale 匹配、稳态漂移带、明文精度底线、输入幅值 headroom 和总公开模数 $\log_2(|Q_{\max}||P|)$ 安全表；
-- **Pass 1.4 离线常量预编码留在 Stage 1**：它纯属数学计算，完全不依赖硬件！编完直接写出内容寻址的 `@pt` blobs 并原地换成 `rns.pt_ref`，Stage 1 磁盘工件干净到零 `fhe.*`、零 raw 路径；
-- **Gate 1B（从磁盘重载 `rns` 工件进入 Stage 2 之前）**：核查白名单、有序基、NTT/Coeff 域、digit 覆盖、EVK 方向和 `@pt` 摘要。因为 `convert-fhe-to-rns` 是受单测保护的 L0 受信转换器，Gate 1B **不做**过度防御的“RNS 逆向重构高层算术见证器”，语义等价交由 M0 独立大整数参考实现逐系数对拍。
+- **如果强行在 Stage 1 把所有权重全编码成 RNS 明文，会发生严重的体积与带宽膨胀**：
+  - 一份满实槽 `f64[N/2]` 原始权重是 $4N$ 字节；编成完整 RNS/NTT 明文 `uint64_t[L, N]` 是 $8NL$ 字节——**膨胀倍数高达 $2L$（20~30 层 limb 就是 40×~60×！）**。对于数百 MB 到数 GB 的神经网络/大模型权重，这会直接把 Stage 1 工件和 PCIe H2D 带宽打穿。
+- **为什么之前曾担心后移会弄脏 Stage 1/2 边界？**
+  - 早期草稿怕 Stage 2 还要去翻 `fhe.const_raw` 或打开前端文件路径。现在我们在 Stage 1 就把 `fhe.const_raw` 转为内容寻址的 `rns.raw_ref`（指向 `model.s1/raw_blobs/<sha256>.bin`），而把求解出的精确 `basis` 和有理数 `scale` 留在 `rns.encode_ckks` 上。
+  - **两全其美**：Stage 1 依然 100% 冻结了数学结果、零 `fhe.*`、删掉源码仍可跨进程重载；而且同一份 raw 权重被多个不同 `(level, scale)` 的消费者使用时，磁盘上**只存一份 raw**！
+- **Gate 1A 与 Gate 1B 的分工依然清清楚楚**：
+  - **Gate 1A（还在 `fhe` 擦除之前）**：在密文语义完整时，独立核查精确有理数 Scale 匹配、稳态漂移带、明文精度底线、输入幅值 headroom 和总公开模数 $\log_2(|Q_{\max}||P|)$ 安全表；
+  - **Gate 1B（从磁盘重载 `rns` 工件进入 Stage 2 之前）**：核查白名单、有序基、NTT/Coeff 域、digit 覆盖、EVK 方向以及每条 `rns.raw_ref` 的摘要/长度/类型匹配（不做重型逆向见证器，数学等价由 M0 参考库逐系数对拍兜底）。
 
 ---
 
-## 三、Stage 2（单机多卡 + 双队列异步）：朴素、真多卡、零死锁
+## 三、Stage 2（单机多卡 + `stream` 混合编码决策 + 双队列异步）
 
-### 1. v0 单机多卡为什么选定“Limb + Digit + Batch”三板斧？
+### 1. 多卡下的一笔关键带宽账：为什么必须在 `stream` 层按明文动态混用编码路线？
+
+在单机 $G$ 张卡按 Limb 切分 $L$ 个素数时（假设每张卡都需要这份明文），算一下**全机总 H2D 字节数**就能秒懂为什么绝不能“一刀切”：
+
+| 物化路线 | 传给每张 GPU 的数据 | 全机总 H2D 字节数 | GPU 额外计算 | 核心优缺点与适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`offline_rns`（纯静态离线）** | 仅本卡负责的 `Q_slice` NTT residues | **$8NL$** | 零计算 | **低层（$L \le G$，每卡只分到 1~2 个 limb）**、小常量或可常驻显存的高复用权重最划算 |
+| **`coeff_gpu`（阶段拆分混合）** | 编译机做完精确 IFFT+缩放+舍入后的有符号整数系数 `i64[N]` | **$8NG$** | 仅整数 `mod q_i + NTT`（无浮点 IFFT） | **高层大权重（$L \gg G$）首选紧凑路线**：体积与 limb 数无关，且因浮点舍入只在编译机走参考编码器做一次，与 `offline_rns` **100% 逐 residue 比特一致**！ |
+| **`online_gpu`（纯明文在线）** | 原始槽值 `f64[N/2]`（或 `f32`） | **$4NG$**（`f32` 为 $2NG$） | 完整 GPU `IFFT + 缩放 + 舍入 + mod_q + NTT` | 磁盘与传输最极限紧凑（比 `coeff_gpu` 再省一半），适合 PCIe 极紧且 GPU 算力有余的场景 |
+
+看两组具体数字就豁然开朗：
+- **高层（$L=24, G=4$）**：`offline_rns` 总共要搬 $192N$，`coeff_gpu` 只要 $32N$（省 6 倍），`online_gpu` 只要 $16N$（省 12 倍）！
+- **低层（$L=4, G=4$，每卡只管 1 个 limb）**：`offline_rns` 总共也只搬 $32N$ 且零 GPU 计算；如果全图硬走 `coeff_gpu`，同样搬 $32N$ 反而白跑 4 次 NTT！
+
+所以我们的设计极其干净：**把“单份明文的切点（`offline_rns` / `coeff_gpu` / `online_gpu`）”和“整张图按明文混用（`auto`）”彻底解耦**，放到 `stream` 层结合每卡实际 `Q_slice` 长度、实际准备次数（注意：结果能留在槽里复用 10 次 vs 被覆写后重装 10 次，代价天差地别！）和显存/workspace 预算逐份拍板：
+- **`coeff_gpu` 的安全底线**：Stage 2 对实际舍入整数系数逐个检查能否装进有符号 `i64`——超宽时 `auto` 自动退回 `offline_rns`，强制 `coeff_gpu` 则报错（绝不静默截断）；
+- **`online_gpu` 的精度边界**：`offline_rns` 与 `coeff_gpu` 保证和 M0 参考库 100% 逐系数 bit-exact；`online_gpu` 因 GPU `fp64` IFFT 在半整数边界可能差 ±1 LSB（远小于 CKKS 加密噪声），以显式误差契约 + 跨卡确定性一致的 GPU 核开放，不破坏核心 bit-exact 门禁；
+- **为什么 v0 不把 Poseidon Waterline 的运行时动态水位准入塞进来？**：Hefra v0 已经有了编译器静态 N 槽、提交图判环和启动真实预留，在 `stream` 做静态按明文混合（`offline_rns` + `coeff_gpu` + `online_gpu`）就能吃到绝大部分收益，不需要再造一套运行时动态准入器和 CPU/GPU 动态抢活调度器（留作未来 L1/v1 扩展）。
+
+### 2. v0 单机多卡为什么选定“Limb + Digit + Batch”三板斧？
 单机多卡要真正跑出收益、又不能把编译器写炸，最实用的切分恰好就是这三种，且可以自然组合：
 1. **按 Limb 切分单条大密文**：每卡持有 $Q_\ell$ 的一个有序子集——逐元素模算术、NTT/INTT、自同构全部本地零通信跑；`rescale_last` 只需要把 1 个 top limb 的系数 `broadcast` 给其他卡（64K 槽仅 512 KB）；`mod_up` 和 `mod_down` 只需 `AllGather` 少量源 limb 或辅助基 $P$（通常仅 3~4 个 limb）！
 2. **按 Digit 切分 Hybrid KeySwitch**：FHE 显存最大的噩梦是几十 GB 的评估密钥 `@evk`。按 digit 把 `@evk` 切到多张卡，每卡只装自己那几个 digit 的 EVK 行，各自算出 partial `(u0_r, u1_r)`，再经 **`AllReduceMod`（或归约后切片）** 合并，最后统一做 `mod_down`——直接把单卡 EVK 显存压力线性除以卡数！
@@ -89,7 +110,7 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 
 **放置在 v0 保持朴素可控**：采用 **显式 `placement.json` + 透明的规则式默认放置器**，不做重型的多模板延迟/带宽自动搜索和自动 microbatch 流水线排程（留给 L1 `extensions/` 插件化演进）。
 
-### 2. 跨卡归约怎么保证 100% 比特精确不溢出？
+### 3. 跨卡归约怎么保证 100% 比特精确不溢出？
 一个致命常识：**原生 64 位整数求和 `ncclSum` 在 $2^{64}$ 处回绕，而模奇素数 $m$ 绝不等价于模 $2^{64}$！** 一旦发生 64 位溢出，算出来的就是纯垃圾。
 - 我们把 v0 素数上限锁在 **`m < 2^60`**，且每个 canonical 多项式系数都在 `[0, m)` 内。只要单机卡数 $G \le 16$，就有：
   $$\sum_{r=0}^{G-1} (m - 1) < 16 \cdot 2^{60} = 2^{64}$$
@@ -97,13 +118,13 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 - 所以直接走标准高速 `ncclAllReduce(ncclUint64, ncclSum)`（无需手写自定义 NCCL 算子！），紧跟一个极轻的本地 `rns.mod_reduce` kernel 归约回 `[0, m)`，既快又与 CPU 参考实现 100% 比特一致；若未来卡数超过安全界，自动回退为分块 `AllGather` + 本地模加。
 - 同时强制逻辑坐标对齐：归约位置必须严格对应同一 `(batch/ct, comp, target_limb, coeff)`，分到 0 个 digit 的卡必须发**同形零缓冲**，绝不私自跳过 collective 导致 NCCL 挂死！
 
-### 3. 显式静态 N 槽 EVK 预取 + 15 行拓扑判环（省掉几千行动态 LRU 代码）
+### 4. 显式静态 N 槽预取 + 15 行拓扑判环（省掉几千行动态 LRU 代码）
 因为 v0 是离线 AOT 静态图，我们在 `stream` 里直接给每张卡静态分配固定 $K$ 个 `!stream.resource<slot>`，每个 `stream.param.load` 显式写明目标槽 `%dst_slot` 并 `await` 上一轮所有读者的完成点。
 
 唯一可能踩的坑是**静态槽数不够引起的死锁环**：比如只给了 2 个槽，每槽放 1 行 EVK，但一个未分块的 `key_switch_inner` 要同时读 3 行——第 3 次 load 想覆写槽 0 必须等 kernel 读完第 1 行，可 kernel 又在等第 3 次 load 完才能跑，当场死锁！
 - **极简外科手术修法**：槽分配完成后，把所有队列 FIFO 边、`load → reader` 边、跨卡边和 `old_reader → overwrite` 边合成最终提交图，跑一遍 **15 行拓扑排序判环**！发现有环，就自动扩大槽位，或者把 `key_switch_inner` 按 digit 分块累加 canonical partial（最后统一 `mod_down`）；若仍装不进每卡显存预算，直接编译期拒编该 Plan！
 
-### 4. 重算子 Codegen 的务实分工
+### 5. 重算子 Codegen 的务实分工
 - 逐元素多项式模加/模减/模乘（含 128 位宽乘模约减 helper 与专用 ABI 入口包装）走上游 MLIR `linalg → scf/gpu → llvm/nvvm`，享受自动融合的红利；
 - NTT / INTT / BaseConv / KeySwitch 这几个极其吃手工微架构调优的重核，**绝不幻想第一天从 `linalg.generic` 自动长出媲美手写的 CUDA 代码**：M0 用精确 CPU 参考核定真值，M1/M2 直接支持经 `flow.extern_kernel` 挂接离线编好且带契约 sidecar 的预编译 `.cubin`，同时用逐元素核真实打通 MLIR→NVPTX 分支。
 
