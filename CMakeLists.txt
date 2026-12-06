@@ -33,6 +33,9 @@ include(cmake/Components.cmake)
 if(NOT HEFRA_PROFILE STREQUAL "default")
   list(APPEND HEFRA_MLIR_TARGETS "LLVM${LLVM_NATIVE_ARCH}CodeGen")
 endif()
+# ODS traits and interfaces are used even in a profile with no upstream dialects.
+list(APPEND HEFRA_MLIR_TARGETS MLIRBytecodeOpInterface MLIRControlFlowInterfaces
+  MLIRFunctionInterfaces MLIRInferTypeOpInterface MLIRSideEffectInterfaces)
 foreach(target IN LISTS HEFRA_MLIR_TARGETS)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "The selected MLIR package does not provide ${target}")
@@ -41,6 +44,12 @@ endforeach()
 
 add_library(hefraCompiler STATIC
   src/Dialect/Registration.cpp
+  src/Dialect/FHE/FHEDialect.cpp
+  src/Dialect/RNS/RNSDialect.cpp
+  src/Dialect/Flow/FlowDialect.cpp
+  src/Dialect/Stream/StreamDialect.cpp
+  src/Dialect/HAL/HALDialect.cpp
+  src/Dialect/VM/VMDialect.cpp
   src/Transforms/Passes.cpp)
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(hefraCompiler PUBLIC cxx_std_17)
@@ -58,9 +67,33 @@ if(NOT LLVM_ENABLE_RTTI)
   endif()
 endif()
 
-include(cmake/AddHefraDialect.cmake)
 include(cmake/PythonBindings.cmake)
+# BuildMLIR consumes this tool target alongside the selected upstream libraries.
+list(APPEND HEFRA_MLIR_TARGETS mlir-tblgen)
 hefra_add_python_bindings()
+
+include(cmake/AddHefraDialect.cmake)
+hefra_add_dialect(fhe    include/hefra/Dialect/FHE/FHEDialect.td)
+hefra_add_dialect(rns    include/hefra/Dialect/RNS/RNSDialect.td)
+hefra_add_dialect(flow   include/hefra/Dialect/Flow/FlowDialect.td)
+hefra_add_dialect(stream include/hefra/Dialect/Stream/StreamDialect.td)
+hefra_add_dialect(hal    include/hefra/Dialect/HAL/HALDialect.td)
+hefra_add_dialect(vm     include/hefra/Dialect/VM/VMDialect.td)
+
+# Declare this source group *after* PythonBindings has set native include paths.
+# MLIR 23 uses a local Python target's INCLUDE_DIRECTORIES as a single source
+# root; a subsequent directory-wide include_directories() corrupts that root.
+get_property(dialects GLOBAL PROPERTY HEFRA_ODS_DIALECTS)
+foreach(dialect IN LISTS dialects)
+  list(APPEND ods_python_files "dialects/${dialect}.py")
+endforeach()
+declare_mlir_python_sources(HefraODSPythonSources
+  ROOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ods" SOURCES ${ods_python_files})
+add_mlir_python_sources_target(HefraODSPython
+  SOURCES_TARGETS HefraODSPythonSources
+  OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/mlir-python/hefra/_mlir"
+  INSTALL_DIR "python/hefra/_mlir" INSTALL_COMPONENT HefraPythonModules)
+add_dependencies(HefraPythonModules HefraODSPython)
 
 # No debug info or LTO bitcode; keep object files ready for section GC.
 set_property(TARGET hefraCompiler PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
