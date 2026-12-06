@@ -30,7 +30,9 @@ class LayerSpecValidationTest(unittest.TestCase):
             packaged=True,
             auto_expose_py=True,
             pass_prefix_template="kern-{hyphen}-",
+            ext_func_prefix_template="kern_{name}_",
         )
+        self.assertEqual(layer.default_ext_func_prefix("ntt_opt"), "kern_ntt_opt_")
         self.assertEqual(layer.default_pass_prefix("ntt_opt"), "kern-ntt-opt-")
         self.assertEqual(validate_layers((*layers.LAYERS, layer))[-1], layer)
 
@@ -51,6 +53,9 @@ class LayerSpecValidationTest(unittest.TestCase):
             {"directory": "experiments", "package": "exp", "default_enabled": 1},
             {"directory": "experiments", "package": "exp", "packaged": "yes"},
             {"directory": "experiments", "package": "exp", "auto_expose_py": 0},
+            {"directory": "experiments", "package": "exp", "ext_func_prefix_template": ""},
+            {"directory": "experiments", "package": "exp", "ext_func_prefix_template": "{unknown}"},
+            {"directory": "experiments", "package": "exp", "ext_func_prefix_template": "bad-{name}"},
             {"directory": "experiments", "package": "exp", "pass_prefix_template": ""},
             {"directory": "experiments", "package": "exp", "pass_prefix_template": "{unknown}-"},
             {"directory": "experiments", "package": "exp", "pass_prefix_template": "1bad-{hyphen}-"},

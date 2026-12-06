@@ -5,7 +5,12 @@
 from importlib import import_module as _import_module
 
 _native = _import_module("hefra._mlir._mlir_libs.{{ ext.native_module }}")
+{% if ext.has_passes %}
 register_passes = _native.register_passes
+{% endif %}
+{% if ext.has_host_funcs %}
+register_ext_funcs = _native.register_ext_funcs
+{% endif %}
 
 {% endif %}
 __hefra_extension__ = {{ ext.id | py_repr }}
@@ -13,7 +18,10 @@ __hefra_module__ = {{ ext.python_module | py_repr }}
 __hefra_pass_prefix__ = {{ ext.pass_prefix | py_repr }}
 __hefra_derived_from__ = {{ ext.derived_from | py_repr }}
 __all__ = [
-{% if ext.sources %}
+{% if ext.has_host_funcs %}
+    "register_ext_funcs",
+{% endif %}
+{% if ext.has_passes %}
     "register_passes",
 {% endif %}
 ]

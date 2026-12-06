@@ -44,6 +44,35 @@ endif()
 
 {% for ext in extensions %}
 # Extension: {{ ext.id }} -> {{ ext.python_module }}
+{% if ext.has_cuda_kernels %}
+# Device sidecars are offline-only: never enable CUDA as a host language or
+# link cudart into the CAPI. Compile for an explicit SM, not the build GPU.
+if(HEFRA_PROFILE STREQUAL "aot-cuda")
+  set(HEFRA_CUDA_ARCH "$ENV{HEFRA_CUDA_ARCH}" CACHE STRING "SM for offline CUBINs, e.g. 90")
+  if(NOT HEFRA_CUDA_ARCH MATCHES "^[0-9]+[af]?$")
+    message(FATAL_ERROR "Set HEFRA_CUDA_ARCH for the selected CUDA kernels")
+  endif()
+  find_program(HEFRA_NVCC nvcc REQUIRED)
+  set(_device_outputs)
+{% for cu in ext.cuda_kernels %}
+  set(_rel "_kernels/sm_${HEFRA_CUDA_ARCH}/{{ cu }}.cubin")
+  set(_out "${PROJECT_BINARY_DIR}/mlir-python/hefra/{{ ext.package }}/{{ ext.name }}/${_rel}")
+  cmake_path(GET _out PARENT_PATH _out_dir)
+  add_custom_command(OUTPUT "${_out}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out_dir}"
+    COMMAND "${HEFRA_NVCC}" --cubin "-arch=sm_${HEFRA_CUDA_ARCH}" -I "{{ ext.root_dir }}"
+            -I "${PROJECT_SOURCE_DIR}/include" -MD -MF "${_out}.d"
+            "{{ ext.root_dir }}/{{ cu }}" -o "${_out}"
+    DEPFILE "${_out}.d" DEPENDS "{{ ext.root_dir }}/{{ cu }}" VERBATIM)
+  list(APPEND _device_outputs "${_out}")
+  cmake_path(GET _rel PARENT_PATH _subdir)
+  install(FILES "${_out}" DESTINATION "python/hefra/{{ ext.package }}/{{ ext.name }}/${_subdir}"
+          COMPONENT HefraPythonModules)
+{% endfor %}
+  add_custom_target(HefraDeviceKernels_{{ ext.slug }} DEPENDS ${_device_outputs})
+  list(APPEND hefra_extension_device_targets HefraDeviceKernels_{{ ext.slug }})
+endif()
+{% endif %}
 {% for target in ext.mlir_targets %}
 if(NOT TARGET "{{ target }}")
   message(FATAL_ERROR "The selected MLIR package does not provide {{ target }} (required by {{ ext.id }})")
@@ -77,34 +106,53 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(HefraExtObj_{{ ext.slug }} PRIVATE
     -g0 -fno-exceptions -ffunction-sections -fdata-sections)
 endif()
-target_compile_definitions(HefraExtObj_{{ ext.slug }} PRIVATE
+set(_hefra_ext_defs
+{% if ext.has_passes %}
   HEFRA_EXT_REGISTER_SYMBOL={{ ext.register_symbol }}
+  HEFRA_EXT_PASS_PREFIX="{{ ext.pass_prefix }}"
+{% endif %}
+{% if ext.has_host_funcs %}
+  HEFRA_EXT_REGISTER_FUNCS_SYMBOL={{ ext.register_ext_funcs_symbol }}
+  HEFRA_EXT_FUNC_PREFIX="{{ ext.ext_func_prefix }}"
+{% endif %}
   HEFRA_EXT_ID="{{ ext.id }}"
-  HEFRA_EXT_NAMESPACE={{ ext.cpp_namespace }}
-  HEFRA_EXT_PASS_PREFIX="{{ ext.pass_prefix }}")
+  HEFRA_EXT_NAMESPACE={{ ext.cpp_namespace }})
+target_compile_definitions(HefraExtObj_{{ ext.slug }} PRIVATE ${_hefra_ext_defs})
 
 set(_hefra_ext_preproc_args_{{ ext.slug }})
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   list(APPEND _hefra_ext_preproc_args_{{ ext.slug }}
     --compiler "${CMAKE_CXX_COMPILER}"
+    --cpp-flag=-fno-exceptions --cpp-flag=-fPIC
     --project-root "${PROJECT_SOURCE_DIR}"
     --include-dir "{{ ext.root_dir }}"
     --include-dir "${PROJECT_SOURCE_DIR}/include")
   foreach(_hefra_sys_inc IN LISTS MLIR_INCLUDE_DIRS LLVM_INCLUDE_DIRS)
     list(APPEND _hefra_ext_preproc_args_{{ ext.slug }} --system-include-dir "${_hefra_sys_inc}")
   endforeach()
+  if(NOT LLVM_ENABLE_RTTI)
+    list(APPEND _hefra_ext_preproc_args_{{ ext.slug }} --cpp-flag=-fno-rtti)
+  endif()
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _config)
+  separate_arguments(_config_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_config}}")
+  foreach(_flag IN LISTS _config_flags _hefra_ext_llvm_defs)
+    list(APPEND _hefra_ext_preproc_args_{{ ext.slug }} "--cpp-flag=${_flag}")
+  endforeach()
+  # Includes directory definitions added after this template was included.
   list(APPEND _hefra_ext_preproc_args_{{ ext.slug }}
-    --define "HEFRA_EXT_REGISTER_SYMBOL={{ ext.register_symbol }}"
-    --define "HEFRA_EXT_ID=\"{{ ext.id }}\""
-    --define "HEFRA_EXT_NAMESPACE={{ ext.cpp_namespace }}"
-    --define "HEFRA_EXT_PASS_PREFIX=\"{{ ext.pass_prefix }}\"")
+    "--define=$<JOIN:$<TARGET_PROPERTY:HefraExtObj_{{ ext.slug }},COMPILE_DEFINITIONS>,$<SEMICOLON>--define=>")
 endif()
 
 add_custom_command(
   OUTPUT "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked"
   COMMAND "${Python3_EXECUTABLE}" -B -m hefra.check_extension
           --extension-id "{{ ext.id }}"
-          --register-symbol "{{ ext.register_symbol }}"
+{% if ext.has_passes %}
+          --register-passes-symbol "{{ ext.register_symbol }}"
+{% endif %}
+{% if ext.has_host_funcs %}
+          --register-ext-funcs-symbol "{{ ext.register_ext_funcs_symbol }}"
+{% endif %}
           --namespace "{{ ext.cpp_namespace }}"
           --nm "${CMAKE_NM}"
           --source-root "{{ ext.root_dir }}"
@@ -120,7 +168,12 @@ add_custom_command(
   DEPENDS HefraExtObj_{{ ext.slug }} $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
           "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
           "${PROJECT_SOURCE_DIR}/python-core/layers.py"
+{% if ext.has_passes %}
           "${PROJECT_SOURCE_DIR}/include/hefra/Extension.h"
+{% endif %}
+{% if ext.has_host_funcs %}
+          "${PROJECT_SOURCE_DIR}/include/hefra/ExtFunc.h"
+{% endif %}
           "${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake"
 {% for src in ext.sources %}
           "{{ ext.root_dir }}/{{ src }}"
@@ -129,7 +182,7 @@ add_custom_command(
           "{{ ext.root_dir }}/{{ hdr }}"
 {% endfor %}
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  COMMAND_EXPAND_LISTS
+  COMMAND_EXPAND_LISTS VERBATIM
   COMMENT "Checking hygiene and symbol isolation for {{ ext.id }}")
 add_custom_target(HefraExtCheck_{{ ext.slug }}
   DEPENDS "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked")

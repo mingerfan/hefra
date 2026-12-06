@@ -16,7 +16,9 @@ from types import ModuleType
 
 from .components import read_manifest, select_components
 from .dependencies import DependencyError, build_lock, require_ready
-from .extension_spec import validate_derived_from
+from .extension_spec import ExtensionSpec, validate_derived_from
+from .layers import LayerSpec
+from .profiles import resolve_profile
 from .extensions import (
     merge_extension_components,
     resolve_and_load_extensions,
@@ -43,6 +45,7 @@ class PreparedBuild:
     components: dict
     extensions: dict
     packaged: bool = False
+    profile: str = "default"
 
 
 _native_lock = RLock()
@@ -90,7 +93,8 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
     """Strictly validate a parsed ``_bundle_manifest.json`` payload."""
     if not isinstance(payload, dict):
         raise BuildError(f"Malformed Hefra bundle manifest (expected JSON object): {source}")
-    if type(payload.get("schema")) is not int or payload.get("schema") != 1:
+    schema = payload.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
         raise BuildError(f"Unsupported Hefra bundle manifest schema in {source}.")
 
     python_meta = payload.get("python")
@@ -154,6 +158,13 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
             "default_enabled": default_enabled,
             "packaged": packaged,
         }
+        if schema == 2:
+            template = item.get("ext_func_prefix_template")
+            try:
+                LayerSpec(directory, package, ext_func_prefix_template=template)
+            except ValueError as error:
+                raise BuildError(f"Invalid layer in Hefra bundle manifest {source}: {error}") from error
+            clean_layer["ext_func_prefix_template"] = template
         layers_by_dir[directory] = clean_layer
         seen_pkgs.add(package)
         validated_layers.append(clean_layer)
@@ -189,6 +200,21 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
             raise BuildError(
                 f"Invalid metadata for extension {ext_id!r} in Hefra bundle manifest: {source}"
             )
+        bits = {"has_passes": has_native, "has_host_funcs": False, "has_cuda_kernels": False}
+        if schema == 2:
+            bits = {key: entry.get(key) for key in bits}
+            if (any(type(value) is not bool for value in bits.values())
+                    or has_native != (bits["has_passes"] or bits["has_host_funcs"])):
+                raise BuildError(f"Invalid capability bits for {ext_id!r} in Hefra bundle manifest: {source}")
+            kernels = entry.get("cuda_kernels", {})
+            if (not isinstance(kernels, dict) or bool(kernels) != bits["has_cuda_kernels"]
+                    or not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d)
+                               for d in kernels.values())):
+                raise BuildError(f"Invalid CUDA resource hashes for {ext_id!r}: {source}")
+            try:
+                ExtensionSpec(cuda_kernels=tuple(kernels))
+            except ValueError as error:
+                raise BuildError(f"Invalid CUDA resource path for {ext_id!r}: {error}") from error
         if derived_from is not None:
             try:
                 validate_derived_from(derived_from)
@@ -204,12 +230,14 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
             "python_module": python_module,
             "pass_prefix": pass_prefix,
             "has_native": has_native,
+            **bits,
+            **({"cuda_kernels": dict(kernels)} if schema == 2 else {}),
             "packaged": packaged,
             "derived_from": derived_from,
         }
 
     return {
-        "schema": 1,
+        "schema": schema,
         "python": dict(python_meta),
         "dialects": dialects,
         "passes": passes,
@@ -249,6 +277,7 @@ def _current_selection(
     extensions: str | None = None,
     script_extension: str | None = None,
     extra_extensions: tuple[str, ...] = (),
+    profile: str | None = None,
 ) -> tuple[dict, dict]:
     selected_exts = resolve_and_load_extensions(
         ROOT,
@@ -256,7 +285,7 @@ def _current_selection(
         script_extension=script_extension,
         extra_extensions=extra_extensions,
     )
-    merged = merge_extension_components(read_manifest(), selected_exts)
+    merged = merge_extension_components(read_manifest(profile=profile), selected_exts)
     selected_comps = select_components(merged, dialects, passes)
     validate_extension_component_requirements(
         selected_comps,
@@ -316,6 +345,7 @@ def build_native(
     script_extension: str | None = None,
     extra_extensions: tuple[str, ...] = (),
     install_prefix: Path | None = None,
+    profile: str | None = None,
 ) -> Path:
     """Refresh both build trees and make the selected extension bundle available."""
     global _prepared
@@ -330,6 +360,7 @@ def build_native(
         _prepared = None
         _prepared = _build_native(
             dialects, passes, extensions, script_extension, tuple(extra_extensions), install_prefix,
+            resolve_profile(profile).name,
         )
         return _prepared.build_dir
 
@@ -362,6 +393,7 @@ def _build_native(
     script_extension: str | None,
     extra_extensions: tuple[str, ...],
     install_prefix: Path | None = None,
+    profile: str = "default",
 ) -> PreparedBuild:
     if not (ROOT / "CMakePresets.json").is_file() or not (ROOT / "CMakeLists.txt").is_file():
         raise BuildError(
@@ -379,6 +411,7 @@ def _build_native(
             raise BuildError(f"Required build tool not found: {tool}")
 
     selection, selected_exts = _current_selection(
+        profile=profile,
         dialects=dialects,
         passes=passes,
         extensions=extensions,
@@ -390,7 +423,6 @@ def _build_native(
     )
 
     build_root = ROOT / "build"
-    llvm_build = build_root / "llvm"
     project_build = build_root / "release"
     is_custom_profile = (
         dialects is not None
@@ -399,24 +431,20 @@ def _build_native(
         or script_extension is not None
         or bool(extra_extensions)
     )
-    if is_custom_profile:
-        # Keep scoped/opt-in and per-ABI builds physically isolated from default and other profiles.
-        profile_key = (
-            _registration_filename(),
-            dialects,
-            passes,
-            cmake_extensions,
-            tuple(selected_exts),
-        )
-        profile = hashlib.sha256(repr(profile_key).encode()).hexdigest()[:16]
-        project_build = build_root / "profiles" / profile
     with build_lock(build_root):
         try:
-            require_ready(ROOT)
+            layout = require_ready(ROOT, profile)
         except DependencyError as error:
             raise BuildError(str(error)) from error
+        llvm_build = layout.llvm_build
+        if is_custom_profile or profile != "default":
+            key = (_registration_filename(), dialects, passes, cmake_extensions, tuple(selected_exts))
+            if profile != "default":
+                key += (layout.fingerprint,)
+            project_build = build_root / "profiles" / hashlib.sha256(repr(key).encode()).hexdigest()[:16]
+        preset = "release" if profile == "default" else profile
         command("[1/3] Configuring Hefra and selecting MLIR components", [
-            "cmake", "--preset", "release", "-B", str(project_build),
+            "cmake", "--preset", preset, "-B", str(project_build),
             f"-DMLIR_DIR={llvm_build / 'lib/cmake/mlir'}",
             f"-DLLVM_DIR={llvm_build / 'lib/cmake/llvm'}",
             f"-DPython3_EXECUTABLE={sys.executable}",
@@ -442,6 +470,7 @@ def _build_native(
                 "--prefix", str(install_prefix),
             ])
         latest_selection, latest_exts = _current_selection(
+            profile=profile,
             dialects=dialects,
             passes=passes,
             extensions=extensions,
@@ -460,6 +489,7 @@ def _build_native(
             components=selection,
             extensions=selected_exts,
             packaged=False,
+            profile=profile,
         )
 
 
@@ -571,6 +601,7 @@ def load_native() -> ModuleType:
             build_native()
         assert _prepared is not None
         latest_components, latest_exts = _current_selection(
+            profile=_prepared.profile,
             dialects=_prepared.dialects,
             passes=_prepared.passes,
             extensions=_prepared.extensions_arg,

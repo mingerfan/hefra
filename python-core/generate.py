@@ -74,13 +74,17 @@ def render_extensions(selected_extensions: dict[str, dict]) -> dict[str, str]:
     bundle_payload = (
         active_packages,
         [
-            (ext["id"], ext["sources"], ext["python_sources"], ext["pass_prefix"])
+            (ext["id"], ext["sources"], ext["python_sources"], ext["pass_prefix"],
+             ext["registration_kinds"], ext["ext_func_prefix"], ext["cuda_kernels"])
             for ext in entries
         ],
     )
     bundle_key = hashlib.sha256(repr(bundle_payload).encode("utf-8")).hexdigest()[:16]
 
     rendered: dict[str, str] = {
+        "HostFnPrefixes.inc": "".join(
+            f'"{ext["ext_func_prefix"]}",\n' for ext in entries if ext["has_host_funcs"]
+        ),
         "extensions.cmake": environment.get_template("extensions.cmake.j2").render(
             extensions=entries,
             bundle_key=bundle_key,
@@ -103,7 +107,9 @@ def render_extension_watches(
     """Render scoped CMake CONFIGURE_DEPENDS watches derived from the active layer registry."""
     environment = _template_env()
     watch_plan = compute_watch_plan(selection, selected_extensions)
-    return environment.get_template("extensions-watch.cmake.j2").render(watch_plan=watch_plan)
+    return environment.get_template("extensions-watch.cmake.j2").render(
+        watch_plan=watch_plan, selected=selected_extensions.values(),
+    )
 
 
 def _python_abi_metadata() -> dict[str, str]:
@@ -125,13 +131,14 @@ def render_bundle_manifest(
 ) -> str:
     """Render portable runtime metadata (no host paths) for packaged wheel installs."""
     payload = {
-        "schema": 1,
+        "schema": 2,
         "python": _python_abi_metadata(),
         "dialects": list(selected_components["dialects"]),
         "passes": list(selected_components["passes"]),
         "layers": [
             {
                 "directory": layer.directory,
+                "ext_func_prefix_template": layer.ext_func_prefix_template,
                 "package": layer.package,
                 "default_enabled": layer.default_enabled,
                 "packaged": layer.packaged,
@@ -146,7 +153,11 @@ def render_bundle_manifest(
                 "name": entry["name"],
                 "python_module": entry["python_module"],
                 "pass_prefix": entry["pass_prefix"],
-                "has_native": bool(entry["sources"]),
+                **{bit: entry[bit] for bit in ("has_native", "has_passes", "has_host_funcs", "has_cuda_kernels")},
+                "cuda_kernels": {
+                    path: hashlib.sha256((Path(entry["root_dir"]) / path).read_bytes()).hexdigest()
+                    for path in entry["cuda_kernels"]
+                },
                 "packaged": bool(entry.get("packaged", False)),
                 "derived_from": entry.get("derived_from"),
             }

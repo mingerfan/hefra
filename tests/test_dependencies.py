@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from hefra.dependencies import DependencyError, lock_digest, require_ready
+from hefra.profiles import resolve_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,8 +53,9 @@ class InitializationTests(unittest.TestCase):
                 path = self.llvm_build / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
+            targets = next(arg[2:] for arg in args if arg.startswith('-DLLVM_TARGETS_TO_BUILD:'))
             (self.llvm_build / "CMakeCache.txt").write_text(
-                f"CMAKE_HOME_DIRECTORY:INTERNAL={self.source / 'llvm'}\n", encoding="utf-8"
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={self.source / 'llvm'}\n{targets}\n", encoding="utf-8"
             )
             if self.change_lock:
                 with (self.root / "deps.lock").open("a", encoding="utf-8") as stream:
@@ -73,6 +75,26 @@ class InitializationTests(unittest.TestCase):
         INIT["initialize"](self.root)
         self.assertEqual(self.cmake.call_count, 3)
         require_ready(self.root)
+
+    def test_profile_switch_reuses_source_but_never_reuses_another_configuration(self):
+        INIT['initialize'](self.root)
+        self.assertEqual(self.cmake.call_count, 2)
+        default_receipt = self.receipt
+        for name in ('aot-cpu', 'aot-cuda'):
+            selected = resolve_profile(name)
+            layout = selected.layout(self.root, lock_digest(self.root))
+            self.receipt, self.llvm_build = layout.receipt, layout.llvm_build
+            self.cmake.reset_mock()
+            INIT['initialize'](self.root, name)
+            INIT['initialize'](self.root, name)
+            self.cmake.assert_called_once()
+            self.assertIn(f'-DLLVM_TARGETS_TO_BUILD:STRING={selected.llvm_targets}', self.cmake.call_args.args[0])
+            self.assertEqual(require_ready(self.root, name), layout)
+            cache = self.llvm_build / 'CMakeCache.txt'
+            cache.write_text(cache.read_text().replace('STRING=Native', 'STRING=wrong'))
+            INIT['initialize'](self.root, name)
+            self.assertEqual(self.cmake.call_count, 2)
+        self.assertEqual(default_receipt.read_text(), lock_digest(self.root) + '\n')
 
     def test_failed_download_leaves_no_source_or_receipt(self):
         self.download_fails = True

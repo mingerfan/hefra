@@ -6,6 +6,7 @@ from threading import RLock
 from types import ModuleType
 
 from ..component_spec import CoreSpec, DialectSpec, PassSpec
+from ..profiles import resolve_profile
 
 COMPONENTS_DIR = Path(__file__).resolve().parent
 _description_lock = RLock()
@@ -16,7 +17,7 @@ class UnsupportedComponentError(ValueError):
     pass
 
 
-def read_manifest(directory: Path | None = None) -> dict:
+def read_manifest(directory: Path | None = None, *, profile: str | None = None) -> dict:
     """Collect a fresh, normalized snapshot from trusted Python descriptions.
 
     Recompile these small source files directly, rather than reusing timestamp-
@@ -27,9 +28,12 @@ def read_manifest(directory: Path | None = None) -> dict:
     manifest = {"core_targets": [], "dialects": {}, "passes": {}}
     if not directory.is_dir():
         raise ValueError(f"Component description directory does not exist: {directory}")
+    sets = resolve_profile(profile).component_sets
     with _description_lock:
         for path in sorted(directory.rglob("*.py")):
             relative = path.relative_to(directory)
+            if relative.parts[0] == "profiles" and relative.parts[1] not in sets:
+                continue
             if any(part.startswith("_") for part in relative.parts):
                 continue
             name = f"{__name__}.{'.'.join(relative.with_suffix('').parts)}"

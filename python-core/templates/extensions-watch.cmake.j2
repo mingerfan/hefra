@@ -1,4 +1,12 @@
 # Generated from Hefra layer and extension selection using Jinja2. Do not edit.
+{% for ext in selected if ext.cuda_kernels %}
+# Changes to device source bytes also change the portable resource hashes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+{% for cu in ext.cuda_kernels %}
+  "{{ ext.root_dir }}/{{ cu }}"
+{% endfor %}
+)
+{% endfor %}
 {% for layer in watch_plan.layers %}
 file(GLOB _hefra_watch_root_{{ layer.package }} CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/{{ layer.directory }}")
@@ -10,6 +18,8 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/{{ layer.directory }}")
       ${_hefra_watch_layer_{{ layer.package }}_manifests})
   endif()
   file(GLOB_RECURSE _hefra_watch_layer_{{ layer.package }}_sources CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.cu"
+    "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.cuh"
     "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.cpp"
     "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.h"
     "${PROJECT_SOURCE_DIR}/{{ layer.directory }}/*.hpp"
@@ -28,6 +38,8 @@ if(EXISTS "{{ ext.root_dir }}")
       ${_hefra_watch_ext_{{ ext.slug }}_manifest})
   endif()
   file(GLOB_RECURSE _hefra_watch_ext_{{ ext.slug }}_sources CONFIGURE_DEPENDS
+    "{{ ext.root_dir }}/*.cu"
+    "{{ ext.root_dir }}/*.cuh"
     "{{ ext.root_dir }}/*.cpp"
     "{{ ext.root_dir }}/*.h"
     "{{ ext.root_dir }}/*.hpp"
@@ -43,6 +55,8 @@ file(GLOB _hefra_watch_bare_root_{{ item.id }} CONFIGURE_DEPENDS
 if(EXISTS "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}")
   file(GLOB_RECURSE _hefra_watch_bare_sources_{{ item.id }} CONFIGURE_DEPENDS
     "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/hefra_ext.py"
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.cu"
+    "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.cuh"
     "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.cpp"
     "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.h"
     "${PROJECT_SOURCE_DIR}/{{ item.directory }}/{{ item.name }}/*.hpp"

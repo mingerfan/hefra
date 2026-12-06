@@ -229,8 +229,12 @@ def _spec_to_entry(
         sources = _discover_files(ext_dir, (".cpp",))
     else:
         sources = spec.sources
-    for rel in sources:
+    for rel in (*sources, *spec.cuda_kernels):
         _ensure_within(ext_dir / rel, ext_dir, ext_id, rel)
+    if sources and not spec.registration_kinds:
+        raise ValueError(f"Extension {ext_id} has C++ sources but no registration_kinds")
+    if not sources and "host_funcs" in spec.registration_kinds:
+        raise ValueError(f"Extension {ext_id} declares host_funcs without C++ sources")
 
     if spec.python_sources is None:
         if layer_spec.auto_expose_py:
@@ -244,7 +248,7 @@ def _spec_to_entry(
     for rel in python_sources:
         _ensure_within(ext_dir / rel, ext_dir, ext_id, rel)
 
-    if not sources and not python_sources:
+    if not sources and not python_sources and not spec.cuda_kernels:
         if has_manifest:
             raise ValueError(f"Extension {ext_id} declares neither C++ nor Python sources.")
         return {}
@@ -266,6 +270,14 @@ def _spec_to_entry(
         "packaged": layer_spec.packaged,
         "auto_expose_py": layer_spec.auto_expose_py,
         "sources": sources,
+        "registration_kinds": spec.registration_kinds,
+        "cuda_kernels": spec.cuda_kernels,
+        "cuda_headers": _discover_files(ext_dir, (".cuh",)) if spec.cuda_kernels else (),
+        "has_native": bool(sources),
+        "has_passes": bool(sources) and "passes" in spec.registration_kinds,
+        "has_host_funcs": bool(sources) and "host_funcs" in spec.registration_kinds,
+        "has_cuda_kernels": bool(spec.cuda_kernels),
+        "ext_func_prefix": layer_spec.default_ext_func_prefix(name),
         "headers": headers,
         "python_sources": python_sources,
         "mlir_targets": spec.mlir_targets,
@@ -282,6 +294,7 @@ def _spec_to_entry(
         "cpp_namespace": f"hefra_ext::{package}::{name}",
         "native_module": f"_hefra_ext_{slug}",
         "register_symbol": f"hefra_ext_register_{slug}",
+        "register_ext_funcs_symbol": f"hefra_ext_register_funcs_{slug}",
         "python_module": f"hefra.{package}.{name}",
     }
 
@@ -628,8 +641,14 @@ def compute_watch_plan(
 
 def _check_prefix_collisions(selected: dict[str, dict]) -> None:
     seen: dict[str, str] = {}
+    host_prefixes: set[str] = set()
     for ext_id, entry in selected.items():
-        if not entry["sources"]:
+        if entry["has_host_funcs"]:
+            prefix = entry["ext_func_prefix"]
+            if prefix in host_prefixes:
+                raise ValueError(f"Extension {ext_id!r} has a duplicate ext_func_prefix {prefix!r}")
+            host_prefixes.add(prefix)
+        if not entry["has_passes"]:
             continue
         prefix = entry["pass_prefix"]
         previous = seen.get(prefix)

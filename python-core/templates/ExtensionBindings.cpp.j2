@@ -4,14 +4,27 @@
 
 #include <stdexcept>
 
+{% if ext.has_passes %}
 extern "C" MLIR_CAPI_EXPORTED const char *{{ ext.register_symbol }}();
+{% endif %}
+{% if ext.has_host_funcs %}
+extern "C" MLIR_CAPI_EXPORTED const char *{{ ext.register_ext_funcs_symbol }}() noexcept;
+{% endif %}
 
 NB_MODULE({{ ext.native_module }}, module) {
   module.attr("__hefra_extension__") = "{{ ext.id }}";
   module.attr("__hefra_module__") = "{{ ext.python_module }}";
   module.attr("__hefra_pass_prefix__") = "{{ ext.pass_prefix }}";
+{% if ext.has_passes %}
   module.def("register_passes", [] {
     if (const char *error = {{ ext.register_symbol }}())
       throw std::runtime_error(error);
   });
+{% endif %}
+{% if ext.has_host_funcs %}
+  module.def("register_ext_funcs", [] {
+    if (const char *error = {{ ext.register_ext_funcs_symbol }}())
+      throw std::runtime_error(error);
+  });
+{% endif %}
 }
