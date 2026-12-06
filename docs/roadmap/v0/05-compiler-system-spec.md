@@ -1,0 +1,168 @@
+# 05. 编译系统详细规格（Spec）
+
+本文档定义 Hefra v0 的目录扩展布局、与现有 `hefra/` 源码对齐的 L0 构建与扩展链改造清单、离线 AOT CLI 与完备三级缓存键、纯 JSON 硬件/拓扑 Schema、L0 只读 `HwQuery` API、Python DSL 接入以及 v0 三步发布验收门禁（M0/M1/M2）。
+
+---
+
+## 一、与现有 `hefra/` 仓库对齐的 L0 改动清单（L0 维护者串行工程）
+
+所有路径相对 `hefra/`，严格遵守 [AGENTS.md](../../../AGENTS.md) 的三层隔离与打包红线（Benchmark Agent 与 Hoist Agent 不得修改下列 L0 文件）：
+
+| 现有仓库接点 | 必须实施的精确改动 |
+| :--- | :--- |
+| `CMakeLists.txt`、`src/Dialect/Registration.cpp`、`src/Transforms/Passes.cpp`、`src/Bindings/` | 新增 6 个自有 Dialect 的 TableGen ODS 生成依赖、Stage 1/2 下降 Pass 与 Gate 1A/1B Verifier；接回现有 Registration CAPI/nanobind。Runtime 作为独立 L0 库链接，进程内**唯一**一份 `HefraHostFnRegistry`（禁止把静态表复制进各扩展 DSO）。 |
+| `cmake/LLVMInitCache.cmake`、`CMakePresets.json`、`scripts/init`、`python-core/dependencies.py`、`python-core/build.py` | 保留轻量默认配置；新增离线编译 Profile：**`aot-cpu` (`LLVM_TARGETS_TO_BUILD=Native`)** 与 **`aot-cuda` (`LLVM_TARGETS_TO_BUILD="Native;NVPTX"`)**（均不依赖 `ExecutionEngine`）。让 `init`、`.deps/ready.lock` 指纹、`CMakePresets.json` 与 `build.py` 共用同一份 Profile 解析器，按 `(deps.lock, profile, target, Python ABI)` 隔离 LLVM/Hefra 构建树，修复快速返回跳过重配的问题。 |
+| `python-core/components/`、`cmake/Components.cmake`、`cmake/BuildMLIR.cmake`、`cmake/PythonBindings.cmake` | 保持按组件裁剪（不用 `RegisterEverything`）；补齐 `aot-cpu` / `aot-cuda` 所需的 `linalg/scf/memref/vector/LLVM` 及条件性 `gpu/nvvm` conversion、LLVM IR translation、TargetMachine、`mlir-tblgen`；将 6 个自有 Dialect 的 Python bindings 挂入 `hefra._mlir.dialects.*`（维持 `MLIR_BINDINGS_PYTHON_NB_DOMAIN=hefra` 与 `hefra._mlir.` 隔离）。 |
+| `python-core/layers.py`、`extension_spec.py`、`extensions.py` | `layers.py` 仍是唯一扩展层注册表，在 `LayerSpec` 新增 `ext_func_prefix_template`（自动派生 `ext_<name>_`、`bench_<name>_`、`example_<name>_`，不硬编码目录名）。`ExtensionSpec` 新增可选 `registration_kinds`（默认 `("passes",)` 兼容旧扩展，可选 `"host_funcs"`）与受校验设备核 sidecar 清单；发现结果产出能力位 `has_native / has_passes / has_host_funcs / has_cuda_kernels`。 |
+| `include/hefra/ExtFunc.h`、`DispatchABI.h`（新增） | 与 [Extension.h](../../../include/hefra/Extension.h) 对称提供 `HEFRA_REGISTER_EXT_FUNCS`，适配 `-fno-exceptions`（纯状态码/静态错误文本，不 throw），向唯一 `HefraHostFnRegistry` 提交不可变签名表，幂等且验前缀/重名。 |
+| `python-core/templates/ExtensionBindings.cpp.j2`、`extension_module.py.j2`、`extensions.cmake.j2`、`extensions-watch.cmake.j2` | 前两者按能力位分别生成 `register_passes()`、`register_ext_funcs()` 与准确的 `__all__`；`extensions.cmake.j2` 按实际能力位向 `check_extension.py` 传入精确的 `--register-passes-symbol` / `--register-ext-funcs-symbol` 与同等预处理 defines；`.cu/.cuh` 走独立离线设备编译 target（产 CUBIN + 契约审计），不混入宿主机 `.cpp` 的 `nm` 审计，并在 `extensions-watch` 中纳入监控。 |
+| `python-core/generate.py`、`check_extension.py`、`build.py` | 升级 `_mlir/_bundle_manifest.json` 至 schema v2（保留能力位与资源摘要，旧 v1 按 pass-only 兼容）；同步修改 `build.py::validate_bundle_manifest_payload` 显式校验并保留新字段（不被重建字典丢弃）。`check_extension.py` 在源码、预处理和 `nm -g --defined-only -C` 三层检查每类已声明入口恰好一次，继续严禁全局符号/弱符号/外部 include 泄露。 |
+| `scripts/build_wheel.py`、`pyproject.toml`、`MANIFEST.in` | 更新 wheel smoke test：不再对 `has_native` 无条件调用两次 `register_passes()`，而是按每种能力位分别幂等注册并真实链接调用一个 host-only import。CPU Wheel 不带强制 CUDA/NCCL `DT_NEEDED`（GPU 能力显式运行期探测）；新增安装产物归入 `COMPONENT HefraPythonModules` 并覆盖 `MANIFEST.in`；保持非纯 Python wheel 保护、`$ORIGIN` RPATH 与无构建机路径泄漏。 |
+
+---
+
+## 二、CLI 入口与纯标准库 JSON 规范
+
+### 2.1 CLI 命令（不破坏现有 `hefra [flags] script.py`）
+在 `python-core/__main__.py` 的旧解析器前拦截保留子命令 `compile / inspect / run`（兼容 `hefra [旧选项] script.py`、`--extra-ext` 与 `--build-only`）：
+
+```bash
+# 1. Stage 1：产出硬件无关且可跨进程独立重载的 RNS 工件目录
+hefra compile model.py --stage1-only -o build/model.s1/
+
+# 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle（部署端无需编译工具链）
+hefra compile build/model.s1/ \
+  --plan targets/2gpu_nvlink.json \
+  --plan targets/2gpu_staged.json \
+  --placement placement.json \
+  -o build/model.hefra
+
+# 3. 检查离线包 TOC、所需设备/显存预算、EVK/PT 需求与导入符号
+hefra inspect build/model.hefra
+
+# 4. 运行离线包（可指定 plan 或按本机实测自动选择首个达标 Plan）
+hefra run build/model.hefra --plan 2gpu_nvlink --params params.json
+```
+
+### 2.2 配置格式：零新增依赖（纯 Python 标准库 `json`）
+- `pyproject.toml` 不引入 PyYAML；v0 所有 `target.json`、`profile.json`、`placement.json`、`interface.json` 统一用标准库 `json` 解析；
+- 解析器强制校验：schema 版本、禁止重复键、禁止 `NaN/Inf`、单位与有向链路成员存在性，校验通过后再将规范化结构传给 C++。
+
+---
+
+## 三、完备三级缓存键（带字段标签与长度前缀的规范 SHA-256）
+
+全部采用“写临时文件 → 校验完整性 → 原子重命名”发布，杜绝改内容后误命中旧产物：
+
+| 缓存级别 | 必须覆盖的完整 Key 字段 |
+| :--- | :--- |
+| **Stage 1 Cache** | 规范源 IR、**原始 raw 权重真实内容 SHA-256 / shape / dtype**、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、编码器/近似表/舍入版本、Stage 1 Pass 顺序与选项、参与的扩展实现摘要、编译器/MLIR/schema 版本 |
+| **Kernel Cache** | 单个 `executable` 完整 IR（或手写 `.cu` 源码及依赖/最终 `.cubin` 摘要）、Dispatch ABI 版本、binding/alias/launch 契约、精确 `triple/ISA/SM/feature_flags`、Codegen 选项、LLVM/CUDA/`ptxas`/linker 与设备库版本、构建 Profile |
+| **Stage 2 / Plan Cache** | **整个 Stage 1 工件根摘要**、规范化 `target/topology/domain rank order`、`placement/profile`、显存预算与在途槽配置、分片通信算法、调度/打包/VM 版本、所选 kernel 与 import 实现/签名摘要、工具链与 ABI 版本 |
+
+---
+
+## 四、外部硬件配置 JSON Schema 与 L0 只读 `HwQuery` API
+
+### 4.1 `target.json` 示例（单机双卡 NVLink）
+
+```json
+{
+  "schema_version": 1,
+  "name": "2x_h100_nvlink",
+  "spmd_multi_node": false,
+  "devices": [
+    {
+      "id": "cpu", "backend": "cpu", "exec_targets": ["llvm-cpu"],
+      "node_id": 0, "profile": "xeon_8480",
+      "limits": { "memory_bytes": 274877906944, "compute_units": 64, "queues": 2 }
+    },
+    {
+      "id": "gpu0", "backend": "cuda", "exec_targets": ["cuda-sm90"],
+      "node_id": 0, "profile": "h100_sxm",
+      "limits": { "memory_bytes": 85899345920, "compute_units": 132, "shared_mem_per_block": 232448, "queues": 3 }
+    },
+    {
+      "id": "gpu1", "backend": "cuda", "exec_targets": ["cuda-sm90"],
+      "node_id": 0, "profile": "h100_sxm",
+      "limits": { "memory_bytes": 85899345920, "compute_units": 132, "shared_mem_per_block": 232448, "queues": 3 }
+    }
+  ],
+  "collective_domains": [
+    { "id": "gpu_mesh", "ordered_members": ["gpu0", "gpu1"], "transport": "nvlink" }
+  ],
+  "links": [
+    { "src": "gpu0", "dst": "gpu1", "transport": "nvlink", "peer_access": true,  "profile_key": "nvlink4" },
+    { "src": "gpu1", "dst": "gpu0", "transport": "nvlink", "peer_access": true,  "profile_key": "nvlink4" },
+    { "src": "gpu0", "dst": "cpu",  "transport": "pcie",   "peer_access": false, "profile_key": "pcie5_x16" },
+    { "src": "cpu",  "dst": "gpu0", "transport": "pcie",   "peer_access": false, "profile_key": "pcie5_x16" }
+  ]
+}
+```
+
+### 4.2 L0 只读硬件查询 API（`include/hefra/Hardware/HwQuery.h`，C++ 与 Python 同名暴露）
+
+严格分离**硬合法性**（Pass 必遵）与**软代价**（启发式参考）：
+
+```cpp
+namespace hefra::hw {
+
+class HwQuery {
+public:
+  // === 硬合法性查询 ===
+  bool supports_exec_target(llvm::StringRef dev, llvm::StringRef exec_target) const;
+  DeviceLimits device_limits(llvm::StringRef dev) const;
+  LinkLegality query_link(llvm::StringRef src_dev, llvm::StringRef dst_dev) const;
+  bool has_collective_domain(llvm::StringRef domain_id) const;
+  std::vector<std::string> domain_members(llvm::StringRef domain_id) const;
+
+  // === 软代价查询（来自外部 profile.json） ===
+  double estimate_move_us(llvm::StringRef src_dev, llvm::StringRef dst_dev, uint64_t bytes) const;
+  double estimate_collective_us(llvm::StringRef domain_id, llvm::StringRef op, uint64_t bytes) const;
+  double estimate_kernel_us(llvm::StringRef dev, llvm::StringRef op, uint32_t limbs, uint32_t logN) const;
+};
+
+} // namespace hefra::hw
+```
+
+---
+
+## 五、Python DSL（清晰边界）与 Python Pass
+
+- **Python DSL (`hefra.dsl`)**：构建在 `hefra._mlir.dialects.*` 自动生成绑定之上，明确区分 **FHE 数学体（纯 Stage 1）** 与 **顶层同步宿主编排（连接 `flow.ext_call`）**，杜绝在未定链 FHE 中混入非法具体 RNS 或副作用：
+
+```python
+from hefra import dsl
+from hefra.dsl import fhe, host
+
+@dsl.fhe_func(scheme="ckks", logN=16, input_bounds={"x": 8.0})
+def poly_branch(x: fhe.Ciphertext):
+    w0 = fhe.encode(fhe.const_raw("w0", path="weights/w0.f64", shape=(32768,)))
+    u = fhe.rotate(x, step=1) * w0
+    # 跨深度合流 x^4 + x：Stage 1 规划器自动对浅支做乘编码 1 + rescale 精确对齐
+    u2 = fhe.square(u)
+    u4 = fhe.square(u2)
+    return u4 + u
+
+@dsl.host_pipeline
+def pipeline(x_ct, plain_meta):
+    y_ct = poly_branch(x_ct)
+    # 同步宿主 C++ 外调（来自 benchmarks/<name>/ExtOps.cpp，仅收发普通宿主张量/标量）
+    stat = host.ext_call("bench_my_exp_summary", plain_meta)
+    return y_ct, stat
+```
+
+- **Python Pass**：直接复用现有 `hefra.mlir.rewrite` 与 `passmanager`，配合 `hefra.hw.load_query(target_json, profile_json)` 快速验证自定义重写与放置策略，收益稳定后再 Hoist 为 C++ Pass 进 `extensions/`。
+
+---
+
+## 六、v0 发布验收门禁（三步全部属于 v0，缺一不可）
+
+| 里程碑 | 必过真机/端到端验收（不可用上一层或合成拓扑替代） |
+| :--- | :--- |
+| **M0：CPU 黄金闭环** | Stage 1 跨进程落盘重载 + 无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、共享/克隆 `encode`、末层翻倍越界输入被拒编、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
+| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；小事件池压力测试远超 256 次提交、持旧 fence 晚 wait、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
+| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **Limb 切分 + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 limb / 尾部不满块 digit、紧槽预算与判环），与 M0 对固定输入逐系数核对；同时实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收。 |
+| **L0 扩展与打包门禁** | 干净环境分别验证 `aot-cpu` 与 `aot-cuda` 构建；验证一个**只有 host function、没有 pass** 的扩展能通过源码/预处理/`nm` 审计、打入 Wheel、在无源码无工具链环境安装并成功链接调用；通过 `tests/test_packaging.py`、`scripts/build_wheel.py --verify` 与 `manylinux` `auditwheel` 检查。 |
+
+> **发布红线**：只有 M0、M1、M2 与 L0 打包门禁全部通过，才可发布“Hefra v0 单机多卡完备版”；CPU 回退通过不抵扣多卡验收。

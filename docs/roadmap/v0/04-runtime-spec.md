@@ -1,0 +1,210 @@
+# 04. Runtime 详细规格（Spec）
+
+本文档给出 Hefra v0（单机多卡完备版）Runtime 的离线 `.hefra` 落盘二进制格式、启动 4 步校验、HAL 6 对象内部接口、无回绕独占事件池 `HefraFence`、单进程多卡 NCCL 协议、外部参数仓及 2 槽 VM 执行规格。
+
+> **架构边界说明**：以下 C++ 类与二进制格式属于 Runtime 内部模块设计，不是第三套跨语言插件 ABI；唯一对外稳定的两套 C ABI 见 [02-abi-spec.md](./02-abi-spec.md)。
+
+---
+
+## 一、离线 AOT `.hefra` Bundle 落盘格式与 4 步启动校验
+
+### 1.1 纯小端 POD 落盘格式（零内存指针、全相对偏移）
+
+```c
+// 固定 64 字节文件头（little-endian）
+typedef struct HefraBundleHeader {
+  char     magic[4];         // "HFR0"
+  uint16_t major_version;    // 1
+  uint16_t minor_version;    // 0
+  uint64_t file_bytes;       // 完整文件字节数（防截断）
+  uint64_t toc_offset;
+  uint32_t toc_count;
+  uint32_t flags;
+  uint8_t  toc_sha256[32];   // TOC 表整体 SHA-256
+} HefraBundleHeader;         // static_assert(sizeof == 64)
+
+// 固定 64 字节段目录项
+typedef struct HefraTocEntry {
+  uint32_t kind;             // PLAN_INDEX | PLAN_META | VM_CODE | IMPORTS |
+                             // RODATA | EXEC_META | CPU_ELF | CUDA_CUBIN | PARAM_INDEX
+  uint32_t id;               // 段唯一 ID（无重复）
+  uint64_t offset;           // 相对文件头的字节偏移
+  uint64_t length;           // 字节长度
+  uint32_t alignment;        // 段对齐要求
+  uint32_t flags;
+  uint8_t  content_sha256[32];
+} HefraTocEntry;             // static_assert(sizeof == 64)
+```
+
+- 所有段引用仅使用整数 `id / offset / length`，严禁写入 `void*`、`size_t` 或编译器相关 struct padding；
+- `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数与有理数 Scale 统一用规范字符串）；
+- 外部 `@pt` / `@evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
+- 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
+
+### 1.2 4 步启动体检（任一步失败绝不发布可用 Session）
+
+1. **格式与字节码验证**：校验文件长度、TOC/段 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
+2. **真机探测与逻辑设备绑定**：枚举可见设备，建立逻辑设备 `@gpu0..@gpuN` 到物理 UUID/实例的 1:1 映射（不假定 ordinal 等于 rank）；核对 CPU ISA / CUDA **精确 SM 与 feature suffix**、驱动版本、队列数、domain 成员、NCCL 能力；对要求 P2P 的链路实测 `cudaDeviceCanAccessPeer` 并实际执行 `cudaDeviceEnablePeerAccess`（声称 NVLink 却无法验证则直接跳过该 Plan）。
+3. **I/O、导入函数与参数仓校验**：校验 `context_id`、`keyset_id`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、每条 Span 越界与摘要；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
+4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena、预取槽、workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
+
+---
+
+## 二、HAL 6 对象与无回绕独占事件池 `HefraFence`
+
+### 2.1 `HefraBuffer`（带根分配身份与绝对偏移）
+
+```cpp
+enum HefraBufferUsage : uint32_t {
+  HEFRA_BUFFER_USAGE_TRANSFER    = 1u << 0,
+  HEFRA_BUFFER_USAGE_DISPATCH_RO = 1u << 1,
+  HEFRA_BUFFER_USAGE_DISPATCH_RW = 1u << 2,
+  HEFRA_BUFFER_USAGE_HOST_MAP    = 1u << 3,
+  HEFRA_BUFFER_USAGE_COLLECTIVE  = 1u << 4, // 预留 NCCL / RDMA 内存注册
+};
+
+struct HefraBuffer {
+  HefraVmRefBase ref_hdr;       // 真正的 std::atomic<int32_t> 引用计数头
+  uint64_t root_alloc_id;       // 底层真实分配唯一 ID（用于别名与重叠检查）
+  uint64_t checked_abs_offset;  // 相对根分配的唯一累加偏移（防嵌套 subspan 越界）
+  uint64_t byte_length;
+  uint32_t usage_flags;
+  HefraDevice* owner_device;
+  void* device_ptr;             // 已加 checked_abs_offset
+  HefraBuffer* root_owner;      // subspan 保活根对象，析构时 release
+};
+```
+
+### 2.2 独占事件池与本地向量时钟 `HefraFence`（彻底废除 256 槽环！）
+
+1. **动态队列编号与单一提交序列化点**：
+   - 每个物理队列从本机 Runtime 实例的动态队列表分配唯一 `queue_id`（不硬编码 `device * 4`，不设 32 项硬截断）；
+   - 每个物理队列持有**唯一一把队列提交锁**（或单提交线程），严格串行化：`设置设备上下文 → 分配单调 64 位 epoch → 排 wait → 排 work → cuEventRecord → 登记 map → 发布 signal Fence`（epoch 溢出前停收并 drain，永不回绕）。
+2. **`EventRecord` 与可扩容事件池**：
+   ```cpp
+   enum class EventState : uint8_t { Pending, Completed, Failed };
+
+   struct HefraEventRecord {
+     uint32_t queue_id;
+     uint64_t epoch;
+     uint64_t generation;            // 每次从池中复用严格递增，防止旧代误匹配
+     CUevent  cuda_event;            // CPU 队列则对应完成条件变量/future
+     std::atomic<EventState> state;
+     std::atomic<uint32_t> lease_count; // 持有该记录的 Fence 与在途消费 ticket 计数
+     CompletionRetainList retained;  // 挂接本次提交需保活的 CommandBuffer/Buffer/Exe/Source
+   };
+   ```
+   - **安全推进 `completed_epoch[q]`**：只按每队列的 FIFO 在途链表头调用 `cuEventQuery`（或 CPU 完成标志），**严格只对已确认硬件成功的连续前缀**单调推进 `completed_epoch[q]`；遇到 `Failed` 独立标记队列失败并唤醒全部等待者，**失败绝不当作完成**！
+   - **保守安全回收**：`HefraEventRecord` 只有同时满足 `state == Completed` **且** `lease_count == 0` 时，才从队列表摘除、释放 `retained` 在途对象、递增 `generation` 并归还事件池；**绝不按取模覆盖未完成或仍有租约的事件！** 事件池可扩容至预算上限，满时背压（且绝不持队列提交锁阻塞等待）。
+3. **不可变稀疏向量时钟 `HefraFence`**：
+   - 携带 `(runtime_instance_id, small_vector<(queue_id, epoch, EventRecord*)>)`（按 `queue_id` 严格升序；禁止跨不同 Runtime 实例合并）；
+   - **`fence_join(A, B)`**：同一 `queue_id` 取 `max(epoch)`，不同 `queue_id` 各自保留；
+   - **消费端插 wait 协议**：
+     1. 若目标 `entry.queue_id == dst_queue_id` 且该 `epoch` **已发布提交**：跳过（同 CUDA stream 天然 FIFO）；
+     2. 在源队列锁内检查：`entry.epoch <= completed_epoch[src_q]` 则跳过；若队列已 `Failed` 立即向上传播失败；否则核对 `generation` 并增加 `lease_count` 取得强租约 → 在 `dst_stream` 上 `cuStreamWaitEvent` → 把租约挂到 `dst_stream` 本次提交的 `retained` 列表中（等 `dst_stream` 消费完再放回租约！）。
+
+### 2.3 One-shot `HefraCommandBuffer` 与 `HefraDevice`
+
+```cpp
+struct HefraBindingSpan {
+  HefraBuffer* buffer;
+  uint64_t offset;       // 相对 buffer 的子偏移（累加并校验不越界）
+  uint64_t length;
+};
+
+class HefraCommandBuffer {
+public:
+  // v0 明确为 one-shot 状态机：Init -> Recording -> Finalized -> Submitted(已移交 ticket)
+  HefraStatus begin();
+  HefraStatus dispatch(HefraExecutable* exe, uint32_t entry_ordinal,
+                       const uint32_t grid[3], const uint32_t block[3],
+                       uint32_t dynamic_shared_bytes,
+                       const HefraBindingSpan* bindings, uint32_t num_bindings,
+                       const uint64_t* constants, uint32_t num_constants);
+  HefraStatus copy_buffer(HefraBuffer* src, uint64_t src_off,
+                          HefraBuffer* dst, uint64_t dst_off, uint64_t length);
+  HefraStatus fill_buffer(HefraBuffer* dst, uint64_t dst_off,
+                          uint64_t length, uint64_t pattern);
+  HefraStatus finalize();
+  // 录制时深拷贝 constants 与 binding 列表并 retain 全部 buffer/exe；重复 submit 直接报错
+};
+```
+- `HefraDevice::queue_execute(queue_idx, wait_fence, cb, out_signal_fence)` 提交时将 `cb` 整体 move 进本次提交的 `HefraEventRecord::retained`，并在出错时停止新提交、转入受控 drain/quarantine（硬件未确认停止前绝不复用显存或 unpin 主机内存）。
+
+---
+
+## 三、单进程多卡 NCCL `HefraChannel` 与成组提交协议
+
+### 3.1 内部通道接口（同时适配单进程多卡与未来多机 SPMD）
+
+```cpp
+struct HefraDomainMapping {
+  uint32_t global_rank_count;
+  std::vector<int32_t> local_ranks;            // 本进程负责的全部有序 rank（单机多卡即 [0..G-1]）
+  std::vector<HefraDevice*> rank_to_device;    // 每个 local_rank 对应的逻辑 GPU
+};
+
+class HefraChannelProvider {
+public:
+  virtual ~HefraChannelProvider() = default;
+  virtual HefraStatus query_domain_mapping(const char* domain_name,
+                                           HefraDomainMapping* out_map) = 0;
+  // 按 (domain_name, generation) 交换 bootstrap ID；v0 遇到远端 rank 直接返回 UNSUPPORTED
+  virtual HefraStatus exchange_bootstrap_id(const char* domain_name,
+                                            uint64_t generation,
+                                            uint8_t out_id[128], uint32_t* out_size) = 0;
+};
+```
+
+### 3.2 单进程多卡成组提交硬顺序（杜绝死锁与早发 Fence！）
+
+对于 `hal.channel.collective_group`（集中调度器持有该域全部本地 rank）：
+1. **统一前置等待**：按一致 Plan `seq_id` 顺序，在每个本地 rank 的 comm stream 上先对其输入 `wait_fence[r]` 插好跨流/跨卡依赖（禁止在同一线程内先阻塞等 rank 1 完成再提交 rank 1！）；
+2. **成组发射**：调用 `ncclGroupStart()` → 遍历每个本地 rank 切换对应 CUDA 上下文并按严格对齐的逻辑坐标提交对应 NCCL 调用（`ncclAllReduce(ncclUint64, ncclSum)` / `ncclAllGather` / `ncclBroadcast` / `ncclSend+Recv`）→ 调用 `ncclGroupEnd()`；
+3. **先确认入流、再 Record、最后发 Fence**：
+   - 仅当 `ncclGroupEnd()` 返回成功、确认所有 rank 的操作均已入流后，才依次在每个 rank 的 comm stream 上 `cuEventRecord`；
+   - 全部 record 完成后，最后统一发布各 rank 的 `out_signal_fences[r]` 并挂载在途保活（包含 `channel` 与全部 `send/recv` buffer）；
+4. **故障隔离**：任一 rank 入流失败或异步超时，立即对受影响 communicator 调用 `ncclCommAbort`，将全部成员 rank 标记失败并唤醒所有等待者，绝不在半套 collective 上重试。
+5. **无 NCCL / 禁 Peer 场景**：由离线编译生成的显式 `host_staged` Plan 执行（`src ready → D2H → pinned_chunk ready → H2D → dst ready`，chunk 必须等最后一条 H2D 完成后才允许覆写）。
+
+---
+
+## 四、外部参数仓 `HefraParamStore`（多 Span + 单一所有权预取）
+
+```cpp
+struct HefraParamSpan {
+  uint64_t src_byte_offset;
+  uint64_t dst_byte_offset; // 写入目标显存槽的偏移（用于拼装 Q 前缀 + P 尾部！）
+  uint64_t byte_length;
+};
+
+class HefraParamStore {
+public:
+  HefraStatus mount_file(const char* scope, const char* file_path);
+  // 挂载租户内存时必须同时提供析构保活回调（或在 session drain 前不可释放）
+  HefraStatus mount_memory_entry(const char* scope, const char* key,
+                                 const void* host_ptr, uint64_t bytes,
+                                 bool is_pinned, void (*release_cb)(void*), void* owner);
+
+  // 向编译器显式分配的 dst_slot 异步搬运多个 Span（无 Runtime 动态 LRU 驱逐！）
+  HefraStatus async_load_spans(HefraDevice* device, uint8_t copy_queue_idx,
+                               const char* scope, const char* key,
+                               const HefraParamSpan* spans, uint32_t num_spans,
+                               const HefraFence* wait_fence,
+                               HefraBuffer* dst_slot,
+                               HefraFence* out_signal_fence);
+};
+```
+- **Pinned Staging Ring Buffer**：源为非 pinned 的 mmap 文件时，通过固定容量的 pinned staging 分块流水线搬运；**每块 staging chunk 绑定其读取者 H2D 的 `HefraEventRecord`**，仅在该事件完成后才允许写入下一块文件数据；
+- **源句柄保活**：每次 `async_load_spans` 自动 retain `ParamStore` 源句柄至 `out_signal_fence` 完成，杜绝 DMA 进行中被上层卸载。
+
+---
+
+## 五、极简 2 槽 VM 解释器
+
+- **帧结构**：定长 `int64_t i64_regs[N_i64]` + `HefraVmRef* ref_regs[N_ref]`；
+- **加载期安全**：加载 `VM_CODE` 时一次性验证所有跳转目标、寄存器索引边界、def-before-use、以及 `IMPORTS` 表与 `HefraHostFnRegistry` 签名严格匹配；
+- **所有权与退栈**：
+  - 赋值/覆盖目标 ref 槽前先 retain 新值（或 move 接管）再 release 旧值；分支块参数采用并行赋值语义；
+  - `OP_CALL_IMPORT` 严格按 [02-abi-spec.md](./02-abi-spec.md) §2.3 执行 `gather → 独立清零 ret 槽 → 校验 → commit`；
+  - 正常返回或错误退栈时释放帧内剩余非空 `ref_regs`，同时**不代替**已提交 GPU 任务的硬件 drain（在途显存仍由 `EventRecord::retained` 保活至硬件停止）。

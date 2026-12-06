@@ -1,0 +1,177 @@
+# 01. Dialect 设计思路（Why）
+
+这份文档不罗列琐碎的表结构，只用大白话讲清楚三个根本问题：
+1. **为什么 Hefra 要划成这 6 层 Dialect（而不是 1 层、3 层，或者直接把 IREE 搬过来改）？**
+2. **在 FHE 密码学和单机多卡系统工程交汇的地方，每个关键边界为什么必须这样画？**
+3. **我们在“数学绝不出错”和“IR 绝不臃肿”之间，具体做了哪些克制的取舍？**
+
+具体每一层的 Type、Attribute、Op 签名与参数清单，请看配套规格文档 [01-dialect-spec.md](./01-dialect-spec.md)。
+
+---
+
+## 一、核心痛点：FHE 编译器其实在同时解两道完全不同的题
+
+如果你把一个全同态加密（以 CKKS/RNS 为主）程序从前端一路编到单机多卡 GPU / CPU 上跑，会发现整个过程里混杂着两类气质截然不同的问题：
+
+1. **前半段是“密码学数学题”**：
+   - ReLU / GELU / Exp 这类非线性函数没法直接同态计算，必须展开成受审定的多项式近似；
+   - 密文做乘法后分量数会从 2 涨到 3、Scale 会翻倍、层级（level）会掉，必须配合重线性化（Relin）、精确中心舍入的重缩放（Rescale）、模数丢弃（ModDrop）来维持精确对齐；
+   - 一条大模数要拆成几十个互异的 60 位以内 RNS 素数，每个素数对应一个多项式分量（limb），还要严格管好 Hybrid KeySwitch 的 digit 分组、旋转密钥方向（`switch-first` 还是 `auto-then-ks`）、以及总公开模数 $\log_2(|Q_{\max}||P|)$ 的安全预算。
+   - **关键特点**：这半段里所有的对错都是纯粹的数论和数值分析问题，**和你有几张卡、卡是 4090 还是 H100、卡间是 NVLink 还是 PCIe 一毛钱关系都没有**。
+
+2. **后半段是“硬核系统与多卡并行题”**：
+   - 一份 CKKS 程序的中间密文和旋转评估密钥（`@evk`）动辄几十 GB，单张 GPU 显存根本装不下——既要把单条大密文按 Limb 或按 Digit 切到多张卡上算、靠单进程多卡 NCCL 做不溢出的跨卡归约，又要拿独立的 Copy 队列把下一阶段要用的 `@evk` 切片异步预取进有限的显存槽；
+   - 连续的逐元素多项式算子如果不融合，光来回读写 HBM 就把带宽打废了；
+   - 还要同时兼容 CPU 参考执行、单卡/多卡 CUDA 执行，以及未来多机 SPMD 扩展。
+   - **关键特点**：这半段专心压榨显存、带宽和并发，**但严禁私自改坏前半段定好的任何一条密码学等价关系**。
+
+**如果在同一个 Dialect 里把这两道题混在一起做，后果几乎必然是灾难**：
+- 写显存打包、多卡分片和算子融合的人，整天要提心吊胆自己是不是把 CKKS 的 Scale 或中心舍入搞歪了；
+- 写多项式展开和模数链规划的人，整天被 CUDA stream、多卡 rank 和显存偏移干扰；
+- 最糟糕的是当多个 AI Agent 并行优化不同 Benchmark 时，上下文塞满八竿子打不着的语义，改一个内存布局不小心就把密码学正确性改坏了。
+
+因此 Hefra 的第一条铁律就是：**刀法必须干脆——上下两半彻底切开，中间架两道硬门禁（Gate 1A + Gate 1B），Stage 1 产出硬件无关的磁盘工件，Stage 2 专心做多卡与硬件落地。**
+
+---
+
+## 二、为什么不直接把 IREE 的 Dialect 搬过来魔改？
+
+IREE 的后端分层思想（`Flow → Stream → HAL → VM`）在工程上极其成熟，所以我们**借它的主干骨头，但坚决不搬它的整副躯体**：
+
+1. **体量太大、耦合太深**：IREE 的后端跨了 7+ 个强耦合 Dialect（`Util / Flow / Stream / HAL / VM / LinalgExt / IREEGPU`），约 630 个 Op、13 万行代码，里面背着大量通用机器学习动态 shape、稀疏张量、移动端 Vulkan/Metal 驱动枚举等 FHE 根本用不上的历史包袱。
+2. **LLVM 版本锁死冲突**：`hefra` 已经锁定在上游 LLVM/MLIR 23.1.6，强行 vendor IREE 源码会陷入永无止境的 LLVM API 升级冲突。
+3. **底层假设正好反着来**：IREE 很多默认优化是为“权重相对较小、常驻显存”的常规神经网络设计的（比如看到 `transparent_access = true` 就直接把拷贝删掉走零拷贝）；放到 FHE 里，如果高频复用的 `@evk` 或密文被删掉拷贝去走 PCIe 直读，性能会直接雪崩。而且 IREE 没有原生 RNS 有序基、按 `(digit, comp)` 保留尾部 $P$ 基切片以及 RNS 模加归约语义。
+
+所以最划算、最可控的路线是：**自己写极简的 6 层 Dialect（总计不到 85 个核心 Op），上层贴合 CKKS/RNS 数学本质，下层吸收 IREE 最精华的 4 层调度骨架，底层计算代码生成直接复用上游 MLIR，不重复造轮子。**
+
+---
+
+## 三、6 层 Dialect 的全景分工（为什么正好是这 6 个）
+
+```text
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │  Stage 1：纯密码学世界（完全硬件无关，可独立落盘重载，换卡换拓扑不重跑）│
+  │                                                                      │
+  │  [1] fhe    槽位密文语义：加乘旋转、受审定非线性、显式编码、纯数学黑盒 │
+  │       │     ──► Gate 1A（fhe 擦除前）：验精确有理数 Scale、幅值 headroom、总模数安全
+  │       ▼                                                              │
+  │  [2] rns    具体模数链与精确整数 CRT：有序基、NTT/Coeff、多 Digit KS、 │
+  │             离线预编码后的 @pt 引用、显式 %evk 引用                    │
+  │             ──► Gate 1B（磁盘重载后）：验白名单、有序基、域、EVK/PT 契约│
+  └──────────────────────────────────┬───────────────────────────────────┘
+                                     │
+  ┌──────────────────────────────────┴───────────────────────────────────┐
+  │  Stage 2：硬件与单机多卡执行世界（离线 AOT，从外部 JSON 注入硬件/拓扑）│
+  │                                                                      │
+  │  [3] flow   值语义图划分：算子融合、多卡 Limb/Digit/Batch 切分与通信、 │
+  │             Dispatch（含完整 grid/block/smem）、外部 C++/CUDA 核      │
+  │       ▼                                                              │
+  │  [4] stream 显式资源与异步时间点：多卡队列、显式静态 N 槽 EVK 预取、   │
+  │             提交图判环、每卡显存峰值校验与 Arena 打包                  │
+  │       ▼                                                              │
+  │  [5] hal    硬件抽象接口：6 个轻量对象（Device/Buffer/Executable/     │
+  │             CommandBuffer/Fence/Channel）与命令缓冲录制                │
+  │       ▼                                                              │
+  │  [6] vm     极简 2 槽主控虚拟机（i64 + ref）：只跑控制流与外部调用胶水 │
+  └──────────────────────────────────────────────────────────────────────┘
+            │
+            └── 并行分支（Native Codegen）：
+                每个 Dispatch 内部复用上游 MLIR
+                (linalg / scf / memref / vector / gpu / nvvm / llvm)
+                手写高速 CUDA 重核通过 flow.extern_kernel 零胶水挂接
+```
+
+下面逐个拆解最容易引发争论的 **7 个核心架构决策**，讲清楚每个选择背后的真实考量。
+
+---
+
+### 决策 1：为什么暂时不做 `he_tensor`（自动 Layout / Packing 层）？
+
+像 HEIR 那样在 `fhe` 上面再加一层 `tensor` 自动打包（自动搜索矩阵怎么按对角线、行主序或 BSGS 塞进 CKKS 槽位）确实很有学术价值，但**自动 Layout 优化的搜索空间是指数级的，而且极易和下层规模参数强耦合**，第一版一头扎进去，很容易把整个项目拖死在前端，连一条多卡 GPU 密文都跑不出来。
+
+v0 务实地从 **槽位级密文（`fhe`）** 起步：
+- 前端或用户脚本已经确定了数据怎么放进物理槽位；
+- `fhe` 保留清晰的非线性原语（`relu / gelu / exp / inv_sqrt / poly_eval`）和显式明文编码原语（`fhe.encode`），足够表达真实 FHE 推理与科学计算；
+- 未来真要做自动 Layout 优化，完全可以在 `fhe` 上方无痛叠加一层 `he_tensor`，不会动摇下面任何一层。
+
+---
+
+### 决策 2：为什么 `!rns.poly` 必须带“有序基 `basis_id`”，但又克制地只留 3 个字段？
+
+这里我们在两轮深审里做过一次非常经典的“**守底线 + 砍过度防御**”权衡：
+
+- **绝对不能省的两个字段**：
+  1. 早期草稿只写了 `limbs = 12`，这是个隐蔽的致命坑——**同样是 12 个 limb，它到底是 $Q_{11}$、是某个 digit 子集、还是 $Q_8 \| P_3$？** 多卡按 limb 切分时，卡 0 拿 `[q0..q5]`、卡 1 拿 `[q6..q11]`，如果类型里只记个数 `6`，跨卡归约把 `q0` 和 `q6` 加到一起都查不出来！所以必须换成 **`basis_id`（有序素数 ID 向量）**。
+  2. **`domain = ntt | coeff`** 绝不能省：逐点乘法 `rns.poly_mul` 只有在 `ntt` 域才是环上的多项式乘法，在 `coeff` 域做逐点乘在数学上完全是错的；而 `rescale_last / mod_up / mod_down` 的居中 CRT 舍入则必须在 `coeff` 域定义。
+- **果断砍掉的过度防御**：
+  - 有人会提议把 `ntt_layout_id`（自然序 vs bit-reversed）、`residue_encoding`（普通域 vs Montgomery 域）和 `lazy_range = k` 全塞进每个 `!rns.poly` 类型，变成 7 个正交属性。
+  - 如果真这么干，v0 里所有 `rns` Pass 都会被各种 `normal↔mont`、`range=2→1` 转换胶水淹没，AI Agent 写一个 Pass 动不动就撞类型组合爆炸。
+  - **更聪明的做法**：把每素数的 $2N$ 次本原单位根 $\psi_m$、bit-reversed NTT 排列序和算子边界的规范余数 `[0, m)`（即 `range = 1`）**全部锁定在模块级 `#hefra.crypto_context` 里**（核内可以自由用 128 位宽乘/Barrett/Montgomery 优化，出口统一归约回 `[0, m)`）。这样 `!rns.poly` 永远只有极其清爽的 **3 个字段：`(ctx, basis_id, domain)`**——零数学歧义，写 Pass 极其顺手！
+
+---
+
+### 决策 3：为什么改名 `ncomp`、旋转定死 `switch-first`、`key_slice` 必须改多 Span？
+
+这三个全是 FHE 工程里一不留神就让人调一周解密垃圾的“隐形雷区”：
+
+1. **密文分量数改叫 `ncomp`（不用 `degree`）**：在多处文献里 `degree` 既指多项式次数 $N$ 又指关于私钥 $s$ 的次数，写 `degree = 2`（实际是 1 次多项式、2 个分量 `(c0, c1)`）非常容易误导开发者。直接叫 `ncomp = 2 / 3`，谁看都零误解。
+2. **旋转方向只锁死唯一一种：`switch-first`**：
+   - 旋转密文有两条路：`auto-then-ks`（先对 `(c0, c1)` 做自同构 $\sigma_g$，再用 $\sigma_g(s) \to s$ 的 key 做 KeySwitch）和 **`switch-first`**（先用 $s \to \sigma_{g^{-1}}(s)$ 的 key 对 `c1` 做 KeySwitch、加回 `c0`，再一起做 $\sigma_g$）。
+   - 两者的密钥**方向相反、绝不能混用**！v0 直接锁死 **`switch-first`**，不仅杜绝混用，还有一个白捡的大红利：**同一条密文要做 10 次不同步长旋转时，可以天然复用原 `c1` 的那一次 digit 分解**，未来上 Hoisted Rotations / BSGS 连密钥格式都不用改！
+3. **`key_slice` 绝不是简单的“读文件前 N 字节”**：
+   - Hybrid KeySwitch 的外部评估密钥通常按 `[digit][comp][Q_max || P][N]` 存放。当密文降到低层 $\ell$ 时，确实不需要高位 $Q_{\ell+1..L}$ 了，但**末尾那段辅助素数 $P$ 依然是必须的**！
+   - 如果偷懒把 `key_slice` 当成一个连续字节前缀 `[0, sliced_bytes]`，丢掉的就是末尾的 $P$ 基，算出来的密文必废！所以在 `rns` 里明确把 EVK 绑定到满足投影恒等式的 CRT 幂等元格式，到 `flow`/`stream` 展开为每行每分量的 **“Q 前缀 span + 完整 P 尾 span”** 列表（或预制紧凑分块），既不浪费一字节带宽，又 100% 数学正确。
+
+---
+
+### 决策 4：为什么不单开一个 Key Dialect？
+
+评估密钥（Relin / Rotation / Conj Key）体量巨大、调度敏感，但这并不意味着要单开一个 Dialect：
+- 在 `fhe` 层，算子只需要表达逻辑意图（`fhe.rotate %ct {step = 4}`），根本不该操心物理密钥文件；
+- 到了 `rns` 层，密钥就是一个带明确 `(ctx, keyset, kind, dir, active_digits, basis)` 类型的普通 SSA 值 `%evk`，由 `rns.evk_ref` 声明并喂给 `rns.key_switch_inner`；
+- 到了 `flow`/`stream` 层，它自然变成带多 Span 的 `flow.param.ref` 和挂在 Copy 队列上的显式槽预取 `stream.param.load`。整个链路没有半点冗余层。
+
+---
+
+### 决策 5：为什么黑盒 `fhe.region` 要严控、v0 禁未定链 `bridge_to_rns`，且外部 C++ 不充当数学见证？
+
+混合 Dialect 和黑盒优化在 FHE 里很常见，但边界一松就会彻底破坏正确性：
+1. **光靠 `IsolatedFromAbove` 远远不够**：MLIR 的 `IsolatedFromAbove` 只禁止偷抓外部 SSA 值，并不禁止里面调有副作用的全局操作。所以我们要求 `fhe.region` 必须同时通过**递归无副作用校验**，只包含受检 `fhe` 数学原语，并在 Stage 1 全部展开、过完 Gate 1A 后才进入 `rns`。
+2. **为什么 v0 禁止在还没选出素数链的 `fhe` 里手写 `bridge_to_rns`？**：`!rns.poly` 必须绑定具体的有序素数基 `basis_id`；在素数链都没定下来之前就强塞一个 `AnyType → AnyType` 的任意 cast，根本不知道怎么实例化它的基和 Scale，只能留下类型漏洞。
+3. **外部 C++ 函数（`flow.ext_call`）和手写 CUDA 核（`flow.extern_kernel`）职责严格分开**：
+   - `flow.ext_call` 走宿主编排层，v0 只收发普通主机标量/张量（比如明文统计、后处理），绝不允许在外部 C++ 里凭空造密文或偷偷篡改 Scale 元数据；
+   - 如果想用手写超优化 CUDA 核加速某个已验证的 RNS 原语（比如 NTT 或 KeySwitch），走的是 **`flow.extern_kernel`**——替换的是**实现**，不是数学语义，并绑定契约 sidecar 与 CPU 参考核逐系数对拍。
+
+---
+
+### 决策 6：为什么 `flow` 和 `stream` 坚决不能合并，且 `flow` 原生携带多卡分布语义？
+
+这是整个后端最重要的一道防呆护栏：
+- **`flow` 是纯值语义（Value Semantics）**：输入是不可变张量，输出是新张量，**没有显存地址、没有原地覆盖、没有队列和时间点**。在这里做算子融合、做单机多卡的 **Limb 切分 / Digit KeySwitch / Batch 并行**，怎么重排都不会踩显存别名和异步竞态的雷。
+  - 而且因为在 `flow` 上就给分布张量显式标出了 **`shard`（分片）、`replica`（副本）、`partial`（待归约部分和）** 与每个 rank 持有的有序逻辑下标，编译器在进入 `stream` 之前就能静态验证：Digit KeySwitch 产生的 `partial` 必须在 `mod_down` 之前过 `AllReduceMod`，不同 prime-id 的 limb 绝不会被糊涂地加到一起！
+- **`stream` 是显式资源与时间语义（Resource + Timepoint Semantics）**：一切值都变成了带物理归属（属于哪张卡、哪块根分配、绝对偏移多少）的显存资源和显式时间点。在这里专心算每卡显存峰值、排双/三队列异步预取、做最终提交图拓扑判环防死锁。
+
+用 MLIR 的类型系统把这两个世界硬切开，人类工程师和多个并行 AI Agent 各自写融合 Pass 和显存调度 Pass 时，彼此绝不会互相踩坏前提假设。
+
+---
+
+### 决策 7：为什么把硬件和拓扑 Attribute 放在 IR 里，却不算“写死在源码里”？
+
+我们在 Stage 2 借鉴了 IREE HAL 的设备与拓扑 Attribute（`#hefra.device.target / topology / link / affinity`），但划清了三条红线：
+1. **绝不污染 Stage 1 源 IR**：用户的 `fhe` 程序和 Stage 1 落盘的 `rns` 工件里**一个硬件/拓扑属性都没有**；这些属性是在 Stage 2 离线 AOT 编译时，从外部校验过的 JSON 配置文件通过注入 Pass 临时贴到中间 IR 上的。这么做只是为了让任意一步中间 IR 自包含、好 dump、好写单测。
+2. **IR 里只存轻量合法性，不塞庞大实测曲线**：有向链路 `@gpu0 -> @gpu1` 里只放 `transport`（`nvlink / pcie / host_staged`）、`peer_access` 和 `profile_key`；真正的带宽/延迟分段曲线和核耗时表留在外部 `profile.json` 里，换卡标定时不用动 IR 语法。
+3. **避开 IREE 的零拷贝陷阱**：即使两张卡或 GPU↔CPU 硬件支持直访（`transparent_access` / `peer_access`），也只代表**合法**，绝不代表**应该删掉拷贝**——FHE 里高频复用的 `@evk` 和密文走 PCIe 直读性能会崩塌，所以基线默认保留显式拷贝与预取。
+
+---
+
+## 四、小结
+
+这 6 个 Dialect 就像一条职责绝对纯粹的流水线，每一层只懂一类事、刻意不懂其他事：
+- `fhe`：懂 CKKS 算法、非线性近似与有理数 Scale 对齐，不懂素数链实现，不懂硬件；
+- `rns`：懂具体有序素数基、精确中心 CRT 与 `%evk` 方向，不懂融合、多卡和显存；
+- `flow`：懂融合、多卡 `shard/replica/partial` 切分与外部核挂接，不懂显存槽与异步流；
+- `stream`：懂多卡队列、显式 N 槽预取、提交图无环与每卡显存峰值，不懂 CUDA/NCCL API；
+- `hal`：懂 6 个抽象硬件对象与单进程多卡成组提交，不懂底层驱动私有细节；
+- `vm`：懂用最简 2 槽字节码把上述一切按顺序串起来跑。
+
+具体每一层的 Type、Attribute 和全部 Op 定义，请看 [01-dialect-spec.md](./01-dialect-spec.md)。
