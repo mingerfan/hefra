@@ -1,4 +1,4 @@
-"""Build first (in editable checkouts), then run a Python script."""
+"""Dispatch offline commands or build and launch a Python script."""
 
 import argparse
 from pathlib import Path
@@ -10,6 +10,11 @@ from .extensions import extension_for_script
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("compile", "inspect", "run"):
+        from .cli import main as aot_main
+
+        return aot_main(argv)
     packaged = is_packaged_install()
     dev_help = argparse.SUPPRESS if packaged else None
     parser = argparse.ArgumentParser(
