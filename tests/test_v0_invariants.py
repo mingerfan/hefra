@@ -1,0 +1,104 @@
+"""Source-level guards for the v0 layer boundaries and frozen formats."""
+
+import ast
+from importlib.util import resolve_name
+from pathlib import Path
+import re
+
+import pytest
+
+from hefra.check_extension import check_extension_sources, strip_cpp_comments
+from hefra.extensions import resolve_and_load_extensions
+from hefra.hw import load_query
+from hefra.layers import _RESERVED_HEFRA_PACKAGES
+from hefra.stage2.bundle_emit import HEADER, TOC_ENTRY
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = ROOT / "targets"
+BENCHMARKS = ("bsgs_conv_block", "resnet20_stage", "resnet20_staged")
+
+
+def test_rns_poly_has_only_logical_fields():
+    td = ROOT / "include/hefra/Dialect/RNS/RNSDialect.td"
+    text = strip_cpp_comments(td.read_text(encoding="utf-8"))
+    declaration = re.search(r"\bdef\s+RNS_Poly\s*:\s*([^;]+);", text)
+    assert declaration, "missing !rns.poly definition"
+    # Pin field types as well as names/order: even a renamed storage field is invalid.
+    assert re.fullmatch(
+        r'RNS_Type\s*<\s*"Poly"\s*,\s*"poly"\s*,\s*\(\s*ins\s+'
+        r'"::mlir::FlatSymbolRefAttr"\s*:\s*\$ctx\s*,\s*'
+        r'RNS_BasisParam\s*:\s*\$basis\s*,\s*RNS_Keyword\s*:\s*\$domain\s*\)\s*>\s*',
+        declaration[1],
+    ), declaration[0]
+
+
+@pytest.mark.parametrize(
+    ("c_type", "codec", "wire_format"),
+    [("HefraBundleHeader", HEADER, "<4sHHQQII32s"), ("HefraTocEntry", TOC_ENTRY, "<IIQQII32s")],
+)
+def test_bundle_wire_layout(c_type, codec, wire_format):
+    header = ROOT / "include/hefra/BundleFormat.h"
+    text = strip_cpp_comments(header.read_text(encoding="utf-8"))
+    # The header's static assertions enforce these sizes when compiled (see test_abi_layout.py).
+    size = re.search(rf"\bHEFRA_BUNDLE_ASSERT\s*\(\s*sizeof\s*\(\s*{c_type}\s*\)\s*==\s*(\d+)\s*,", text)
+    assert size, f"missing size assertion for {c_type}"
+    assert int(size[1]) == codec.size == 64
+    assert codec.format == wire_format
+
+
+def test_public_core_names_are_reserved():
+    names = {
+        path.name if path.is_dir() else path.stem
+        for path in (ROOT / "python-core").iterdir()
+        if path.is_dir() or (path.is_file() and path.suffix == ".py")
+    }
+    public = {name for name in names if not name.startswith("_") and name.isidentifier()}
+    assert not (missing := public - _RESERVED_HEFRA_PACKAGES), sorted(missing)
+
+
+def test_packaged_host_summary_is_host_function_only():
+    entry = resolve_and_load_extensions(ROOT, selection="packaged")["extensions/hefra_host_summary"]
+    expected = dict(packaged=True, has_native=True, has_passes=False, has_host_funcs=True, has_cuda_kernels=False)
+    assert {key: entry[key] for key in expected} == expected
+    assert not (errors := check_extension_sources(entry)), "\n".join(errors)
+
+
+@pytest.mark.parametrize("path", sorted(TARGETS.rglob("*.toml")), ids=lambda path: path.name)
+def test_target_toml_loads(path):
+    if path == TARGETS / "default_profile.toml":
+        # This file is a cost profile, not a hardware topology.
+        load_query(TARGETS / "1x_a800_pcie.toml", profile_path=path)
+    else:
+        load_query(path)
+
+
+def _imported_modules(tree, package):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield node.lineno, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            for alias in node.names:
+                yield node.lineno, f"{module}.{alias.name}"
+        elif isinstance(node, ast.Call) and node.args:
+            # Include direct calls such as importlib.import_module("hefra.bench.other").
+            if ((isinstance(node.func, ast.Name) and node.func.id in {"__import__", "import_module"})
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")):
+                name = node.args[0]
+                if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                    yield node.lineno, name.value
+
+
+@pytest.mark.parametrize("benchmark", BENCHMARKS)
+def test_benchmark_has_no_cross_benchmark_imports(benchmark):
+    directory = ROOT / "benchmarks" / benchmark
+    sources = sorted(directory.rglob("*.py"))
+    assert sources, f"no sources found for {benchmark}"
+    peers = set(BENCHMARKS) - {benchmark}
+    for path in sources:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        package = ".".join(("hefra", "bench", benchmark, *path.parent.relative_to(directory).parts))
+        for line, module in _imported_modules(tree, package):
+            target = module.removeprefix("hefra.bench.").removeprefix("benchmarks.").split(".", 1)[0]
+            assert target not in peers, f"{path.relative_to(ROOT)}:{line}: imports sibling {module}"
