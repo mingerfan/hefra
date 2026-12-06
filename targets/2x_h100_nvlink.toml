@@ -1,0 +1,61 @@
+# Topology from the compiler system specification, section 4.1.
+schema_version = 1
+name = "2x_h100_nvlink"
+spmd_multi_node = false
+
+[[devices]]
+id = "cpu"
+backend = "cpu"
+exec_targets = ["llvm-cpu"]
+node_id = 0
+profile = "xeon_8480"
+limits = { memory_bytes = 274_877_906_944, compute_units = 64, queues = 2 }
+
+[[devices]]
+id = "gpu0"
+backend = "cuda"
+exec_targets = ["cuda-sm90"]
+node_id = 0
+profile = "h100_sxm"
+limits = { memory_bytes = 85_899_345_920, compute_units = 132, shared_mem_per_block = 232_448, queues = 3 }
+
+[[devices]]
+id = "gpu1"
+backend = "cuda"
+exec_targets = ["cuda-sm90"]
+node_id = 0
+profile = "h100_sxm"
+limits = { memory_bytes = 85_899_345_920, compute_units = 132, shared_mem_per_block = 232_448, queues = 3 }
+
+[[collective_domains]]
+id = "gpu_mesh"
+ordered_members = ["gpu0", "gpu1"]
+transport = "nvlink"
+
+[[links]]
+src = "gpu0"
+dst = "gpu1"
+transport = "nvlink"
+peer_access = true
+profile_key = "nvlink4"
+
+[[links]]
+src = "gpu1"
+dst = "gpu0"
+transport = "nvlink"
+peer_access = true
+profile_key = "nvlink4"
+
+[[links]]
+src = "gpu0"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie5_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu0"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie5_x16"
