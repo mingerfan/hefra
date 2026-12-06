@@ -83,15 +83,15 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
   4. **总公开模数安全检查**：按**全部受支持层级的素数并集与辅助基总模数 $\log_2(|B_*| \cdot |P|)$**、$N$ 与 `security_profile` 核对 128-bit 安全表（注意：非嵌套层基下 $|B_*|$ 可能大于任意单层 $|B_\ell|$）。
 
 - **（B）单遍三态轻量数值分析（所有 `mod_drop`、明文 1 重缩放与 `fhe.reinterpret_scale` 已落地后运行）**：
-  - 统一以**“除以当前实际 scale 后的槽值”**为单位做单次前向传播：理想值对**显式声明为实槽**的输入维护有符号区间 $[lo, hi]$（未声明实槽或复槽退化为模长上界 $M$；绝不能仅凭 `max_abs_bound = 1` 擅自推断实槽！），同时维护解码最大绝对误差上界标量 $E$（初始取输入契约误差界，仅当契约明确为新鲜密文时取 fresh `E_init`；每个 `encode` 预留硬件无关允许编码误差额度 `E_enc_allow`）：
-    - `add / sub`：按标准有符号区间算术合并（$M' = \max(|lo'|, |hi'|)$），**$E' = E_1 + E_2$**；
-    - `mul / mul_plain`：有符号区间乘法，**$E' = M_1 E_2 + M_2 E_1 + E_1 E_2$**（明文带自身 `E_enc_allow`）；
-    - **`fhe.square`**：**仅对已声明实槽的理想值**利用实数平方非负性（例如 $\operatorname{square}([-1, 1]) = [0, 1]$，避免误拒 $T_{16}$ 等有界 Chebyshev 电路）；复槽按模长界 $M^2$ 传播；
-    - **`fhe.reinterpret_scale`**（源 $s \to$ 目标 $t$，记 $r = s/t$，规划器选 $t = \max$ 时 $r \le 1$）：理想区间按 $r$ 缩放，误差显式更新为 **$E' \le r E + |r - 1| M$**；
+  - **单参考区间 + 误差不变量（无需维护第二套并行区间）**：对每条边统一以“除以当前实际 scale 后的槽值”为单位维护一个理想参考区间 $I$（对**显式声明为实槽**的参考值取有符号区间 $[lo, hi]$，未声明实槽或复槽退化为模长上界 $M$；绝不能仅凭 `max_abs_bound = 1` 擅自推断实槽！）与最大绝对误差标量 $E$，满足：在受检模型与前序无回绕前提下，理想参考值 $s \in I$ 且实际计算槽值 $c$ 满足 $|c - s| \le E$（对外可见边上 $s$ 是**源程序真值**；非线性配方展开体内部 $s$ 是该节点在配方输入源参考值上的精确值；$E$ 初始取输入契约误差界，仅新鲜密文取 fresh `E_init`；每个 `encode` 预留硬件无关 `E_enc_allow`）：
+    - `add / sub`：按参考操作数做标准有符号区间算术（$M' = \max(|lo'|, |hi'|)$），**$E' = E_1 + E_2$**；
+    - `mul / mul_plain`：参考区间乘法，**$E' = M_1 E_2 + M_2 E_1 + E_1 E_2$**（明文带自身 `E_enc_allow`）；
+    - **`fhe.square`**：**仅对已声明实槽的理想参考值**利用实数平方非负性（如 $\operatorname{square}([-1, 1]) = [0, 1]$，避免误拒 $T_{16}$ 等有界 Chebyshev 电路），误差为 $2ME + E^2$；复槽按模长界 $M^2$ 传播；
+    - **`fhe.reinterpret_scale`**（源 $s \to$ 目标 $t$，记 $r = s/t$，规划器选 $t = \max$ 时 $r \le 1$）：源程序参考值不变，**保持参考区间 $I' = I$**，解码电路值变为 $rc$，误差显式更新为 **$E' \le r E + |r - 1| M(I)$**；
     - `relin / rotate` 与 `rescale_next` 按审定 profile 在输出槽单位下各加一次逻辑误差增量（路线 B 双素数尾删无二次舍入额外噪声，按 1 次逻辑舍入计入并涵括 `RN64` 微小偏差）；`mod_drop` 不降低 $E$；
-    - **`fhe.nonlinear` 锚定记录**：同时校验展开后电路的普通 headroom/误差 $E_P$，并检查输入（区分实槽区间与复模长界）是否落入配方声明域；经审定的逼近误差 $\epsilon$ 以 $E_P + \epsilon$ 继续向下游传播（无法确立域包含或仅有经验界时，强制准入配方拒编、研究配方标 `Unknown` 告警放行）；
-    - **`fhe.custom_call` 数值态**：若契约无经审定的内部误差/不回绕证明，结构检查照常硬过，数值状态置为 `Unknown` 并向下游传播（不得因下游幅值小重新标为 `Proven Safe`）。
-  - 在每个受检层（含 `mod_drop` 目标层与输出层），将理想区间与 $E$ 换算为保守无符号系数界并与该层真实基容量 **$|B_\ell|/2$** 对比（特别守住底层 $|B_0|/2$ 容量，杜绝 54–58 bit 路线 B 下双 30-bit 素数底层装不下正常消息！），**按证据强度（而非超界幅度）**给出三种结论之一：
+    - **`fhe.nonlinear` 锚定记录（出口同步切换区间与误差参考点）**：入口校验源参考区间 $I_{\text{in}} \subseteq D$（区分实槽区间与复模长界；即使展开体被折叠成常数也保留输入/输出锚点）；从真实 **$(I_{\text{in}}, E_{\text{in}})$**（非零误差）分析展开子图得出口 $(I_P, E_P)$ 并先验 $M(I_P)+E_P$ 容量；出口**同步把误差与参考区间一起切回原函数 $f$**：输出误差 $E_{\text{out}} = E_P + \epsilon$，输出源区间 $I_{\text{out}}$ 取经审定的 $f(I_{\text{in}})$（实槽无解析范围时保守取 $I_P + [-\epsilon, +\epsilon]$，两者皆有取交集；无法确立域包含或仅有经验界时，强制准入配方拒编、研究配方标 `Unknown` 告警放行）；
+    - **`fhe.custom_call` 调用处误差传递与实现绑定**：仅当契约具备经审定的 **`numerical_transfer`**（代入调用处真实 $(I_{\text{in}}, E_{\text{in}})$ 检查扰动输入内部不回绕，并按输出逐个给出源区间与包含放大输入误差及本地噪声的总误差界，例如 20 次自加 `2^{20}x` 须放大输入误差 $2^{20}$ 倍）时，才可维持对应输出的安全证明（缺规则或不适用，或输入误差仅是上界且放大后超预算，一律将受影响输出标 `Unknown` 并向下传播，绝不因下游幅值小重标为 `Proven Safe`）。**路线 A** 须由该受检 RNS 模板满足该证明；**路线 B（`rns.opaque_call`）** 在 Stage 1 **绝不签发无条件 `Proven Safe`**——只在导入清单中持久化“待 Stage 2 核验 provider 字节审批”的悬置条件及依赖输出（Stage 1 单独对外先报 `Unknown`）。
+  - 在每个受检层（含配方内部临时边、`mod_drop` 目标层与输出层），由 $M(I) + E$ 换算保守无符号系数界并与该层真实基容量 **$|B_\ell|/2$** 对比（特别守住底层 $|B_0|/2$ 容量，杜绝 54–58 bit 路线 B 下双 30-bit 素数底层装不下正常消息！），**按证据强度（而非超界幅度）**给出三种结论之一：
     1. **`Proven Safe`（静默通过）**：在声明输入契约与审定误差模型下，全图分析无溢出且未出现前序回绕，所有受检层保守系数界严格 $< |B_\ell|/2$ 且输出 $E \le E_{\max}$（相对审定模型的保守证明，非无条件概率保证）；
     2. **`Proven Broken`（硬拒编）**：存在可直接核实的确定性破坏证据（如已知未回绕常数编码系数 $u = \lfloor |B_0|/3 \rfloor$ 经加法直接产生 $2u > |B_0|/2$ 必回绕，或已证明必然可达的下界违背输出契约）；v0 不引入重型反例求解器；
     3. **`Unknown`（告警并放行）**：仅保守上界超标但无确定破坏证据——例如高次多项式区间相关性丢失（$T_3(x)=4x^3-3x$ 给出 $[-7, 7]$）、缺少输入边界，或 `Enc(0)` 连续自加仅知 $|e| \le E_0$ 导致 $2^k E_0 > E_{\max}$（表示“无法保证达标”，而非“证明每份样本必坏”）。仅在首个关键节点输出简明诊断告警，绝不刷屏；若分析自身发生溢出或无法排除前序回绕，**绝不得**标为 `Proven Safe`。
@@ -103,7 +103,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **Pass 1.4 (`rns-collect-raw-blobs`)**：读取、校验并按 SHA-256 去重全部 `rns.raw_ref` 引用的原始权重（同一份 raw 权重被多个不同 `(level, scale_bits)` 的 `rns.encode_ckks` 使用时仅存一份），写入内容寻址的 `raw_blobs/<sha256>.bin`。
 - **Emit 1.5 (`serialize-stage1-artifact`)**：原子写出自包含目录 `model.s1/`：
   - `program.rns.mlirbc`（仅允许 `builtin`、受限 `func`、`rns` 及静态张量/标量类型，**零 `fhe.*`、零 `flow.*`、零外部源文件路径、零设备信息**）；
-  - `interface.json`（含 `CryptoContext`、`context_id`、`basis_at_level`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、可选 `rns.opaque_call` 导入清单及研究态标记、外部同步宿主编排声明）；
+  - `interface.json`（含 `CryptoContext`、`context_id`、`basis_at_level`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、可选 `rns.opaque_call` 导入清单含待 Stage 2 核验的数值一致条件与依赖输出列表及研究态标记——仍零二进制摘要与设备字段、外部同步宿主编排声明）；
   - `raw_blobs/<sha256>.bin`（仅当确有外部预编码明文输入时另附 `pt_blobs/`）。
 - **Gate 1B (`verify-rns-artifact`)**：在 Stage 2 入口（从磁盘重载后）独立扫描全模块，核验方言白名单、有序 `#rns.basis`、`rns.drop_limbs` 子集投影、`poly_mul` 必在 `ntt` 域、`rescale_basis/rescale_last/mod_up/mod_down` 必在 `coeff` 域、`active_digit_ids` 无漏无重（保留原 `digit_id`）、EVK 方向、全部 `rns.raw_ref`（及可选 `rns.pt_ref`）在清单中的内容 ID/存在性/字节长度/类型匹配（**不重读 GB 级 payload 算 SHA-256**），以及全部 **`rns.opaque_call`** 的规范契约摘要、端口/EVK 匹配与研究态授权策略（拒绝未知导入、可执行属性载荷或非研究态混入）。
 
@@ -134,7 +134,10 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **EVK 多 Span 展开**：`rns.evk_ref` 按所选 KS 模式严格展开对应的 `(digit_id, target_prime_id, comp)` 坐标与物理步长，生成多 Span 列表并合并连续段（传统前缀基自然合并为“Q 前缀 + P 尾”，非嵌套基自动兼容，严禁单一前缀假设）。
 - **重算子、外部核与 `rns.opaque_call`（路线 B）链接**：
   - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；
-  - **`rns.opaque_call` 链接边界**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失 provider 直接报链接/规划错误）；多卡 Limb 分片下**默认自动 `flow.dist.gather` 到单卡执行整密文核再 `flow.dist.split` 回原布局**（严禁对单个分片误跑整密文核，严禁在黑盒内私藏 NCCL/CUDA stream）；输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界全部明账入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
+  - **`rns.opaque_call` 链接、审批核验与多卡逐返回值布局边界**：
+    - **链接与数值审批核验**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失/不兼容 provider 或未启研究授权直接报硬错误）；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
+    - **多卡默认整密文执行与逐返回值合法布局**：按各自冻结基与顺序将所需操作数 gather 到执行卡，供给所需 EVK 视图并单卡执行一次；随后**对每个返回值独立按其自身冻结输出基与下游放置策略**保留在执行卡或 `flow.dist.split / reshard` 到合法布局（**严禁把已降层输出硬拆回失效的输入 `rank_map`**！对子集基可按稳定 prime ID 交集保留归属如 `[[q0,q1], []]`，或重均衡为 `[[q0],[q1]]`；空分片卡跳过本地 limb 计算但仍保序保留通信域/collective 成员，绝不丢 rank；尊重合法 `placement.toml` 覆盖，但过期显式配置直接拒编而非静默截断；高级布局感知 provider 须将跨卡通信全部暴露为 `flow` IR，严禁黑盒内私藏 NCCL/CUDA stream）；
+    - **显存全账与解耦**：全部 gather 缓冲、输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界均入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
 
 ### 3.2 Pass 2.3：`flow-fuse-pointwise`
 - 合并同设备、同有序基、同 `domain` 的连续逐元素多项式算子（`poly_add/sub/neg/mul/madd` + `mod_reduce`）为单个 `flow.executable` + `flow.dispatch`，显式填满 `grid[3]`、`block[3]` 和 `dynamic_shared_bytes`（零值不作推断标记）。

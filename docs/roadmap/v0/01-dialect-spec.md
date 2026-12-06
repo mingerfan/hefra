@@ -35,7 +35,7 @@
 | `!fhe.ct` | `!fhe.ct<ctx=@ctx0, keyset=@ks, level=12, ncomp=2, scale=1099511627776.0 : f64>` | CKKS 密文。`ncomp` 为多项式分量数（2 或 3）；`scale` 为**正有限 IEEE 754 `binary64`（`f64`，严格禁止 `±0.0 / <0 / NaN / Inf`；规范 JSON 与缓存键统一记为 16 字符小写十六进制 `scale_bits`，如 `2^40` 为 `"4270000000000000"`，规划前可待解，规划后全程按比特位精确相等校验）**；`keyset` 绑定唯一不可混用的密钥身份参数 |
 | `!fhe.pt` | `!fhe.pt<ctx=@ctx0, level=12, scale=1099511627776.0 : f64>` | 已编码明文多项式（仅绑定 `ctx`，不绑私钥；`scale` 同为正有限 `f64`） |
 | `#fhe.region_contract` | `{depth_cost = 3, scale_mode = "preserve"}` | 纯数学内联块 `fhe.region` 的声明契约 |
-| `#fhe.custom_contract` | `{level_rule = ..., scale_rule = ..., required_evks = [...], numerical_status = ...}` | `fhe.custom_call` 引用的版本化语义契约（供规划器在 Pass 1.2 独立推导端口类型、层跃迁、确定性 `RN64` Scale、EVK 需求与三态数值状态；不含物理位宽 `u32/u64`、路径、SM 或多卡排布） |
+| `#fhe.custom_contract` | `{level_rule = ..., scale_rule = ..., required_evks = [...], numerical_transfer? = ...}` | `fhe.custom_call` 引用的版本化语义契约（供规划器在 Pass 1.2 独立推导端口类型、层跃迁、确定性 `RN64` Scale 与 EVK 需求；可选的经审定 `numerical_transfer` 给出调用处扰动输入不回绕前提及逐输出源区间/误差传递规则，缺省或不适用则退回 `Unknown`；不含物理位宽 `u32/u64`、路径、SM 或多卡排布） |
 
 ### 2.2 核心 Ops
 

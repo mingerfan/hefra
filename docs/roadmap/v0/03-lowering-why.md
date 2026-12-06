@@ -32,11 +32,11 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 - 结果要么全局直接无解，要么被迫插入一堆浪费层级的修补操作。
 
 **v0 的清晰做法（按“规划前 vs 规划后”切开）**：
-- **能展开的都在规划前展开（Pass 1.1）**：把注册的 `fhe.nonlinear` 配方（支持多段 `poly_eval` + 基础 FHE 加乘，如复合 ReLU、牛顿迭代 `inv_sqrt`、任意 `silu/sign/sigmoid`）展开并把区间/近似误差记录挂在 SSA 边上，把纯数学 `fhe.region` 内联回主图，看清整张静态 DAG 的真实结构后，再一次性做全局 Level/Scale 规划；
-- **确实要当黑盒的（`fhe.custom_call`）先报备相对契约，规划完再落地**：规划前只写“消耗几层、输出 Scale 怎么按 `RN64` 算、要哪几把 EVK”，绝不写死素数链或显卡；等 Pass 1.2 算清全局素数链与 `scale_bits` 后，再在 Pass 1.3 选择**路线 A（展开成标准 `rns.*`）**或**研究态路线 B（保留逻辑占位 `rns.opaque_call`，进 Stage 2 接手写 CPU `.so` / CUDA `.cubin` 核）**！
+- **能展开的都在规划前展开（Pass 1.1）**：把注册的 `fhe.nonlinear` 配方（支持多段 `poly_eval` + 基础 FHE 加乘，如复合 ReLU、牛顿迭代 `inv_sqrt`、任意 `silu/sign/sigmoid`）展开并把区间/近似误差记录挂在 SSA 边上（Gate 1A 在非线性出口同步把参考区间与误差一起切回原函数参考点，防连续非线性拿错区间），把纯数学 `fhe.region` 内联回主图，看清整张静态 DAG 的真实结构后，再一次性做全局 Level/Scale 规划；
+- **确实要当黑盒的（`fhe.custom_call`）先报备相对契约，规划完再落地**：规划前只写“消耗几层、输出 Scale 怎么按 `RN64` 算、要哪几把 EVK、可选的逐输出区间/误差传递规则”，绝不写死素数链或显卡；等 Pass 1.2 算清全局素数链与 `scale_bits` 后，再在 Pass 1.3 选择**路线 A（展开成标准 `rns.*`）**或**研究态路线 B（保留逻辑占位 `rns.opaque_call`，进 Stage 2 接手写 CPU `.so` / CUDA `.cubin` 核，并按实际打包字节核对数值审批，未审批则自动标 `Unknown`）**！
 
-**为什么这套路线 B→A 解耦对多 Agent 研究极其友好？**
-- 探索阶段，Agent 可以在 `benchmarks/` 里挂路线 B 的手写黑盒核（一律走 Dispatch ABI 的 `flow.extern_kernel`，多卡时编译器自动帮它 `gather → 单卡跑 → split`，并把 workspace 和 EVK 槽数全部算进 `stream` 峰值与判环）快速验证新算法；
+**为什么这套路线 B→A 解耦对多卡研究极其友好？**
+- 探索阶段，Agent 可以在 `benchmarks/` 里挂路线 B 的手写黑盒核（一律走 Dispatch ABI 的 `flow.extern_kernel`，多卡时编译器自动帮它把输入 gather 到单卡跑完，再**按每个返回值自己的输出基和下游策略**合法拆开，而不是硬拆回可能已经失效的输入分片，同时把 workspace 和 EVK 槽数全算进 `stream` 峰值与判环）快速验证新算法；
 - 算法收敛要沉淀时，只需在同一个语义 ID 下补一份路线 A 的标准 `rns.*` 实现——**外面的 FHE 模型代码一个字都不用改**，拿同一份输入密文、明文和 EVK 直接跑新旧两版对拍，通过后撤掉黑盒核，自动获得全套算子融合与多卡并行！
 - 反过来，如果只是想给**现有 RNS 已经能表达的算子**（如 NTT/KeySwitch）写超快 CUDA 核，压根不需要在 `fhe` 层加黑盒，走标准 `fhe → rns` 并在 Stage 2 直接替换那段 RNS 子图就行。
 
