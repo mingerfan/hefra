@@ -83,7 +83,7 @@ def _is_prime(n):
     return True
 
 
-_SECURITY_BITS = {1024: 27, 2048: 54, 4096: 109, 8192: 218, 16384: 438, 32768: 881}
+_SECURITY_BITS = {1024: 27, 2048: 54, 4096: 109, 8192: 218, 16384: 438, 32768: 881, 65536: 1770}
 _ENCODER = 'canonical-embedding/compact-le/binary64/nearest-even/RN64-v1'
 
 
