@@ -86,7 +86,8 @@
 
 1. **Python DSL (`hefra.dsl`) 划清阶段边界**：
    - 在 `mlir-tblgen --gen-python-op-bindings` 自动生成 6 个 Dialect 底层绑定（统一挂在 `hefra._mlir.dialects.*`、保持 `MLIR_BINDINGS_PYTHON_NB_DOMAIN=hefra` 隔离）之上，包一层极薄的 Python 语法糖；
-   - 明确区分 **`@dsl.fhe_func`（纯 Stage 1 数学图）** 与 **`@dsl.host_pipeline`（顶层同步宿主编排，连接 `benchmarks/<name>/` 里的 `flow.ext_call`）**，既顺手写混编工作流，又绝不把未定链 RNS 或宿主副作用漏进密码学核心图。
+   - 明确区分 **`@dsl.fhe_func`（纯 Stage 1 数学图）** 与 **`@dsl.host_pipeline`（顶层同步宿主编排，连接 `benchmarks/<name>/` 里的 `flow.ext_call`）**，既顺手写混编工作流，又绝不把未定链 RNS 或宿主副作用漏进密码学核心图；
+   - **专为多 Agent 快速试错留好两个 L1/L2 免改底座的扩展口**：想加新非线性（如 `silu / sign / sigmoid`）直接注册 `fhe.nonlinear` 配方；想自研黑盒 FHE 算法直接挂 `fhe.custom_call`（前期可走研究态路线 B 接手写 CPU/CUDA `flow.extern_kernel` 快速跑通，后期在同一个语义 ID 下补写路线 A 的标准 `rns.*` 实现对拍替换，上层模型代码零改动！）。
 2. **Python Pass 快速试错 → C++ Pass 沉淀**：
    - 直接复用仓库已有的 `hefra.mlir.rewrite` 和 `passmanager`，配合同名暴露的 Python 版 `HwQuery`，30 行 Python 就能验证一种新的融合或放置启发式；确认收益后再沉淀成高性能 C++ Pass 放进 `extensions/`。
 3. **开发态 vs 发布态边界透明**：

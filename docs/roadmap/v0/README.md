@@ -9,7 +9,7 @@
 > **v0 是一个面向 CKKS/RNS 的离线 AOT 编译器与单机多卡运行时：必须能把同一条密文的一次 Hybrid KeySwitch 拆到至少两张真实 GPU 上完成跨卡归约、降基与后续计算（同时支持按 Limb 切分与按独立密文 Batch 并行），全链路与外部参考库解密对拍无误，并且天然兼容 `hefra/` 现有的 L0/L1/L2 多 Agent 扩展架构。**
 
 ### 核心选型一览
-- **6 层最小 Dialect**：上层 `fhe → rns` 管密码学与精确模数链（完全硬件无关，通过 `basis_at_level[]` 与统一 `rns.rescale_basis` 同时支持 **64-bit 单素数** 与 **GPU 32-bit 路线 B 双素数复合缩放**，并为 v1 的 **Cheddar 25–30 有理数重缩放** 留好干净契约；Stage 1 磁盘存紧凑 `raw` 权重而非 40×–60× 膨胀的完整 RNS 明文，可跨进程独立重载）；下层 `flow → stream → hal → vm` 管物理存储格式（`u32/u64`）、多卡切分、按明文选择编码路线（`offline_rns / coeff_gpu / online_gpu / auto`）、显存打包、异步双队列预取与执行；底层算子代码生成复用上游 MLIR，手写 CUDA 核可无缝挂接。
+- **6 层最小 Dialect**：上层 `fhe → rns` 管密码学与精确模数链（完全硬件无关，提供免改 L0 底座的 `fhe.nonlinear` 与受契约黑盒 `fhe.custom_call` / `rns.opaque_call`；通过 `basis_at_level[]` 与统一 `rns.rescale_basis` 同时支持 **64-bit 单素数** 与 **GPU 32-bit 路线 B 双素数复合缩放**，并为 v1 的 **Cheddar 25–30 有理数重缩放** 留好干净契约；Stage 1 磁盘存紧凑 `raw` 权重而非 40×–60× 膨胀的完整 RNS 明文，可跨进程独立重载）；下层 `flow → stream → hal → vm` 管物理存储格式（`u32/u64`）、多卡切分、按明文选择编码路线（`offline_rns / coeff_gpu / online_gpu / auto`）、显存打包、异步双队列预取与执行；底层算子代码生成复用上游 MLIR，手写 CUDA 核可无缝挂接。
 - **单机多卡（v0 必过真机验收）+ 多机 SPMD 预留**：机内支持 **Limb 切分、Digit KeySwitch、Batch 并行**，单进程多卡 NCCL 成组提交 + `NVLink P2P → PCIe P2P → pinned host staged` 三级显式路线；多机仅冻结 `domain / rank / collective` 语义与 `ChannelProvider` 内部接口（v1 启用）。
 - **离线 AOT，两套极简 ABI**：部署端不跑 MLIR/LLVM/`ptxas`；ABI 严格只定义 **Dispatch ABI**（CPU / CUDA）和 **Host Function Call ABI**（VM 调内置 `@hal.*`/`@param.*` 与扩展 `@ext_*`/`@bench_*`，v0 仅同步宿主外调），其他一律不造。
 - **克制防过度设计**：模块级 `CryptoContext` 锁定单一种标准算术规约（保持 `!rns.poly` 只有 3 个字段）；EVK 预取槽采用编译器静态显式 N 槽 Ring + 提交图判环（不用重型 Runtime 动态 LRU 状态机）；外部配置用 Python 3.12 标准库 `tomllib`（TOML），工件与清单沿用标准库 `json`（零新增外部依赖）。
@@ -32,7 +32,7 @@
 
 | 模块 | 上层设计思路（Why） | 具体细节规格（Spec） | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| **1. Dialect 设计** | [01-dialect-why.md](./01-dialect-why.md) | [01-dialect-spec.md](./01-dialect-spec.md) | 6 层 Dialect、唯一 `CryptoContext`（含 `basis_at_level[]` 与并集安全表）、极简 3 字段 `!rns.poly`、统一 `rns.rescale_basis`、多卡分布属性与完整 Op 清单 |
+| **1. Dialect 设计** | [01-dialect-why.md](./01-dialect-why.md) | [01-dialect-spec.md](./01-dialect-spec.md) | 6 层 Dialect、唯一 `CryptoContext`（含 `basis_at_level[]` 与并集安全表）、`fhe.nonlinear` 与 `fhe.custom_call`/`rns.opaque_call`、极简 3 字段 `!rns.poly`、统一 `rns.rescale_basis`、多卡分布属性与完整 Op 清单 |
 | **2. ABI 设计** | [02-abi-why.md](./02-abi-why.md) | [02-abi-spec.md](./02-abi-spec.md) | 严格仅含 **Dispatch ABI**（CPU / CUDA，含 `block_dim`/`shared_mem`/`binding_format`/对齐/别名/SM 精确匹配）与 **Host Function Call ABI**（gather/commit 原子所有权 + `-fno-exceptions` 注册） |
 | **3. 下降方法** | [03-lowering-why.md](./03-lowering-why.md) | [03-lowering-spec.md](./03-lowering-spec.md) | 确定性全 DAG `binary64` Scale 规划（支持 64-bit 单素数 + GPU 32-bit 路线 B 双素数、零开销 `reinterpret_scale` 与 `x⁴+x` 对齐）、Gate 1A 硬结构+三态数值分析与 Gate 1B、Stage 1 存紧凑 `raw`、单机多卡切分、`stream` 编码路线决策与显式 N 槽判环排程 |
 | **4. Runtime 设计** | [04-runtime-why.md](./04-runtime-why.md) | [04-runtime-spec.md](./04-runtime-spec.md) | 6 个 HAL 对象、独占事件池本地向量时钟 `Fence`、单进程多卡 NCCL 成组提交、`@raw/@coeff/@pt/@evk` 多 Span 异步加载、64B Header/TOC 离线 Bundle 与启动体检 |

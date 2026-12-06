@@ -34,7 +34,8 @@
 | :--- | :--- | :--- |
 | `!fhe.ct` | `!fhe.ct<ctx=@ctx0, keyset=@ks, level=12, ncomp=2, scale=1099511627776.0 : f64>` | CKKS 密文。`ncomp` 为多项式分量数（2 或 3）；`scale` 为**正有限 IEEE 754 `binary64`（`f64`，严格禁止 `±0.0 / <0 / NaN / Inf`；规范 JSON 与缓存键统一记为 16 字符小写十六进制 `scale_bits`，如 `2^40` 为 `"4270000000000000"`，规划前可待解，规划后全程按比特位精确相等校验）**；`keyset` 绑定唯一不可混用的密钥身份参数 |
 | `!fhe.pt` | `!fhe.pt<ctx=@ctx0, level=12, scale=1099511627776.0 : f64>` | 已编码明文多项式（仅绑定 `ctx`，不绑私钥；`scale` 同为正有限 `f64`） |
-| `#fhe.region_contract` | `{depth_cost = 3, scale_mode = "preserve"}` | 纯数学黑盒 `fhe.region` 的声明契约 |
+| `#fhe.region_contract` | `{depth_cost = 3, scale_mode = "preserve"}` | 纯数学内联块 `fhe.region` 的声明契约 |
+| `#fhe.custom_contract` | `{level_rule = ..., scale_rule = ..., required_evks = [...], numerical_status = ...}` | `fhe.custom_call` 引用的版本化语义契约（供规划器在 Pass 1.2 独立推导端口类型、层跃迁、确定性 `RN64` Scale、EVK 需求与三态数值状态；不含物理位宽 `u32/u64`、路径、SM 或多卡排布） |
 
 ### 2.2 核心 Ops
 
@@ -56,13 +57,14 @@
 | `fhe.const_raw` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ...} -> tensor<Sxf64>` | 离线大型明文权重声明（携带内容摘要；仅存在于 Stage 1 前半段，在 `convert-fhe-to-rns` 时转为 `rns.raw_ref` 后彻底消失） |
 | `fhe.encode` | `(%raw: tensor<Sxf64>) {level: i32?, scale: f64?} -> !fhe.pt` | 显式明文编码。规划前 `level/scale` 可留空由规划器按确定性 `RN64` 反解；共享 `encode` 按消费点克隆去重 |
 | `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 多项式求值原语（v0 展开为带精确系数表的明文加乘序列） |
-| `fhe.relu` / `gelu` / `exp` / `inv_sqrt` | `(%x: !fhe.ct) {domain: [f64, f64], profile: StringAttr} -> !fhe.ct` | 受审定近似表驱动的非线性原语（v0 仅接受已注册近似 profile，未知配置直接拒编） |
+| `fhe.nonlinear` | `(%x: !fhe.ct) {fn: StringAttr, profile: StringAttr, params: DictionaryAttr?, domain: [f64, f64]?} -> !fhe.ct` | **唯一规范非线性原语**（统一取代硬编码 `relu/gelu/exp/inv_sqrt`，Python DSL 仍保留 `fhe.relu(x)` 等语法糖；`fn` 标识数学目标，`profile` 绑定不可变注册配方，Pass 1.1 可展开为多段 `poly_eval` + 受检基础 `fhe` 算术子图并保留区间/误差分析记录，未知配方或未展开即拒编） |
 | `fhe.relin` | `(%in: !fhe.ct) -> !fhe.ct` | 重线性化（`ncomp: 3 -> 2`，`s² → s`） |
 | `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
 | `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 零计算基投影（`level` 下降，`scale` 不变；**仅当 $B_{\text{target}} \subset B_\ell$ 为真子集时合法**，非嵌套基禁止直接 drop） |
 | `fhe.reinterpret_scale` | `(%in: !fhe.ct) {target_scale: f64} -> !fhe.ct` | **规划器专用零开销 SSA 元数据视图**：同 `ctx/keyset/level/ncomp` 下仅把该次使用的 `scale` 重解释为正有限 `target_scale`（不改底层 RNS 余数、零设备指令、零层数消耗、不影响原值与其他消费者）；仅允许由受检 Stage 1 规划 Pass 在微小相对差距内按 `rel_tol` 生成，并在误差分析中显式记账 |
 | `fhe.bootstrap` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | v0 预留 Op；无已验证分解时 Gate 1A 直接拒编 |
-| `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写 `bridge_to_rns`**） |
+| `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写任意 `bridge_to_rns`**） |
+| `fhe.custom_call` | `(%args: variadic<!fhe.ct\|!fhe.pt>) {callee: SymbolRefAttr, params: DictionaryAttr?} -> (!fhe.ct...)` | **FHE 层受契约黑盒调用**（供 Agent 隔离迭代自定义算法；FHE 源码不绑任何后端实现或设备；规划前须解析出完整 `#fhe.custom_contract`，规划后在 Pass 1.3 支持**路线 A：展开为标准 `rns.*`**，或**研究态 opt-in 路线 B：保留为逻辑占位 `rns.opaque_call`**） |
 
 ---
 
@@ -101,6 +103,7 @@
 | `rns.encode_ckks` | `(%raw: tensor<...>) -> !rns.pt<ctx, basis, ntt, scale>` | 统一表达**常量（源为 `rns.raw_ref`）与动态入参明文**的精确数学编码（`basis` 与正有限 `f64` `scale` 直接承载于返回类型）；Stage 1 仅冻结数学语义，不提前膨胀为 RNS 文件 |
 | `rns.pt_ref` | `() {pt_id: StringAttr, sha256: StringAttr, byte_len: i64} -> !rns.pt` | 仅用于确有的外部预编码明文输入（不再是离线常量的必经形态） |
 | `rns.evk_ref` | `() {key_name: StringAttr, kind, dir, galois_elt?, active_digits, basis} -> !rns.evk` | 声明引用外部 `@evk` 密钥在当前层的合法逻辑视图（Stage 2 按布局展开为多 Span 切片） |
+| `rns.opaque_call` | `(%args: variadic<!rns.ct\|!rns.pt\|!rns.evk>) {callee: StringAttr, contract_sha256: StringAttr, params: DictionaryAttr?} -> (!rns.ct...)` | **研究态 opt-in 逻辑黑盒导入**（`fhe.custom_call` 路线 B 在 Stage 1 落盘的唯一形态：全部端口已冻结具体有序 `#rns.basis`、`domain`、`ncomp`、精确 `scale_bits` 及显式 `%evk`，**零 `flow.*`/路径/SM/设备信息**；Gate 1B 核验契约摘要与授权，Stage 2 链接至 `flow.extern_kernel`；缺失 provider 或非研究态 fail-closed 拒编） |
 
 ---
 

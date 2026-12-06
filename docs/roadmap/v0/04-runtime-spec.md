@@ -37,7 +37,7 @@ typedef struct HefraTocEntry {
 ```
 
 - 所有段引用仅使用整数 `id / offset / length`，严禁写入 `void*`、`size_t` 或编译器相关 struct padding；
-- `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数用规范十进制字符串，正有限 `binary64` Scale 统一用 16 字符小写十六进制 `scale_bits` 字符串；二进制格式固定小端 `u64`），显式携带 `feature_bits`（遇未识别/未启用特性如 v1 有理数重缩放须 fail-closed 拒载）与物理存储格式 `residue_format`（`canonical_u32_le / canonical_u64_le`）；`PARAM_INDEX` 显式区分 4 类参数 scope：`raw`（紧凑原始权重）、`coeff`（`i64[N]` 舍入整数系数）、`pt`（RNS/NTT 明文）与 `evk`（评估密钥），部署包仅交付所选 Plan 实际用到的内容（Fat Bundle 按内容 SHA-256 共享，不强制同时打包三份表示）；
+- `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数用规范十进制字符串，正有限 `binary64` Scale 统一用 16 字符小写十六进制 `scale_bits` 字符串；二进制格式固定小端 `u64`），显式携带 `feature_bits`（遇未识别/未启用特性如 v1 有理数重缩放或未授权的研究态 `rns.opaque_call` 须 fail-closed 拒载）与物理存储格式 `residue_format`（`canonical_u32_le / canonical_u64_le`）；`PARAM_INDEX` 显式区分 4 类参数 scope：`raw`（紧凑原始权重）、`coeff`（`i64[N]` 舍入整数系数）、`pt`（RNS/NTT 明文）与 `evk`（评估密钥），部署包仅交付所选 Plan 实际用到的内容（Fat Bundle 按内容 SHA-256 共享，不强制同时打包三份表示）；
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
 - 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
 

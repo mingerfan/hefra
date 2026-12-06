@@ -91,7 +91,7 @@ IREE 的后端分层思想（`Flow → Stream → HAL → VM`）在工程上极�
 
 v0 务实地从 **槽位级密文（`fhe`）** 起步：
 - 前端或用户脚本已经确定了数据怎么放进物理槽位；
-- `fhe` 保留清晰的非线性原语（`relu / gelu / exp / inv_sqrt / poly_eval`）和显式明文编码原语（`fhe.encode`），足够表达真实 FHE 推理与科学计算；
+- `fhe` 提供统一的非线性原语 `fhe.nonlinear`（Python DSL 保留 `fhe.relu / gelu / exp / inv_sqrt` 等顺手写法，新增 `silu / sigmoid / tanh / sign` 无需改 L0 Dialect）、多项式求值 `fhe.poly_eval` 与显式明文编码 `fhe.encode`，足够表达真实 FHE 推理与科学计算；
 - 未来真要做自动 Layout 优化，完全可以在 `fhe` 上方无痛叠加一层 `he_tensor`，不会动摇下面任何一层。
 
 ---
@@ -148,14 +148,22 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
 
 ---
 
-### 决策 5：为什么黑盒 `fhe.region` 要严控、v0 禁未定链 `bridge_to_rns`，且外部 C++ 不充当数学见证？
+### 决策 5：为什么把 `fhe.nonlinear` 和 `fhe.custom_call` 分成两个扩展口，既方便 Agent 快速迭代、又不破坏正确性边界？
 
-混合 Dialect 和黑盒优化在 FHE 里很常见，但边界一松就会彻底破坏正确性：
-1. **光靠 `IsolatedFromAbove` 远远不够**：MLIR 的 `IsolatedFromAbove` 只禁止偷抓外部 SSA 值，并不禁止里面调有副作用的全局操作。所以我们要求 `fhe.region` 必须同时通过**递归无副作用校验**，只包含受检 `fhe` 数学原语，并在 Stage 1 全部展开、过完 Gate 1A 后才进入 `rns`。
-2. **为什么 v0 禁止在还没选出素数链的 `fhe` 里手写 `bridge_to_rns`？**：`!rns.poly` 必须绑定具体的有序素数基 `basis_id`；在素数链都没定下来之前就强塞一个 `AnyType → AnyType` 的任意 cast，根本不知道怎么实例化它的基和 Scale，只能留下类型漏洞。
-3. **外部 C++ 函数（`flow.ext_call`）和手写 CUDA 核（`flow.extern_kernel`）职责严格分开**：
-   - `flow.ext_call` 走宿主编排层，v0 只收发普通主机标量/张量（比如明文统计、后处理），绝不允许在外部 C++ 里凭空造密文或偷偷篡改 Scale 元数据；
-   - 如果想用手写超优化 CUDA 核加速某个已验证的 RNS 原语（比如 NTT 或 KeySwitch），走的是 **`flow.extern_kernel`**——替换的是**实现**，不是数学语义，并绑定契约 sidecar 与 CPU 参考核逐系数对拍。
+在多 Agent 并行研究里，最常见两类扩展需求：一类是“想换/加一种非线性近似（比如 `silu / sign / sigmoid`）”，另一类是“想先自己手写一个 FHE 算法黑盒（直出 RNS 甚至直通手写核）跑出效果，以后再慢慢解耦回标准 RNS”。如果不管三七二十一放开任意黑盒，整套编译器立刻漏成筛子；如果一刀切全禁，Agent 又改不动。我们的解法是**按“规划前 vs 规划后”劈成两个职责截然不同的扩展口**：
+
+1. **规划前展开——`fhe.nonlinear`（只留这 1 个通用非线性 Op）**：
+   - 不再在 L0 里硬编码 `fhe.relu / gelu / exp / inv_sqrt`（全降成 Python DSL 语法糖）。L1/L2 Agent 只要注册不可变配方（允许展开成多段 `poly_eval` + 普通 FHE 加乘，比如复合 ReLU 或牛顿迭代 `inv_sqrt`），Pass 1.1 就全部展开成标准 `fhe` 图，并把区间和近似误差记录挂给 Gate 1A 检查——**完全不用改 L0 Dialect**！
+2. **规划后落地——`fhe.custom_call`（契约先行、路线 A/B 任选、后期零改上层解耦）**：
+   - **依然禁止无契约的 `bridge_to_rns`**：在素数链和 Scale 还没定之前随便塞个任意 cast，外面的规划器根本没法替下游排计划。
+   - **正确做法是把“语义契约”和“底层实现”拆开**：Agent 用 `fhe.custom_call @my_op(%x, ...)` 调用黑盒，在规划前白纸黑字报备清外部接口（吃吐几条密文、耗几层、输出 Scale 怎么按 `RN64` 算、要哪几把 EVK、有无误差证明——没证明就老实标 `Unknown`，刚好由三态分析告警放行）。
+   - 等 Pass 1.2 把素数链和 `scale_bits` 定死之后，支持两条落地路线：
+     - **路线 A（推荐终点）**：在 Pass 1.3 直接展开成标准 `rns.*` 子图，Stage 1 依然 100% 硬件无关，自动白嫖后面的算子融合与多卡切分；
+     - **路线 B（研究态快速迭代）**：在 Stage 1 留一个冻结了全部具体基和 `scale_bits` 的逻辑占位符 **`rns.opaque_call`**（不含任何路径或 GPU 信息），到了 Stage 2 再链接成 Agent 手写的 CPU `.so` 或 CUDA `.cubin` 核（`flow.extern_kernel`）；等后期重构时，在同一个 `@my_op` 契约下补写路线 A 的纯 `rns.*` 实现并拿同一份密文对拍，**外面的 FHE 模型代码一个字都不用改！**
+3. **`fhe.region`、`flow.ext_call` 和 `flow.extern_kernel` 依然各司其职**：
+   - `fhe.region` 必须同时通过 `IsolatedFromAbove` + 递归无副作用校验，Stage 1 内联并过 Gate 1A 后消失；
+   - `flow.ext_call` 只做宿主普通标量/张量的同步编排，绝不充当密文黑盒通道——**无论 CPU C++ 还是 CUDA，只要处理密文就一律走 `flow.extern_kernel`（Dispatch ABI）**，免费享受 `binding_format(u32/u64)`、对齐、别名和异步 Fence 保护；
+   - 如果只是给**现有 RNS 已经能表达的算子**（如 NTT/KeySwitch）写超快 CUDA 核，压根不用在 `fhe` 层写 `custom_call`，直接走标准 `fhe → rns` 并在 Stage 2 替换该 RNS 子图即可。
 
 ---
 

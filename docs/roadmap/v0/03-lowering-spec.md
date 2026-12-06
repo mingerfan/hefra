@@ -8,13 +8,13 @@
 
 ```text
 ════════════════════ Stage 1（硬件无关，输出可独立落盘重载）════════════════════
-  Pass 1.1  fhe-expand-and-inline       展开受审定非线性/多项式 + 内联纯 fhe.region
-  Pass 1.2  fhe-level-and-scale-plan    确定性全 DAG binary64(RN64) Scale/Level 规划 + encode 克隆 + reinterpret_scale
-  Gate 1A   verify-fhe-crypto-contract  【L0 门禁 1A】fhe 擦除前硬验 f64 Scale/结构/安全 + 单遍三态轻量数值分析
-  Pass 1.3  convert-fhe-to-rns          【L0 受信转换】fhe -> rns（精确中心 CRT、switch-first、const_raw -> raw_ref）
+  Pass 1.1  fhe-expand-and-inline       展开 fhe.nonlinear / poly_eval（留区间误差记录）+ 内联纯 fhe.region
+  Pass 1.2  fhe-level-and-scale-plan    确定性全 DAG binary64(RN64) Scale/Level 规划 + custom_call 契约规划 + reinterpret_scale
+  Gate 1A   verify-fhe-crypto-contract  【L0 门禁 1A】fhe 擦除前硬验 f64 Scale/结构/契约/安全 + 单遍三态轻量数值分析
+  Pass 1.3  convert-fhe-to-rns          【L0 受信转换】fhe -> rns（含 custom_call 路线 A 标准 RNS / 研究态路线 B opaque_call）
   Pass 1.4  rns-collect-raw-blobs       收集、校验并按内容去重原始权重 -> raw_blobs/<sha256>.bin（保留 rns.encode_ckks）
   Emit 1.5  serialize-stage1-artifact   原子写出 program.rns.mlirbc + interface.json + raw_blobs/
-  Gate 1B   verify-rns-artifact         【L0 门禁 1B】磁盘重载后验白名单、有序基、域、EVK/raw_ref 契约
+  Gate 1B   verify-rns-artifact         【L0 门禁 1B】磁盘重载后验白名单、有序基、域、EVK/raw_ref 与 opaque_call 契约/授权
 
 ════════════════════ Stage 2（离线 AOT，单机多卡，外部 TOML 配置）══════════════
   Pass 2.1  hefra-inject-topology       注入校验后的 target（含拓扑）、profile、placement
@@ -41,9 +41,9 @@
 - 遇到未验证分解的 `fhe.bootstrap` 或未注册非线性近似 profile，直接拒编。
 
 ### 2.2 Pass 1.1：`fhe-expand-and-inline`
-- `fhe.relu / gelu / exp / inv_sqrt` 查已审定近似 profile 表展开为 `fhe.poly_eval`（含固定区间变换与系数表）；
+- **`fhe.nonlinear` 展开**：按 `(fn, profile, params)` 查不可变注册表，将配方实例化为有限、隔离、无副作用的纯 `fhe` SSA 子图（允许由多段 `fhe.poly_eval` 与受检基础 `fhe` 算术组成，覆盖复合 ReLU、牛顿迭代 `inv_sqrt`、缩域平方 `exp`、`silu/sign/sigmoid` 等；严禁捕获外部值、密文条件分支、递归或内嵌 `rns/flow/reinterpret_scale`）。展开时把 L0 管理的**区间前提与近似误差分析记录**锚定到真实输入/输出 SSA 边上留待 Gate 1A 核查；未知配方、重复冲突注册或残余未展开节点直接拒编；
 - `fhe.poly_eval` 按既定明文/密文乘法树展开（不凭估算深度，最终由真实展开图重新计深）；
-- `fhe.region` 必须同时通过 `IsolatedFromAbove` + body 递归无副作用检查，随后内联替换 `fhe.yield`；v0 拒绝任何未定链的跨层 `bridge_to_rns`。
+- `fhe.region` 必须同时通过 `IsolatedFromAbove` + body 递归无副作用检查，随后内联替换 `fhe.yield`；`fhe.custom_call` 在此步保持原样并校验其注册语义契约存在（v0 仍拒绝未定链的任意 `bridge_to_rns`）。
 
 ### 2.3 Pass 1.2：`fhe-level-and-scale-plan`（确定性全 DAG `binary64` 规划）
 1. **输入参数与目录选择（素数链必须在 Stage 1 定死，严禁拖到 Stage 2 再换链！）**：
@@ -68,14 +68,15 @@
      - **显著差距（$\delta > \text{rel\_tol}$）**：
        - 不同深（$\ell_s > \ell_d$，如 $x^4 + x$）：**绝不先 drop 到底层**，而是将浅支投影（或沿合法跃迁链步进）到 **$\ell_d + 1$**，乘以按 $U = \operatorname{RN64}(\operatorname{RN64}(f_{\ell_d+1} \cdot s_d) / s_s)$ 编码的**数值 1 明文 `encode(1, U)`**，再 `rescale_next`；前向重算 $s_{\text{actual}}$，相等则直连，差 1 ULP 且 $\le \text{rel\_tol}$ 补插 `fhe.reinterpret_scale`，否则重规划；
        - 同层（$\ell_L == \ell_R$）：若其中一支有未 drop 的 $\ell+1$ 上层前驱，退回该前驱做上述“乘编码 1 + rescale”；或若当前 $\ell > 0$ 且全图后继重算深度仍有余量，允许双方共消耗一层对齐；若已到底层 `ℓ = 0`、$U$ 跌穿精度底线或无合法修复路径，**立即报 `UNSAT` 拒编**（严禁静默改 metadata 或做低精度小乘数 `upscale`）。
-4. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
+4. **`fhe.custom_call` 契约式规划**：Pass 1.2 直接解释 L0 声明式 `#fhe.custom_contract`（输入要求、逻辑层/基跃迁规则——`preserve`/耗 $k$ 层/真子集投影、确定性 `RN64` 输出 Scale 规则、分量 `ncomp` 与必需 EVK 列表），按外图实际输入前向推导并冻结端口类型、`scale_bits` 及所需 EVK；外侧对齐与 `fhe.reinterpret_scale` 仅由规划器合法插入（v0 不引入未受检的任意规划回调，不将未验证 `bootstrap` 伪装为普通黑盒）。
+5. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：
 
 - **（A）硬性结构与安全校验（独立于 Planner，任一失败即拒编并打印违规节点/边）**：
   1. 所有 `!fhe.ct / !fhe.pt` 及 `fhe.reinterpret_scale.target_scale` 的 `scale` 均为正有限 `f64`；每条 `add / sub / add_plain / sub_plain` 两侧 `ctx`、`keyset`、`level` 与 `f64` `scale` **比特级严格相等**（绝不在 MLIR 类型系统里引入传递的模糊 `approx_eq`）；
-  2. 每条 `fhe.mod_drop` 的目标基必须严格是源基的真子集（$B_{\text{target}} \subset B_{\text{src}}$）；`fhe.reinterpret_scale` 仅允许由受检规划 Pass 按有效 `rel_tol` 产生，且保持 `ctx/keyset/level/ncomp` 不变；
+  2. 图中不得残余未展开的 `fhe.nonlinear`；每条 `fhe.mod_drop` 的目标基必须严格是源基的真子集（$B_{\text{target}} \subset B_{\text{src}}$）；`fhe.reinterpret_scale` 仅允许由受检规划 Pass 按有效 `rel_tol` 产生，且保持 `ctx/keyset/level/ncomp` 不变；对每条 `fhe.custom_call` 独立重放其声明契约的层跃迁、`RN64` Scale、EVK 与目录合法性；
   3. **Profile 显式准入规则（按配置执行，不伪称为“证明消息必坏”）**：
      - 稳态漂移带：仅针对**已 Rescale 后处于逻辑稳态的密文边**检查 $|\log_2 s - b_{\text{base}}| \le \delta_{\text{band}}$（如 $\pm 2\text{ bit}$），**不误拒**乘法后、Rescale 前合法的 $\sim 2 b_{\text{base}}$ 临时乘积，也不得对路线 B 双素数拆解出的物理半截态套用稳态带；
      - 明文编码精度底线：所有 `encode`（含合流修复用明文 1）的 $U$ 满足 $\log_2 U \ge b_{\min}$（如 $\ge 25\text{ bit}$），彻底杜绝低精度小乘数 `upscale`；
@@ -87,20 +88,24 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
     - `mul / mul_plain`：有符号区间乘法，**$E' = M_1 E_2 + M_2 E_1 + E_1 E_2$**（明文带自身 `E_enc_allow`）；
     - **`fhe.square`**：**仅对已声明实槽的理想值**利用实数平方非负性（例如 $\operatorname{square}([-1, 1]) = [0, 1]$，避免误拒 $T_{16}$ 等有界 Chebyshev 电路）；复槽按模长界 $M^2$ 传播；
     - **`fhe.reinterpret_scale`**（源 $s \to$ 目标 $t$，记 $r = s/t$，规划器选 $t = \max$ 时 $r \le 1$）：理想区间按 $r$ 缩放，误差显式更新为 **$E' \le r E + |r - 1| M$**；
-    - `relin / rotate` 与 `rescale_next` 按审定 profile 在输出槽单位下各加一次逻辑误差增量（路线 B 双素数尾删无二次舍入额外噪声，按 1 次逻辑舍入计入并涵括 `RN64` 微小偏差）；`mod_drop` 不降低 $E$。
+    - `relin / rotate` 与 `rescale_next` 按审定 profile 在输出槽单位下各加一次逻辑误差增量（路线 B 双素数尾删无二次舍入额外噪声，按 1 次逻辑舍入计入并涵括 `RN64` 微小偏差）；`mod_drop` 不降低 $E$；
+    - **`fhe.nonlinear` 锚定记录**：同时校验展开后电路的普通 headroom/误差 $E_P$，并检查输入（区分实槽区间与复模长界）是否落入配方声明域；经审定的逼近误差 $\epsilon$ 以 $E_P + \epsilon$ 继续向下游传播（无法确立域包含或仅有经验界时，强制准入配方拒编、研究配方标 `Unknown` 告警放行）；
+    - **`fhe.custom_call` 数值态**：若契约无经审定的内部误差/不回绕证明，结构检查照常硬过，数值状态置为 `Unknown` 并向下游传播（不得因下游幅值小重新标为 `Proven Safe`）。
   - 在每个受检层（含 `mod_drop` 目标层与输出层），将理想区间与 $E$ 换算为保守无符号系数界并与该层真实基容量 **$|B_\ell|/2$** 对比（特别守住底层 $|B_0|/2$ 容量，杜绝 54–58 bit 路线 B 下双 30-bit 素数底层装不下正常消息！），**按证据强度（而非超界幅度）**给出三种结论之一：
     1. **`Proven Safe`（静默通过）**：在声明输入契约与审定误差模型下，全图分析无溢出且未出现前序回绕，所有受检层保守系数界严格 $< |B_\ell|/2$ 且输出 $E \le E_{\max}$（相对审定模型的保守证明，非无条件概率保证）；
     2. **`Proven Broken`（硬拒编）**：存在可直接核实的确定性破坏证据（如已知未回绕常数编码系数 $u = \lfloor |B_0|/3 \rfloor$ 经加法直接产生 $2u > |B_0|/2$ 必回绕，或已证明必然可达的下界违背输出契约）；v0 不引入重型反例求解器；
     3. **`Unknown`（告警并放行）**：仅保守上界超标但无确定破坏证据——例如高次多项式区间相关性丢失（$T_3(x)=4x^3-3x$ 给出 $[-7, 7]$）、缺少输入边界，或 `Enc(0)` 连续自加仅知 $|e| \le E_0$ 导致 $2^k E_0 > E_{\max}$（表示“无法保证达标”，而非“证明每份样本必坏”）。仅在首个关键节点输出简明诊断告警，绝不刷屏；若分析自身发生溢出或无法排除前序回绕，**绝不得**标为 `Proven Safe`。
 
 ### 2.5 Pass 1.3 – 1.5 & Gate 1B（`rns` 转换、紧凑 `raw` 归集与磁盘交接）
-- **Pass 1.3 (`convert-fhe-to-rns`)**：L0 受信转换器，严格按 [01-dialect-spec.md](./01-dialect-spec.md) 的整数定义展开 `rescale_basis`（单素数时可特化为 `rescale_last`；v0 执行实现 $A=\varnothing$ 的单素数与路线 B 双素数尾删，遇未启用的 $A\ne\varnothing$ 有理数重缩放须 fail-closed 拒编，绝不静默降级为 drop）、`mod_up`、`key_switch_inner`、`mod_down`、`pt_unpack` 以及 **`switch-first` 旋转**；`fhe.reinterpret_scale` 降为零设备指令（底层 RNS 多项式余数原封不动，仅将结果 `!rns.ct` 类型 `scale` 更新为 `target_scale`）；同时将所有 `fhe.const_raw` 转为 `rns.raw_ref`，将 `fhe.encode` 转为携带精确 `basis` 和正有限 `f64` `scale` 的 `rns.encode_ckks`（不提前做 RNS 膨胀）。
+- **Pass 1.3 (`convert-fhe-to-rns`)**：L0 受信转换器，严格按 [01-dialect-spec.md](./01-dialect-spec.md) 的整数定义展开 `rescale_basis`（单素数时可特化为 `rescale_last`；v0 执行实现 $A=\varnothing$ 的单素数与路线 B 双素数尾删，遇未启用的 $A\ne\varnothing$ 有理数重缩放须 fail-closed 拒编，绝不静默降级为 drop）、`mod_up`、`key_switch_inner`、`mod_down`、`pt_unpack` 以及 **`switch-first` 旋转**；`fhe.reinterpret_scale` 降为零设备指令（底层 RNS 多项式余数原封不动，仅将结果 `!rns.ct` 类型 `scale` 更新为 `target_scale`）；同时将所有 `fhe.const_raw` 转为 `rns.raw_ref`，将 `fhe.encode` 转为携带精确 `basis` 和正有限 `f64` `scale` 的 `rns.encode_ckks`（不提前做 RNS 膨胀）。对每条 **`fhe.custom_call`** 按注册 provider 二选一：
+  - **路线 A（推荐标准路径）**：将冻结的 `(ctx, in/out basis, scale_bits, evks)` 注入受检 RNS 模板，直接展开为纯标准 `rns.*` 子图；
+  - **路线 B（研究态 opt-in 路径，须显式开启研究授权）**：降为 L0 定义的逻辑导入 **`rns.opaque_call`**（序列化冻结端口、契约摘要、静态参数与必需 EVK，**零 `flow.*`/路径/SM/设备布局**；若无标准 RNS/CPU 基线兜底，工件显式标记为研究态，不冒充可移植发布工件）。
 - **Pass 1.4 (`rns-collect-raw-blobs`)**：读取、校验并按 SHA-256 去重全部 `rns.raw_ref` 引用的原始权重（同一份 raw 权重被多个不同 `(level, scale_bits)` 的 `rns.encode_ckks` 使用时仅存一份），写入内容寻址的 `raw_blobs/<sha256>.bin`。
 - **Emit 1.5 (`serialize-stage1-artifact`)**：原子写出自包含目录 `model.s1/`：
   - `program.rns.mlirbc`（仅允许 `builtin`、受限 `func`、`rns` 及静态张量/标量类型，**零 `fhe.*`、零 `flow.*`、零外部源文件路径、零设备信息**）；
-  - `interface.json`（含 `CryptoContext`、`context_id`、`basis_at_level`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、外部同步宿主编排声明）；
+  - `interface.json`（含 `CryptoContext`、`context_id`、`basis_at_level`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、可选 `rns.opaque_call` 导入清单及研究态标记、外部同步宿主编排声明）；
   - `raw_blobs/<sha256>.bin`（仅当确有外部预编码明文输入时另附 `pt_blobs/`）。
-- **Gate 1B (`verify-rns-artifact`)**：在 Stage 2 入口（从磁盘重载后）独立扫描全模块，核验方言白名单、有序 `#rns.basis`、`rns.drop_limbs` 子集投影、`poly_mul` 必在 `ntt` 域、`rescale_basis/rescale_last/mod_up/mod_down` 必在 `coeff` 域、`active_digit_ids` 无漏无重（保留原 `digit_id`）、EVK 方向以及全部 `rns.raw_ref`（及可选 `rns.pt_ref`）在清单中的内容 ID、文件存在性、字节长度与 dtype/shape 匹配（**不重读 GB 级 payload 算 SHA-256**）。
+- **Gate 1B (`verify-rns-artifact`)**：在 Stage 2 入口（从磁盘重载后）独立扫描全模块，核验方言白名单、有序 `#rns.basis`、`rns.drop_limbs` 子集投影、`poly_mul` 必在 `ntt` 域、`rescale_basis/rescale_last/mod_up/mod_down` 必在 `coeff` 域、`active_digit_ids` 无漏无重（保留原 `digit_id`）、EVK 方向、全部 `rns.raw_ref`（及可选 `rns.pt_ref`）在清单中的内容 ID/存在性/字节长度/类型匹配（**不重读 GB 级 payload 算 SHA-256**），以及全部 **`rns.opaque_call`** 的规范契约摘要、端口/EVK 匹配与研究态授权策略（拒绝未知导入、可执行属性载荷或非研究态混入）。
 
 ---
 
@@ -127,7 +132,9 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
   3. **按独立密文 / Batch 并行**：不同样本/独立分支按 `#hefra.device.affinity` 分配到不同卡，跨卡边插入 `flow.tensor.transfer`（按可用链接选 `p2p` 或显式 `host_staged`）。
 - **明文编码节点保留（不提前物化）**：`rns.encode_ckks` 映射为纯值语义 `flow.encode_plain`，结果携带目标多卡 `#hefra.dist.layout`（标记每张卡只需生成的 `Q_slice`）；**无需为编码新增任何跨卡 collective**（各非空切片卡独立生成本卡有序素数对应的 canonical bit-reversed NTT 明文）。
 - **EVK 多 Span 展开**：`rns.evk_ref` 按所选 KS 模式严格展开对应的 `(digit_id, target_prime_id, comp)` 坐标与物理步长，生成多 Span 列表并合并连续段（传统前缀基自然合并为“Q 前缀 + P 尾”，非嵌套基自动兼容，严禁单一前缀假设）。
-- **重算子与外部核**：`ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`。
+- **重算子、外部核与 `rns.opaque_call`（路线 B）链接**：
+  - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；
+  - **`rns.opaque_call` 链接边界**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失 provider 直接报链接/规划错误）；多卡 Limb 分片下**默认自动 `flow.dist.gather` 到单卡执行整密文核再 `flow.dist.split` 回原布局**（严禁对单个分片误跑整密文核，严禁在黑盒内私藏 NCCL/CUDA stream）；输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界全部明账入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
 
 ### 3.2 Pass 2.3：`flow-fuse-pointwise`
 - 合并同设备、同有序基、同 `domain` 的连续逐元素多项式算子（`poly_add/sub/neg/mul/madd` + `mod_reduce`）为单个 `flow.executable` + `flow.dispatch`，显式填满 `grid[3]`、`block[3]` 和 `dynamic_shared_bytes`（零值不作推断标记）。
