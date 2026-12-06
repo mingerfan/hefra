@@ -5,6 +5,8 @@ import fcntl
 import hashlib
 from pathlib import Path
 
+from .profiles import ProfileLayout, resolve_profile
+
 
 class DependencyError(RuntimeError):
     pass
@@ -17,16 +19,21 @@ def lock_digest(root: Path) -> str:
         raise DependencyError(f"Cannot read {root / 'deps.lock'}: {error}") from error
 
 
-def require_ready(root: Path) -> None:
-    expected = lock_digest(root).encode("ascii") + b"\n"
+def require_ready(root: Path, profile: str | None = None) -> ProfileLayout:
+    selected = resolve_profile(profile)
+    layout = selected.layout(root, lock_digest(root))
+    hint = "Run uv run --locked ./scripts/init"
+    if selected.name != "default":
+        hint += f" --profile {selected.name}"
     try:
-        actual = (root / ".deps" / "ready.lock").read_bytes()
+        actual = layout.receipt.read_bytes()
     except FileNotFoundError:
-        raise DependencyError("LLVM/MLIR is not initialized. Run uv run --locked ./scripts/init.") from None
+        raise DependencyError(f"LLVM/MLIR is not initialized. {hint}.") from None
     except OSError as error:
-        raise DependencyError(f"Cannot read .deps/ready.lock: {error}. Run uv run --locked ./scripts/init.") from error
-    if actual != expected:
-        raise DependencyError("LLVM/MLIR initialization no longer matches deps.lock. Run uv run --locked ./scripts/init.")
+        raise DependencyError(f"Cannot read {layout.receipt}: {error}. {hint}.") from error
+    if actual != (layout.fingerprint + "\n").encode("ascii"):
+        raise DependencyError(f"LLVM/MLIR initialization no longer matches deps.lock. {hint}.")
+    return layout
 
 
 @contextmanager

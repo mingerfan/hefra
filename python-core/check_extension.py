@@ -19,7 +19,10 @@ _FORBIDDEN_NAMESPACE_OPEN = re.compile(
     r"(\busing\s+)?(?:\binline\s+)?\bnamespace\s+(?:inline\s+)?"
     r"(mlir|llvm|std|hefra|__gnu_cxx|__cxxabiv1|__gnu_debug)\b\s*(?:::|\{)"
 )
-_REGISTER_MACRO = re.compile(r"\bHEFRA_REGISTER_PASSES\s*\(")
+_REGISTER_MACROS = {
+    "has_passes": "HEFRA_REGISTER_PASSES",
+    "has_host_funcs": "HEFRA_REGISTER_EXT_FUNCS",
+}
 
 _INCLUDE_LINE = re.compile(r'^\s*#\s*include(_next)?\s*([<"])([^>"]+)[>"]', re.M)
 _LINEMARKER = re.compile(r'^#\s+(\d+)\s+"((?:\\.|[^"\\])*)"')
@@ -302,12 +305,23 @@ def _check_forbidden_cpp_constructs(cleaned: str, ext_id: str, rel: str) -> list
 
 def check_extension_sources(entry: dict) -> list[str]:
     """Validate source-level, symlink, namespace, and include-boundary rules for an extension."""
-    if not entry["sources"]:
+    kernels = entry.get("cuda_kernels", ())
+    if not entry["sources"] and not kernels:
         return []
     root = Path(entry["root_dir"]).resolve()
     ext_id = entry["id"]
     errors = check_directory_symlinks(root, ext_id)
-    registrar_files: list[str] = []
+    if kernels:
+        # Device code has the same source boundary but never contributes a
+        # host registration or an object to the C++/nm checks.
+        for rel in (*kernels, *entry.get("cuda_headers", ())):
+            path = (root / rel).resolve(strict=True)
+            if not path.is_relative_to(root):
+                errors.append(f"{ext_id} ({rel}): device source outside extension directory.")
+                continue
+            errors.extend(_check_includes(strip_cpp_comments(path.read_text(encoding="utf-8")),
+                                          path, root, ext_id, rel))
+    counts = dict.fromkeys(_REGISTER_MACROS, 0)
 
     files = [*entry["sources"], *entry.get("headers", ())]
     for rel in files:
@@ -321,22 +335,17 @@ def check_extension_sources(entry: dict) -> list[str]:
         errors.extend(_check_includes(no_comments, resolved, root, ext_id, rel))
 
         cleaned = strip_cpp_comments_and_strings(raw)
-        if rel in entry["sources"]:
-            matches = _REGISTER_MACRO.findall(cleaned)
-            if matches:
-                registrar_files.extend([rel] * len(matches))
+        for bit, macro in _REGISTER_MACROS.items():
+            count = len(re.findall(rf"\b{macro}\s*\(", cleaned))
+            if count and rel not in entry["sources"]:
+                errors.append(f"{ext_id} ({rel}): {macro} must be defined in a .cpp source.")
+            counts[bit] += count
         errors.extend(_check_forbidden_cpp_constructs(cleaned, ext_id, rel))
 
-    if not registrar_files:
-        errors.append(
-            f"{ext_id}: C++ extension has sources ({', '.join(entry['sources'])}) "
-            "but none defines HEFRA_REGISTER_PASSES(registry) from \"hefra/Extension.h\"."
-        )
-    elif len(registrar_files) > 1:
-        errors.append(
-            f"{ext_id}: HEFRA_REGISTER_PASSES(registry) must appear exactly once per extension "
-            f"(found {len(registrar_files)} times in {', '.join(registrar_files)})."
-        )
+    for bit, macro in _REGISTER_MACROS.items():
+        expected = int(entry.get(bit, bit == "has_passes"))
+        if counts[bit] != expected:
+            errors.append(f"{ext_id}: expected {expected} {macro} definition(s), found {counts[bit]}.")
     return errors
 
 
@@ -350,6 +359,8 @@ def audit_preprocessed_sources(
     include_dirs: list[str],
     system_include_dirs: list[str],
     defines: list[str],
+    register_symbols: tuple[str, ...] = (),
+    flags: tuple[str, ...] = (),
 ) -> list[str]:
     """Run the C++ preprocessor (-E) to catch macro-obfuscated violations and cross-layer includes."""
     ext_root = source_root.resolve()
@@ -364,19 +375,20 @@ def audit_preprocessed_sources(
                 forbidden_layer_roots.append(resolved_layer)
     forbidden_layer_roots_tuple = tuple(dict.fromkeys(forbidden_layer_roots))
 
-    flags: list[str] = ["-E", "-std=c++17"]
+    cpp_flags = ["-E", "-std=c++17", *flags]
     for inc in include_dirs:
-        flags.extend(["-I", inc])
+        cpp_flags.extend(["-I", inc])
     for sys_inc in system_include_dirs:
-        flags.extend(["-isystem", sys_inc])
+        cpp_flags.extend(["-isystem", sys_inc])
     for definition in defines:
-        flags.extend(["-D", definition])
+        cpp_flags.extend(["-D", definition])
 
     errors: list[str] = []
+    counts = dict.fromkeys(register_symbols, 0)
     for rel in sources:
         src_path = (ext_root / rel).resolve(strict=True)
         result = subprocess.run(
-            [compiler, *flags, str(src_path)],
+            [compiler, *cpp_flags, str(src_path)],
             capture_output=True,
             text=True,
             check=False,
@@ -433,7 +445,12 @@ def audit_preprocessed_sources(
         for file_rel, lines in ext_code_by_file.items():
             cleaned = strip_cpp_comments_and_strings("\n".join(lines))
             errors.extend(_check_forbidden_cpp_constructs(cleaned, extension_id, f"{file_rel}[preprocessed]"))
+            for symbol in counts:
+                definition = rf"\b{re.escape(symbol)}\s*\(\s*\)\s*(?:noexcept\s*)?\{{"
+                counts[symbol] += len(re.findall(definition, cleaned))
 
+    errors.extend(f"{extension_id}: expected one preprocessed {s} definition, found {n}."
+                  for s, n in counts.items() if n != 1)
     return errors
 
 
@@ -506,13 +523,15 @@ def check_nm_lines(
     lines: Iterable[str],
     *,
     extension_id: str,
-    register_symbol: str,
+    register_symbol: str | None = None,
+    register_ext_funcs_symbol: str | None = None,
     cpp_namespace: str,
 ) -> list[str]:
     """Audit demangled `nm -g --defined-only -C` output for leaked strong or weak globals."""
     errors: list[str] = []
     allowed_ns = f"{cpp_namespace}::"
-    register_names = (register_symbol, f"_{register_symbol}")
+    counts = {s: 0 for s in (register_symbol, register_ext_funcs_symbol) if s}
+    register_names = {alias: s for s in counts for alias in (s, f"_{s}")}
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -527,9 +546,12 @@ def check_nm_lines(
         else:
             continue
 
+        if symbol in register_names:
+            if sym_type != "T":
+                errors.append(f"{extension_id}: expected strong text symbol {symbol}, got {sym_type}.")
+            counts[register_names[symbol]] += 1
+            continue
         if sym_type in _STRONG_GLOBAL_TYPES:
-            if symbol in register_names:
-                continue
             extracted = _extract_symbol_name(symbol)
             if extracted.startswith(allowed_ns):
                 continue
@@ -541,13 +563,9 @@ def check_nm_lines(
             continue
 
         if sym_type in _WEAK_GLOBAL_TYPES:
-            if symbol in register_names:
-                continue
             extracted = _extract_symbol_name(symbol)
             if (
-                extracted in register_names
-                or extracted.startswith(f"{register_symbol}(")
-                or extracted.startswith(allowed_ns)
+                extracted.startswith(allowed_ns)
                 or extracted.startswith("(anonymous namespace)::")
                 or extracted.startswith(_ALLOWED_UPSTREAM_WEAK_PREFIXES)
             ):
@@ -557,6 +575,8 @@ def check_nm_lines(
                 f"Move inline functions, templates, and types into `namespace {{ ... }}` or "
                 f"`namespace {cpp_namespace} {{ ... }}` (or `namespace HEFRA_EXT_NAMESPACE {{ ... }}`)."
             )
+    errors.extend(f"{extension_id}: expected one nm definition of {s}, found {n}."
+                  for s, n in counts.items() if n != 1)
     return errors
 
 
@@ -564,7 +584,8 @@ def audit_object_files(
     objects: list[Path],
     *,
     extension_id: str,
-    register_symbol: str,
+    register_symbol: str | None = None,
+    register_ext_funcs_symbol: str | None = None,
     cpp_namespace: str,
     nm_path: str | None = None,
 ) -> list[str]:
@@ -585,6 +606,7 @@ def audit_object_files(
         result.stdout.splitlines(),
         extension_id=extension_id,
         register_symbol=register_symbol,
+        register_ext_funcs_symbol=register_ext_funcs_symbol,
         cpp_namespace=cpp_namespace,
     )
 
@@ -594,7 +616,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Verify source, preprocessor, include, and symbol isolation for a compiled Hefra extension.",
     )
     parser.add_argument("--extension-id", required=True)
-    parser.add_argument("--register-symbol", required=True)
+    parser.add_argument("--register-passes-symbol", "--register-symbol", dest="passes_symbol")
+    parser.add_argument("--register-ext-funcs-symbol", dest="funcs_symbol")
+    parser.add_argument("--cpp-flag", action="append", default=[])
     parser.add_argument("--namespace", required=True, dest="cpp_namespace")
     parser.add_argument("--nm", default="", dest="nm_path")
     parser.add_argument("--compiler", default="")
@@ -609,6 +633,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("objects", nargs="+", type=Path)
     args = parser.parse_args(argv)
 
+    symbols = tuple(s for s in (args.passes_symbol, args.funcs_symbol) if s)
+    if not symbols or len(set(symbols)) != len(symbols):
+        parser.error("specify distinct registration symbols for the extension's capabilities")
     missing = [str(obj) for obj in args.objects if not obj.is_file()]
     if missing:
         print(f"[hefra] Extension symbol check missing object files: {', '.join(missing)}", file=sys.stderr)
@@ -618,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.source_root is not None and args.sources:
         errors.extend(check_extension_sources({
             "id": args.extension_id,
+            "has_passes": bool(args.passes_symbol),
+            "has_host_funcs": bool(args.funcs_symbol),
             "root_dir": str(args.source_root),
             "sources": tuple(args.sources),
             "headers": tuple(args.headers),
@@ -632,11 +661,14 @@ def main(argv: list[str] | None = None) -> int:
                 include_dirs=args.include_dirs,
                 system_include_dirs=args.system_include_dirs,
                 defines=args.defines,
+                register_symbols=symbols,
+                flags=tuple(args.cpp_flag),
             ))
     errors.extend(audit_object_files(
         args.objects,
         extension_id=args.extension_id,
-        register_symbol=args.register_symbol,
+        register_symbol=args.passes_symbol,
+        register_ext_funcs_symbol=args.funcs_symbol,
         cpp_namespace=args.cpp_namespace,
         nm_path=args.nm_path or None,
     ))

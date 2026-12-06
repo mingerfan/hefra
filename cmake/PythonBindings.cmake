@@ -17,12 +17,32 @@ function(hefra_add_python_bindings)
   # Build only core Python APIs and the selected dialect source groups.
   set(groups MLIRPythonSources.Core)
   set(upstream_targets)
+  get_property(own_dialects GLOBAL PROPERTY HEFRA_ODS_DIALECTS)
+  foreach(dialect IN LISTS own_dialects)
+    get_target_property(root HefraODS_${dialect} HEFRA_PY_ROOT)
+    declare_mlir_python_sources(HefraDialectPython_${dialect}
+      ROOT_DIR "${root}" SOURCES "dialects/${dialect}.py")
+    list(APPEND groups HefraDialectPython_${dialect})
+  endforeach()
+  if(own_dialects OR NOT HEFRA_PROFILE STREQUAL "default")
+    list(APPEND upstream_targets mlir-tblgen)
+  endif()
   foreach(dialect IN LISTS HEFRA_SELECTED_DIALECTS)
     set(group "MLIRPythonSources.Dialects.${dialect}")
     if(TARGET "${group}")
       list(APPEND groups "${group}")
     endif()
   endforeach()
+  # These upstream wrappers import sibling Python modules at import time. The
+  # source-group metadata doesn't describe those Python-only dependencies.
+  if("linalg" IN_LIST HEFRA_SELECTED_DIALECTS)
+    list(APPEND groups MLIRPythonSources.Dialects.math)
+  endif()
+  if("linalg" IN_LIST HEFRA_SELECTED_DIALECTS OR "scf" IN_LIST HEFRA_SELECTED_DIALECTS OR
+     "gpu" IN_LIST HEFRA_SELECTED_DIALECTS OR "memref" IN_LIST HEFRA_SELECTED_DIALECTS)
+    list(APPEND groups MLIRPythonSources.Dialects.arith)
+  endif()
+  list(REMOVE_DUPLICATES groups)
   declare_mlir_python_extension(HefraPythonRegistration
     MODULE_NAME _hefraRegistration
     ROOT_DIR "${PROJECT_SOURCE_DIR}/src/Bindings"
@@ -85,8 +105,14 @@ function(hefra_add_python_bindings)
   cmake_path(GET mlir_include PARENT_PATH mlir_source)
   target_sources(HefraPythonCAPI PRIVATE
     "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
+    "${PROJECT_SOURCE_DIR}/src/Runtime/HostFnRegistry.cpp"
     "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp"
     ${hefra_extension_objects})
+  target_include_directories(HefraPythonCAPI PRIVATE "${HEFRA_COMPONENT_OUTPUT_DIR}")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    set_source_files_properties("${PROJECT_SOURCE_DIR}/src/Runtime/HostFnRegistry.cpp"
+      PROPERTIES COMPILE_OPTIONS -fno-exceptions)
+  endif()
   if(hefra_extension_check_targets)
     add_dependencies(HefraPythonCAPI ${hefra_extension_check_targets})
   endif()
@@ -98,6 +124,9 @@ function(hefra_add_python_bindings)
     MLIR_BINDINGS_PYTHON_NB_DOMAIN hefra
     COMMON_CAPI_LINK_LIBS HefraPythonCAPI
     DECLARED_SOURCES ${groups})
+  if(hefra_extension_device_targets)
+    add_dependencies(HefraPythonModules ${hefra_extension_device_targets})
+  endif()
   if(hefra_extension_python_outputs)
     add_custom_target(HefraExtensionPythonSources DEPENDS ${hefra_extension_python_outputs})
     add_dependencies(HefraPythonModules HefraExtensionPythonSources)

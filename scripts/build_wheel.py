@@ -518,7 +518,6 @@ import configparser
 import importlib
 import importlib.util
 import io
-import json
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
@@ -547,7 +546,7 @@ else:
 
 from hefra.mlir import create_context, dialect_module, ir, passmanager, rewrite
 
-manifest = json.loads((site_dir / "hefra" / "_mlir" / "_bundle_manifest.json").read_text(encoding="utf-8"))
+manifest = build.read_bundle_manifest_raw(site_dir / "hefra")
 comps = build.selected_components()
 assert list(comps["dialects"]) == manifest["dialects"], (comps["dialects"], manifest["dialects"])
 assert list(comps["passes"]) == manifest["passes"], (comps["passes"], manifest["passes"])
@@ -557,9 +556,12 @@ assert build.selected_extensions() == manifest["extensions"]
 for ext_id, meta in manifest["extensions"].items():
     mod = importlib.import_module(meta["python_module"])
     assert getattr(mod, "__hefra_extension__", None) == ext_id, (ext_id, mod)
-    if meta["has_native"]:
-        mod.register_passes()
-        mod.register_passes()
+    for bit, method in (("has_passes", "register_passes"), ("has_host_funcs", "register_ext_funcs")):
+        register = getattr(mod, method, None)
+        assert callable(register) == meta[bit], (ext_id, method, meta)
+        if meta[bit]:
+            register()
+            register()
 
 with create_context() as ctx:
     ctx.enable_multithreading(False)

@@ -2,6 +2,8 @@
 
 import io
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from unittest import mock
 from hefra import components, extensions, generate
 from hefra.check_extension import (
     audit_object_files,
+    audit_preprocessed_sources,
     check_extension_sources,
     check_nm_lines,
     strip_cpp_comments_and_strings,
@@ -40,6 +43,13 @@ class ExtensionSpecTest(unittest.TestCase):
 
     def test_rejects_invalid_paths_targets_and_reserved_python_names(self):
         invalid_kwargs = [
+            {"registration_kinds": "passes"},
+            {"registration_kinds": ("passes", "passes")},
+            {"registration_kinds": ("unknown",)},
+            {"cuda_kernels": ("a.cuh",)},
+            {"cuda_kernels": ("../k.cu",)},
+            {"cuda_kernels": ("k;bad.cu",)},
+            {"cuda_kernels": ("k.cu", "k.cu")},
             {"sources": "Pass.cpp"},
             {"sources": (".",)},
             {"sources": ("./Pass.cpp",)},
@@ -283,6 +293,72 @@ class ExtensionDiscoveryAndSelectionTest(unittest.TestCase):
 class HygieneCheckTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    @unittest.skipUnless(shutil.which('c++') and shutil.which('nm'), 'requires a C++ compiler and nm')
+    def test_host_only_audit_checks_each_layer_independently(self):
+        ext = self.root / 'demo'
+        ext.mkdir()
+        (ext / 'host.cpp').write_text('#include "Macro.h"\nHEFRA_REGISTER_EXT_FUNCS(r) {}\n')
+        # The header lives outside the extension, just like the public ABI.
+        (self.root / 'Macro.h').write_text(
+            '#define HEFRA_REGISTER_EXT_FUNCS(r) extern "C" const char* HOST_ENTRY() noexcept '
+            '{ return nullptr; } static void collect()\n')
+        entry = dict(id='fixture/demo', root_dir=ext, sources=('host.cpp',),
+                     has_passes=False, has_host_funcs=True)
+        self.assertEqual(check_extension_sources(entry), [])
+        self.assertTrue(check_extension_sources({**entry, 'has_passes': True}))
+        args = dict(compiler='c++', extension_id=entry['id'], project_root=self.root,
+                    source_root=ext, sources=['host.cpp'], include_dirs=[str(self.root)],
+                    system_include_dirs=[], defines=['HOST_ENTRY=register_demo'],
+                    register_symbols=('register_demo',))
+        self.assertEqual(audit_preprocessed_sources(**args), [])
+        self.assertTrue(audit_preprocessed_sources(**{**args, 'defines': ['HOST_ENTRY=wrong']}))
+        obj = self.root / 'host.o'
+        subprocess.run(['c++', '-fno-exceptions', '-DHOST_ENTRY=register_demo', '-I', str(self.root),
+                        '-c', str(ext / 'host.cpp'), '-o', str(obj)], check=True)
+        audit = dict(extension_id=entry['id'], register_ext_funcs_symbol='register_demo',
+                     cpp_namespace='hefra_ext::fixture::demo')
+        self.assertEqual(audit_object_files([obj], **audit), [])
+        self.assertTrue(audit_object_files([obj, obj], **audit))
+        self.assertTrue(audit_object_files([obj], register_symbol='undeclared', **audit))
+
+    @unittest.skipUnless(shutil.which('c++'), 'requires a C++ compiler')
+    def test_no_exception_registry_links_and_calls_a_host_function(self):
+        repo = Path(__file__).resolve().parents[1]
+        (self.root / 'HostFnPrefixes.inc').write_text('"test_demo_",\n')
+        harness = self.root / 'probe.cpp'
+        harness.write_text('''#include "hefra/HostFnRegistry.h"
+#include <cassert>
+static void call(const HefraHostCallContext*, const HefraHostCallArgs*, void* p, HefraStatus*) {
+  ++*static_cast<int*>(p);
+}
+static void other(const HefraHostCallContext*, const HefraHostCallArgs*, void*, HefraStatus*) {}
+int main() {
+  int calls = 0;
+  HefraRefTypeId ref = 8;
+  HefraHostFnSignature sig{0, 1, &ref, 0, 0, nullptr};
+  assert(hefra_register_host_fn("wrong", call, &sig, &calls));
+  assert(!hefra_register_host_fn("test_demo_fn", call, &sig, &calls));
+  assert(!hefra_register_host_fn("test_demo_fn", call, &sig, nullptr));
+  assert(hefra_register_host_fn("test_demo_fn", other, &sig, &calls));
+  ref = 1; // The registry owns a deep copy of the original signature.
+  assert(hefra_register_host_fn("test_demo_fn", call, &sig, &calls));
+  HefraHostFn fn{}; void* data{};
+  assert(hefra_lookup_host_fn("test_demo_fn", &sig, &fn, &data));
+  ref = 8;
+  assert(!hefra_lookup_host_fn("test_demo_fn", &sig, &fn, &data));
+  fn(nullptr, nullptr, data, nullptr);
+  assert(calls == 1);
+}
+''')
+        flags = ['c++', '-std=c++17', '-fno-exceptions', '-I', str(repo / 'include')]
+        subprocess.run([*flags, '-fPIC', '-shared', '-fvisibility=hidden', '-I', str(self.root),
+                        str(repo / 'src/Runtime/HostFnRegistry.cpp'), '-o', str(self.root / 'libregistry.so')],
+                       check=True)
+        exe = self.root / 'probe'
+        subprocess.run([*flags, str(harness), '-L', str(self.root), '-lregistry', '-Wl,-rpath,$ORIGIN',
+                        '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
 
     def test_strip_comments_and_strings_preserves_lines(self):
         source = (

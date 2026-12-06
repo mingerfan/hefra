@@ -1,0 +1,38 @@
+include_guard(GLOBAL)
+
+# hefra_add_dialect(fhe include/hefra/Dialect/FHE/FHEOps.td)
+# Call after defining hefraCompiler, before hefra_add_python_bindings(). The TD
+# is an umbrella including the dialect's types, attributes and operations.
+# C++ users can include e.g. "fhe/Ops.h.inc" from the generated include root.
+function(hefra_add_dialect name td_file)
+  if(NOT name MATCHES "^[a-z][a-z0-9_]*$")
+    message(FATAL_ERROR "Invalid ODS dialect name: ${name}")
+  endif()
+  cmake_path(ABSOLUTE_PATH td_file BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+  list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}" "${MLIR_CMAKE_DIR}")
+  include(TableGen)
+  set(LLVM_TARGET_DEFINITIONS "${td_file}")
+  set(includes ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} "${PROJECT_SOURCE_DIR}/include")
+  set(root "${CMAKE_CURRENT_BINARY_DIR}/ods")
+  file(MAKE_DIRECTORY "${root}/${name}" "${root}/dialects")
+  set(TABLEGEN_OUTPUT)
+  foreach(kind IN ITEMS decls defs)
+    if(kind STREQUAL decls)
+      set(suffix h.inc)
+    else()
+      set(suffix cpp.inc)
+    endif()
+    tablegen(MLIR "ods/${name}/Dialect.${suffix}" -gen-dialect-${kind} -dialect=${name} EXTRA_INCLUDES ${includes})
+    tablegen(MLIR "ods/${name}/Types.${suffix}" -gen-typedef-${kind} -typedefs-dialect=${name} EXTRA_INCLUDES ${includes})
+    tablegen(MLIR "ods/${name}/Attrs.${suffix}" -gen-attrdef-${kind} -attrdefs-dialect=${name} EXTRA_INCLUDES ${includes})
+    tablegen(MLIR "ods/${name}/Ops.${suffix}" -gen-op-${kind} EXTRA_INCLUDES ${includes})
+  endforeach()
+  tablegen(MLIR "ods/dialects/${name}.py" -gen-python-op-bindings -bind-dialect=${name} EXTRA_INCLUDES ${includes})
+  add_custom_target(HefraODS_${name} DEPENDS ${TABLEGEN_OUTPUT})
+  add_dependencies(hefraCompiler HefraODS_${name})
+  target_include_directories(hefraCompiler PUBLIC "$<BUILD_INTERFACE:${root}>")
+  # Let the standard HefraPythonModules source groups handle staging/install
+  # in hefra._mlir.dialects, in the same nanobind domain as upstream modules.
+  set_property(GLOBAL APPEND PROPERTY HEFRA_ODS_DIALECTS ${name})
+  set_property(TARGET HefraODS_${name} PROPERTY HEFRA_PY_ROOT "${root}")
+endfunction()

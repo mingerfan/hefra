@@ -78,8 +78,17 @@ class ExtensionSpec:
     passes: tuple[PassSpec, ...] = ()
     pass_prefix: str | None = None
     derived_from: str | None = None
+    registration_kinds: tuple[str, ...] = ("passes",)
+    cuda_kernels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        kinds = _check_tuple(self.registration_kinds, "registration_kinds")
+        if any(kind not in ("passes", "host_funcs") for kind in kinds) or len(kinds) != len(set(kinds)):
+            raise ValueError("ExtensionSpec.registration_kinds must contain unique 'passes' or 'host_funcs' entries")
+        for path in _check_tuple(self.cuda_kernels, "cuda_kernels"):
+            _check_relative_path(path, ".cu", "cuda_kernel")
+        if len(set(self.cuda_kernels)) != len(self.cuda_kernels):
+            raise ValueError("ExtensionSpec.cuda_kernels contains duplicate paths")
         if self.sources is not None:
             for item in _check_tuple(self.sources, "sources"):
                 _check_relative_path(item, ".cpp", "source")

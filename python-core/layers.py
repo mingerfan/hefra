@@ -37,6 +37,7 @@ _RESERVED_HEFRA_PACKAGES = frozenset({
     "layers",
     "mlir",
     "mlir_version",
+    "profiles",
     "templates",
 })
 
@@ -65,6 +66,7 @@ class LayerSpec:
     packaged: bool = False
     auto_expose_py: bool = False
     pass_prefix_template: str = "{hyphen}-"
+    ext_func_prefix_template: str = "{name}_"
 
     def __post_init__(self) -> None:
         if not isinstance(self.directory, str) or not _DIRECTORY_RE.fullmatch(self.directory):
@@ -81,19 +83,22 @@ class LayerSpec:
         for field_name in ("default_enabled", "packaged", "auto_expose_py"):
             if type(getattr(self, field_name)) is not bool:
                 raise ValueError(f"LayerSpec.{field_name} must be a bool.")
-        if not isinstance(self.pass_prefix_template, str) or not self.pass_prefix_template:
-            raise ValueError(f"Invalid pass_prefix_template: {self.pass_prefix_template!r}")
-        try:
-            sample = self.default_pass_prefix("sample_ext")
-        except (KeyError, IndexError, ValueError) as error:
-            raise ValueError(
-                f"Invalid pass_prefix_template {self.pass_prefix_template!r}: {error}"
-            ) from error
-        if not _PASS_PREFIX_RE.fullmatch(sample):
-            raise ValueError(
-                f"LayerSpec.pass_prefix_template {self.pass_prefix_template!r} "
-                f"produced invalid prefix {sample!r}."
-            )
+        for field, render, pattern in (
+            ("pass_prefix_template", self.default_pass_prefix, _PASS_PREFIX_RE),
+            ("ext_func_prefix_template", self.default_ext_func_prefix, _IDENTIFIER_RE),
+        ):
+            template = getattr(self, field)
+            if not isinstance(template, str) or not template:
+                raise ValueError(f"Invalid {field}: {template!r}")
+            try:
+                sample = render("sample_ext")
+            except (KeyError, IndexError, AttributeError, ValueError) as error:
+                raise ValueError(f"Invalid {field} {template!r}: {error}") from error
+            if not pattern.fullmatch(sample):
+                raise ValueError(f"LayerSpec.{field} {template!r} produced invalid prefix {sample!r}.")
+
+    def default_ext_func_prefix(self, name: str) -> str:
+        return self.ext_func_prefix_template.format(name=name)
 
     def default_pass_prefix(self, name: str) -> str:
         """Render the default MLIR pass name prefix for extension directory ``name``."""
@@ -106,6 +111,7 @@ LAYERS: tuple[LayerSpec, ...] = (
     LayerSpec(
         directory="extensions",
         package="ext",
+        ext_func_prefix_template="ext_{name}_",
         default_enabled=True,
         packaged=True,
         auto_expose_py=True,
@@ -114,6 +120,7 @@ LAYERS: tuple[LayerSpec, ...] = (
     LayerSpec(
         directory="benchmarks",
         package="bench",
+        ext_func_prefix_template="bench_{name}_",
         default_enabled=False,
         packaged=False,
         auto_expose_py=False,
@@ -122,6 +129,7 @@ LAYERS: tuple[LayerSpec, ...] = (
     LayerSpec(
         directory="examples",
         package="example",
+        ext_func_prefix_template="example_{name}_",
         default_enabled=False,
         packaged=False,
         auto_expose_py=False,

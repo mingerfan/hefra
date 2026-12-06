@@ -8,15 +8,26 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
+        "HEFRA_PROFILE": "default",
         "CMAKE_BUILD_TYPE": "MinSizeRel",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION": false,
         "MLIR_DIR": "${sourceDir}/build/llvm/lib/cmake/mlir",
         "LLVM_DIR": "${sourceDir}/build/llvm/lib/cmake/llvm"
       }
+    },
+    {
+      "name": "aot-cpu", "inherits": "release", "binaryDir": "${sourceDir}/build/aot-cpu",
+      "cacheVariables": { "HEFRA_PROFILE": "aot-cpu", "MLIR_DIR": null, "LLVM_DIR": null }
+    },
+    {
+      "name": "aot-cuda", "inherits": "release", "binaryDir": "${sourceDir}/build/aot-cuda",
+      "cacheVariables": { "HEFRA_PROFILE": "aot-cuda", "MLIR_DIR": null, "LLVM_DIR": null }
     }
   ],
   "buildPresets": [
-    { "name": "release", "configurePreset": "release", "jobs": 2 }
+    { "name": "release", "configurePreset": "release", "jobs": 2 },
+    { "name": "aot-cpu", "configurePreset": "aot-cpu", "jobs": 2 },
+    { "name": "aot-cuda", "configurePreset": "aot-cuda", "jobs": 2 }
   ]
 }

@@ -1,9 +1,10 @@
 include CMakeLists.txt CMakePresets.json AGENTS.md deps.lock uv.lock _build_backend.py
 recursive-include cmake *.cmake
-recursive-include include *.h
-recursive-include src *.cpp *.h
-recursive-include extensions *.cpp *.h *.hpp *.py *.md
-recursive-include benchmarks *.cpp *.h *.hpp *.py *.mlir *.md
-recursive-include examples *.cpp *.h *.hpp *.py *.mlir *.md
+recursive-include python-core/components *.py
+recursive-include include *.h *.td
+recursive-include src *.cpp *.h *.td
+recursive-include extensions *.cpp *.h *.hpp *.cu *.cuh *.py *.md
+recursive-include benchmarks *.cpp *.h *.hpp *.cu *.cuh *.py *.mlir *.md
+recursive-include examples *.cpp *.h *.hpp *.cu *.cuh *.py *.mlir *.md
 include scripts/init scripts/check_merge_gate.py scripts/build_wheel.py
 recursive-include tests *.py

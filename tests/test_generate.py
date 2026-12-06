@@ -1,7 +1,9 @@
 """Generate component inputs without configuring CMake or building the runtime."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -11,7 +13,7 @@ from unittest import mock
 
 from jinja2 import UndefinedError
 
-from hefra import components, generate
+from hefra import build, components, extensions, generate
 
 
 OUTPUT_NAMES = ("components.cmake", "DialectRegistration.inc", "PassRegistration.inc")
@@ -137,6 +139,49 @@ class GenerateTest(unittest.TestCase):
             os.utime(extra, ns=(before.st_atime_ns, before.st_mtime_ns))
             self.assertEqual(generate.generate(self.output), [table])
             self.assertIn("test::createTwo()", table.read_text(encoding="utf-8"))
+
+    def test_extension_capabilities_match_generated_api_audit_and_manifest(self):
+        root = self.directory / 'extensions' / 'demo'
+        root.mkdir(parents=True)
+        (root / 'kernel.cu').write_bytes(b'device')
+        for kinds in [('passes',), ('host_funcs',), ('passes', 'host_funcs')]:
+            with self.subTest(kinds=kinds):
+                (root / 'hefra_ext.py').write_text(
+                    'from hefra.extension_spec import ExtensionSpec\n'
+                    f'EXTENSION = ExtensionSpec(registration_kinds={kinds!r}, cuda_kernels=("kernel.cu",))')
+                macros = {'passes': 'HEFRA_REGISTER_PASSES', 'host_funcs': 'HEFRA_REGISTER_EXT_FUNCS'}
+                (root / 'impl.cpp').write_text('\n'.join(macros[k] + '(r) {}' for k in kinds))
+                exts = extensions.resolve_and_load_extensions(self.directory)
+                rendered = generate.render_extensions(exts)
+                wrapper = rendered['ext_python/ext/demo/__init__.py']
+                bindings = rendered['ext/ext__demo/Bindings.cpp']
+                cmake = rendered['extensions.cmake']
+                self.assertNotIn('--source "kernel.cu"', cmake)
+                self.assertIn('kernel.cu', generate.render_extension_watches(None, exts))
+                raw = json.loads(generate.render_bundle_manifest(self.manifest, exts))
+                self.assertNotIn(str(root), json.dumps(raw))
+                self.assertEqual(build.validate_bundle_manifest_payload(raw, 'fixture'), raw)
+                entry = raw['extensions']['extensions/demo']
+                for kind, api in [('passes', 'register_passes'), ('host_funcs', 'register_ext_funcs')]:
+                    self.assertEqual(entry['has_' + kind], kind in kinds)
+                    self.assertEqual('"' + api + '"' in wrapper, kind in kinds)
+                    self.assertEqual(f'module.def("{api}"' in bindings, kind in kinds)
+                    self.assertEqual('--' + api.replace('_', '-') + '-symbol' in cmake, kind in kinds)
+                self.assertEqual(entry['cuda_kernels'], {'kernel.cu': hashlib.sha256(b'device').hexdigest()})
+                for bit in ('has_passes', 'has_host_funcs', 'has_cuda_kernels'):
+                    saved = entry.pop(bit)
+                    with self.assertRaises(build.BuildError):
+                        build.validate_bundle_manifest_payload(raw, 'fixture')
+                    entry[bit] = 1
+                    with self.assertRaises(build.BuildError):
+                        build.validate_bundle_manifest_payload(raw, 'fixture')
+                    entry[bit] = saved
+                raw['schema'] = 1
+                for bit in ('has_passes', 'has_host_funcs', 'has_cuda_kernels'):
+                    del entry[bit]
+                legacy = build.validate_bundle_manifest_payload(raw, 'fixture')['extensions']['extensions/demo']
+                self.assertTrue(legacy['has_passes'])
+                self.assertFalse(legacy['has_host_funcs'] or legacy['has_cuda_kernels'])
 
     def test_unknown_cli_component_does_not_create_outputs(self):
         error = io.StringIO()
