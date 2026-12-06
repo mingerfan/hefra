@@ -53,7 +53,7 @@ IREE 的后端分层思想（`Flow → Stream → HAL → VM`）在工程上极�
   │  Stage 1：纯密码学世界（完全硬件无关，可独立落盘重载，换卡换拓扑不重跑）│
   │                                                                      │
   │  [1] fhe    槽位密文语义：加乘旋转、受审定非线性、显式编码、纯数学黑盒 │
-  │       │     ──► Gate 1A（fhe 擦除前）：验精确有理数 Scale、幅值 headroom、总模数安全
+  │       │     ──► Gate 1A（fhe 擦除前）：硬验 f64 Scale/结构/安全 + 三态轻量数值分析
   │       ▼                                                              │
   │  [2] rns    具体模数链与精确整数 CRT：有序基、NTT/Coeff、多 Digit KS、 │
   │             紧凑 raw 权重引用 + 带精确 basis/scale 的 encode、显式 %evk│
@@ -169,7 +169,7 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
 这是一个在大模型权重（如几百 MB 到数 GB 的神经网络/LLM 权重）下**立刻决定生死**的架构取舍：
 - **算一笔账就知道全量 RNS 预编码有多恐怖**：满实槽 `f64[N/2]` 的原始权重占 $4N$ 字节；而编码成完整 RNS/NTT 明文 `uint64_t[L, N]` 后占 $8NL$ 字节——**膨胀倍数高达 $2L$！在 20~30 层 limb 下直接膨胀 40×~60×**！100 MB 原始权重瞬间炸成 4~6 GB，既撑爆 Stage 1 磁盘工件，又把 PCIe H2D 带宽彻底打穿。
 - **核心思路：冻结“算什么值”，延迟决定“怎么存、在哪儿编”**：
-  1. 在 **`rns` 层（Stage 1）**：只用 `rns.raw_ref` 引用内容寻址的紧凑原始权重（同一份 raw 甚至能被多个不同 `(level, scale)` 的 `rns.encode_ckks` 复用，磁盘只存一份！），同时 `rns.encode_ckks` 已经把精确 `basis` 和有理数 `scale` 彻底锁死——数学语义一丝没少，磁盘体积却砍掉几十倍！
+  1. 在 **`rns` 层（Stage 1）**：只用 `rns.raw_ref` 引用内容寻址的紧凑原始权重（同一份 raw 甚至能被多个不同 `(level, scale)` 的 `rns.encode_ckks` 复用，磁盘只存一份！），同时 `rns.encode_ckks` 已经把精确 `basis` 和比特级锁定的 `f64` `scale`（规范序列化为 16 字符 hex `scale_bits`）彻底焊死——数学语义一丝没少，磁盘体积却砍掉几十倍！
   2. 在 **`flow` 层**：保留一个极轻的纯值原语 `flow.encode_plain(%raw_ref) {basis, scale, dist_layout}`，跟着多卡 Limb 切分自动知道每张卡只负责哪段 `Q_slice`，绝不提前锁死物理表示；
   3. 在 **`stream` 层**：`stream` 是第一个同时看见**每卡真实 `Q_slice` 长度、PCIe 带宽、GPU 算力、显存/workspace 预算和槽复用情况**的层！由 `stream-plan-plain-encode` Pass 对每份明文独立决策走 `offline_rns`（纯静态离线）、`coeff_gpu`（离线做好精确 IFFT+舍入存紧凑 `i64[N]`、GPU 只跑 `mod_q+NTT`）还是 `online_gpu`（传 `raw` 上 GPU 完整现编），直接降成已有的 `stream.param.load` + `stream.cmd.dispatch`——**连新的 `stream.encode` Op 都不用加！**
 
@@ -178,7 +178,7 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
 ## 四、小结
 
 这 6 个 Dialect 就像一条职责绝对纯粹的流水线，每一层只懂一类事、刻意不懂其他事：
-- `fhe`：懂 CKKS 算法、非线性近似与有理数 Scale 对齐，不懂素数链实现，不懂硬件；
+- `fhe`：懂 CKKS 算法、非线性近似与 `f64` Scale 对齐（含显式零开销 `reinterpret_scale`），不懂素数链实现，不懂硬件；
 - `rns`：懂具体有序素数基、精确中心 CRT、紧凑 `raw_ref` 与 `%evk` 方向，不懂融合、多卡和物理编码路线；
 - `flow`：懂融合、多卡 `shard/replica/partial` 切分、逻辑 `encode_plain` 与外部核挂接，不懂显存槽与异步流；
 - `stream`：懂多卡队列、按明文选编码物化路线、显式 N 槽预取、提交图无环与每卡显存峰值，不懂 CUDA/NCCL API；

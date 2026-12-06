@@ -84,8 +84,8 @@ build/
 
 | 缓存级别 | 必须覆盖的完整 Key 字段 |
 | :--- | :--- |
-| **Stage 1 Cache（内容身份）** | 规范源 IR、全部被引用 raw 权重的内容身份（`sha256` / `shape` / `dtype`）、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、`encoder_convention`/近似表版本、Stage 1 Pass 顺序与选项、参与的扩展实现指纹、构建指纹 `hefra_build_id` |
-| **Derived Param Cache（派生编码身份）** | **派生 `coeff`**：`(raw_sha256, raw_dtype/shape, context_id, slot_map, exact_scale, encoder_ver, coeff_format=i64)`（与 `Q_slice` 无关，可跨多卡共享）；**派生 `pt`**：在 `coeff` 身份基础上追加 `(ordered_prime_ids, domain, physical_layout)` |
+| **Stage 1 Cache（内容身份）** | 规范源 IR、全部被引用 raw 权重的内容身份（`sha256` / `shape` / `dtype`）、输入区间/`max_abs_bound` 与外部编排契约、参数目录与安全策略、Stage 1 `rel_tol` 容差及规划/分析策略版本、`encoder_convention`/近似表版本、Stage 1 Pass 顺序与选项、参与的扩展实现指纹、构建指纹 `hefra_build_id` |
+| **Derived Param Cache（派生编码身份）** | **派生 `coeff`**：`(raw_sha256, raw_dtype/shape, context_id, slot_map, scale_bits, encoder_ver, coeff_format=i64)`（16 字符 hex `scale_bits` 比特级精确匹配，不含 `rel_tol`，与 `Q_slice` 无关，可跨多卡共享）；**派生 `pt`**：在 `coeff` 身份基础上追加 `(ordered_prime_ids, domain, physical_layout)` |
 | **Kernel Cache** | 单个 `executable` 完整 IR（或手写 `.cu` 源码及最终 `.cubin` 摘要）、Dispatch ABI 版本、binding/alias/launch 契约、精确 `triple/ISA/SM/feature_flags`、Codegen 选项、构建期工具链指纹与构建 Profile |
 | **Stage 2 / Plan Cache（计划身份）** | **Stage 1 根摘要（仅由已校验的控制工件与规范 blob 引用清单计算，不递归重读 GB 文件）**、规范化 `target/topology/domain rank order`、`placement/profile`、**`--plain-encode` 策略与规划器版本**、显存/workspace/在途槽预算、分片通信算法、调度/打包/VM 版本、所选 kernel/派生 blob 引用与 import 签名指纹、`hefra_build_id` |
 
@@ -208,7 +208,7 @@ from hefra.dsl import fhe, host
 def poly_branch(x: fhe.Ciphertext):
     w0 = fhe.encode(fhe.const_raw("w0", path="weights/w0.f64", shape=(32768,)))
     u = fhe.rotate(x, step=1) * w0
-    # 跨深度合流 x^4 + x：Stage 1 规划器自动对浅支做乘编码 1 + rescale 精确对齐
+    # 跨深度合流 x^4 + x：Stage 1 规划器按 rel_tol 自动选零开销 reinterpret_scale 或乘编码 1 + rescale 精确对齐
     u2 = fhe.square(u)
     u4 = fhe.square(u2)
     return u4 + u
@@ -229,7 +229,7 @@ def pipeline(x_ct, plain_meta):
 
 | 里程碑 | 必过真机/端到端验收（不可用上一层或合成拓扑替代） |
 | :--- | :--- |
-| **M0：CPU 黄金闭环** | **删除前端源码与原始权重文件后**跨进程重载同一紧凑 `model.s1/`，无源码运行 CPU AOT 包；验证已入库大 Blob 缓存命中/启动校验阶段 **payload 读取为 0 字节**，且原始权重同刻度等长改写不误命中旧 Stage 1；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、**`N=4, q0=41, q_top=17` 常数 1 `rescale_last → 0` 回归**、同 raw 权重多 scale 克隆编码、**两个同形不同值的动态明文入参不被误合并**、`coeff_gpu` 的 `i64` 越界回退/拒编、**`Enc(0)` 连续自加误差超界与末层翻倍越界输入被拒编**、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒、以及 **`32771 × (2⁴⁰+1)` 误差为 3 的编码契约样例**；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
+| **M0：CPU 黄金闭环** | **删除前端源码与原始权重文件后**跨进程重载同一紧凑 `model.s1/`，无源码运行 CPU AOT 包；验证已入库大 Blob 缓存命中/启动校验阶段 **payload 读取为 0 字节**，且原始权重同刻度等长改写不误命中旧 Stage 1；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流（小差距走零开销 `fhe.reinterpret_scale` 且不改原值他用，大差距走明文 1 + Rescale）、**25 步连续平方链 `scale_bits` 固定宽度不膨胀且 1-ULP 差异不误命中缓存/类型**、**`N=4, q0=41, q_top=17` 常数 1 `rescale_last → 0` 回归**、同 raw 权重多 scale 克隆编码、**两个同形不同值的动态明文入参不被误合并**、`coeff_gpu` 的 `i64` 越界回退/拒编、**三态数值分析验收（确定常数翻倍回绕 `Proven Broken` 拒编、`Enc(0)` 连续自加保守超界 `Unknown` 告警并放行、声明实槽 $T_{16}$ 判 `Proven Safe` 且 $T_3$ 不被误拒）**、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒、以及 **`32771 × (2⁴⁰+1)` 误差为 3 的编码契约样例**；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
 | **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；对含负数与舍入边界的常量强制分别跑 `offline_rns` 与 `coeff_gpu` 验收逐 limb bit-exact 一致，并验证 `online_gpu`（含动态入参 `external` 通路）满足 `E_enc <= E_enc_allow` 绝对槽误差契约；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；**小事件池压力测试覆盖每队列 1 事件池的 `A→B→C` 跨队列交替提交（持旧 B Fence 不死锁）**、远超 256 次提交、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
 | **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **非对角 EVK 项非零的 Limb + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 `Q_slice` / 尾部不满块 digit、紧槽预算与判环，并**在同图内混用 `offline_rns` 与 `coeff_gpu` 按素数 ID 拼回与 M0 逐系数核对**，同时验证 `online_gpu` 跨卡取模前整数系数一致）；实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收；并报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。 |
 | **L0 扩展与打包门禁** | 干净环境分别验证 `aot-cpu` 与 `aot-cuda` 构建；验证一个**只有 host function、没有 pass** 的扩展能通过源码/预处理/`nm` 审计、打入 Wheel、在无源码无工具链环境安装并成功链接调用；通过 `tests/test_packaging.py`、`scripts/build_wheel.py --verify` 与 `manylinux` `auditwheel` 检查。 |

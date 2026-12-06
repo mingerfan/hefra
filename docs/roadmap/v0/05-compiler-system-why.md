@@ -66,7 +66,7 @@
 离线 AOT 要同时兼顾“部署端零编译”和“改拓扑/换明文编码策略/调亲和性只需毫秒~秒级重编”，靠的是清晰切分内容身份、派生参数身份与计划身份的内容寻址缓存：
 1. **Stage 1 Cache（`model.s1/`，仅存紧凑 `raw_blobs/`）**：只看前端源码、原始权重内容身份与 FHE 密码学契约——换卡、换拓扑、切换 `--plain-encode` 策略（`offline_rns / coeff_gpu / online_gpu / auto`）或调多卡放置 **100% 命中**，完全跳过密码学下降；
 2. **派生参数与 Kernel Cache（`coeff` / `pt` 派生块 + CPU `.so` / CUDA `.cubin`）**：
-   - 派生 `coeff`（`i64[N]`）仅绑定 `(raw_id/digest, ctx, scale, encoder_ver)`，可跨不同多卡 `Q_slice` 共享复用；
+   - 派生 `coeff`（`i64[N]`）仅绑定 `(raw_id/digest, ctx, scale_bits, encoder_ver)`（16 字符 hex 比特级精确匹配，不含 `rel_tol`），可跨不同多卡 `Q_slice` 共享复用；
    - 派生 `pt` 绑定具体有序 `Q_slice`；
    - 单个核 IR + 目标精确 SM/triple 独立进 Kernel Cache，改调度或打包策略时完全跳过 LLVM/NVPTX/`ptxas` 编译；
 3. **Stage 2 / Plan Cache（`.hefra`）**：按 Stage 1 根摘要（仅由控制工件与规范引用清单拼出，绝不递归重读 GB 文件）+ 规范化拓扑/放置/编码策略/预算缓存最终部署包（Fat Bundle 按内容身份去重共享，只打包所选 Plan 实际需要的 blob，绝不强制把 `raw`、`coeff`、`pt` 三份全塞进去）。
@@ -105,7 +105,7 @@
 ## 六、为什么 v0 内部要立 M0 / M1 / M2 三步真机门禁？
 
 再漂亮的蓝图，不落到真机和独立参考库上对拍都只是纸上谈兵。所以我们把 v0 的发布红线拆成层层递进、**全部属于 v0 必过验收**的三个里程碑：
-- **M0（CPU 黄金闭环）**：删源码与源权重后重载同一紧凑 `model.s1/`，拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、Scale 对齐、`x⁴+x`、`rescale_last` 回归、`Enc(0)` 自加拒编、同 raw 多 scale 与同形不同值动态入参、VM 所有权和 host-only Wheel 全部验证透；
+- **M0（CPU 黄金闭环）**：删源码与源权重后重载同一紧凑 `model.s1/`，拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、确定性 `f64` Scale 对齐（含 `reinterpret_scale` 与 25 步平方定宽）、`x⁴+x`、`rescale_last` 回归、三态数值分析（常数回绕拒编 / `Enc(0)` 告警放行 / 实槽 $T_{16}$ 安全与 $T_3$ 不误拒）、同 raw 多 scale 与同形不同值动态入参、VM 所有权和 host-only Wheel 全部验证透；
 - **M1（单卡 GPU 闭环）**：把 CUDA Dispatch ABI、精确 SM、对齐/别名拒绝、`offline_rns` vs `coeff_gpu` 逐系数一致 + `online_gpu` `E_enc` 契约、延迟 D2H 不早读、小事件池 `A→B→C` 持旧 Fence 不死锁与超 256 次提交和注入故障无泄漏全部打穿，结果与 M0 逐 limb 一致；
 - **M2（单机多卡异步闭环）**：在 **≥2 张真实 GPU** 上强制同一条密文走**非对角 EVK 项非零**的 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 `Q_slice`、紧槽预算、同图混用 `offline_rns` 与 `coeff_gpu` 以及强制 `host-staged` 回退），逐系数对齐 M0 并实测报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。**CPU 回退成功绝不抵扣多卡验收，只有 M2 通过才算发布 Hefra v0。**
 

@@ -9,8 +9,8 @@
 ```text
 ════════════════════ Stage 1（硬件无关，输出可独立落盘重载）════════════════════
   Pass 1.1  fhe-expand-and-inline       展开受审定非线性/多项式 + 内联纯 fhe.region
-  Pass 1.2  fhe-level-and-scale-plan    确定性全 DAG 有理数 Scale/Level 规划 + encode 克隆
-  Gate 1A   verify-fhe-crypto-contract  【L0 门禁 1A】fhe 擦除前验 exact scale、幅值 headroom、总模数安全
+  Pass 1.2  fhe-level-and-scale-plan    确定性全 DAG binary64(RN64) Scale/Level 规划 + encode 克隆 + reinterpret_scale
+  Gate 1A   verify-fhe-crypto-contract  【L0 门禁 1A】fhe 擦除前硬验 f64 Scale/结构/安全 + 单遍三态轻量数值分析
   Pass 1.3  convert-fhe-to-rns          【L0 受信转换】fhe -> rns（精确中心 CRT、switch-first、const_raw -> raw_ref）
   Pass 1.4  rns-collect-raw-blobs       收集、校验并按内容去重原始权重 -> raw_blobs/<sha256>.bin（保留 rns.encode_ckks）
   Emit 1.5  serialize-stage1-artifact   原子写出 program.rns.mlirbc + interface.json + raw_blobs/
@@ -45,45 +45,56 @@
 - `fhe.poly_eval` 按既定明文/密文乘法树展开（不凭估算深度，最终由真实展开图重新计深）；
 - `fhe.region` 必须同时通过 `IsolatedFromAbove` + body 递归无副作用检查，随后内联替换 `fhe.yield`；v0 拒绝任何未定链的跨层 `bridge_to_rns`。
 
-### 2.3 Pass 1.2：`fhe-level-and-scale-plan`（确定性全 DAG 有理数规划）
+### 2.3 Pass 1.2：`fhe-level-and-scale-plan`（确定性全 DAG `binary64` 规划）
 1. **输入参数与目录选择**：
    - 新建 `CryptoContext` 从审定参数目录中按实际深度选定有序素数链 $Q_{\max}, P$（所有素数 $< 2^{60}$，互异奇素数且 $m \equiv 1 \pmod{2N}$）；
-   - 输入密文由 `interface.json` 固定输入 `level`、精确有理数 `scale` 和输入幅值上界 `max_abs_bound`（缺省取 profile 默认值）；绝不接受“运行时随便换一个任意 scale 密文硬跑”。
-2. **精确有理数传播与 `encode` 克隆**：
-   - 全程使用约分后的正有理数 `num/den` 追踪每条 SSA 边的实际 scale $s$；
-   - `fhe.mul` / `fhe.square`：先对齐两输入 `level`（高者 drop），张量积 scale 为 $s_1 \cdot s_2$，基线紧接 `fhe.relin` + `fhe.rescale_next`，输出 scale 为 $s_1 s_2 / q_\ell$；
+   - 输入密文由 `interface.json` 固定输入 `level`、正有限 `f64` `scale`（规范 JSON 中写为 16 字符小写十六进制 `scale_bits`）及可选输入契约（如实槽有符号区间 `[lo, hi]` 或幅值上界 `max_abs_bound`，缺省取 profile 默认值）；绝不接受“运行时随便换一个任意 scale 密文硬跑”。
+2. **确定性 `RN64` 传播与 `encode` 克隆**：
+   - 全程使用正有限 IEEE 754 `binary64`（round-to-nearest / ties-to-even，记为 `RN64`），严格按**逐 IR 节点求值顺序**并使用**真实整数素数 $q_\ell$** 追踪每条 SSA 边的实际 scale $s$（严禁用 $2^{40}$ 替代 $q_\ell$，严禁跨节点重结合如 $s_1 \cdot (s_2 / q_\ell)$）；若任何中间或结果 scale 变为非有限值或 `0`，立即作为**不可表示规划错误**拒编（不得降级为 `Unknown`）；
+   - `fhe.mul` / `fhe.square`：先对齐两输入 `level`（高者 drop），张量积 scale 为 $p = \operatorname{RN64}(s_1 \cdot s_2)$；基线紧接 `fhe.relin` + `fhe.rescale_next`，输出 scale 为 $s = \operatorname{RN64}(p / \operatorname{RN64}(q_\ell))$（底层 `rns.rescale_last` 仍严格按精确整数素数 $q_\ell$ 舍入）；
    - `fhe.mul_plain(%ct, encode(%raw))`（在层 $\ell$，密文**实际** scale 为 $s$，目标稳态 scale 为 $T$）：
-     - 反解明文编码精确 scale：**$U = q_\ell \cdot T / s$**；乘后接 `fhe.rescale_next` 精确落到 $(\ell - 1, T)$；
+     - 反解明文编码 scale $U = \operatorname{RN64}(\operatorname{RN64}(q_\ell) \cdot T / s)$ 后，**必须前向重算实际输出比特位** $s_{\text{actual}} = \operatorname{RN64}(\operatorname{RN64}(s \cdot U) / \operatorname{RN64}(q_\ell))$（不得未经重算直接假设 $s_{\text{actual}} == T$；若与目标 $T$ 差 1 ULP 且在 `rel_tol` 内，后续按需插 `fhe.reinterpret_scale`，超容差则重规划）；
      - `fhe.add_plain / sub_plain` 直接按密文实际 scale $s$ 编码；
-     - 同一 `fhe.encode` 被不同 `(level, scale)` 消费者复用时自动克隆去重：**离线常量按 `(raw_hash, level, scale)` 去重；动态入参按 `(ssa_value_id, level, scale)` 去重**（严禁把两个同形、同 scale 的不同函数实参误合并！）；外来已编码 PT 冲突则直接拒编。
-3. **不同深度与同层合流修复（含 $x^4 + x$ 完备处理）**：
-   - 设 `add / sub` 深支为 $(\ell_d, s_d)$、浅支为 $(\ell_s, s_s)$（$\ell_s > \ell_d$）：
-     - 若 $s_s == s_d$：直接 `mod_drop` 浅支到 $\ell_d$；
-     - 若 $s_s \ne s_d$：将浅支 `mod_drop` 到 **$\ell_d + 1$**，乘以按 $U = q_{\ell_d+1} \cdot (s_d / s_s)$ 编码的**数值 1 明文 `encode(1, U)`**，再 `rescale_next`，精确落到 $(\ell_d, s_d)$！
-   - 若同层合流（$\ell_L == \ell_R$）且 $s_L \ne s_R$：
-     - 若其中一支有未 drop 的 $\ell+1$ 上层前驱，退回该前驱做上述“乘编码 1 + rescale”；
-     - 或若当前 $\ell > 0$ 且全图后继重算深度仍有余量，允许双方共消耗一层对齐；
-     - 若已到底层 `ℓ = 0` 或无修复空间，**立即报 `UNSAT` 拒编**（严禁静默改 metadata 或做低精度小乘数 `upscale`）。
+     - 同一 `fhe.encode` 被不同 `(level, scale_bits)` 消费者复用时自动克隆去重：**离线常量按 `(raw_hash, level, scale_bits)` 去重；动态入参按 `(ssa_value_id, level, scale_bits)` 去重**（严禁把两个同形、同 scale 的不同函数实参误合并！）；外来已编码 PT 冲突则直接拒编。
+3. **不同深度与同层合流修复（小差距零开销视图 + 大差距“明文 1 + Rescale”）**：
+   - Stage 1 profile 显式给出相对容差权限 `rel_tol`（满足 $0 \le \text{rel\_tol} < 1$；`0` 表示仅允许比特精确相等，默认取极小值如 $8 \cdot 2^{-52}$ 以吸收 `RN64` 末位舍入，应用 profile 可按精度预算显式调宽）。
+   - 设 `add / sub` 两输入为 $(\ell_1, s_1)$、$(\ell_2, s_2)$，记相对差距 $\delta = |s_1 - s_2| / \max(s_1, s_2)$：
+     - **比特相等（$s_1 == s_2$）**：不同深时直接 `mod_drop` 浅支到 $\ell_d$；
+     - **微小差距（$\delta \le \text{rel\_tol}$）**：取共同目标 $t = \max(s_1, s_2)$（不同深时先 `mod_drop` 浅支到 $\ell_d$），**仅对较小 scale 一侧在该次使用处**插入零开销视图 `fhe.reinterpret_scale(%small) {target_scale = t}`（不改原值与其他消费者，不消耗层级，底层余数零变动，误差分析中按 $E' \le rE + |r-1|M$ 记账，其中 $r = s/t \le 1$）；
+     - **显著差距（$\delta > \text{rel\_tol}$）**：
+       - 不同深（$\ell_s > \ell_d$，如 $x^4 + x$）：**绝不先 drop 到底层**，而是将浅支 `mod_drop` 到 **$\ell_d + 1$**，乘以按 $U = \operatorname{RN64}(\operatorname{RN64}(q_{\ell_d+1}) \cdot s_d / s_s)$ 编码的**数值 1 明文 `encode(1, U)`**，再 `rescale_next`；前向重算 $s_{\text{actual}}$，相等则直连，差 1 ULP 且 $\le \text{rel\_tol}$ 补插 `fhe.reinterpret_scale`，否则重规划；
+       - 同层（$\ell_L == \ell_R$）：若其中一支有未 drop 的 $\ell+1$ 上层前驱，退回该前驱做上述“乘编码 1 + rescale”；或若当前 $\ell > 0$ 且全图后继重算深度仍有余量，允许双方共消耗一层对齐；若已到底层 `ℓ = 0` 或无修复空间，**立即报 `UNSAT` 拒编**（严禁静默改 metadata 或做低精度小乘数 `upscale`）。
 4. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链。
 
-### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在擦除 `fhe` 之前执行）
-独立于 Planner 逐项硬验，任一失败即拒编并打印违规节点/边：
-1. 每条 `add / sub / add_plain / sub_plain` 两侧 `ctx`、`keyset`、`level` 与约分后的精确有理数 `scale` 严格相等；
-2. **稳态漂移带校验**：仅针对**已 Rescale 后处于稳态的密文边**检查 $|\log_2 s - b_{\text{base}}| \le \delta_{\text{band}}$（例如 $\pm 2\text{ bit}$），**不误拒**乘法后、Rescale 前合法的 $\sim 2 b_{\text{base}}$ 临时乘积；
-3. **明文编码有效精度底线**：所有 `encode` 的 $U$ 满足 $\log_2 U \ge b_{\min}$（如 $\ge 25\text{ bit}$），杜绝低精度小乘数；
-4. **槽单位 `(M, E)` 前向传播与底层 Headroom 检查**：
-   - `M`（理想槽值最大绝对值）与标量 `E`（解码最大绝对误差）统一以**“除以当前实际 scale 后的槽绝对值”**为单位做单次前向传播（`E` 初始取输入契约误差界，仅当契约明确为新鲜密文时取 fresh `E_init`；每个 `encode` 预留硬件无关的允许编码误差额度 `E_enc_allow`）：
-     - `add / sub`：`M' = M1 + M2`，**`E' = E1 + E2`**（捕获 `Enc(0)` 连续自加 `x = x + x` 导致的 $2^k e$ 指数级噪声增长）；
-     - `mul / square / mul_plain`：`M' = M1·M2`，**`E' = M1·E2 + M2·E1 + E1·E2`**（明文带自身 `E_enc_allow`）；`relin / rotate` 的 KS 与 `rescale_next` 按审定 profile 在输出槽单位下各加一次误差增量；`mod_drop` 不降低 `E`；
-   - 在每个受检层（含 `mod_drop` 目标层与输出层），将槽单位的 `M + E` 按实际 scale 与既定 embedding 归一化换算为**系数界**，校验严格 `< |Q_ℓ| / 2`，输出另验 `E <= E_max`（按审定 profile 条件验收，不造重型概率联合界证明器）；
-5. **总公开模数安全检查**：按 $\log_2(|Q_{\max}| \cdot |P|)$、$N$ 与 `security_profile` 核对 128-bit 安全表。
+### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
+Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：
+
+- **（A）硬性结构与安全校验（独立于 Planner，任一失败即拒编并打印违规节点/边）**：
+  1. 所有 `!fhe.ct / !fhe.pt` 及 `fhe.reinterpret_scale.target_scale` 的 `scale` 均为正有限 `f64`；每条 `add / sub / add_plain / sub_plain` 两侧 `ctx`、`keyset`、`level` 与 `f64` `scale` **比特级严格相等**（绝不在 MLIR 类型系统里引入传递的模糊 `approx_eq`）；
+  2. `fhe.reinterpret_scale` 仅允许由受检规划 Pass 按有效 `rel_tol` 产生，且保持 `ctx/keyset/level/ncomp` 不变；
+  3. **Profile 显式准入规则（按配置执行，不伪称为“证明消息必坏”）**：
+     - 稳态漂移带：仅针对**已 Rescale 后处于稳态的密文边**检查 $|\log_2 s - b_{\text{base}}| \le \delta_{\text{band}}$（如 $\pm 2\text{ bit}$），**不误拒**乘法后、Rescale 前合法的 $\sim 2 b_{\text{base}}$ 临时乘积；
+     - 明文编码精度底线：所有 `encode` 的 $U$ 满足 $\log_2 U \ge b_{\min}$（如 $\ge 25\text{ bit}$），杜绝低精度小乘数；
+  4. **总公开模数安全检查**：按 $\log_2(|Q_{\max}| \cdot |P|)$、$N$ 与 `security_profile` 核对 128-bit 安全表。
+
+- **（B）单遍三态轻量数值分析（所有 `mod_drop`、明文 1 重缩放与 `fhe.reinterpret_scale` 已落地后运行）**：
+  - 统一以**“除以当前实际 scale 后的槽值”**为单位做单次前向传播：理想值对**显式声明为实槽**的输入维护有符号区间 $[lo, hi]$（未声明实槽或复槽退化为模长上界 $M$；绝不能仅凭 `max_abs_bound = 1` 擅自推断实槽！），同时维护解码最大绝对误差上界标量 $E$（初始取输入契约误差界，仅当契约明确为新鲜密文时取 fresh `E_init`；每个 `encode` 预留硬件无关允许编码误差额度 `E_enc_allow`）：
+    - `add / sub`：按标准有符号区间算术合并（$M' = \max(|lo'|, |hi'|)$），**$E' = E_1 + E_2$**；
+    - `mul / mul_plain`：有符号区间乘法，**$E' = M_1 E_2 + M_2 E_1 + E_1 E_2$**（明文带自身 `E_enc_allow`）；
+    - **`fhe.square`**：**仅对已声明实槽的理想值**利用实数平方非负性（例如 $\operatorname{square}([-1, 1]) = [0, 1]$，避免误拒 $T_{16}$ 等有界 Chebyshev 电路）；复槽按模长界 $M^2$ 传播；
+    - **`fhe.reinterpret_scale`**（源 $s \to$ 目标 $t$，记 $r = s/t$，规划器选 $t = \max$ 时 $r \le 1$）：理想区间按 $r$ 缩放，误差显式更新为 **$E' \le r E + |r - 1| M$**；
+    - `relin / rotate` 与 `rescale_next` 按审定 profile 在输出槽单位下各加一次误差增量；`mod_drop` 不降低 $E$。
+  - 在每个受检层（含 `mod_drop` 目标层与输出层），将理想区间与 $E$ 换算为保守无符号系数界并与 $|Q_\ell|/2$ 对比，**按证据强度（而非超界幅度）**给出三种结论之一：
+    1. **`Proven Safe`（静默通过）**：在声明输入契约与审定误差模型下，全图分析无溢出且未出现前序回绕，所有受检层保守系数界严格 $< |Q_\ell|/2$ 且输出 $E \le E_{\max}$（相对审定模型的保守证明，非无条件概率保证）；
+    2. **`Proven Broken`（硬拒编）**：存在可直接核实的确定性破坏证据（如已知未回绕常数编码系数 $u = \lfloor q_0/3 \rfloor$ 经加法直接产生 $2u > q_0/2$ 必回绕，或已证明必然可达的下界违背输出契约）；v0 不引入重型反例求解器；
+    3. **`Unknown`（告警并放行）**：仅保守上界超标但无确定破坏证据——例如高次多项式区间相关性丢失（$T_3(x)=4x^3-3x$ 给出 $[-7, 7]$）、缺少输入边界，或 `Enc(0)` 连续自加仅知 $|e| \le E_0$ 导致 $2^k E_0 > E_{\max}$（表示“无法保证达标”，而非“证明每份样本必坏”）。仅在首个关键节点输出简明诊断告警，绝不刷屏；若分析自身发生溢出或无法排除前序回绕，**绝不得**标为 `Proven Safe`。
 
 ### 2.5 Pass 1.3 – 1.5 & Gate 1B（`rns` 转换、紧凑 `raw` 归集与磁盘交接）
-- **Pass 1.3 (`convert-fhe-to-rns`)**：L0 受信转换器，严格按 [01-dialect-spec.md](./01-dialect-spec.md) 的整数定义展开 `rescale_last`、`mod_up`、`key_switch_inner`、`mod_down`、`pt_unpack` 以及 **`switch-first` 旋转**；同时将所有 `fhe.const_raw` 转为 `rns.raw_ref`，将 `fhe.encode` 转为携带精确 `basis` 和有理数 `scale` 的 `rns.encode_ckks`（不提前做 RNS 膨胀）。
-- **Pass 1.4 (`rns-collect-raw-blobs`)**：读取、校验并按 SHA-256 去重全部 `rns.raw_ref` 引用的原始权重（同一份 raw 权重被多个不同 `(level, scale)` 的 `rns.encode_ckks` 使用时仅存一份），写入内容寻址的 `raw_blobs/<sha256>.bin`。
+- **Pass 1.3 (`convert-fhe-to-rns`)**：L0 受信转换器，严格按 [01-dialect-spec.md](./01-dialect-spec.md) 的整数定义展开 `rescale_last`、`mod_up`、`key_switch_inner`、`mod_down`、`pt_unpack` 以及 **`switch-first` 旋转**；`fhe.reinterpret_scale` 降为零设备指令（底层 RNS 多项式余数原封不动，仅将结果 `!rns.ct` 类型 `scale` 更新为 `target_scale`）；同时将所有 `fhe.const_raw` 转为 `rns.raw_ref`，将 `fhe.encode` 转为携带精确 `basis` 和正有限 `f64` `scale` 的 `rns.encode_ckks`（不提前做 RNS 膨胀）。
+- **Pass 1.4 (`rns-collect-raw-blobs`)**：读取、校验并按 SHA-256 去重全部 `rns.raw_ref` 引用的原始权重（同一份 raw 权重被多个不同 `(level, scale_bits)` 的 `rns.encode_ckks` 使用时仅存一份），写入内容寻址的 `raw_blobs/<sha256>.bin`。
 - **Emit 1.5 (`serialize-stage1-artifact`)**：原子写出自包含目录 `model.s1/`：
   - `program.rns.mlirbc`（仅允许 `builtin`、受限 `func`、`rns` 及静态张量/标量类型，**零 `fhe.*`、零 `flow.*`、零外部源文件路径、零设备信息**）；
-  - `interface.json`（含 `CryptoContext`、`context_id`、`encoder_convention`、I/O 契约、`max_abs_bound`、必需 EVK 列表及方向、外部同步宿主编排声明）；
+  - `interface.json`（含 `CryptoContext`、`context_id`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、外部同步宿主编排声明）；
   - `raw_blobs/<sha256>.bin`（仅当确有外部预编码明文输入时另附 `pt_blobs/`）。
 - **Gate 1B (`verify-rns-artifact`)**：在 Stage 2 入口（从磁盘重载后）独立扫描全模块，核验方言白名单、有序 `#rns.basis`、`poly_mul` 必在 `ntt` 域、`rescale_last/mod_up/mod_down` 必在 `coeff` 域、`active_digit_ids` 无漏无重、EVK 方向以及全部 `rns.raw_ref`（及可选 `rns.pt_ref`）在清单中的内容 ID、文件存在性、字节长度与 dtype/shape 匹配（**不重读 GB 级 payload 算 SHA-256**）。
 
@@ -119,7 +130,7 @@
 | 路线 | 编译期物化产物 | 生成的 `stream` 动作 | 适用与安全约束 |
 | :--- | :--- | :--- | :--- |
 | **`offline_rns`** | 离线跑参考编码器生成该卡 `Q_slice` 的 NTT residues → `@pt` | `stream.param.load(@pt, pt_slot)`（零运行期计算） | 必做基线（M0 黄金标准）；低层（$L \le G$）或常驻高复用明文最优 |
-| **`coeff_gpu`** | 编译机在参考编码器产出舍入整数 $c_j$ 处切开，存小端 `signed i64[N]`（$8N$ 字节）→ `@coeff` | `stream.param.load(@coeff, in_slot)` + GPU `mod_q + NTT` dispatch（仅生成本卡 `Q_slice`） | **高层大权重首选紧凑路线**，与 `offline_rns` **100% 逐 residue 比特一致**。编译期逐系数检查能否装进 `i64`：超宽时 `auto` 退回 `offline_rns`，强制 `coeff_gpu` 则报错拒绝（严禁截断） |
+| **`coeff_gpu`** | 编译机在单一参考编码器（按 `scale_bits` 的精确 `binary64` 实值缩放到舍入整数 $c_j$）处切开，存小端 `signed i64[N]`（$8N$ 字节）→ `@coeff` | `stream.param.load(@coeff, in_slot)` + GPU `mod_q + NTT` dispatch（仅生成本卡 `Q_slice`） | **高层大权重首选紧凑路线**，与 `offline_rns` **100% 逐 residue 比特一致**。编译期逐系数检查能否装进 `i64`：超宽时 `auto` 退回 `offline_rns`，强制 `coeff_gpu` 则报错拒绝（严禁截断） |
 | **`online_gpu`** | 常量（`is_const=true`）复用 `model.s1/raw_blobs/` → `@raw`（$4N$ 字节）；**动态入参（`is_const=false`）直接接函数实参 `!stream.resource<external>`**（或其显式 H2D/广播副本，每编码卡拿到同一份完整 raw 槽输入） | 常量走 `stream.param.load(@raw, in_slot)`，动态入参走 `external` / H2D 缓冲 → GPU 完整 `IFFT + 缩放 + 舍入 + mod_q + NTT` dispatch（copy-ready → encode → consumers 与源保活均入提交图） | 极致传输压缩与动态明文唯一路径；按**解码槽最大绝对误差 `E_enc <= E_enc_allow`**（覆盖 IFFT/scale/mul/舍入及支持的 `N`/幅值/整数范围，不伪称无条件逐系数 ±1！）并保证**跨卡取模前得到完全相同的整数系数向量**；不达标时常量退回精确路线，动态入参直接拒编该 Plan；不破坏 `offline_rns / coeff_gpu` 的逐系数 bit-exact 门禁 |
 
 - **`auto` 静态混用规则**：先过滤合法路线（检查 `i64` 范围、目标后端是否具备对应编码核、单步 workspace 是否装入显存），再用 `HwQuery.estimate_move_us` 与 `estimate_kernel_us` 基于**每卡实际 `Q_slice` 长度与实际准备次数**（非单纯 SSA 引用次数）逐份选择最省总时间/满足预算的路线（同一张多卡图内高层大权重自动选 `coeff_gpu`/`online_gpu`，低层 $L \le G$ 或常驻权重自动选 `offline_rns`）。
