@@ -151,7 +151,7 @@
 
 | 分组 | 核心 Ops | 关键契约说明 |
 | :--- | :--- | :--- |
-| 显存与静态打包 | `stream.resource.alloc` / `dealloc` / `pack` / `subview` | 每个资源带 `owner_device`、`alloc_id`、`checked_abs_offset`、`length`；Arena 物理区间复用必须证明所有旧读/写 happens-before 新写（或显式插依赖边） |
+| 显存与静态打包 | `stream.resource.alloc` / `dealloc` / `pack` / `subview` | 每个资源带 `owner_device`、`alloc_id`、`checked_abs_offset`、`length`；Arena 物理区间复用必须证明所有旧读/写 happens-before 新写（或显式插依赖边）；打包后仅消除 Arena `subview` 的物理释放（根 Arena/槽随 Session 生命周期管理，见 `03` 与 `04`） |
 | 显式目标槽预取 | `stream.param.load(%dst_slot, %await_tp) {scope, key, spans, copy_affinity} -> !stream.timepoint` | **显式接收目标槽 `%dst_slot` 与 `%await_tp`**（必须 join 该槽上一轮所有读者完成点才允许覆写！）；支持多 Span 搬运 |
 | 跨卡传输 | `stream.resource.transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | `host_staged` 路线明确降为 `D2H -> host_chunk_ready -> H2D` 两段异步拷贝，并保活 staging chunk 至 H2D 完成 |
 | 异步命令区域 | `stream.cmd.execute on(#affinity) await(%tp) with(...) { ... } -> !stream.timepoint` | 含 `stream.cmd.dispatch`（带完整 `grid/block/smem` 与只读/读写权限）、`copy`、`fill` |

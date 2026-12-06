@@ -48,6 +48,20 @@ typedef struct HefraTocEntry {
 3. **I/O、导入函数与参数仓元数据校验（不对 GB 级 payload 重算 SHA-256）**：按 `PARAM_INDEX` 声明的表示类型（`raw / coeff / pt / evk`）逐项校验描述符、`context_id`、`keyset_id`、`encoder_convention`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、文件存在性、总字节长度及每条 Span 越界——**校验阶段读取大参数 payload 为 0 字节**，不设启动期全盘哈希模式；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
 4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena（含在线编码 workspace 与 PT 输出缓冲）、预取槽、库 workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 FFT/NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
 
+### 1.3 Session 调用并发、输出所有权与正常关闭生命周期
+
+1. **单 Session 严格单在途调用（Single In-Flight Invocation）**：
+   - 每个 `Session` 独占一套可写根 Arena、预取槽、库 workspace 与 pinned staging 池；v0 规定同 `Session` 同一时刻**只允许 1 个在途调用**（由内部互斥门闩强制串行化，不采用“仅串接 `end_fence` 允许宿主提前提交下次调用”的松弛做法，防止提前覆写 staging）；
+   - 前一次调用覆盖**全部设备、全部队列**的 `end_fence` 硬件成功后，才放行下一次调用；若前次调用失败，直接转入 drain/quarantine，绝不复用该次状态；
+   - 需要多路并发请求时，请合并进 **Batch** 或创建**多个独立 `Session`**（各自预留独立 Arena 与预取槽）。
+2. **外部输出缓冲跨调用/跨关闭保活**：
+   - 返回给调用方的输出缓冲为独立分配（绝不别名根 Arena 或预取槽），VM 退栈前向调用方移交 1 份强引用；调用方可随时提前 `release`，读取须先等对应 Fence 成功；仅当调用方与全部在途 `EventRecord::retained` 均释放后才物理 deallocate；若输出生命周期跨过 `Session::close`，该缓冲同时保活其所属 allocator / `HefraDevice`。
+3. **正常关闭 `Session::close / destroy` 顺序（等硬件工作，不等调用方归还逻辑 Fence）**：
+   1. 原子拒绝新调用，等待已获准的提交线程退出；
+   2. 对本 Session 关联的全部在途提交执行 `drain`（涵盖已将 Fence 返回给调用方的工作），且**必须等待锁外 `retained` 与上游 `hw_waiter_pins` 回收彻底完成**（不能只看 pending map 为空！）；
+   3. 按序释放 `vm.global.ref` 持有的根 Arena、预取槽、常驻 FFT/NTT/BaseConv 表、启动预留的**库 workspace**、主机 pinned staging 池、`HefraExecutable` 与 `ParamStore` 只读挂载句柄；
+   4. 对共享的 `HefraChannel` / CUDA context 只释放本 Session 的引用：仅在所有相关 rank 在途工作结束且最后一个所有者退出后，先销毁 NCCL communicator，最后再释放其依赖的 CUDA context。
+
 ---
 
 ## 二、HAL 6 对象与无回绕独占事件池 `HefraFence`

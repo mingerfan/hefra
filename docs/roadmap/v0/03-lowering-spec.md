@@ -133,8 +133,12 @@
 3. **最终提交图无环检查（杜绝槽死锁！）**：
    - 将所有队列 FIFO 边、`load(evk/raw/coeff/pt) → dispatch → consumers` 边、跨卡/跨队列依赖边、以及 `old_reader → slot_overwrite` 边合并成最终提交有向图，运行拓扑排序判环；
    - 若因单次 `key_switch_inner` 同时读取行数超过槽数出现环：自动扩大槽布局，或将 `key_switch_inner` 拆成按 digit 分块累加 canonical partial（最后统一 `mod_down`）；若仍超出每卡显存预算则直接拒编该 Plan！
-4. **每卡硬显存峰值校验与贪心 Arena 打包**：
+4. **每卡硬显存峰值校验、贪心 Arena 打包与 `dealloc` 下降语义**：
    - 按实际重叠生命周期计算每卡峰值：`external_io + persistent_tables(含 FFT/NTT 表) + K_prefetch_slots + transient_arena(含在线编码临时 workspace 与 PT 输出缓冲) + comm_buffers + library_workspace + safety_margin <= device_budget`（全机 pinned 池另算；禁止任何编码核在预算外临时动态申请大块 workspace）；
+   - **`alloc / dealloc` 与输出所有权边界**：
+     - 打包前，逻辑 `alloc / dealloc` 仅用于推导活跃区间；
+     - 打包后，Arena `subview` 的**物理释放**被消除（复用关系已静态折算成偏移与跨队列显式依赖边，但句柄引用仍按常规 `ref_release` 清理）；根 Arena 与预取槽（`!stream.resource<slot>`）由 Session 启动第 4 步预分配并挂在 `vm.global.ref` 上，函数体内不再生成根 `alloc / dealloc`；
+     - 函数入参为借用；返回给调用方的输出缓冲（`!stream.resource<external>`）与未打入根 Arena 的逃逸缓冲必须走独立 `hal.allocator.allocate / deallocate`，**严禁别名指向 Session 可复用的根 Arena 或预取槽**——VM 退栈前将输出的强引用移交调用方，仅当调用方与全部在途 `EventRecord::retained` 均释放后才真正物理回收；
    - `transient` 区间复用必须满足：**同队列 FIFO**，或跨队列存在显式 `happens-before` 依赖边（严禁仅凭线性 IR 位置复用跨队列区间！）；
    - `host_staged` 跨卡传输明确展开为 `D2H(src -> pinned_chunk) → chunk_ready → H2D(pinned_chunk -> dst) → chunk_free`。
 5. **同步 `flow.ext_call` 展开**：在调用前强制插入必要分片 gather + D2H 拷贝 + `stream.timepoint.await`；返回的新 `HostView` 在后续异步 H2D 期间保持存活。
