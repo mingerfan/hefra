@@ -33,9 +33,11 @@ include(cmake/Components.cmake)
 if(NOT HEFRA_PROFILE STREQUAL "default")
   list(APPEND HEFRA_MLIR_TARGETS "LLVM${LLVM_NATIVE_ARCH}CodeGen")
 endif()
-# ODS traits and interfaces are used even in a profile with no upstream dialects.
+# Native ODS and passes use these libraries independently of which optional
+# upstream dialects/passes are exposed in the profile.
 list(APPEND HEFRA_MLIR_TARGETS MLIRBytecodeOpInterface MLIRControlFlowInterfaces
-  MLIRFunctionInterfaces MLIRInferTypeOpInterface MLIRSideEffectInterfaces)
+  MLIRFunctionInterfaces MLIRInferTypeOpInterface MLIRSideEffectInterfaces
+  MLIRArithDialect MLIRFuncDialect MLIRFuncTransforms MLIRTransformUtils)
 foreach(target IN LISTS HEFRA_MLIR_TARGETS)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "The selected MLIR package does not provide ${target}")
@@ -50,7 +52,10 @@ add_library(hefraCompiler STATIC
   src/Dialect/Stream/StreamDialect.cpp
   src/Dialect/HAL/HALDialect.cpp
   src/Dialect/VM/VMDialect.cpp
-  src/Transforms/Passes.cpp)
+  src/Transforms/Passes.cpp
+  src/Transforms/VerifyFheCryptoContract.cpp
+  src/Transforms/VerifyRnsArtifact.cpp
+  src/Transforms/FlowFusePointwise.cpp)
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(hefraCompiler PUBLIC cxx_std_17)
 target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
