@@ -1,0 +1,207 @@
+"""Native L0 passes: HEFRA_TEST_NATIVE=1 python -m unittest discover -s tests -p test_mlir_passes.py"""
+
+import os
+import unittest
+
+
+GATE_A = "hefra-verify-fhe-crypto-contract"
+LOWER = "convert-fhe-to-rns"
+GATE_B = "hefra-verify-rns-artifact"
+FUSE = "hefra-flow-fuse-pointwise"
+CT = "!fhe.ct<ctx=@ctx, keyset=@ks, level=1, ncomp=2, scale=1.0:f64>"
+POLY = "!rns.poly<ctx=@ctx, basis=#rns.basis<ids=[97,17]>, domain=ntt>"
+CONTEXT = '''#fhe.crypto_context<{
+  scheme="CKKS", ring={N=8}, working_prime_universe=[17,97,113], ordered_P=[193],
+  basis_at_level=[[113],[97,17],[97,17,113]], digit_partition=[[17,97],[113]],
+  ntt_convention="bit-reversed", arith_convention="canonical", slot_map="pow5",
+  rotation_order="switch-first", encoder_convention="RN64", ks_gadget="hybrid",
+  security_profile="test-only", default_input_bound=1}>'''
+
+
+@unittest.skipUnless(os.environ.get("HEFRA_TEST_NATIVE") == "1", "Requires native MLIR")
+class MlirPassesTest(unittest.TestCase):
+    def setUp(self):
+        from hefra import mlir
+
+        self.mlir = mlir
+        self.enterContext(mlir.create_context())
+
+    def pipeline(self, module, *names, verify=True):
+        pm = self.mlir.passmanager.PassManager.parse(f"builtin.module({','.join(names)})")
+        pm.enable_verifier(verify)
+        pm.run(module.operation)
+        if verify:
+            self.assertTrue(module.operation.verify())
+
+    def parse(self, text):
+        return self.mlir.ir.Module.parse(text)
+
+    def rejects(self, module, name, diagnostic):
+        # Disable the pass manager's verifier: it must be the pass that rejects.
+        with self.assertRaisesRegex(self.mlir.ir.MLIRError, diagnostic):
+            self.pipeline(module, name, verify=False)
+
+    def test_gate_a_residuals(self):
+        for op, diag in [
+            ('fhe.nonlinear %x {fn="sin", profile="p"}', 'expanded'),
+            ('fhe.bootstrap %x {target_level=1:i32, verified=true}', 'unverified bootstrap'),
+            ('fhe.region(%x) attributes {contract=#fhe.region_contract<depth_cost=0, '
+             'scale_mode="preserve">} { ^entry(%v: !c): fhe.yield %v : !c }', 'inlined'),
+        ]:
+            with self.subTest(op=op):
+                module = self.parse(f'!c = {CT}\nmodule {{ func.func @f(%x: !c) {{'
+                                    f' %a = {op} : (!c) -> !c\n return }} }}')
+                self.rejects(module, GATE_A, diag)
+
+    def test_gate_a_sum_one_ulp(self):
+        # Construct valid IR, then change the RHS (the parser itself checks sums).
+        module = self.parse(f'!c = {CT}\n!d = {CT.replace("1.0", "0x3ff0000000000001")}\n'
+                            'module { func.func @f(%x: !c, %y: !d) { '
+                            '%a = fhe.add %x, %x : (!c,!c) -> !c\n return } }')
+        self.pipeline(module, GATE_A)
+        block = module.body.operations[0].regions[0].blocks[0]
+        block.operations[0].operands[1] = block.arguments[1]
+        self.rejects(module, GATE_A, 'scale bits')
+
+    def test_gate_a_non_nested_mod_drop(self):
+        module = self.parse(f'!c = {CT}\n!d = {CT.replace("level=1", "level=0")}\n'
+                            'module { func.func @f(%x: !c) { %y = fhe.mod_drop %x '
+                            '{target_level=0:i32} : (!c) -> !d\n return } }')
+        module.operation.attributes['fhe.crypto_context'] = self.mlir.ir.Attribute.parse(CONTEXT)
+        self.rejects(module, GATE_A, 'proper subset')
+
+    def test_basic_lowering(self):
+        module = self.parse(f'''!c = {CT}
+        module attributes {{fhe.crypto_context={CONTEXT}}} {{
+          func.func @sum(%x: !c, %y: !c) -> !c {{
+            %a = fhe.add %x, %y : (!c,!c) -> !c
+            %b = fhe.neg %a : (!c) -> !c
+            return %b : !c
+          }} }}''')
+        self.pipeline(module, GATE_A, LOWER, GATE_B)
+        text = str(module)
+        self.assertNotIn('fhe.', text)
+        self.assertIn('ids = [97, 17]', text)
+        for name in ('ct_unpack', 'poly_add', 'poly_neg', 'ct_pack'):
+            self.assertEqual(text.count('rns.' + name), 2)
+        self.assertIn('!rns.ct<', text)
+
+    def test_plain_lowering_preserves_scale_bits(self):
+        scale = '0x3FF0000000000001'
+        ct = CT.replace('1.0', scale)
+        pt = f'!fhe.pt<ctx=@ctx, level=1, scale={scale}:f64>'
+        module = self.parse(f'''!c = {ct}
+          !p = {pt}
+          module attributes {{fhe.crypto_context={CONTEXT}}} {{ func.func @f(%x: !c) -> !c {{
+            %r = fhe.const_raw {{raw_id="w",sha256="{'a' * 64}",shape=array<i64:4>}} : tensor<4xf64>
+            %p = fhe.encode %r : (tensor<4xf64>) -> !p
+            %y = fhe.sub_plain %x, %p : (!c,!p) -> !c
+            return %y : !c }} }}''')
+        self.pipeline(module, GATE_A, LOWER, GATE_B)
+        ops = {op.operation.name: op for op in module.body.operations[0].regions[0].blocks[0].operations}
+        self.assertEqual(int(ops['rns.raw_ref'].attributes['byte_len']), 32)
+        expected = self.mlir.ir.Type.parse(f'!rns.pt<ctx=@ctx,basis=#rns.basis<ids=[97,17]>,'
+                                           f'domain=ntt, scale={scale}:f64>')
+        self.assertEqual(ops['rns.encode_ckks'].results[0].type, expected)
+        # Plain subtraction changes component zero only.
+        pack = ops['rns.ct_pack']
+        self.assertEqual(pack.operands[0], ops['rns.poly_sub'].results[0])
+        self.assertEqual(pack.operands[1], ops['rns.ct_unpack'].results[1])
+
+    def test_unsupported_lowering_fails_closed(self):
+        module = self.parse(f'''!c = {CT}
+        module attributes {{fhe.crypto_context={CONTEXT}}} {{ func.func @f(%x: !c) {{
+          %y = fhe.rotate %x {{step=1:i32}} : (!c) -> !c
+          return }} }}''')
+        self.rejects(module, LOWER, 'fhe.rotate')
+
+    def test_gate_b_dialect_whitelist(self):
+        for op in ('%s = stream.timepoint_immediate', '%f = hal.fence_create : () -> !hal.fence',
+                   '%v = flow.param_ref {scope="raw",key="w",spans=[[0,4,0]]} : tensor<4xi8>',
+                   f'%n = fhe.neg %x : ({CT}) -> {CT}',
+                   '%i = arith.constant 1 : index'):
+            with self.subTest(op=op):
+                arg = '%x: ' + CT if 'fhe.neg' in op else ''
+                module = self.parse(f'module {{ func.func @f({arg}) {{ {op}\n return }} }}')
+                self.rejects(module, GATE_B, 'Stage 1 whitelist')
+        self.rejects(self.parse('module { vm.module @empty {} }'), GATE_B, 'Stage 1 whitelist')
+
+    def test_gate_b_domain(self):
+        ty = POLY.replace('ntt', 'coeff')
+        module = self.parse(f'!p = {ty}\nmodule {{ func.func @f(%x: !p) {{ return }} }}')
+        block = module.body.operations[0].regions[0].blocks[0]
+        x = block.arguments[0]
+        with self.mlir.ir.Location.unknown(), self.mlir.ir.InsertionPoint(block.operations[0]):
+            self.mlir.ir.Operation.create('rns.poly_mul', operands=[x, x], results=[x.type])
+        self.rejects(module, GATE_B, 'requires domain ntt')
+
+    def test_gate_b_basis_projection_and_digits(self):
+        module = self.parse(f'''!p = {POLY}
+          !q = {POLY.replace('[97,17]', '[17]')}
+          !k = !rns.evk<ctx=@ctx,keyset=@ks,kind=relin,src="s^2",dst="s",
+                        basis=#rns.basis<ids=[97,17]>,active_digits=[3]>
+          module {{ func.func @f(%x: !p, %k: !k) {{
+            %p = rns.drop_limbs %x {{target_basis=#rns.basis<ids=[17]>}} : (!p) -> !q
+            %u:2 = rns.key_switch_inner %x, %k {{active_digit_ids=dense<[3]> : tensor<1xi32>}}
+                : (!p,!k) -> (!p,!p)
+            return }} }}''')
+        self.pipeline(module, GATE_B)
+        drop, switch, _ = module.body.operations[0].regions[0].blocks[0].operations
+        switch.attributes['active_digit_ids'] = self.mlir.ir.Attribute.parse('dense<[0]> : tensor<1xi32>')
+        self.rejects(module, GATE_B, 'active_digit_ids')
+        switch.attributes['active_digit_ids'] = self.mlir.ir.Attribute.parse('dense<[3]> : tensor<1xi32>')
+        drop.attributes['target_basis'] = self.mlir.ir.Attribute.parse('#rns.basis<ids=[113]>')
+        self.rejects(module, GATE_B, 'target_basis')
+
+    def test_gate_b_opaque_requires_module_bool(self):
+        ty = '!rns.ct<ctx=@ctx,keyset=@ks,basis=#rns.basis<ids=[17]>,ncomp=2,domain=ntt,scale=1.0:f64>'
+        module = self.parse(f'!c = {ty}\nmodule {{ func.func @f(%x: !c) {{ %a = rns.opaque_call %x '
+                            f'{{callee="exp", contract_sha256="{"a" * 64}", hefra.research_opaque=true}}'
+                            ' : (!c) -> !c\n return } }')
+        self.rejects(module, GATE_B, 'authorization')
+        for attr in ('false', 'unit', '1:i64', '"true"'):
+            module.operation.attributes['hefra.research_opaque'] = self.mlir.ir.Attribute.parse(attr)
+            self.rejects(module, GATE_B, 'authorization')
+        module.operation.attributes['hefra.research_opaque'] = self.mlir.ir.BoolAttr.get(True)
+        self.pipeline(module, GATE_B)
+
+    def chain(self, middle='', args='%a, %x'):
+        return self.parse(f'''!p = {POLY}
+        module {{ func.func private @pointwise()
+          func.func @f(%x: !p) -> !p {{
+            %a = rns.poly_neg %x : (!p) -> !p
+            %b = rns.poly_sub {args} {middle} : (!p,!p) -> !p
+            return %b : !p
+          }} }}''')
+
+    def test_fusion_outlines_once(self):
+        module = self.chain()
+        self.pipeline(module, FUSE)
+        text = str(module)
+        self.assertEqual(text.count('flow.dispatch'), 1)
+        self.assertEqual(text.count('flow.executable @'), 1)
+        host = module.body.operations[1].regions[0].blocks[0]
+        dispatch, = [op for op in host.operations if op.operation.name == 'flow.dispatch']
+        for dims in ('grid', 'block'):
+            self.assertEqual(len(dispatch.attributes[dims]), 3)
+            self.assertTrue(all(int(v) > 0 for v in dispatch.attributes[dims]))
+        for v in list(dispatch.operands)[:6]:
+            self.assertGreater(int(v.owner.attributes['value']), 0)
+        self.assertEqual(int(dispatch.operands[6].owner.attributes['value']), 0)
+        self.assertEqual(len(dispatch.operands), 8)  # one distinct capture
+        self.assertEqual(host.operations[-1].operands[0].type, host.arguments[0].type)
+        self.assertLess(text.index('flow.executable @'), text.index('rns.poly_neg'))
+        reloaded = self.parse(text)
+        self.pipeline(reloaded, FUSE)
+        self.assertEqual(str(reloaded), text)
+
+    def test_fusion_boundaries(self):
+        for module in (self.chain(args='%a, %a'),  # two uses, not one
+                       self.chain('{affinity=#flow.device_affinity<@gpu1, [0]>}')):
+            self.pipeline(module, FUSE)
+            self.assertNotIn('flow.dispatch', str(module))
+        self.rejects(self.chain('{affinity="gpu1"}'), FUSE, 'device_affinity')
+
+
+if __name__ == '__main__':
+    unittest.main()
