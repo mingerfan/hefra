@@ -50,7 +50,7 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
   - 浅支 $x$ 如果直接 `mod_drop(0)` 降到层 $0$，Scale 依然是 $q_2$。
   - 因为工作素数必须互异（$q_1 \ne q_2$），**两条分支到了层 0 依然对不上！**
 - **正确且极朴素的修法**：浅支绝对不要直接 `mod_drop` 到层 $0$！而是先 `mod_drop` 到 **层 $1$（$\ell_d + 1$）**，给它乘一个**按精确因子 $U = q_1 \cdot \frac{\Delta_{\text{target}}}{s_{\text{cur}}}$ 编码的明文数值 `1`**（注意：编码的消息是 **1.0**，拥有完整 ~40 bit 有效精度，不是把消息乘大！），再做一次 `rescale_next` 除以 $q_1$——结果在层 $0$ 的 Scale **分毫不差地等于 $\Delta_{\text{target}}$**！
-- 同理，`fhe.mul_plain` 也不能偷懒套用静态标准表假设，必须按输入密文的**实际有理数 Scale $s$** 反解编码因子 $U = q_\ell \cdot T / s$；如果同一个 `fhe.encode` 被不同层的消费者共用，自动按 `(raw_hash, level, scale)` 克隆去重。如果两条同层分支已经到底层 0 且没有上层前驱可修，直接诚实报 `UNSAT` 拒编，绝不偷偷修改 metadata 糊弄。
+- 同理，`fhe.mul_plain` 也不能偷懒套用静态标准表假设，必须按输入密文的**实际有理数 Scale $s$** 反解编码因子 $U = q_\ell \cdot T / s$；如果同一个 `fhe.encode` 被不同层的消费者共用，离线常量按 `(raw_hash, level, scale)` 克隆去重，**动态入参按 `(ssa_value_id, level, scale)` 去重**（绝不误合并两个同形但不同值的函数实参）。如果两条同层分支已经到底层 0 且没有上层前驱可修，直接诚实报 `UNSAT` 拒编，绝不偷偷修改 metadata 糊弄。
 
 #### 陷阱 B：输入 Scale 偏差 1 bit 会指数级崩盘（以及稳态漂移带的误杀坑）
 - 设第 $\ell$ 层 Scale 偏离基准 $b$ 的误差为 $e_\ell = \log_2 \Delta_\ell - b$，经过一次平方+rescale 后偏差大约满足 $e_{\ell-1} \approx 2 e_\ell - (\log_2 q_\ell - b)$——**每次平方偏差都会翻倍！**
@@ -60,9 +60,11 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
   2. 全程用约分后的**精确正有理数 `num/den`** 追踪 Scale，不用有精度误差的 `f64`；
   3. 检查漂移带（如 $|\log_2 s - b| \le 2$）时，**只检查已 Rescale 后处于稳态的密文边**，绝不能拿 40 bit 稳态基线去误杀乘法后、Rescale 前合法的 $\sim 2^{80}$ 临时乘积！
 
-#### 陷阱 C：末层 `add(ct, ct)` 的静默模数回绕（怎么用极简方案堵住，而不造重型概率证明器？）
-- 想象一个极简单的反例：在最底层 $q_0$ 上，两条密文 Scale 完全相等，编码系数都是 $u = \lfloor q_0 / 3 \rfloor$（各自合法不溢出）。它们做一次 `add(ct, ct)`——既不耗层也不改 Scale，可结果 $2u$ 超过了 $q_0 / 2$，中心化后静默回绕成 $2u - q_0$，解密出来错得离谱！小输入抽样测试根本查不出这种隐患。
-- **我们的克制解法**：不造重型的全图形式化 `(M, E)` 概率联合界证明器，而是在 `interface.json` 里要求给每个输入绑定一个**幅值上界 `max_abs_bound`**（懒得填可以直接引用 profile 默认值，作为调用方前置契约）。Gate 1A 用这个上界加上 profile 的保守噪声余量检查中间层、`mod_drop` 目标层和底层 $q_0$ 的 headroom——不够就直接拒编！代码量极小，真坑堵得死死的。
+#### 陷阱 C：末层 `add(ct, ct)` 回绕与 `Enc(0)` 连续自加的噪声爆炸（怎么用轻量 `(M, E)` 堵住，而不造重型概率证明器？）
+- 想象两个极简单的反例：
+  1. 在最底层 $q_0$ 上，两条密文 Scale 完全相等，编码系数都是 $u = \lfloor q_0 / 3 \rfloor$，做一次 `add(ct, ct)` 既不耗层也不改 Scale，可结果 $2u$ 超过 $q_0 / 2$ 静默回绕成 $2u - q_0$；
+  2. 更隐蔽的是 `x = Enc(0)` 连续执行 `x = x + x` 几十次——明文消息幅值 `M` 永远是 `0`，乘法深度也是 `0`，但同源密文的解密残差每次真翻倍（$2^k e$），足以吃光有效精度甚至越过 $q_0/2$！只传 `max_abs_bound` 再加个固定常数余量根本拦不住这种电路。
+- **我们的克制解法**：仍然不造重型的概率联合界证明器，而是在 Gate 1A 的单次前向遍历中，让理想槽幅值 `M` 和标量解码误差 `E` 统一以**“除以当前实际 scale 后的槽绝对值”**为单位一起传播（加减 `E' = E1 + E2`，乘法 `E' = M1·E2 + M2·E1 + E1·E2`，KS/Rescale 按审定 profile 加增量），在每个受检层把 `M + E` 换算成**系数界**检查严格 `< |Q_ℓ| / 2`，输出再验 `E <= E_max`。几十行简单算术就能把两类反例同时堵死！
 
 ---
 
@@ -99,16 +101,20 @@ Hefra v0 对下降方法定了一条非常清醒的中间路线：
 
 所以我们的设计极其干净：**把“单份明文的切点（`offline_rns` / `coeff_gpu` / `online_gpu`）”和“整张图按明文混用（`auto`）”彻底解耦**，放到 `stream` 层结合每卡实际 `Q_slice` 长度、实际准备次数（注意：结果能留在槽里复用 10 次 vs 被覆写后重装 10 次，代价天差地别！）和显存/workspace 预算逐份拍板：
 - **`coeff_gpu` 的安全底线**：Stage 2 对实际舍入整数系数逐个检查能否装进有符号 `i64`——超宽时 `auto` 自动退回 `offline_rns`，强制 `coeff_gpu` 则报错（绝不静默截断）；
-- **`online_gpu` 的精度边界**：`offline_rns` 与 `coeff_gpu` 保证和 M0 参考库 100% 逐系数 bit-exact；`online_gpu` 因 GPU `fp64` IFFT 在半整数边界可能差 ±1 LSB（远小于 CKKS 加密噪声），以显式误差契约 + 跨卡确定性一致的 GPU 核开放，不破坏核心 bit-exact 门禁；
+- **`online_gpu` 的精度边界与动态入参通路**：`offline_rns` 与 `coeff_gpu` 保证和 M0 参考库 100% 逐系数 bit-exact；至于 `online_gpu`，在槽值较大时（比如全槽 `32771 × (2^40 + 1)` 超过 $2^{53}$），binary64 间距已是 8，普通 FP64 乘法会差 3，因此绝不伪称“逐系数 ±1”，而是诚实采用**解码槽最大绝对误差 `E_enc <= E_enc_allow`** 契约（Stage 1 预留 `E_enc_allow` 参与 Gate 1A 传播，Stage 2 核对所选 GPU 核在该输入范围下达标且**跨卡取模前保证产出同一整数系数向量**）；同时动态入参（`is_const=false`）直接从函数实参 `!stream.resource<external>`（或其 H2D 副本）接入编码核，常量权重走参数仓 `@raw`；
 - **为什么 v0 不把 Poseidon Waterline 的运行时动态水位准入塞进来？**：Hefra v0 已经有了编译器静态 N 槽、提交图判环和启动真实预留，在 `stream` 做静态按明文混合（`offline_rns` + `coeff_gpu` + `online_gpu`）就能吃到绝大部分收益，不需要再造一套运行时动态准入器和 CPU/GPU 动态抢活调度器（留作未来 L1/v1 扩展）。
 
-### 2. v0 单机多卡为什么选定“Limb + Digit + Batch”三板斧？
+### 2. v0 单机多卡为什么选定“Limb + Digit + Batch”三板斧？（以及避开两个致命切分陷阱）
 单机多卡要真正跑出收益、又不能把编译器写炸，最实用的切分恰好就是这三种，且可以自然组合：
-1. **按 Limb 切分单条大密文**：每卡持有 $Q_\ell$ 的一个有序子集——逐元素模算术、NTT/INTT、自同构全部本地零通信跑；`rescale_last` 只需要把 1 个 top limb 的系数 `broadcast` 给其他卡（64K 槽仅 512 KB）；`mod_up` 和 `mod_down` 只需 `AllGather` 少量源 limb 或辅助基 $P$（通常仅 3~4 个 limb）！
-2. **按 Digit 切分 Hybrid KeySwitch**：FHE 显存最大的噩梦是几十 GB 的评估密钥 `@evk`。按 digit 把 `@evk` 切到多张卡，每卡只装自己那几个 digit 的 EVK 行，各自算出 partial `(u0_r, u1_r)`，再经 **`AllReduceMod`（或归约后切片）** 合并，最后统一做 `mod_down`——直接把单卡 EVK 显存压力线性除以卡数！
+1. **按 Limb 切分单条大密文**：每卡持有 $Q_\ell$ 的一个有序子集——逐元素模算术、NTT/INTT、自同构全部本地零通信跑；`rescale_last` 输入已在 `coeff` 域（**绝不能对 `a_top` 重复做一次 `intt`！**），只需由 top-limb 所在卡直接广播 canonical `a_top`（64K 槽仅 512 KB），各卡各自居中完成公式计算；`mod_up` 和 `mod_down` 只需 `AllGather` 少量源 limb 或完整 $P$ 基。
+2. **按 Digit / Limb 切分 Hybrid KeySwitch（最容易算漏交叉项的雷区！）**：
+   - 必须牢记数学不变量：**对两个输出分量，每个 `(digit_id, target_prime_id)` 乘积必须恰好贡献一次！** 如果把 GPU 0 同时只切到 `(d0, q0)`、GPU 1 同时只切到 `(d1, q1)`，那么 `d1[q0]·b1[q0]` 和 `d0[q1]·b0[q1]` 两项交叉积就彻底丢了，后面再怎么 `AllReduceMod` 都救不回来！
+   - 所以 v0 把两条合法路线写死分开：
+     - **Digit 切分 KS（v0 基线）**：每卡先显式 `reshard` 拿齐自己负责 digit 的源 coeff limbs，加载 **`local_digits × 全部活动目标 (Q_ℓ ‖ P)`** 的 EVK，产出两个完整 partial 经 `AllReduceMod` 归约后，每卡保留 **`local_Q_slice` + 完整 `P`**（切 `Q` 绝不丢 `P`！）再做 `mod_down`——直接把单卡 EVK 显存线性切分到多卡，且交叉项一个不漏；
+     - **Limb 切分 KS（输入汇聚型）**：各卡先拿齐所有活动 digit 的源块，加载 **`all_digits × local_targets`** 的 EVK，无需 digit 归约（若 `P` 分片则 `mod_down` 前补一次 `AllGather(P)`）。
 3. **按独立密文 / Batch 并行**：多样本或独立分支分给不同卡，零跨卡交互。
 
-**放置在 v0 保持朴素可控**：采用 **显式 `placement.json` + 透明的规则式默认放置器**，不做重型的多模板延迟/带宽自动搜索和自动 microbatch 流水线排程（留给 L1 `extensions/` 插件化演进）。
+**放置在 v0 保持朴素可控**：采用 **显式 `placement.toml` + 透明的规则式默认放置器**，不做重型的多模板延迟/带宽自动搜索和自动 microbatch 流水线排程（留给 L1 `extensions/` 插件化演进）。
 
 ### 3. 跨卡归约怎么保证 100% 比特精确不溢出？
 一个致命常识：**原生 64 位整数求和 `ncclSum` 在 $2^{64}$ 处回绕，而模奇素数 $m$ 绝不等价于模 $2^{64}$！** 一旦发生 64 位溢出，算出来的就是纯垃圾。

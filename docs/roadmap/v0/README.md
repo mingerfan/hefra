@@ -20,9 +20,9 @@
 
 | 里程碑 | 核心验收标准 |
 | :--- | :--- |
-| **M0：CPU 黄金闭环** | Stage 1 跨进程落盘重载（删源码与源权重后独立加载紧凑 `raw_blobs/`）+ 无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收（覆盖 `relin`、正负旋转、`x⁴+x` 跨深度合流、同 raw 多 scale 复用与 `i64` 越界回退、末层幅值越界拒编、同步外部 C++ 函数与 host-only Wheel）。 |
-| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN（+ 可选 `NVPTX` 生成逐元素核）与 M0 CPU 逐 limb 一致；验收 `offline_rns` / `coeff_gpu` 逐系数一致及 `online_gpu` 误差契约、对齐/别名/错 SM 拒绝、延迟 D2H 不早读、事件池远超 256 次提交与注入错误无泄漏。 |
-| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文走 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 limb/尾 digit、紧槽预算、多 batch，并在同图内混用 `offline_rns` 与 `coeff_gpu`）并与 M0 逐系数一致；另强制实测一次 `host-staged` 路线与 NCCL 故障隔离。CPU 回退不抵扣多卡验收。 |
+| **M0：CPU 黄金闭环** | Stage 1 跨进程落盘重载（删源码与源权重后独立加载紧凑 `raw_blobs/`）+ 无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收（覆盖 `relin`、正负旋转、`x⁴+x` 跨深度合流、`N=4` 常数 1 `rescale_last` 回归、同 raw 多 scale 复用与同形不同值动态入参不合并、`i64` 越界回退、`Enc(0)` 自加与末层幅值越界拒编、`32771×(2⁴⁰+1)` 编码误差契约、同步外部 C++ 函数与 host-only Wheel）。 |
+| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN（+ 可选 `NVPTX` 生成逐元素核）与 M0 CPU 逐 limb 一致；验收 `offline_rns` / `coeff_gpu` 逐系数一致及 `online_gpu` `E_enc <= E_enc_allow` 契约、对齐/别名/错 SM 拒绝、延迟 D2H 不早读、小事件池（含 `A→B→C` 持旧 Fence 不死锁与超 256 次提交）及注入错误无泄漏。 |
+| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文走**非对角 EVK 项非零**的 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 limb/尾 digit、紧槽预算、多 batch，并在同图内混用 `offline_rns` 与 `coeff_gpu`）并与 M0 逐系数一致；另强制实测一次 `host-staged` 路线与 NCCL 故障隔离。CPU 回退不抵扣多卡验收。 |
 
 ---
 
@@ -36,4 +36,4 @@
 | **2. ABI 设计** | [02-abi-why.md](./02-abi-why.md) | [02-abi-spec.md](./02-abi-spec.md) | 严格仅含 **Dispatch ABI**（CPU / CUDA，含 `block_dim`/`shared_mem`/对齐/别名/SM 精确匹配）与 **Host Function Call ABI**（gather/commit 原子所有权 + `-fno-exceptions` 注册） |
 | **3. 下降方法** | [03-lowering-why.md](./03-lowering-why.md) | [03-lowering-spec.md](./03-lowering-spec.md) | 确定性全 DAG 有理数 Scale 规划（解 `x⁴+x` + 幅值 headroom 拒编）、Gate 1A/1B、Stage 1 存紧凑 `raw`、单机多卡切分、`stream` 编码路线决策与显式 N 槽判环排程 |
 | **4. Runtime 设计** | [04-runtime-why.md](./04-runtime-why.md) | [04-runtime-spec.md](./04-runtime-spec.md) | 6 个 HAL 对象、独占事件池本地向量时钟 `Fence`、单进程多卡 NCCL 成组提交、`@raw/@coeff/@pt/@evk` 多 Span 异步加载、64B Header/TOC 离线 Bundle 与启动体检 |
-| **5. 编译系统设计** | [05-compiler-system-why.md](./05-compiler-system-why.md) | [05-compiler-system-spec.md](./05-compiler-system-spec.md) | L0/L1/L2 隔离、`aot-cpu`/`aot-cuda` LLVM 构建树分离、完整扩展能力位升级、标准库 JSON Schema、L0 硬件查询 API、Python DSL/Pass 与完备缓存键 |
+| **5. 编译系统设计** | [05-compiler-system-why.md](./05-compiler-system-why.md) | [05-compiler-system-spec.md](./05-compiler-system-spec.md) | L0/L1/L2 隔离、`aot-cpu`/`aot-cuda` LLVM 构建树分离、完整扩展能力位升级、TOML 硬件配置与校验、L0 硬件查询 API、Python DSL/Pass 与完备缓存键 |

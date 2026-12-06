@@ -1,12 +1,12 @@
 # 05. 编译系统详细规格（Spec）
 
-本文档定义 Hefra v0 的目录扩展布局、与现有 `hefra/` 源码对齐的 L0 构建与扩展链改造清单、离线 AOT CLI 与完备三级缓存键、纯 JSON 硬件/拓扑 Schema、L0 只读 `HwQuery` API、Python DSL 接入以及 v0 三步发布验收门禁（M0/M1/M2）。
+本文档定义 Hefra v0 的目录扩展布局、与现有 `hefra/` 源码对齐的 L0 构建与扩展链改造清单、离线 AOT CLI 与完备三级缓存键、TOML 硬件/拓扑配置与校验规则、L0 只读 `HwQuery` API、Python DSL 接入以及 v0 三步发布验收门禁（M0/M1/M2）。
 
 ---
 
-## 一、与现有 `hefra/` 仓库对齐的 L0 改动清单（L0 维护者串行工程）
+## 一、与现有 `hefra/` 仓库对齐的 L0 改动清单（库设计 Agent 串行维护）
 
-所有路径相对 `hefra/`，严格遵守 [AGENTS.md](../../../AGENTS.md) 的三层隔离与打包红线（Benchmark Agent 与 Hoist Agent 不得修改下列 L0 文件）：
+所有路径相对 `hefra/`。下列 L0 改动由获委派的库设计 Agent 负责；Benchmark Agent 与 Hoist Agent 不得修改这些文件。各角色仍须遵守 [AGENTS.md](../../../AGENTS.md) 的三层隔离与打包约束：
 
 | 现有仓库接点 | 必须实施的精确改动 |
 | :--- | :--- |
@@ -21,7 +21,7 @@
 
 ---
 
-## 二、CLI 入口与纯标准库 JSON 规范
+## 二、CLI 入口与配置格式
 
 ### 2.1 CLI 命令（不破坏现有 `hefra [flags] script.py`）
 在 `python-core/__main__.py` 的旧解析器前拦截保留子命令 `compile / inspect / run`（兼容 `hefra [旧选项] script.py`、`--extra-ext` 与 `--build-only`）：
@@ -30,76 +30,120 @@
 # 1. Stage 1：产出硬件无关、仅存紧凑 raw_blobs/ 且可跨进程独立重载的 RNS 工件目录
 hefra compile model.py --stage1-only -o build/model.s1/
 
-# 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle（按需选明文编码策略，不用含义模糊的 hybrid）
+# 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle
+# --plain-encode 可选：offline_rns | coeff_gpu | online_gpu | auto
 hefra compile build/model.s1/ \
-  --plan targets/2gpu_nvlink.json \
-  --plan targets/2gpu_staged.json \
-  --placement placement.json \
-  --plain-encode=auto \   # 可选：offline_rns | coeff_gpu | online_gpu | auto
+  --plan targets/2x_h100_nvlink.toml \
+  --plan targets/2x_h100_staged.toml \
+  --placement placement.toml \
+  --plain-encode=auto \
   -o build/model.hefra
 
 # 3. 检查离线包 TOC、各明文编码路线、各卡 H2D 字节与显存/workspace 峰值、EVK 需求与导入符号
 hefra inspect build/model.hefra
 
 # 4. 运行离线包（可指定 plan 或按本机实测自动选择首个达标 Plan）
-hefra run build/model.hefra --plan 2gpu_nvlink --params params.json
+hefra run build/model.hefra --plan 2x_h100_nvlink --params params.json
 ```
 
-### 2.2 配置格式：零新增依赖（纯 Python 标准库 `json`）
-- `pyproject.toml` 不引入 PyYAML；v0 所有 `target.json`、`profile.json`、`placement.json`、`interface.json` 统一用标准库 `json` 解析；
-- 解析器强制校验：schema 版本、禁止重复键、禁止 `NaN/Inf`、单位与有向链路成员存在性，校验通过后再将规范化结构传给 C++。
+### 2.2 配置格式：TOML 用于编辑，JSON 用于工件与清单
+- **Stage 2 外部配置**：`target.toml`（含设备与拓扑）、`profile.toml` 和可选的 `placement.toml` 使用 TOML，由 Python 标准库 `tomllib` 解析，无须新增运行期依赖。`benchmarks/`、`examples/` 和本地工具可用 YAML 迭代，但进入正式编译入口前须转成 TOML；正式 CLI 不直接读取 YAML。
+- **工件与清单**：编译器导出的 `interface.json`、运行时参数绑定清单 `params.json`、部署包中的 canonical JSON 元数据保留现有 JSON 格式，不因 Stage 2 输入格式改变而迁移。
+- **解析后校验**：重复键或表重定义由 `tomllib` 拒绝；随后校验 schema 版本、字段类型、数值有限性（拒绝 `NaN/Inf`）、单位、有向链路端点与通信域成员。只把规范化后的结构交给 C++ 和缓存键生成器：不计注释、空白或键顺序，但保留有语义的数组顺序（如 `ordered_members`）。
 
 ---
 
-## 三、完备内容寻址缓存键（分开内容身份、派生参数身份与计划身份）
+## 三、内容寻址缓存键与“尽量避免大 Blob SHA-256”获取规则
 
-全部采用带字段标签与长度前缀的规范 SHA-256，“写临时文件 → 校验完整性 → 原子重命名”发布，**换编码策略只失效 Stage 2，换权重字节绝不能命中旧产物**：
+> **核心原则（不设 `--verify=strict` 严格重扫模式）**：FHE 大模型权重与 `@evk` 动辄数十 GB，按 2 GB/s 读盘每次全扫 40 GB 即浪费 20 秒，会直接摧毁“毫秒~秒级重编”和冷启动延迟。因此 **SHA-256 仅用于定义逻辑内容身份与保护小体积控制面/代码，绝不在常规命中或启动时重读 GB 级大 Blob**！
+
+### 3.1 缓存 Key 字段表（`stat` 元组本身不进入内容 Key）
 
 | 缓存级别 | 必须覆盖的完整 Key 字段 |
 | :--- | :--- |
-| **Stage 1 Cache（内容身份）** | 规范源 IR、**全部被引用 raw 权重的真实字节 SHA-256 / shape / dtype**、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、`encoder_convention`/近似表版本、Stage 1 Pass 顺序与选项、参与的扩展实现摘要、编译器/MLIR/schema 版本 |
+| **Stage 1 Cache（内容身份）** | 规范源 IR、全部被引用 raw 权重的内容身份（`sha256` / `shape` / `dtype`）、输入 `max_abs_bound` 与外部编排契约、参数目录与安全策略、`encoder_convention`/近似表版本、Stage 1 Pass 顺序与选项、参与的扩展实现指纹、构建指纹 `hefra_build_id` |
 | **Derived Param Cache（派生编码身份）** | **派生 `coeff`**：`(raw_sha256, raw_dtype/shape, context_id, slot_map, exact_scale, encoder_ver, coeff_format=i64)`（与 `Q_slice` 无关，可跨多卡共享）；**派生 `pt`**：在 `coeff` 身份基础上追加 `(ordered_prime_ids, domain, physical_layout)` |
-| **Kernel Cache** | 单个 `executable` 完整 IR（或手写 `.cu` 源码及依赖/最终 `.cubin` 摘要）、Dispatch ABI 版本、binding/alias/launch 契约、精确 `triple/ISA/SM/feature_flags`、Codegen 选项、LLVM/CUDA/`ptxas`/linker 与设备库版本、构建 Profile |
-| **Stage 2 / Plan Cache（计划身份）** | **整个 Stage 1 工件根摘要**、规范化 `target/topology/domain rank order`、`placement/profile`、**`--plain-encode` 策略与规划器版本**、显存/workspace/在途槽预算、分片通信算法、调度/打包/VM 版本、所选 kernel/派生 blob 与 import 实现/签名摘要、工具链与 ABI 版本 |
+| **Kernel Cache** | 单个 `executable` 完整 IR（或手写 `.cu` 源码及最终 `.cubin` 摘要）、Dispatch ABI 版本、binding/alias/launch 契约、精确 `triple/ISA/SM/feature_flags`、Codegen 选项、构建期工具链指纹与构建 Profile |
+| **Stage 2 / Plan Cache（计划身份）** | **Stage 1 根摘要（仅由已校验的控制工件与规范 blob 引用清单计算，不递归重读 GB 文件）**、规范化 `target/topology/domain rank order`、`placement/profile`、**`--plain-encode` 策略与规划器版本**、显存/workspace/在途槽预算、分片通信算法、调度/打包/VM 版本、所选 kernel/派生 blob 引用与 import 签名指纹、`hefra_build_id` |
+
+### 3.2 低开销摘要获取与原子入库规则（命中路径 0 字节读盘）
+
+1. **小体积控制面与代码（KB ~ 几 MB）**：Header 结构、TOC、JSON 清单、IR、`VM_CODE`、`CPU_ELF / CUDA_CUBIN` 直接计算 SHA-256（耗时仅数毫秒）；Pass/Verifier/扩展/LLVM/CUDA 版本直接读取构建期生成的静态 `hefra_build_id` 或 `_bundle_manifest.json` 指纹，绝不扫描数百 MB 的工具链库（外换未固定版本 `ptxas` 时更新指纹或清缓存）。
+2. **本地可编辑原始大权重（`stat-index` 元数据缓存优先）**：
+   - 本地维护轻量 `stat-index`（按本机挂载实例隔离，记录 `canonical_path -> dev, ino, size, mtime_ns, ctime_ns, racy_flag, content_sha256`）；
+   - 查找时对实际打开的 `fd` 做 `fstat`：元数据全匹配且非 `racy` 时直接复用缓存的 `content_sha256`（**0 字节读盘**）；
+   - **仅当元数据缺失、变化或建索引时落在同一文件系统时间刻度（`racy`）时**，才流式重算 SHA-256（哈希前后对同一 `fd` 复核 `fstat`，读到一半被修改则丢弃；当 Stage 1 需要复制权重进 `raw_blobs/` 时，直接对流式复制的那串字节算一次摘要，不重复读盘）。
+3. **不可变内容寻址仓（`raw_blobs/`、`coeff/`、`pt/`、`.hefra_cache/`）**：
+   - 写入时走同文件系统临时文件边写边算一次 SHA-256，校验字节长度后原子 `rename`（不覆盖已有内容 ID，不建指向可写源的硬链接）；
+   - 入库后的大 Blob 在后续 Stage 2 命中和 Runtime 启动时，**只核对清单 ID、文件存在性、字节长度与 Span 边界（校验阶段读取 payload 为 0 字节）**；若遇到长度不符或 Span 越界则直接报错拒用或重建。
 
 ---
 
-## 四、外部硬件配置 JSON Schema 与 L0 只读 `HwQuery` API
+## 四、外部硬件配置 TOML 与 L0 只读 `HwQuery` API
 
-### 4.1 `target.json` 示例（单机双卡 NVLink）
+### 4.1 `target.toml` 示例（单机双卡 NVLink）
 
-```json
-{
-  "schema_version": 1,
-  "name": "2x_h100_nvlink",
-  "spmd_multi_node": false,
-  "devices": [
-    {
-      "id": "cpu", "backend": "cpu", "exec_targets": ["llvm-cpu"],
-      "node_id": 0, "profile": "xeon_8480",
-      "limits": { "memory_bytes": 274877906944, "compute_units": 64, "queues": 2 }
-    },
-    {
-      "id": "gpu0", "backend": "cuda", "exec_targets": ["cuda-sm90"],
-      "node_id": 0, "profile": "h100_sxm",
-      "limits": { "memory_bytes": 85899345920, "compute_units": 132, "shared_mem_per_block": 232448, "queues": 3 }
-    },
-    {
-      "id": "gpu1", "backend": "cuda", "exec_targets": ["cuda-sm90"],
-      "node_id": 0, "profile": "h100_sxm",
-      "limits": { "memory_bytes": 85899345920, "compute_units": 132, "shared_mem_per_block": 232448, "queues": 3 }
-    }
-  ],
-  "collective_domains": [
-    { "id": "gpu_mesh", "ordered_members": ["gpu0", "gpu1"], "transport": "nvlink" }
-  ],
-  "links": [
-    { "src": "gpu0", "dst": "gpu1", "transport": "nvlink", "peer_access": true,  "profile_key": "nvlink4" },
-    { "src": "gpu1", "dst": "gpu0", "transport": "nvlink", "peer_access": true,  "profile_key": "nvlink4" },
-    { "src": "gpu0", "dst": "cpu",  "transport": "pcie",   "peer_access": false, "profile_key": "pcie5_x16" },
-    { "src": "cpu",  "dst": "gpu0", "transport": "pcie",   "peer_access": false, "profile_key": "pcie5_x16" }
-  ]
-}
+```toml
+schema_version = 1
+name = "2x_h100_nvlink"
+spmd_multi_node = false
+
+[[devices]]
+id = "cpu"
+backend = "cpu"
+exec_targets = ["llvm-cpu"]
+node_id = 0
+profile = "xeon_8480"
+limits = { memory_bytes = 274_877_906_944, compute_units = 64, queues = 2 }
+
+[[devices]]
+id = "gpu0"
+backend = "cuda"
+exec_targets = ["cuda-sm90"]
+node_id = 0
+profile = "h100_sxm"
+limits = { memory_bytes = 85_899_345_920, compute_units = 132, shared_mem_per_block = 232_448, queues = 3 }
+
+[[devices]]
+id = "gpu1"
+backend = "cuda"
+exec_targets = ["cuda-sm90"]
+node_id = 0
+profile = "h100_sxm"
+limits = { memory_bytes = 85_899_345_920, compute_units = 132, shared_mem_per_block = 232_448, queues = 3 }
+
+[[collective_domains]]
+id = "gpu_mesh"
+ordered_members = ["gpu0", "gpu1"]
+transport = "nvlink"
+
+[[links]]
+src = "gpu0"
+dst = "gpu1"
+transport = "nvlink"
+peer_access = true
+profile_key = "nvlink4"
+
+[[links]]
+src = "gpu1"
+dst = "gpu0"
+transport = "nvlink"
+peer_access = true
+profile_key = "nvlink4"
+
+[[links]]
+src = "gpu0"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie5_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu0"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie5_x16"
 ```
 
 ### 4.2 L0 只读硬件查询 API（`include/hefra/Hardware/HwQuery.h`，C++ 与 Python 同名暴露）
@@ -118,7 +162,7 @@ public:
   bool has_collective_domain(llvm::StringRef domain_id) const;
   std::vector<std::string> domain_members(llvm::StringRef domain_id) const;
 
-  // === 软代价查询（来自外部 profile.json） ===
+  // === 软代价查询（来自外部 profile.toml） ===
   double estimate_move_us(llvm::StringRef src_dev, llvm::StringRef dst_dev, uint64_t bytes) const;
   double estimate_collective_us(llvm::StringRef domain_id, llvm::StringRef op, uint64_t bytes) const;
   double estimate_kernel_us(llvm::StringRef dev, llvm::StringRef op, uint32_t limbs, uint32_t logN) const;
@@ -154,7 +198,7 @@ def pipeline(x_ct, plain_meta):
     return y_ct, stat
 ```
 
-- **Python Pass**：直接复用现有 `hefra.mlir.rewrite` 与 `passmanager`，配合 `hefra.hw.load_query(target_json, profile_json)` 快速验证自定义重写与放置策略，收益稳定后再 Hoist 为 C++ Pass 进 `extensions/`。
+- **Python Pass**：直接复用现有 `hefra.mlir.rewrite` 与 `passmanager`，配合 `hefra.hw.load_query(target_path, profile_path)` 快速验证自定义重写与放置策略，收益稳定后再 Hoist 为 C++ Pass 进 `extensions/`。
 
 ---
 
@@ -162,9 +206,9 @@ def pipeline(x_ct, plain_meta):
 
 | 里程碑 | 必过真机/端到端验收（不可用上一层或合成拓扑替代） |
 | :--- | :--- |
-| **M0：CPU 黄金闭环** | **删除前端源码与原始权重文件后**跨进程重载同一紧凑 `model.s1/`，无源码运行 CPU AOT 包；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、**同 raw 权重多 scale 克隆编码与 `coeff_gpu` 的 `i64` 越界回退/拒编**、末层翻倍越界输入被拒编、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
-| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；对含负数与舍入边界的常量强制分别跑 `offline_rns` 与 `coeff_gpu` 验收逐 limb bit-exact 一致，并验证 `online_gpu` 满足显式 ±1 LSB 误差契约；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；小事件池压力测试远超 256 次提交、持旧 fence 晚 wait、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
-| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **Limb 切分 + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 `Q_slice` / 尾部不满块 digit、紧槽预算与判环，并**在同图内混用 `offline_rns` 与 `coeff_gpu` 按素数 ID 拼回与 M0 逐系数核对**）；同时实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收；并报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。 |
+| **M0：CPU 黄金闭环** | **删除前端源码与原始权重文件后**跨进程重载同一紧凑 `model.s1/`，无源码运行 CPU AOT 包；验证已入库大 Blob 缓存命中/启动校验阶段 **payload 读取为 0 字节**，且原始权重同刻度等长改写不误命中旧 Stage 1；与独立大整数参考库逐系数对比并真实加解密验收：覆盖 `relin`、正负旋转（`switch-first`）、共轭、`x⁴+x` 跨深度合流、**`N=4, q0=41, q_top=17` 常数 1 `rescale_last → 0` 回归**、同 raw 权重多 scale 克隆编码、**两个同形不同值的动态明文入参不被误合并**、`coeff_gpu` 的 `i64` 越界回退/拒编、**`Enc(0)` 连续自加误差超界与末层翻倍越界输入被拒编**、合法乘法后 `~2⁸⁰` 乘积不被稳态漂移带误拒、以及 **`32771 × (2⁴⁰+1)` 误差为 3 的编码契约样例**；VM 测非连续寄存器、`in == out` 同槽、callee 半途失败零泄漏。 |
+| **M1：单卡 GPU 闭环** | 严格 AOT CUBIN + 可选 `NVPTX` 生成逐元素核与 M0 CPU 逐 limb 一致；对含负数与舍入边界的常量强制分别跑 `offline_rns` 与 `coeff_gpu` 验收逐 limb bit-exact 一致，并验证 `online_gpu`（含动态入参 `external` 通路）满足 `E_enc <= E_enc_allow` 绝对槽误差契约；验错 SM / 错对齐 / 原位部分重叠拒绝；延迟 D2H 验证同步外调不早读；**小事件池压力测试覆盖每队列 1 事件池的 `A→B→C` 跨队列交替提交（持旧 B Fence 不死锁）**、远超 256 次提交、注入提交失败与 DMA 超时验证无假成功、无早复用、无泄漏。 |
+| **M2：单机多卡异步闭环** | **≥2 张真实 GPU**：强制同一密文实际走 **非对角 EVK 项非零的 Limb + Digit Hybrid KeySwitch** 跨卡归约（覆盖不同 batch 输入、非均匀 `Q_slice` / 尾部不满块 digit、紧槽预算与判环，并**在同图内混用 `offline_rns` 与 `coeff_gpu` 按素数 ID 拼回与 M0 逐系数核对**，同时验证 `online_gpu` 跨卡取模前整数系数一致）；实测可用 NVLink/PCIe peer 路线与强制禁 peer 的 `host-staged` 路线；验单进程 NCCL 成组提交顺序、communicator 故障全组隔离与资源回收；并报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。 |
 | **L0 扩展与打包门禁** | 干净环境分别验证 `aot-cpu` 与 `aot-cuda` 构建；验证一个**只有 host function、没有 pass** 的扩展能通过源码/预处理/`nm` 审计、打入 Wheel、在无源码无工具链环境安装并成功链接调用；通过 `tests/test_packaging.py`、`scripts/build_wheel.py --verify` 与 `manylinux` `auditwheel` 检查。 |
 
 > **发布红线**：只有 M0、M1、M2 与 L0 打包门禁全部通过，才可发布“Hefra v0 单机多卡完备版”；CPU 回退通过不抵扣多卡验收。

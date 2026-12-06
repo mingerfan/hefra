@@ -55,16 +55,16 @@ FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态
 
 ## 五、两轮深审里亲手拆掉的 4 颗致命 Runtime 并发暗雷
 
-### 暗雷 1：为什么彻底废除“256 槽 `CUevent` 固定环”？
-第一版草稿为了省事写了 `ring[epoch % 256]`。这是极其危险的并发陷阱：
-- 一旦某条流提交超过 256 次，epoch 257 就会原地覆写 epoch 1 的 `CUevent`！如果有个迟到的消费者此时才拿旧 Fence 等 epoch 1，轻则莫名卡住等后续 256 个任务，重则因竞态漏等直接读脏显存！
-- 而且原稿只写了读 `completed_epoch`，却没定义**谁凭什么硬件证据安全推进它**。
+### 暗雷 1：为什么既要废除“256 槽 `CUevent` 固定环”，又要彻底拆开 `Fence` 与 `CUevent` 的生命周期？
+这里藏着两代连续的经典 GPU 并发大坑：
+- **第一代坑（固定环回绕）**：如果写 `ring[epoch % 256]`，只要单条队列提交超过 256 次，epoch 257 就会原地覆写 epoch 1 的 `CUevent`！迟到的消费者拿旧 Fence 来等 epoch 1，轻则多等 256 个任务，重则竞态漏等直接读脏显存。
+- **第二代坑（小事件池空转死锁）**：即便换成独占事件池，如果偷懒让调用方手里的 `Fence` 直接钉住 `EventRecord`，再让 `EventRecord` 必须等 `lease_count == 0` 才释放 `retained`（里面挂着上游事件的租约），那只需要 `A（计算队列）→ B（拷贝队列等 A）→ C（计算队列等 B）` 三步就能锁死整个小池子——就算 A 和 B 在 GPU 上**早就全部算完、整张卡 100% 空闲**，只要调用方手里还握着 B 的 Fence 准备提交 C，B 不能回收 → B 持有的 A 也不能回收 → C 永远拿不到新事件，当场死锁！
 
-**彻底根治方案**：
-- 每条物理队列有**唯一提交序列化点**（持队列提交锁），串行完成 `切设备上下文 → 分配单调 64 位 epoch → 排 wait → 排 work → cuEventRecord → 登记 map → 发布 signal`；
-- 每次提交从**可扩容事件池**独占借出一个带 `generation` 和 `lease_count` 的 `HefraEventRecord`，**永不按取模覆盖**；
-- `completed_epoch` 只由每队列的 FIFO 队头经 `cuEventQuery` 实测确认**连续成功前缀**后单调推进（**报错单独记 `Failed`，绝不当作完成！**）；
-- 一张 `EventRecord` 只有同时满足“生产者已确认完成 **且** 所有持有它的 Fence 和在途消费 ticket 均已归还租约”时，才释放其保活的 `CommandBuffer / Buffer / Executable / ParamStore` 句柄并回池；池满则背压（绝不持提交锁等待）。
+**彻底根治方案（4 步清晰加锁协议，不做无锁黑魔法）**：
+1. **逻辑 `Fence` 只存纯值，永不钉死事件池**：`HefraFence` 是不可变稀疏值表 `(runtime_instance_id, [(queue_id, epoch), ...])`，完全不持 `CUevent` 指针或租约；
+2. **先预留本次 signal 事件，再 pin 上游**：collective 一次性预留全组事件；池满时在**不持任何队列锁和上游 pin** 的状态下推进回收，绝不拿半组等半组；
+3. **源锁内原子取 pin → 立刻解源锁 → 再单持目标锁排 CUDA**：消费端先短暂进源队列锁（已落入 `completed_epoch` 就直接跳过，否则给 pending 记录加 `hw_waiter_pins` 后立刻放锁），再单独持目标队列锁执行 `cuStreamWaitEvent` + 入流 + `cuEventRecord`，既防跨队列 ABBA 互锁，又保住被等 `CUevent` 绝不被提前重录；
+4. **硬件完成即刻两步回收**：FIFO 队头经 `cuEventQuery` 确认硬件完成后，立刻推进 `completed_epoch`、摘掉 pending、**马上移出并在锁外释放 `retained`（释放 Buffer、CommandBuffer 以及上游的 `hw_waiter_pins`）**，即使本事件仍有下游 pin 也继续推进后续队头！`CUevent` 本体在生产者完成且最后一个 `hw_waiter_pins` 归还时立刻回池。调用方把旧 `Fence` 拿在手里十年，也不会卡住池里任何一个硬件事件！
 
 ### 暗雷 2：为什么取消 Runtime 动态 EVK LRU 缓存，改由编译器单一所有权管静态 N 槽？
 如果编译器一边给 offloaded 参数插 `dealloc`，Runtime 一边又想做动态 LRU 驱逐缓存，会立刻踩出两类地狱 Bug：
@@ -81,9 +81,13 @@ FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态
 
 **v0 硬规矩**：集中调度器先给全部本地 rank 插好各自前置等待，再按全局一致 `seq_id` 用 `ncclGroupStart() ... ncclGroupEnd()` 成组发射；**先确认 `ncclGroupEnd()` 成功入流 → 再依次在各 rank 通信流 `cuEventRecord` → 最后统一发布各 rank 的 `HefraFence`**！一旦任一 rank 出错或超时，立刻 `ncclCommAbort` 隔离整个受影响 communicator、唤醒所有等待者，且在硬件确认停止前绝不复用 Arena 或 unpin 主机内存。
 
-### 暗雷 4：离线 AOT 启动体检绝不能“纸上谈兵”
-- 离线包落盘必须用纯小端定长 64B Header + 64B TOC（全相对 `offset/length` + SHA-256，canonical JSON META，零 C 指针）；
-- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `@raw/@coeff/@pt/@evk` 的描述符、`context_id/keyset_id/方向/每个 Span` 与摘要、并**真机实际分配预留出每卡 Arena（含在线编码 workspace）、预取槽、library workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
+### 暗雷 4：离线 AOT 启动体检绝不能“纸上谈兵”——但也不能傻扫几十 GB 的 SHA-256！
+- 离线包落盘必须用纯小端定长 64B Header + 64B TOC（全相对 `offset/length`，canonical JSON META，零 C 指针）；
+- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `@raw/@coeff/@pt/@evk` 的描述符、`context_id/keyset_id/方向/每个 Span 边界`、并**真机实际分配预留出每卡 Arena（含在线编码 workspace）、预取槽、library workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
+- **为什么尽量不对几十 GB 大参数做启动全量 SHA-256？**
+  - FHE 大模型里，原始权重 2~5 GB、派生明文 5~50 GB、租户 `@evk` 更是动辄 20~80 GB。按 2 GB/s 有效读盘算，每次冷启动重扫 40 GB 就要白烧 **20 秒**，直接毁掉冷启动延迟并与真正加载抢 I/O；
+  - 更现实的是，**启动时扫完 80 GB 也挡不住下一秒被外部进程原地覆写**！
+  - 因此 v0 **不设笨重的全盘严格重算模式**：启动时只对**小体积控制面与代码段**（Header 结构、TOC、JSON META、`VM_CODE`、`CPU_ELF / CUDA_CUBIN`，总共几 KB~几 MB，耗时几毫秒）做完整校验；对已入库的 GB 级大参数只验清单内容 ID、文件存在性、字节长度和 Span 边界（**校验阶段读 payload 为 0 字节**），靠**不可变版本化挂载 + Session 保活同一只读 `fd`** 守住一致性。
 
 ---
 

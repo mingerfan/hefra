@@ -61,7 +61,7 @@ IREE 的后端分层思想（`Flow → Stream → HAL → VM`）在工程上极�
   └──────────────────────────────────┬───────────────────────────────────┘
                                      │
   ┌──────────────────────────────────┴───────────────────────────────────┐
-  │  Stage 2：硬件与单机多卡执行世界（离线 AOT，从外部 JSON 注入硬件/拓扑）│
+  │  Stage 2：硬件与单机多卡执行世界（离线 AOT，从外部 TOML 注入硬件/拓扑）│
   │                                                                      │
   │  [3] flow   值语义图划分：算子融合、多卡 Limb/Digit/Batch 切分与通信、 │
   │             逻辑 flow.encode_plain、Dispatch(grid/block/smem)、外部核  │
@@ -158,8 +158,8 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
 ### 决策 7：为什么把硬件和拓扑 Attribute 放在 IR 里，却不算“写死在源码里”？
 
 我们在 Stage 2 借鉴了 IREE HAL 的设备与拓扑 Attribute（`#hefra.device.target / topology / link / affinity`），但划清了三条红线：
-1. **绝不污染 Stage 1 源 IR**：用户的 `fhe` 程序和 Stage 1 落盘的 `rns` 工件里**一个硬件/拓扑属性都没有**；这些属性是在 Stage 2 离线 AOT 编译时，从外部校验过的 JSON 配置文件通过注入 Pass 临时贴到中间 IR 上的。这么做只是为了让任意一步中间 IR 自包含、好 dump、好写单测。
-2. **IR 里只存轻量合法性，不塞庞大实测曲线**：有向链路 `@gpu0 -> @gpu1` 里只放 `transport`（`nvlink / pcie / host_staged`）、`peer_access` 和 `profile_key`；真正的带宽/延迟分段曲线和核耗时表留在外部 `profile.json` 里，换卡标定时不用动 IR 语法。
+1. **绝不污染 Stage 1 源 IR**：用户的 `fhe` 程序和 Stage 1 落盘的 `rns` 工件里**一个硬件/拓扑属性都没有**；这些属性是在 Stage 2 离线 AOT 编译时，从校验过的外部 TOML 配置通过注入 Pass 临时贴到中间 IR 上的。这么做只是为了让任意一步中间 IR 自包含、好 dump、好写单测。
+2. **IR 里只存轻量合法性，不塞庞大实测曲线**：有向链路 `@gpu0 -> @gpu1` 里只放 `transport`（`nvlink / pcie / host_staged`）、`peer_access` 和 `profile_key`；真正的带宽/延迟分段曲线和核耗时表留在外部 `profile.toml` 里，换卡标定时不用动 IR 语法。
 3. **避开 IREE 的零拷贝陷阱**：即使两张卡或 GPU↔CPU 硬件支持直访（`transparent_access` / `peer_access`），也只代表**合法**，绝不代表**应该删掉拷贝**——FHE 里高频复用的 `@evk` 和密文走 PCIe 直读性能会崩塌，所以基线默认保留显式拷贝与预取。
 
 ---

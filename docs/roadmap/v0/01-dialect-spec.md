@@ -101,9 +101,9 @@
 
 ---
 
-## 四、硬件、拓扑与多卡分布 Attributes（Stage 2 外部 JSON 注入）
+## 四、硬件、拓扑与多卡分布 Attributes（Stage 2 外部配置注入）
 
-以下属性**绝不出现在 Stage 1 落盘的 `rns` 工件中**，仅在 Stage 2 由外部校验后的 JSON 配置注入。
+以下属性**绝不出现在 Stage 1 落盘的 `rns` 工件中**，仅在 Stage 2 根据校验后的外部 TOML 配置注入。
 
 | Attribute | 形式示例 | 作用 |
 | :--- | :--- | :--- |
@@ -111,7 +111,7 @@
 | `#hefra.exec.target` | `#hefra.exec.target<"cuda-sm90", {sm = 90, sm_count = 132, shared_mem = 232448}>` | 单个后端代码生成目标（CUBIN 需精确匹配 `sm`） |
 | `#hefra.device.affinity` | `#hefra.device.affinity<@gpu0, [0]>` | 逻辑设备与队列索引（`0=compute`, `1=copy`, `2=comm` 可映射至独立流或串行流） |
 | `#hefra.device.topology` | `#hefra.device.topology<domains = [...], links = [...]>` | 挂在顶层 `module`，声明有向链路与通信域（`collective_domain` 固定有序 rank 列表） |
-| `#hefra.device.link` | `(@gpu0 -> @gpu1 = {transport = "nvlink", peer_access = true}, {profile_key = "nvlink4"})` | 有向链路；实测带宽/延迟留在外部 Profile JSON |
+| `#hefra.device.link` | `(@gpu0 -> @gpu1 = {transport = "nvlink", peer_access = true}, {profile_key = "nvlink4"})` | 有向链路；实测带宽/延迟留在外部 `profile.toml` |
 | `#hefra.dist.layout` | `#hefra.dist.layout<domain = @gpus, kind = shard\|replica\|partial, axis = "limb"\|"digit"\|"batch", rank_map = [[0..5], [6..11]]>` | **单机多卡分布契约**：显式标记分片/副本/待归约部分和及每个 rank 持有的有序逻辑下标 |
 
 ---

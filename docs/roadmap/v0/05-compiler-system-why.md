@@ -2,14 +2,14 @@
 
 前面四篇讲了语言（Dialect）、接口（ABI）、翻译（下降）和执行（Runtime），这一篇讲**怎么把整套单机多卡编译器真正严丝合缝地接进现有的 `hefra/` 仓库里——让人类工程师和多个并行 AI Agent 顺手写 Pass、加自定义 C++ 算子、编多卡离线包，同时绝不撞坏仓库现有的隔离与发包红线**。
 
-具体 L0 文件改动清单、CLI 命令、纯 JSON Schema、L0 只读 `HwQuery` API、完备缓存键与 M0/M1/M2 发布门禁，请看配套规格文档 [05-compiler-system-spec.md](./05-compiler-system-spec.md)。
+具体 L0 文件改动清单、CLI 命令、TOML 配置与校验规则、L0 只读 `HwQuery` API、完备缓存键与 M0/M1/M2 发布门禁，请看配套规格文档 [05-compiler-system-spec.md](./05-compiler-system-spec.md)。
 
 ---
 
 ## 一、先保住 `hefra` 最值钱的工程资产：L0 / L1 / L2 三层隔离
 
 先如实看清仓库起点：目前 `hefra/` 还没有 CKKS 编译器、CUDA 算子库或 Runtime，但它已经打好了最难得的一副工程底子（见 [AGENTS.md](../../../AGENTS.md)）：
-- **L0（底座，只读）**：核心 Dialect、Gate 1A/1B、多卡基线与 Runtime、构建生成器与打包审计；
+- **L0（公共底座，由获委派的库设计 Agent 维护）**：核心 Dialect、Gate 1A/1B、多卡基线与 Runtime、构建生成器与打包审计；对 Benchmark Agent 和 Hoist Agent 仍是只读；
 - **L1（`extensions/`，公共沉淀区，`packaged=True`）**：经过多 Benchmark 验证的通用优化 Pass（比如未来的 Cerium 水平融合、Limb-Slot Packing）和通用外部宿主函数，自动发现并随 Wheel 分发；
 - **L2（`benchmarks/`，并行实验隔离区，`packaged=False`）**：多个工程师或 AI Agent 各自在自己的 `benchmarks/<name>/` 里并行折腾，靠构建期源码/预处理/`nm` 三层符号审计与命名空间前缀门禁保证**互相绝不打架、绝不修改底座**。
 
@@ -21,7 +21,7 @@
 
 ## 二、直面 `hefra/` 仓库的 3 个真实底座约束（不回避、不轻描淡写）
 
-核对仓库真实代码后，我们发现了 3 个绝不能用“改四行代码就行”糊弄过去的真实工程断点——必须由 L0 维护者串行扎实补齐：
+核对仓库真实代码后，我们发现了 3 个绝不能用“改四行代码就行”糊弄过去的真实工程断点——必须由库设计 Agent 串行补齐：
 
 ### 约束 1：`LLVMInitCache.cmake` 当前锁死了 `Native`，且 `.deps/ready.lock` 只有一份
 - 翻开 [LLVMInitCache.cmake](../../../cmake/LLVMInitCache.cmake) 就能看到 `LLVM_TARGETS_TO_BUILD Native CACHE STRING "" FORCE`——默认编出来的 LLVM **压根没有 `NVPTX` 后端**，直接跑 `gpu → nvvm → PTX` 必然报错！
@@ -38,9 +38,10 @@
 - **扎实解法**：一次性升级扩展元数据到显式能力位 **`has_passes` / `has_host_funcs` / `has_cuda_kernels`**，把发现（`layers.py / extension_spec.py / extensions.py`）、模板生成（`generate.py / *.j2`）、三层审计（`check_extension.py`）、manifest 校验（`build.py`）和 Wheel 验证（`build_wheel.py`）全部打通！这样只含宿主函数、不含 Pass 的扩展（host-only）也能顺利通过审计、打包和安装运行。
 - 另外，`.cu/.cuh` 走独立的离线设备编译 target（产 CUBIN + 契约清单审计），绝不混进宿主机 `.cpp` 的 `nm` 符号审计里充数。
 
-### 约束 3：为什么果断弃用 YAML，全线采用 Python 标准库 `json`？
-- 查看 [pyproject.toml](../../../pyproject.toml) 可知，目前运行期依赖只有 `Jinja2`、`nanobind` 和 `numpy`，**并没有声明 PyYAML**！
-- 按 `AGENTS.md` 红线，`packaged=True` 的发布包不能偷偷引入未声明依赖。所以 v0 果断规定：**所有 `target.json / profile.json / placement.json / interface.json` 统一用 Python 标准库 `json` 解析**（零新依赖），在入口严格校验 schema、重复键、非法 `NaN/Inf`、单位与有向链路成员，检验完再把规范结构交给 C++。
+### 约束 3：为什么用 TOML 编辑硬件配置，而工件继续使用 JSON？
+- `target.toml`、`profile.toml` 和 `placement.toml` 面向人工编辑。TOML 支持注释和表数组（如 `[[devices]]`、`[[links]]`），足以描述 v0 的拓扑；仓库要求 Python 3.12+，可直接用标准库 `tomllib`。与 YAML 相比，这里不需要锚点等额外语法，也不用新增解析器依赖。
+- 正式入口解析后仍校验 schema、字段类型、有限数值、单位和有向链路成员，C++ 只接收规范化结构。`interface.json`、`params.json` 和部署元数据维持 JSON：改编辑格式不必迁移工件契约。
+- [AGENTS.md](../../../AGENTS.md) 限制的是发布包的**未声明运行期依赖**，不是开发时的文件格式。Benchmark、样例和本地工具仍可用 YAML，进入正式 CLI 前转成 TOML；若未来需要原生 YAML 支持，库设计 Agent 可以据此调整规格并正式声明依赖。
 
 ---
 
@@ -49,30 +50,35 @@
 把 `if (is_h100) tile = 128;` 写死在 Pass 里，或者编译期强依赖本机 `cudaGetDeviceProperties`，都会迅速让编译器不可维护、不可单测。Hefra 把硬件感知彻底外置成四份清晰数据：
 1. **`Target`**：设备静态限额（架构、精确 SM、SM 数、Shared Memory、显存上限、队列数）；
 2. **`Topology`**：逻辑设备表、有序多卡通信域（`collective_domains`）与有向链路（`nvlink / pcie / host_staged`、`peer_access`）；
-3. **`Profile`**：独立可热替换的微基准代价 JSON（带宽/延迟曲线、NTT/BaseConv 耗时估计）；
-4. **`Placement / Plan`**：可选人工或 Agent 放置覆盖文件 `placement.json` 与最终编译出的离线部署包。
+3. **`Profile`**：独立可替换的微基准代价配置 `profile.toml`（带宽/延迟曲线、NTT/BaseConv 耗时估计）；
+4. **`Placement / Plan`**：可选人工或 Agent 放置覆盖文件 `placement.toml` 与最终编译出的离线部署包。
 
 **L0 只读 `HwQuery` API 在设计上强行把两类查询劈开**：
 - **硬合法性查询**（支持哪些精确 SM、设备限额、链路合法性、通信域成员）——所有 Pass 必须绝对服从，越界即拒编；
-- **软代价查询**（估计搬运/通信/核执行微秒数）——供优化 Pass 和 AI Agent 自由权衡，换份 `profile.json` 就能做实验对比。
+- **软代价查询**（估计搬运/通信/核执行微秒数）——供优化 Pass 和 AI Agent 自由权衡，换份 `profile.toml` 就能做实验对比。
 
-**合成拓扑 vs 真机验收的清晰界线**：在无卡笔记本或单卡 CI 上，拿一份合成的 `2x_h100_nvlink.json` 就能 100% 跑通编译器多卡切分、判环和合法性单测；但**合成拓扑只能测编译器，绝不能替代真机多卡发布门禁**（NCCL 顺序、真实 DMA 重叠和每卡显存峰值必须在真机上验证）。
+**合成拓扑 vs 真机验收的清晰界线**：在无卡笔记本或单卡 CI 上，拿一份合成的 `2x_h100_nvlink.toml` 就能 100% 跑通编译器多卡切分、判环和合法性单测；但**合成拓扑只能测编译器，绝不能替代真机多卡发布门禁**（NCCL 顺序、真实 DMA 重叠和每卡显存峰值必须在真机上验证）。
 
 ---
 
-## 四、离线 AOT 三级缓存：怎么防止“改了东西却错误命中旧产物”？
+## 四、离线 AOT 分层缓存：既防“伪 hit”，又绝不每次傻扫几十 GB 做 SHA-256
 
 离线 AOT 要同时兼顾“部署端零编译”和“改拓扑/换明文编码策略/调亲和性只需毫秒~秒级重编”，靠的是清晰切分内容身份、派生参数身份与计划身份的内容寻址缓存：
-1. **Stage 1 Cache（`model.s1/`，仅存紧凑 `raw_blobs/`）**：只看前端源码、原始权重真实字节与 FHE 密码学契约——换卡、换拓扑、切换 `--plain-encode` 策略（`offline_rns / coeff_gpu / online_gpu / auto`）或调多卡放置 **100% 命中**，完全跳过密码学下降；
+1. **Stage 1 Cache（`model.s1/`，仅存紧凑 `raw_blobs/`）**：只看前端源码、原始权重内容身份与 FHE 密码学契约——换卡、换拓扑、切换 `--plain-encode` 策略（`offline_rns / coeff_gpu / online_gpu / auto`）或调多卡放置 **100% 命中**，完全跳过密码学下降；
 2. **派生参数与 Kernel Cache（`coeff` / `pt` 派生块 + CPU `.so` / CUDA `.cubin`）**：
-   - 派生 `coeff`（`i64[N]`）仅绑定 `(raw_sha256, ctx, scale, encoder_ver)`，可跨不同多卡 `Q_slice` 共享复用；
+   - 派生 `coeff`（`i64[N]`）仅绑定 `(raw_id/digest, ctx, scale, encoder_ver)`，可跨不同多卡 `Q_slice` 共享复用；
    - 派生 `pt` 绑定具体有序 `Q_slice`；
    - 单个核 IR + 目标精确 SM/triple 独立进 Kernel Cache，改调度或打包策略时完全跳过 LLVM/NVPTX/`ptxas` 编译；
-3. **Stage 2 / Plan Cache（`.hefra`）**：按 Stage 1 根摘要 + 规范化拓扑/放置/编码策略/预算缓存最终部署包（Fat Bundle 按内容摘要去重共享，只打包所选 Plan 实际需要的 blob，绝不强制把 `raw`、`coeff`、`pt` 三份全塞进去）。
+3. **Stage 2 / Plan Cache（`.hefra`）**：按 Stage 1 根摘要（仅由控制工件与规范引用清单拼出，绝不递归重读 GB 文件）+ 规范化拓扑/放置/编码策略/预算缓存最终部署包（Fat Bundle 按内容身份去重共享，只打包所选 Plan 实际需要的 blob，绝不强制把 `raw`、`coeff`、`pt` 三份全塞进去）。
 
-**最容易踩的缓存大坑不是 miss，而是“伪 hit（命中错误旧产物）”**：
-- 如果你改了磁盘上权重文件 `w0.f64` 的内容但文件名和 shape 没变，或者替换了同名的手写 `.cubin`，或者更新了某个 Pass 的实现代码——只拼路径字符串当缓存 Key 就会把旧产物糊涂地直接复用出来！
-- 因此 v0 规定：所有缓存 Key 均采用**带字段标签与长度前缀的规范 SHA-256**，必须囊括原始权重真实内容摘要、手写二进制摘要、Pass/Verifier 版本、ABI 与工具链版本，写完临时文件复验后再原子重命名发布。
+### 为什么 v0 尽量不做大 Blob 的 SHA-256，也不设“全盘严格哈希模式”？
+缓存既要防“改了权重内容却误命中旧产物（伪 hit）”，更要防“为了防伪 hit 把缓存本身做慢到不可用”：
+- **性能账非常残酷**：FHE 大模型里原始权重 2~5 GB、派生 `coeff/pt` 5~50 GB、租户 `@evk` 20~80 GB。哪怕按 2 GB/s 有效带宽读盘算，每次查缓存或冷启动扫一遍 40 GB 的 SHA-256 就要白白卡死 **20 秒**，彻底摧毁“毫秒~秒级重编”和快速冷启动的目标；
+- **换哈希算法也没用**：就算把 SHA-256 换成更快的 BLAKE3/XXH3，瓶颈依然在于把几十 GB 文件重新从磁盘读一遍——真正省时间靠的是**命中时 0 字节读盘**！
+- **因此 v0 坚持极简务实的“元数据缓存优先，万不得已才算 SHA-256”原则**（参考 Git index / Ninja / ccache，不造多余的严格模式开关）：
+  1. **小体积控制面与代码（几 KB~几 MB，耗时几毫秒）**：照常算轻量 SHA-256（Header/TOC、JSON 清单、IR、`VM_CODE`、`CPU_ELF / CUDA_CUBIN`）；编译器/Pass/工具链版本直接读构建期生成的静态 `hefra_build_id` 指纹，绝不扫描几百 MB 的 LLVM/CUDA 库；
+  2. **本地可编辑的原始大权重**：维护一份轻量 `stat-index`（对实际打开的 `fd` 做 `fstat` 核对 `dev/ino/size/mtime_ns/ctime_ns` 并标记同时间刻度竞争记录）——元数据没变时 **0 字节读盘** 直接复用已记录的内容身份；**只有元数据变化、缺失、命中同刻度竞争，或真的需要把权重流式拷进 `raw_blobs/` 时，才顺手对流过的字节算一次 SHA-256**（零额外读盘）；
+  3. **已原子入库的不可变大 Blob（`raw / coeff / pt / evk`）**：入库时写同文件系统临时文件、边写边算一次并原子 `rename`（绝不覆盖已有 ID）；之后无论是 Stage 2 命中还是 Runtime 启动，只检查清单 ID、文件存在性、字节长度与 Span 边界，**校验阶段读 payload 为 0 字节**！
 
 ---
 
@@ -94,8 +100,8 @@
 ## 六、为什么 v0 内部要立 M0 / M1 / M2 三步真机门禁？
 
 再漂亮的蓝图，不落到真机和独立参考库上对拍都只是纸上谈兵。所以我们把 v0 的发布红线拆成层层递进、**全部属于 v0 必过验收**的三个里程碑：
-- **M0（CPU 黄金闭环）**：删源码与源权重后重载同一紧凑 `model.s1/`，拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、Scale 对齐、`x⁴+x`、同 raw 多 scale 复用与 `i64` 越界回退、VM 所有权和 host-only Wheel 全部验证透；
-- **M1（单卡 GPU 闭环）**：把 CUDA Dispatch ABI、精确 SM、对齐/别名拒绝、`offline_rns` vs `coeff_gpu` 逐系数一致（含负数与舍入边界）+ `online_gpu` 误差契约、延迟 D2H 不早读、事件池远超 256 次提交和注入故障无泄漏全部打穿，结果与 M0 逐 limb 一致；
-- **M2（单机多卡异步闭环）**：在 **≥2 张真实 GPU** 上强制同一条密文走 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 `Q_slice`、紧槽预算、同图混用 `offline_rns` 与 `coeff_gpu` 以及强制 `host-staged` 回退），逐系数对齐 M0 并实测报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。**CPU 回退成功绝不抵扣多卡验收，只有 M2 通过才算发布 Hefra v0。**
+- **M0（CPU 黄金闭环）**：删源码与源权重后重载同一紧凑 `model.s1/`，拿独立大整数参考库逐系数对拍 + 真实加解密，把密码学、Scale 对齐、`x⁴+x`、`rescale_last` 回归、`Enc(0)` 自加拒编、同 raw 多 scale 与同形不同值动态入参、VM 所有权和 host-only Wheel 全部验证透；
+- **M1（单卡 GPU 闭环）**：把 CUDA Dispatch ABI、精确 SM、对齐/别名拒绝、`offline_rns` vs `coeff_gpu` 逐系数一致 + `online_gpu` `E_enc` 契约、延迟 D2H 不早读、小事件池 `A→B→C` 持旧 Fence 不死锁与超 256 次提交和注入故障无泄漏全部打穿，结果与 M0 逐 limb 一致；
+- **M2（单机多卡异步闭环）**：在 **≥2 张真实 GPU** 上强制同一条密文走**非对角 EVK 项非零**的 Limb + Digit KeySwitch 跨卡归约（覆盖非均匀 `Q_slice`、紧槽预算、同图混用 `offline_rns` 与 `coeff_gpu` 以及强制 `host-staged` 回退），逐系数对齐 M0 并实测报告冷启动、实际 H2D 字节、每卡峰值显存与稳态耗时。**CPU 回退成功绝不抵扣多卡验收，只有 M2 通过才算发布 Hefra v0。**
 
-具体修改触点、JSON Schema、API 签名与完整验收条目见 [05-compiler-system-spec.md](./05-compiler-system-spec.md)。
+具体修改触点、TOML 配置与校验规则、API 签名与完整验收条目见 [05-compiler-system-spec.md](./05-compiler-system-spec.md)。

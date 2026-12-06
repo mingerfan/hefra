@@ -43,9 +43,9 @@ typedef struct HefraTocEntry {
 
 ### 1.2 4 步启动体检（任一步失败绝不发布可用 Session）
 
-1. **格式与字节码验证**：校验文件长度、TOC/段 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
+1. **控制面格式与字节码验证**：校验文件长度与 Header 全部结构字段、TOC 及小体积控制段（`PLAN_INDEX / PLAN_META / VM_CODE / IMPORTS / RODATA / EXEC_META / CPU_ELF / CUDA_CUBIN / PARAM_INDEX`）的 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
 2. **真机探测与逻辑设备绑定**：枚举可见设备，建立逻辑设备 `@gpu0..@gpuN` 到物理 UUID/实例的 1:1 映射（不假定 ordinal 等于 rank）；核对 CPU ISA / CUDA **精确 SM 与 feature suffix**、驱动版本、队列数、domain 成员、NCCL 能力；对要求 P2P 的链路实测 `cudaDeviceCanAccessPeer` 并实际执行 `cudaDeviceEnablePeerAccess`（声称 NVLink 却无法验证则直接跳过该 Plan）。
-3. **I/O、导入函数与参数仓校验**：按 `PARAM_INDEX` 声明的表示类型（`raw / coeff / pt / evk`）逐项校验描述符、`context_id`、`keyset_id`、`encoder_convention`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、每条 Span 越界与内容 SHA-256；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
+3. **I/O、导入函数与参数仓元数据校验（不对 GB 级 payload 重算 SHA-256）**：按 `PARAM_INDEX` 声明的表示类型（`raw / coeff / pt / evk`）逐项校验描述符、`context_id`、`keyset_id`、`encoder_convention`、level、精确有理数 scale、slot 顺序、digit/gadget、EVK 方向、文件存在性、总字节长度及每条 Span 越界——**校验阶段读取大参数 payload 为 0 字节**，不设启动期全盘哈希模式；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
 4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena（含在线编码 workspace 与 PT 输出缓冲）、预取槽、库 workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 FFT/NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
 
 ---
@@ -75,33 +75,38 @@ struct HefraBuffer {
 };
 ```
 
-### 2.2 独占事件池与本地向量时钟 `HefraFence`（彻底废除 256 槽环！）
+### 2.2 独占事件池与解耦后的本地向量时钟 `HefraFence`（防回绕、防 ABBA、防池满空转死锁）
 
-1. **动态队列编号与单一提交序列化点**：
-   - 每个物理队列从本机 Runtime 实例的动态队列表分配唯一 `queue_id`（不硬编码 `device * 4`，不设 32 项硬截断）；
-   - 每个物理队列持有**唯一一把队列提交锁**（或单提交线程），严格串行化：`设置设备上下文 → 分配单调 64 位 epoch → 排 wait → 排 work → cuEventRecord → 登记 map → 发布 signal Fence`（epoch 溢出前停收并 drain，永不回绕）。
-2. **`EventRecord` 与可扩容事件池**：
+**核心解耦原则**：彻底拆开 **“调用方持有的逻辑 `HefraFence`”** 与 **“硬件在途 `HefraEventRecord` / `retained` 资源”** 两条生命周期——调用方长期握着一个已完成任务的 `Fence`，**绝不允许钉住硬件事件池或阻塞释放上游资源**！
+
+1. **不可变稀疏向量时钟 `HefraFence`（纯值对象，不持事件指针）**：
+   - 结构：`(runtime_instance_id, small_vector<(queue_id, epoch)>)`（按 `queue_id` 严格升序；禁止跨不同 Runtime 实例合并；**绝不持有 `HefraEventRecord*` 强租约**）；
+   - **`fence_join(A, B)`**：同一 `queue_id` 取 `max(epoch)`，不同 `queue_id` 各自保留。
+2. **动态队列编号与 `HefraEventRecord`**：
+   - 每个物理队列从本机 Runtime 动态队列表分配唯一 `queue_id`（不硬编码 `device * 4`，不设 32 项截断），并拥有唯一一把队列提交锁与单调 64 位 `epoch`（溢出前停收并 drain，永不回绕）；
    ```cpp
    enum class EventState : uint8_t { Pending, Completed, Failed };
 
    struct HefraEventRecord {
      uint32_t queue_id;
      uint64_t epoch;
-     uint64_t generation;            // 每次从池中复用严格递增，防止旧代误匹配
-     CUevent  cuda_event;            // CPU 队列则对应完成条件变量/future
+     uint64_t generation;                // 调试断言用，不能替代 hw_waiter_pins
+     CUevent  cuda_event;                // CPU 队列则对应完成条件变量/future
      std::atomic<EventState> state;
-     std::atomic<uint32_t> lease_count; // 持有该记录的 Fence 与在途消费 ticket 计数
-     CompletionRetainList retained;  // 挂接本次提交需保活的 CommandBuffer/Buffer/Exe/Source
+     std::atomic<uint32_t> hw_waiter_pins; // 仅计在途下游硬件等待者（不含逻辑 Fence！）
+     CompletionRetainList retained;      // 挂接 CommandBuffer/Buffer/Exe/Source 及上游 hw_waiter_pins
    };
    ```
-   - **安全推进 `completed_epoch[q]`**：只按每队列的 FIFO 在途链表头调用 `cuEventQuery`（或 CPU 完成标志），**严格只对已确认硬件成功的连续前缀**单调推进 `completed_epoch[q]`；遇到 `Failed` 独立标记队列失败并唤醒全部等待者，**失败绝不当作完成**！
-   - **保守安全回收**：`HefraEventRecord` 只有同时满足 `state == Completed` **且** `lease_count == 0` 时，才从队列表摘除、释放 `retained` 在途对象、递增 `generation` 并归还事件池；**绝不按取模覆盖未完成或仍有租约的事件！** 事件池可扩容至预算上限，满时背压（且绝不持队列提交锁阻塞等待）。
-3. **不可变稀疏向量时钟 `HefraFence`**：
-   - 携带 `(runtime_instance_id, small_vector<(queue_id, epoch, EventRecord*)>)`（按 `queue_id` 严格升序；禁止跨不同 Runtime 实例合并）；
-   - **`fence_join(A, B)`**：同一 `queue_id` 取 `max(epoch)`，不同 `queue_id` 各自保留；
-   - **消费端插 wait 协议**：
-     1. 若目标 `entry.queue_id == dst_queue_id` 且该 `epoch` **已发布提交**：跳过（同 CUDA stream 天然 FIFO）；
-     2. 在源队列锁内检查：`entry.epoch <= completed_epoch[src_q]` 则跳过；若队列已 `Failed` 立即向上传播失败；否则核对 `generation` 并增加 `lease_count` 取得强租约 → 在 `dst_stream` 上 `cuStreamWaitEvent` → 把租约挂到 `dst_stream` 本次提交的 `retained` 列表中（等 `dst_stream` 消费完再放回租约！）。
+3. **4 步防死锁提交与两步回收协议（不做无锁黑魔法）**：
+   - **Step 1（先预留本次 signal 事件，再 pin 上游）**：先从事件池为本次提交预留 signal `EventRecord`（`collective_group` 一次性预留全组所需事件，池容量根本不足直接拒绝该 Plan，绝不拿半组等半组）；若池满，在**不持任何队列锁且不持任何上游临时 pin** 的状态下主动推进回收或等待回收者（确保有人做 `cuEventQuery`）。
+   - **Step 2（源锁内原子决定，随后立刻解源锁）**：遍历 `wait_fence` 中的每条已发布依赖 `(src_q, epoch)`：
+     1. 若 `src_q == dst_q` 且该 `epoch` 已发布提交：走同流 FIFO 快路跳过；
+     2. 短暂获取 `src_q` 队列元数据锁：若队列已 `Failed` 立即向上传播失败；若 `epoch <= completed_epoch[src_q]`（落入连续成功前缀）直接跳过；否则在 pending map 中查到对应记录并**在同一把源锁内递增 `hw_waiter_pins`**（未知或未发布 epoch 视为错误，绝不当作已完成），然后**立刻释放源锁**！
+   - **Step 3（仅持目标提交锁入流与发布）**：此时所有源锁均已释放（彻底消除跨队列 ABBA 互锁），且上游记录已由 `hw_waiter_pins > 0` 保护绝不会被重录。单独持有 `dst_q` 提交锁：依次 `cuStreamWaitEvent` → 排入命令 → `cuEventRecord(signal)` → 登记到 `dst_q` pending map 并发布逻辑 `HefraFence`；若已有命令可能入流而后续步骤失败，ticket 转入 drain/quarantine，不走普通回滚。
+   - **Step 4（硬件确认完成时的两步回收）**：对每队列 FIFO 队头执行 `cuEventQuery` 成功后：
+     1. **锁内**：单调推进 `completed_epoch[q]`、从 pending map 摘除该项、**立即把 `retained` 移出**（**即使本事件此刻仍有 `hw_waiter_pins > 0`，也立刻继续推进后续已完成队头！**）；失败记录不推进成功前缀；
+     2. **锁外**：释放移出的 `retained`（释放 `CommandBuffer / Buffer / Exe / ParamStore` 句柄，并递减所有上游 `EventRecord` 的 `hw_waiter_pins`）。
+     - `HefraEventRecord` 本体（及其 `CUevent`）只要满足 **`state == Completed && hw_waiter_pins == 0`**，由最后一个归还者唯一归还事件池——即便调用方永远握着旧逻辑 `HefraFence`，GPU 空闲后池中所有事件仍会 100% 立刻回收！
 
 ### 2.3 One-shot `HefraCommandBuffer` 与 `HefraDevice`
 
@@ -197,6 +202,7 @@ public:
                                HefraFence* out_signal_fence);
 };
 ```
+- **不可变挂载与只读期限**：`@raw / @coeff / @pt / @evk` 文件以不可变版本方式挂载，Session 及在途 DMA 保活同一只读 `fd`（轮换密钥时发布新版本而非原地覆写旧文件）；`mount_memory_entry` 除保活回调外，要求调用方保证至硬件 drain 结束前内存字节不被改写（无法保证只读时须由调用方或加载入口做快照）。
 - **Pinned Staging Ring Buffer**：源为非 pinned 的 mmap 文件时，通过固定容量的 pinned staging 分块流水线搬运；**每块 staging chunk 绑定其读取者 H2D 的 `HefraEventRecord`**，仅在该事件完成后才允许写入下一块文件数据；
 - **源句柄保活**：每次 `async_load_spans` 自动 retain `ParamStore` 源句柄至 `out_signal_fence` 完成，杜绝 DMA 进行中被上层卸载。
 

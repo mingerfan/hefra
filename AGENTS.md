@@ -3,7 +3,7 @@
 本仓库采用 **三层单向架构 + 自动发现构建**，支持多个 Agent 在不同分支/Workspace 并行优化 Benchmark，并定期串行沉淀（Hoist）公共优化。
 
 ```text
-L0 基础设施层（只读底座）      CMakeLists.txt  cmake/  include/  src/  python-core/  pyproject.toml
+L0 基础设施层（由库设计 Agent 维护）  CMakeLists.txt  cmake/  include/  src/  python-core/  pyproject.toml
 L1 公共优化沉淀层（Hoist 区）  extensions/<opt_name>/           -> hefra.ext.<opt_name>
 L2 并列应用层（隔离区）        benchmarks/<bench_name>/         -> hefra.bench.<bench_name>
                               examples/<demo_name>/            -> hefra.example.<demo_name>
@@ -12,6 +12,8 @@ L2 并列应用层（隔离区）        benchmarks/<bench_name>/         -> hef
 ---
 
 ## 1. 角色与文件修改边界
+
+按用户明确委派的任务确定角色。以下写权限和禁令按角色适用，不叠加：Benchmark Agent 与 Hoist Agent 不得自行把任务升级为库级改造；同一 Agent 只有在另获库级设计或维护委派后，才可按库设计 Agent 的权限行事。
 
 ### Benchmark Agent（并行优化期）
 - **写权限**：**仅限**分配给自己的 `benchmarks/<bench_name>/` 目录。
@@ -28,6 +30,11 @@ L2 并列应用层（隔离区）        benchmarks/<bench_name>/         -> hef
   3. 补充最小回归测试，并在删除原 Benchmark 私有副本前，对所有受影响的 Benchmark 验证正确性与性能无退化（性能基线比对由各 Benchmark 自身脚本或其基线记录负责）；
   4. `extensions/` 在 `python-core/layers.py` 中标记为 `packaged=True`（会随发布 Wheel 一起分发），沉淀代码不得引入 `pyproject.toml` 未声明的运行期依赖，也不得依赖仓库相对路径或 `benchmarks/`、`examples/` 下的文件；
   5. 执行合并门禁 `uv run --locked python scripts/check_merge_gate.py --role hoist --base-ref <base> --run-benchmarks`（内含 `--extensions hoisted --build-only` 验证全部 L1 扩展共存链接；凡改动 `extensions/` 时自动对全部 Benchmark 跑构建/正确性回归）。
+
+### 库设计 Agent（Library Design Agent，库级设计与维护）
+- **职责**：代表整个库演进公共架构、接口、配置契约、构建与发布链路。可在用户授予的任务范围内跨 L0/L1/L2 修改文件，包括核心源码、构建脚本、`pyproject.toml`、锁文件、测试、文档及本规范。
+- **权限**：上面两类 Agent 的目录写入限制和 L0 修改禁令不适用于此角色；涉及共享底座的改动按维护任务单独推进，不混入局部 Benchmark 优化。
+- **验收**：角色权限不豁免三层依赖方向、扩展卫生和 §5 的发布约束。新增运行期依赖须正式声明并同步锁文件；修改公共行为时同步规格与回归测试，按影响范围运行验证。触及构建或打包时执行 §5 的对应验证。
 
 ---
 
@@ -84,5 +91,5 @@ EXTENSION = ExtensionSpec(
 3. **区分 Public API 与 Internal API**：
    - **Public API（对外稳定）**：`hefra.__version__`、`hefra.mlir`（`ir`、`passmanager`、`rewrite`、`create_context`、`dialect_module`）、`hefra.ext.<name>`（含 C++ 源码的扩展提供 `register_passes()`，纯 Python 扩展直接导出其 Python 子模块）、`UnsupportedComponentError`、`UnsupportedExtensionError`。
    - **Internal API（不保证兼容）**：`hefra.build`、`hefra.generate`、`hefra.check_extension`、`hefra._mlir` 内部布局、`packaged=False` 的实验/基准/示例层。
-4. **`packaged=True` 层必须完全自包含**：标记为 `packaged=True` 的层会通过 `--extensions packaged` 编入发布 Wheel，只能使用标准库与 `pyproject.toml` `[project].dependencies` 中声明的运行期依赖，禁止包含符号链接、引用 `packaged=False` 层或硬编码仓库路径；`ExtensionSpec.derived_from` 必须使用仓库相对 POSIX 路径。
+4. **`packaged=True` 层必须完全自包含**：标记为 `packaged=True` 的层会通过 `--extensions packaged` 编入发布 Wheel，只能使用标准库与 `pyproject.toml` `[project].dependencies` 中声明的运行期依赖，禁止包含符号链接、引用 `packaged=False` 层或硬编码仓库路径；`ExtensionSpec.derived_from` 必须使用仓库相对 POSIX 路径。`packaged=False` 的本地实验、样例和工具可使用单独管理的开发依赖（例如 PyYAML），但发布代码不得隐式依赖它们。
 5. **CMake 安装规则、许可证与无宿主机路径泄漏**：新增任何安装态所需产物都必须配置 `install(... COMPONENT HefraPythonModules)`，禁止在生成文件、`_bundle_manifest.json` 或安装后的 ELF `RPATH/RUNPATH` 中残留宿主机绝对路径或非 `$ORIGIN` 路径；Wheel 必须随包附带 LLVM/MLIR 与 nanobind 许可证声明；不要破坏 `_build_backend.py` 防止空壳纯 Python Wheel 的保护，也不要破坏 `MLIR_BINDINGS_PYTHON_NB_DOMAIN=hefra` / `MLIR_PYTHON_PACKAGE_PREFIX=hefra._mlir.` 隔离。改动 L0 构建或打包链路后，应运行 `tests/test_packaging.py` 与 `python scripts/build_wheel.py --verify` 回归校验（正式 Linux 发包前还须在 `manylinux_2_28` 容器中经 `auditwheel repair` 认证）。
