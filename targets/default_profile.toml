@@ -1,0 +1,58 @@
+# Illustrative estimates, not measurements or hardware capabilities.
+schema_version = 1
+name = "default"
+
+[links.pcie3_pix_x16]
+latency_us = 5.0
+bandwidth_gb_per_s = 12.0
+
+[links.pcie3_x16]
+latency_us = 8.0
+bandwidth_gb_per_s = 12.0
+
+[links.pcie4_x16]
+latency_us = 7.0
+bandwidth_gb_per_s = 24.0
+
+[links.pcie5_x16]
+latency_us = 6.0
+bandwidth_gb_per_s = 48.0
+
+[links.nvlink4]
+latency_us = 3.0
+bandwidth_gb_per_s = 200.0
+
+[links.host_staged]
+latency_us = 18.0
+bandwidth_gb_per_s = 6.0
+
+[collectives.p2p]
+broadcast = { latency_us = 12.0, bandwidth_gb_per_s = 10.0 }
+all_gather = { latency_us = 18.0, bandwidth_gb_per_s = 8.0 }
+all_reduce_mod = { latency_us = 24.0, bandwidth_gb_per_s = 6.0 }
+
+[collectives.nvlink]
+broadcast = { latency_us = 5.0, bandwidth_gb_per_s = 150.0 }
+all_gather = { latency_us = 7.0, bandwidth_gb_per_s = 120.0 }
+all_reduce_mod = { latency_us = 9.0, bandwidth_gb_per_s = 100.0 }
+
+[collectives.host_staged]
+broadcast = { latency_us = 30.0, bandwidth_gb_per_s = 5.0 }
+all_gather = { latency_us = 40.0, bandwidth_gb_per_s = 4.0 }
+all_reduce_mod = { latency_us = 50.0, bandwidth_gb_per_s = 3.0 }
+
+[kernels.xeon_8480]
+ntt = { latency_us = 1.0, us_per_limb_at_log_n_16 = 240.0 }
+base_conv = { latency_us = 1.0, us_per_limb_at_log_n_16 = 140.0 }
+
+[kernels.v100_sxm2]
+ntt = { latency_us = 6.0, us_per_limb_at_log_n_16 = 55.0 }
+base_conv = { latency_us = 6.0, us_per_limb_at_log_n_16 = 28.0 }
+
+[kernels.a800_pcie]
+ntt = { latency_us = 5.0, us_per_limb_at_log_n_16 = 32.0 }
+base_conv = { latency_us = 5.0, us_per_limb_at_log_n_16 = 18.0 }
+
+[kernels.h100_sxm]
+ntt = { latency_us = 4.0, us_per_limb_at_log_n_16 = 15.0 }
+base_conv = { latency_us = 4.0, us_per_limb_at_log_n_16 = 9.0 }

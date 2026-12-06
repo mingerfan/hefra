@@ -1,0 +1,34 @@
+# NVIDIA A800 80GB PCIe with a host device for H2D/D2H.
+schema_version = 1
+name = "1x_a800_pcie"
+spmd_multi_node = false
+
+[[devices]]
+id = "cpu"
+backend = "cpu"
+exec_targets = ["llvm-cpu"]
+node_id = 0
+profile = "xeon_8480"
+limits = { memory_bytes = 274_877_906_944, compute_units = 64, queues = 2 }
+
+[[devices]]
+id = "gpu0"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85_899_345_920, compute_units = 108, shared_mem_per_block = 167_936, queues = 3 }
+
+[[links]]
+src = "gpu0"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu0"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
