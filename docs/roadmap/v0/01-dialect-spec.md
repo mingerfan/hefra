@@ -2,7 +2,7 @@
 
 本文档给出 Hefra v0（单机多卡完备版）全部 6 个核心 Dialect 及硬件/拓扑/分布 Attribute 的精确定义。
 
-> **全篇约定**：以 $Q_\ell = [q_0, \dots, q_\ell]$ 表示有序工作素数基（`level = ℓ` 是最高存活素数下标，`ℓ = 0` 仍有 1 个素数 $q_0$ 但不能再 rescale），以 $P = [p_0, \dots, p_{k-1}]$ 表示有序辅助素数基，$|Q_\ell| = \prod_{i=0}^\ell q_i$，$|P| = \prod_{j=0}^{k-1} p_j$。
+> **全篇约定**：工作素数全集记为有序列表 $B_* = [q_0, \dots, q_{M-1}]$，辅助素数基记为 $P = [p_0, \dots, p_{k-1}]$。每个逻辑层 `level = ℓ` 对应 `CryptoContext` 中显式声明的有序工作基 $B_\ell \subseteq B_*$（`ℓ = 0` 表示不再允许向外 rescale，但底层 $B_0$ 允许包含 1~3 个素数以留足整数空间，不再写死为单素数）。传统 64-bit 单素数前缀链 $B_\ell = Q[0..\ell]$ 与 GPU 32-bit 路线 B（双素数复合缩放）均为其特例，未来 Cheddar 25–30（有理数重缩放）的非嵌套层基亦可直接表达。记 $|B| = \prod_{m \in B} m$。
 
 ---
 
@@ -13,14 +13,15 @@
 | 字段 | 规范定义 |
 | :--- | :--- |
 | `scheme` / `ring` | `CKKS`，环 $\mathbb{Z}[X]/(X^N+1)$，$N = 2^k$，物理满槽数 $S = N/2$ |
-| `ordered_Q` / `ordered_P` | 互异奇素数有序列表，均满足 $m \equiv 1 \pmod{2N}$；**v0 基线要求所有素数 $m < 2^{60}$** |
-| `digit_partition` | 最大基 $Q_{\max}$ 划分为有序 digit 块 $[D_0^{\max}, \dots, D_{d-1}^{\max}]$（尾部块可不满） |
+| `working_prime_universe` / `ordered_P` | 互异奇素数有序列表（带稳定 prime ID），均满足 $m \equiv 1 \pmod{2N}$。v0 支持 **64-bit 单素数目录（$m < 2^{60}$）** 与 **GPU 32-bit 路线 B 双素数目录**（素数实值逐个审定，不凭“约 30-bit”口头放行）；物理存储格式（`canonical_u32_le / canonical_u64_le`）由 Stage 2 表示与 Plan 决定，不混入数学上下文 |
+| `basis_at_level` | 有限有序表 $[B_0, B_1, \dots, B_L]$（每项 $B_\ell \subseteq B_*$），定义每个逻辑层对应的有序素数基与相邻层重缩放跃迁（记丢弃基 $D_\ell = B_\ell \setminus B_{\ell-1}$、新增基 $A_\ell = B_{\ell-1} \setminus B_\ell$，有效除数 $F_\ell = |D_\ell|/|A_\ell|$）；v0 执行支持 $A_\ell = \varnothing$ 的单素数与双素数尾删，预留 $A_\ell \ne \varnothing$ 以兼容 Cheddar 25–30 有理数重缩放；`B_0` 按输出幅值与噪声需求自由配置素数个数（如路线 B 可留 2~3 个 30-bit 素数） |
+| `digit_partition` | 在全部受支持层级的**工作素数并集 $B_*$** 上划分为有序 digit 块 $[D_0^*, \dots, D_{d-1}^*]$（尾部块可不满）；任意层基 $B \subseteq B_*$ 仅取非空活动块 $D_j^* \cap B$ 并**保持原始 `digit_id`** |
 | `ntt_convention` | 对每个素数 $m$ 固定 $2N$ 次本原单位根 $\psi_m$（满足 $\psi_m^N \equiv -1 \pmod m$）或确定性选根算法；正变换 $A_j = \sum_i a_i \psi_m^{(2j+1)i}$，逆变换含 $N^{-1}$；统一固定 bit-reversed 物理序 |
-| `arith_convention` | **模块级固定单一种边界规约**：所有 RNS 算子输入与输出均为标准规范余数 `[0, m)`（即 `range = 1`）；核内可自由采用 128 位宽乘、Barrett 或 Montgomery 局部计算 |
+| `arith_convention` | **模块级固定单一种边界规约**：所有 RNS 算子输入与输出均为标准规范余数 `[0, m)`（即 `range = 1`）；核内可按目标字宽自由采用宽乘、Barrett 或 Montgomery 局部计算 |
 | `slot_map` / `rotation_order` | 槽 $i$ 对应复根指数 $5^i \bmod 2N$；`rotate(+k)` 定义为 `out[i] = in[(i+k) mod S]`，$g = 5^k \bmod 2N$；**唯一固定 `switch-first`**（先 KS 后施 $\sigma_g$） |
-| `encoder_convention` | 固定 raw 字节解释、复槽排列与共轭补全、逆 canonical embedding 归一化、正有限 IEEE 754 `binary64`（JSON/缓存键固定 16 字符小写十六进制 `scale_bits`，按精确 `binary64` 实值解释）缩放与舍入规则（nearest / ties-to-even）及编码器语义版本号；`offline_rns` 与 `coeff_gpu` 严格共用该参考规约，`online_gpu` 需声明显式舍入误差契约 |
-| `ks_gadget` | CRT 幂等元 Hybrid Gadget：$b_j + a_j s_{\text{dst}} = |P| I_j s_{\text{src}} + e_j \pmod{|Q_{\max}||P|}$（仅此类满足低层投影恒等式的 EVK 允许切片） |
-| `security_profile` | 秘密密钥分布、噪声标准差及审定 128-bit 安全参数表（按总公开模数 $\log_2(|Q_{\max}||P|)$ 校验） |
+| `encoder_convention` | 固定 raw 字节解释、复槽排列与共轭补全、逆 canonical embedding 归一化、正有限 IEEE 754 `binary64`（JSON/缓存键固定 16 字符小写十六进制 `scale_bits`，按精确 `binary64` 实值解释）缩放与舍入规则（nearest / ties-to-even）、逻辑 `RN64` 重缩放版本及编码器语义版本号；`offline_rns` 与 `coeff_gpu` 严格共用该参考规约，`online_gpu` 需声明显式舍入误差契约 |
+| `ks_gadget` | CRT 幂等元 Hybrid Gadget（定义于并集 $B_* \| P$）：$b_j + a_j s_{\text{dst}} = |P| I_j s_{\text{src}} + e_j \pmod{|B_*||P|}$（仅此类对任意子集 $B \subseteq B_*$ 均满足投影恒等式的 EVK 允许按活动基切片） |
+| `security_profile` | 秘密密钥分布、噪声标准差及审定 128-bit 安全参数表（按**并集总公开模数 $\log_2(|B_*||P|)$** 校验，防止非嵌套层并集超过单层预算） |
 | `default_input_bound` | 默认输入槽幅值上界 $M_{\text{default}}$（可在 `interface.json` 中按单个输入覆盖） |
 
 ---
@@ -57,8 +58,8 @@
 | `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 多项式求值原语（v0 展开为带精确系数表的明文加乘序列） |
 | `fhe.relu` / `gelu` / `exp` / `inv_sqrt` | `(%x: !fhe.ct) {domain: [f64, f64], profile: StringAttr} -> !fhe.ct` | 受审定近似表驱动的非线性原语（v0 仅接受已注册近似 profile，未知配置直接拒编） |
 | `fhe.relin` | `(%in: !fhe.ct) -> !fhe.ct` | 重线性化（`ncomp: 3 -> 2`，`s² → s`） |
-| `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 向下精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 除 $q_\ell$） |
-| `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 丢弃高位模数（`level` 下降，`scale` 不变） |
+| `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
+| `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 零计算基投影（`level` 下降，`scale` 不变；**仅当 $B_{\text{target}} \subset B_\ell$ 为真子集时合法**，非嵌套基禁止直接 drop） |
 | `fhe.reinterpret_scale` | `(%in: !fhe.ct) {target_scale: f64} -> !fhe.ct` | **规划器专用零开销 SSA 元数据视图**：同 `ctx/keyset/level/ncomp` 下仅把该次使用的 `scale` 重解释为正有限 `target_scale`（不改底层 RNS 余数、零设备指令、零层数消耗、不影响原值与其他消费者）；仅允许由受检 Stage 1 规划 Pass 在微小相对差距内按 `rel_tol` 生成，并在误差分析中显式记账 |
 | `fhe.bootstrap` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | v0 预留 Op；无已验证分解时 Gate 1A 直接拒编 |
 | `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写 `bridge_to_rns`**） |
@@ -73,8 +74,8 @@
 
 | 名称 | 形式示例 | 说明 |
 | :--- | :--- | :--- |
-| `#rns.basis` | `#rns.basis<Q[0..11]>` / `#rns.basis<P>` / `#rns.basis<QP[0..11]>` / `#rns.basis<digit(2), Q[0..11]>` / `#rns.basis<Q_slice(0..5)>` | **有序素数 ID 向量**，彻底杜绝“同 limb 数不同基”混淆 |
-| `!rns.poly` | **`!rns.poly<ctx=@ctx0, basis=#rns.basis<Q[0..11]>, domain=ntt\|coeff>`** | **极简 3 字段**：NTT 序与 canonical `[0, m)` 规约由 `ctx` 全局固定，IR 干净无组合爆炸 |
+| `#rns.basis` | `#rns.basis<B(11)>` / `#rns.basis<P>` / `#rns.basis<B(11)‖P>` / `#rns.basis<ids=[q0,q1,q2]>` / `#rns.basis<Q_slice(0..5)>` | **有序稳定素数 ID 向量**（可表示前缀、双素数组或非嵌套子集），彻底杜绝“同 limb 数不同基”混淆 |
+| `!rns.poly` | **`!rns.poly<ctx=@ctx0, basis=#rns.basis<B(11)>, domain=ntt\|coeff>`** | **极简 3 字段**：NTT 序与 canonical `[0, m)` 由 `ctx` 固定，物理存储位宽（`u32/u64`）归 Stage 2 表示层，不塞进 `!rns.poly` 避免组合爆炸 |
 | `!rns.ct` | `!rns.ct<ctx=@ctx0, keyset=@ks, basis=#rns.basis<Q[0..11]>, ncomp=2, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 密文（带正有限 `f64` `scale`，比特级精确匹配） |
 | `!rns.pt` | `!rns.pt<ctx=@ctx0, basis=#rns.basis<Q[0..11]>, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 明文（带正有限 `f64` `scale`） |
 | `!rns.evk` | `!rns.evk<ctx=@ctx0, keyset=@ks, kind=relin\|rot\|conj, galois_elt=5?, src="s", dst="inv_sigma_s", basis=#rns.basis<QP[0..11]>, active_digits=[0,1,2,3]>` | 评估密钥显式句柄：明确源/目标密钥表达式、方向、存活基与活动 digit 列表 |
@@ -86,13 +87,14 @@
 | `rns.poly_add` / `sub` / `neg` | `(%a, %b: !rns.poly) -> !rns.poly` | 逐素数模加/减/取反（要求同 `ctx/basis/domain`） |
 | `rns.poly_mul` / `madd` | `(%a, %b[, %c]: !rns.poly) -> !rns.poly` | **强制要求 `domain = ntt`**（`coeff` 域非法！） |
 | `rns.ntt` / `rns.intt` | `(%in: !rns.poly) -> !rns.poly` | 按 `ctx` 约定的 $\psi_m$ 与 bit-reversed 序在 `coeff <-> ntt` 间变换（`intt` 含 $N^{-1}$） |
-| `rns.drop_limbs` | `(%in: !rns.poly<Q[0..ℓ]>) {target_basis} -> !rns.poly<Q[0..h]>` | 零计算投影保留前 $h+1$ 个素数 |
-| `rns.rescale_last` | `(%in: !rns.poly<Q[0..ℓ], coeff>) -> !rns.poly<Q[0..ℓ-1], coeff>` | **要求 `coeff` 域**：取 $t = \operatorname{center}_{q_\ell}(a_\ell)$，输出 $b_i = (a_i - t) q_\ell^{-1} \bmod q_i$（$i < \ell$） |
-| `rns.mod_up` | `(%in: !rns.poly<Q[0..ℓ], coeff>) {digit_idx: i32} -> !rns.poly<QP[0..ℓ], coeff>` | 对活动块 $D_j = D_j^{\max} \cap Q_\ell$ 做精确居中 CRT $d_j = \operatorname{center}_{D_j}(a|_{D_j})$，投影到 $Q_\ell \| P$ 全部素数（源 limb 保持不变；空块跳过） |
-| `rns.key_switch_inner` | `(%digits: variadic<!rns.poly<QP[0..ℓ], ntt>>, %evk: !rns.evk) {active_digit_ids: dense<...>} -> (!rns.poly<QP[0..ℓ], ntt>, !rns.poly<QP[0..ℓ], ntt>)` | 显式接收全部活动 digit（无遗漏无重复），计算 $u_0 = \sum_j d_j b_j,\; u_1 = \sum_j d_j a_j$；`%evk` 必须同基同方向 |
-| `rns.mod_down` | `(%in: !rns.poly<QP[0..ℓ], coeff>) -> !rns.poly<Q[0..ℓ], coeff>` | 取 $t = \operatorname{center}_P(\operatorname{CRT}(a|_P))$，输出 $b_i = (a_i - t)|P|^{-1} \bmod q_i$（单次除 $|P|$ 舍入，不改消息 scale） |
+| `rns.drop_limbs` | `(%in: !rns.poly<src_basis>) {target_basis} -> !rns.poly<target_basis>` | 零计算子集投影（仅当 `target_basis` 所有素数均属于 `src_basis` 时合法，按目标有序 ID 取出） |
+| `rns.rescale_basis` | `(%in: !rns.poly<src_basis, coeff>) -> !rns.poly<dst_basis, coeff>` | **统一系数域重缩放原语**：令两两不相交的保留基 $K=\text{src}\cap\text{dst}$、丢弃基 $D=\text{src}\setminus\text{dst}$、新增基 $A=\text{dst}\setminus\text{src}$，$d=|D|, a=|A|$；取 $t=\operatorname{center}_d(a c \bmod d)$，$c'=(a c - t)/d$（在 $m\in K$ 上为 $(a c_m - t)d^{-1}\bmod m$，在新素数 $\tau\in A$ 上为 $-t d^{-1}\bmod \tau$）。v0 实现 $A=\varnothing$ 的单素数与双素数尾删；对 $A\ne\varnothing$（Cheddar 25–30）合法解析校验并在未启特性时明确拒绝，绝不静默降级为 drop |
+| `rns.rescale_last` | `(%in: !rns.poly<src_basis, coeff>) -> !rns.poly<dst_basis, coeff>` | `rns.rescale_basis` 在 $|D|=1, A=\varnothing$ 时的单素数特例：$t = \operatorname{center}_{q_{\text{top}}}(a_{\text{top}})$，$b_i = (a_i - t) q_{\text{top}}^{-1} \bmod q_i$（路线 B 双素数尾删在无插入算术时数学上逐余数等价于连续两次精确 `rescale_last`） |
+| `rns.mod_up` | `(%in: !rns.poly<B, coeff>) {digit_idx: i32} -> !rns.poly<B‖P, coeff>` | 对活动块 $D_j = D_j^* \cap B$ 做精确居中 CRT $d_j = \operatorname{center}_{D_j}(a|_{D_j})$，投影到 $B \| P$ 全部素数（源 limb 保持不变；空块跳过且保留原 `digit_id`） |
+| `rns.key_switch_inner` | `(%digits: variadic<!rns.poly<B‖P, ntt>>, %evk: !rns.evk) {active_digit_ids: dense<...>} -> (!rns.poly<B‖P, ntt>, !rns.poly<B‖P, ntt>)` | 显式接收全部活动 digit（无遗漏无重复，保留原始 `digit_id`），计算 $u_0 = \sum_j d_j b_j,\; u_1 = \sum_j d_j a_j$；`%evk` 必须同基同方向 |
+| `rns.mod_down` | `(%in: !rns.poly<B‖P, coeff>) -> !rns.poly<B, coeff>` | 取 $t = \operatorname{center}_P(\operatorname{CRT}(a|_P))$，输出 $b_i = (a_i - t)|P|^{-1} \bmod q_i$（单次除 $|P|$ 舍入，不改消息 scale） |
 | `rns.automorphism` | `(%in: !rns.poly) {galois_elt: i64} -> !rns.poly` | 施 $\sigma_g: X \mapsto X^g$（支持 `coeff` 带符号置换或 `ntt` 索引置换，按 `domain` 明确定义） |
-| `rns.mod_reduce` | `(%in_u64: tensor<...>) {basis: #rns.basis} -> !rns.poly` | 用于将多卡无溢出 `ncclSum` 后的非规范 `uint64_t` 累加结果规约回 canonical `!rns.poly` |
+| `rns.mod_reduce` | `(%in_acc: tensor<...>) {basis: #rns.basis} -> !rns.poly` | 将多卡无溢出 `ncclSum` 后的非规范累加结果（按所选归约位宽 `u32` 或 `u64`）规约回 canonical `!rns.poly` |
 | `rns.ct_pack` / `ct_unpack` | `(!rns.poly...) <-> !rns.ct` | 密文与底层多项式分量间的受检拆装 |
 | `rns.pt_unpack` | `(!rns.pt) -> !rns.poly` | 明文到多项式的受检拆包（杜绝 `poly_add(c0, pt)` 类型错误） |
 | `rns.raw_ref` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ..., dtype: ..., byte_len: i64} -> tensor<...>` | 引用 `model.s1/raw_blobs/<sha256>.bin` 中的不可变紧凑原始权重（不含 `basis/scale`，同一 raw 可被多次不同 `(level, scale)` 的 `rns.encode_ckks` 共享！） |
@@ -126,12 +128,12 @@
 | `flow.executable` | `symbol @exe { flow.executable.export @entry ...; func.func @entry(...) }` | 融合后的纯设备计算体 |
 | `flow.dispatch` | `flow.dispatch @exe::@entry grid[%gx,%gy,%gz] block[%bx,%by,%bz] smem(%smem) (%inputs...) {affinity} -> (%outputs...)` | **显式携带 `grid[3]`、`block[3]` 与 `dynamic_shared_bytes`**（0 不再兼任待推断！） |
 | `flow.extern_kernel` | `flow.extern_kernel @sym grid[...] block[...] smem(...) (%inputs...) {manifest_ref, affinity} -> (%outputs...)` | 调用离线编好的手写 `.cubin`/CPU 核（绑定受校验的契约 sidecar，只替换实现不替换语义） |
-| `flow.param.ref` | `() {scope: "raw"\|"coeff"\|"pt"\|"evk", key, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**与 4 类参数 scope（精确表达 EVK 的 Q 前缀 + P 尾部、紧凑 `@raw`/`@coeff` 或预编码 `@pt`） |
+| `flow.param.ref` | `() {scope: "raw"\|"coeff"\|"pt"\|"evk", key, format?, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**、显式物理格式与 4 类参数 scope：按活动坐标 `(digit_id, target_prime_id, comp)` 生成并合并连续 Span（传统“Q 前缀 + P 尾部”为其特例快路，同时天然兼容双素数与非嵌套基） |
 | `flow.encode_plain` | `(%raw: tensor<...>) {basis: #rns.basis, scale: f64, dist_layout: Attr?, is_const: bool} -> tensor<...>` | 纯值语义逻辑编码节点：结果携带多卡 `dist_layout`（标记各卡负责的 `Q_slice`），延迟至 `stream` 层决定具体物化路线（`offline_rns / coeff_gpu / online_gpu`）；动态输入（`is_const=false`）只能走在线编码 |
 | `flow.ext_call` | `flow.ext_call @bench_foo(%args...) {side_effect: "none"\|"io"} -> (%outs...)` | **v0 仅同步宿主 C++ 外调**（由独立宿主编排层引入，收发普通主机标量/张量） |
 | `flow.tensor.transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 显式跨卡/主机搬运（含已规划的传输路线） |
 | `flow.dist.split` / `gather` / `reshard` | `(%in) {src_layout, dst_layout} -> tensor<...>` | 在多卡分布布局间做显式切分/拼装/重分布（Verifier 检查下标覆盖且不交叠） |
-| `flow.collective` | `(%in) {op: "broadcast"\|"all_gather"\|"p2p"\|"all_reduce_mod"\|"reduce_scatter_mod", domain, seq_id, basis?, overflow_proven: bool} -> tensor<...>` | **严格逻辑坐标对齐的多卡通信**：`all_reduce_mod` 若 `overflow_proven = true`（$\sum_r (m-1) \le 2^{64}-1$）下沉为 `ncclSum` + 本地 `mod_reduce`，否则下沉为分块 `all_gather` + 本地模加 |
+| `flow.collective` | `(%in) {op: "broadcast"\|"all_gather"\|"p2p"\|"all_reduce_mod"\|"reduce_scatter_mod", domain, seq_id, basis?, elem_format, acc_width: i32?} -> tensor<...>` | **严格逻辑坐标对齐的带类型多卡通信**：`all_reduce_mod` 仅在 Verifier 按所选归约位宽 $W$ 与实际素数（含 $P$）重算证明 $\sum_r (m-1) \le 2^W-1$ 时下沉为对应位宽的 `ncclSum` + 本地 `mod_reduce`（`u32` 存 30-bit 超过 4 卡时可扩宽到 `u64` 归约再回窄），否则下沉为分块 `all_gather` + 本地模加 |
 
 ---
 

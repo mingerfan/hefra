@@ -14,6 +14,7 @@
 - 身份：`entry_name`、`abi_version (=1)`、`code_sha256`、`binding_count (B)`、`constant_count (C)`；
 - 每个 Binding（`0..B-1`）：
   - `access_mode`：`RO`（只读）或 `RW`（读写）；
+  - `binding_format`：显式物理元素格式（`HefraBindingFormat`，如 `canonical_u32_le / canonical_u64_le / i64_le / f64_le / raw_bytes`）——**仅靠 `min_byte_length` 拦不住把大一号的 `u64` 缓冲误传给 `u32` 核**，链接与 launch 前必须强制核对格式一致；
   - `min_byte_length`（静态最小长度，或由指定 constant 计算的长度公式）；
   - `required_alignment`（如 CPU `64` / CUDA `256`）；
 - **别名与原地策略（Alias Policy）**：
@@ -40,6 +41,15 @@ typedef enum HefraBindingAccess {
   HEFRA_BINDING_RO = 0,
   HEFRA_BINDING_RW = 1,
 } HefraBindingAccess;
+
+typedef enum HefraBindingFormat {
+  HEFRA_FORMAT_RAW_BYTES        = 0,
+  HEFRA_FORMAT_CANONICAL_U32_LE = 1, // GPU 32-bit RNS (如路线 B 双素数)
+  HEFRA_FORMAT_CANONICAL_U64_LE = 2, // 64-bit RNS / u64 扩宽归约缓冲
+  HEFRA_FORMAT_I64_LE           = 3, // coeff_gpu 有符号整数系数
+  HEFRA_FORMAT_F64_LE           = 4, // 原始浮点明文槽
+  HEFRA_FORMAT_F32_LE           = 5,
+} HefraBindingFormat;
 
 // 一次 Dispatch 内所有 workgroup 共享的不变状态（只读，调用期间由调度器保活）
 typedef struct HefraCpuDispatchState {
@@ -77,6 +87,7 @@ typedef struct HefraCpuKernelMeta {
   uint32_t binding_count;
   uint32_t constant_count;
   const uint8_t* binding_access;     // 长度 B (HEFRA_BINDING_RO / RW)
+  const uint8_t* binding_format;     // 长度 B (HefraBindingFormat，严防 u64/u32 混传)
   const uint32_t* binding_min_align; // 长度 B
   uint32_t expected_block_dim[3];    // 若核固定了逻辑 block 尺寸则非 0
   uint32_t local_scratch_bytes;
@@ -135,6 +146,7 @@ typedef struct HefraCudaKernelMeta {
   uint32_t binding_count;
   uint32_t constant_count;
   const uint8_t* binding_access;     // 长度 B
+  const uint8_t* binding_format;     // 长度 B (HefraBindingFormat，严防 u64/u32 混传)
   const uint32_t* binding_min_align; // 长度 B（典型为 256）
   uint32_t fixed_block_dim[3];       // 静态编译确定的 block 维（全 0 仅在明确支持变长 block 时合法）
   uint32_t max_dynamic_shared_bytes; // 允许的最大动态共享内存
@@ -145,7 +157,7 @@ typedef struct HefraCudaKernelMeta {
 
 #### (3) Launch 前强制校验与架构兼容规则
 1. **严格离线 AOT**：只装载最终 `.cubin`，**要求设备 SM 与 `target_feature_flags` 精确匹配**（严禁 `actual_sm >= target_sm`）；PTX 仅作为编译机离线喂给锁定版 `ptxas` 的中间物（若另设允许 Driver JIT 的开发 Plan，必须显式标记为非严格 AOT 并校验 PTX ISA，绝不静默兜底）。
-2. **手写 `.cu` 核**：离线编成 `.cubin` + 契约 sidecar（绝不把普通宿主机 `.o` 当 CUDA module 装载）；打包期验符号、目标、参数个数和摘要，运行期 launch 前验 `binding` 权限/对齐/长度、别名不交叠、grid/block 各维及总线程数、`opt-in shared memory` 和参数区字节上限。
+2. **手写 `.cu` 核**：离线编成 `.cubin` + 契约 sidecar（绝不把普通宿主机 `.o` 当 CUDA module 装载）；打包期验符号、目标、参数个数、**`binding_format`** 和摘要，运行期 launch 前验 `binding` 权限/格式/对齐/长度、别名不交叠、grid/block 各维及总线程数、`opt-in shared memory` 和参数区字节上限。
 
 ---
 
@@ -199,6 +211,7 @@ typedef enum HefraHostDType {
   HEFRA_DTYPE_I32 = 4,
   HEFRA_DTYPE_F32 = 5,
   HEFRA_DTYPE_U8  = 6,
+  HEFRA_DTYPE_U32 = 7,
 } HefraHostDType;
 
 // 对扩展完全不透明；引用计数只能经 Runtime 的原子 retain/release 回调修改

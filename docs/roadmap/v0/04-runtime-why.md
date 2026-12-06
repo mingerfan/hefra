@@ -39,8 +39,8 @@ FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态
 | 数据类别 | 典型体量 | 归属与生命周期 | Hefra 的处理方式 |
 | :--- | :--- | :--- | :--- |
 | **RNS 素数种子 & FFT/NTT 旋转因子表** | 种子仅几 KB；展开表几 MB~几十 MB | 跟随 `CryptoContext`，全会话只读常驻 | 只把几 KB 素数与原根规范放进 `vm.rodata`；启动时由 `vm.initializer` 按版本化确定性算法**现场派生并校验**常驻显存表，既让离线包极小，又避免运行时每次重算 |
-| **模型明文权重（`@raw` / `@coeff` / `@pt`）** | 原始 `@raw` 为 $4N$；`@coeff` 为 $8N$；全量 `@pt` 为 $8NL$ | 属于模型/程序，多用户共享 | 由 Stage 2 的 `stream` 编码规划按明文决定离线交付哪种表示（部署只打包该 Plan 实际需要的那一份，绝不冗余带三份！），统一以内容寻址只读文件挂载（支持 mmap + 固定容量 **Pinned Staging Ring Buffer** 异步分块搬运进显存槽）；在线编码核作为普通 `Executable` Dispatch 跑在计算队列上，**`ParamStore` 永远只管搬字节，不调编码器** |
-| **用户评估密钥 `@evk`**（Relin / Rot / Conj） | **数 GB ~ 数十 GB**（远超单卡显存！） | **属于具体加密用户/租户**，绝不能打进通用模型包！ | 独立挂载为 `@evk` 参数仓（换用户请求只换挂载的 keyset 句柄，不重加载模型），由 Copy 队列按 **Q 前缀 + P 尾部多 Span** 异步搬入编译器指定的预取槽 |
+| **模型明文权重（`@raw` / `@coeff` / `@pt`）** | 原始 `@raw` 为 $4N$；`@coeff` 为 $8N$；全量 `@pt` 为 $8NL$（`u32` 为 $4NL$） | 属于模型/程序，多用户共享 | 由 Stage 2 的 `stream` 编码规划按明文决定离线交付哪种表示（部署只打包该 Plan 实际需要的那一份，绝不冗余带三份！），统一以内容寻址只读文件挂载（支持 mmap + 固定容量 **Pinned Staging Ring Buffer** 异步分块搬运进显存槽）；在线编码核作为普通 `Executable` Dispatch 跑在计算队列上，**`ParamStore` 永远只管搬字节，不调编码器** |
+| **用户评估密钥 `@evk`**（Relin / Rot / Conj） | **数 GB ~ 数十 GB**（远超单卡显存！） | **属于具体加密用户/租户**，绝不能打进通用模型包！ | 独立挂载为 `@evk` 参数仓（换用户请求只换挂载的 keyset 句柄，不重加载模型），由 Copy 队列按活动坐标合并出的**多 Span** 异步搬入编译器指定的预取槽（传统前缀基即 Q 前缀 + P 尾部） |
 
 ---
 
@@ -83,7 +83,7 @@ FHE 的运行时数据和传统 AI 推理完全不是一回事，把所有静态
 
 ### 暗雷 4：离线 AOT 启动体检绝不能“纸上谈兵”——但也不能傻扫几十 GB 的 SHA-256！
 - 离线包落盘必须用纯小端定长 64B Header + 64B TOC（全相对 `offset/length`，canonical JSON META，零 C 指针）；
-- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `@raw/@coeff/@pt/@evk` 的描述符、`context_id/keyset_id/方向/每个 Span 边界`、并**真机实际分配预留出每卡 Arena（含在线编码 workspace）、预取槽、library workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
+- 启动时不靠 `totalGlobalMem` 估猜，也不靠 `actual_sm >= min_sm` 蒙混过关——必须按可见 GPU 做 UUID 一对一绑定、精确匹配 SM、实测 `cudaDeviceEnablePeerAccess` 真正打开、核验 `feature_bits`（遇未支持特性如 v1 有理数重缩放立刻 fail-closed 拒载）、核验 `@raw/@coeff/@pt/@evk` 的描述符、`context_id/keyset_id/residue_format/binding_format/方向/每个 Span 边界`（严防 `u64/u32` 混载）、并**真机实际分配预留出每卡 Arena（含在线编码 workspace）、预取槽、library workspace 和 pinned 池**！任何一项不达标就完整回滚该候选 Plan，切到包里下一个合法 Plan（或清晰报错，绝不单卡静默降级破坏多卡通信域）。
 - **为什么尽量不对几十 GB 大参数做启动全量 SHA-256？**
   - FHE 大模型里，原始权重 2~5 GB、派生明文 5~50 GB、租户 `@evk` 更是动辄 20~80 GB。按 2 GB/s 有效读盘算，每次冷启动重扫 40 GB 就要白烧 **20 秒**，直接毁掉冷启动延迟并与真正加载抢 I/O；
   - 更现实的是，**启动时扫完 80 GB 也挡不住下一秒被外部进程原地覆写**！

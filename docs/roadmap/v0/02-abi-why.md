@@ -2,7 +2,7 @@
 
 这份文档讲清楚三件事：
 1. **为什么 Hefra v0 严格只定义两套 ABI——`Dispatch ABI` 和 `Host Function Call ABI`（其他一律不要）？**
-2. **为什么 Dispatch ABI 要“分后端各自原生”，并专门堵死对齐、别名、`block_dim` 和 CUBIN 兼容这几个真机大坑？**
+2. **为什么 Dispatch ABI 要“分后端各自原生”，并专门堵死对齐、别名、`block_dim`、位宽格式和 CUBIN 兼容这几个真机大坑？**
 3. **为什么 Host Function Call ABI 要统一 `@hal.*`、`@param.*` 和 `benchmarks/` 里的外部 C++ 函数，且用严格的 `gather/commit` 协议保住零泄漏？**
 
 具体 C 结构体、函数签名、校验清单与注册宏定义，请看配套规格文档 [02-abi-spec.md](./02-abi-spec.md)。
@@ -29,7 +29,7 @@ Hefra v0 非常克制，**只在真正跨二进制执行边界的两道门上定
 
 ---
 
-## 二、Dispatch ABI：为什么“分后端各自原生”，且把 5 个真机硬坑先堵死？
+## 二、Dispatch ABI：为什么“分后端各自原生”，且把 6 个真机硬坑先堵死？
 
 ### 1. 为什么不强行把 CPU 和 CUDA 揉成一个 C 结构体？
 - **CPU 核**跑在宿主机线程池里，一次函数调用负责执行一个逻辑 workgroup（块）。把本次 Dispatch 共享的不变状态（指针数组、长度数组、常量数组、grid/block）和单个 workgroup 独享的坐标 + 线程局部 scratch 拆成**两个极简 C 结构体**传给 `extern "C"` 函数，既干净又安全。
@@ -38,8 +38,8 @@ Hefra v0 非常克制，**只在真正跨二进制执行边界的两道门上定
   - **最大收益**：编译器 MLIR→NVPTX 生成的核，和人在 `benchmarks/` 里手写的极致 CUDA NTT/KeySwitch 核，完全共用同一套零开销 ABI，零适配垫片！
 - **所有 push constant 统一是 `uint64_t`（不用 IREE 的 `uint32_t`）**：FHE/RNS 里的素数（近 60 bit）、Barrett/Montgomery 预计算常数（64 bit）和超大密文/EVK 切片字节偏移（动辄 >4 GB）全都是 64 位，用 `uint64_t` 省掉一切高低 32 位拆拼脏活。
 
-### 2. 两轮深审堵死的 5 个 Dispatch 真机硬坑
-如果只写了上面那套美好设想就开工，真机联调一定会撞上这 5 堵墙：
+### 2. 两轮深审堵死的 6 个 Dispatch 真机硬坑
+如果只写了上面那套美好设想就开工，真机联调一定会撞上这 6 堵墙：
 
 1. **硬坑 1：`block_dim = 0` 不能既表示“实际值”又表示“待推断”！**
    - 早期草稿写了 `block_dim = 0` 代表由 dispatch 指定，结果 `HefraCommandBuffer::dispatch` 接口里根本没传 `block_dim` 和 `dynamic_shared_bytes`！
@@ -55,6 +55,9 @@ Hefra v0 非常克制，**只在真正跨二进制执行边界的两道门上定
    - **定案**：严格离线 AOT 下只装最终 `.cubin` 并做**精确 SM 匹配**；PTX 仅作为编译机离线喂给锁定版 `ptxas` 的中间产物（若另设允许 Driver JIT 的开发 Plan，必须显式标为非严格 AOT，绝不静默兜底）；手写 `.cu` 必须离线编为 `.cubin` + 契约 sidecar，绝不把宿主机 `.o` 当 CUDA module 装入。
 5. **硬坑 5：CPU 静态链接符号冲突与多线程错误收敛**
    - 固定导出符号 `hefra_cpu_executable_query_v1` 适合独立 `.so` 按 DSO 句柄 `dlsym` 查询；若多个可执行体静态链接，必须按 executable 摘要区分符号名。线程池里只要有任意一个 workgroup 返回非 0 错误码，通过原子 `first_error` 收敛并将整次 Dispatch 判失败，绝不发布半截结果。
+6. **硬坑 6：GPU 引入 32-bit（`u32`）RNS 后，光靠“最小字节数”拦不住 `u64/u32` 混传！**
+   - 好消息是：Dispatch ABI 的调用约定本身（原始字节指针、长度、`uint64_t` 标量常量槽和 Host Call ABI）**一行都不用改**，就能同时跑 64-bit 和 GPU 32-bit 路线 B 核；
+   - 唯一的暗坑是：一块 `u64` 缓冲的字节长度正好是同尺寸 `u32` 缓冲的 2 倍，只查 `actual_len >= min_byte_length` 根本拦不住误传！所以导出元数据里显式加了 `binding_format`（标明 `canonical_u32_le / canonical_u64_le / i64 / f64`），加载与 launch 前一眼拦死。
 
 ---
 

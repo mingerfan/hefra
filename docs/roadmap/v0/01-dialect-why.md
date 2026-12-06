@@ -16,7 +16,7 @@
 1. **前半段是“密码学数学题”**：
    - ReLU / GELU / Exp 这类非线性函数没法直接同态计算，必须展开成受审定的多项式近似；
    - 密文做乘法后分量数会从 2 涨到 3、Scale 会翻倍、层级（level）会掉，必须配合重线性化（Relin）、精确中心舍入的重缩放（Rescale）、模数丢弃（ModDrop）来维持精确对齐；
-   - 一条大模数要拆成几十个互异的 60 位以内 RNS 素数，每个素数对应一个多项式分量（limb），还要严格管好 Hybrid KeySwitch 的 digit 分组、旋转密钥方向（`switch-first` 还是 `auto-then-ks`）、以及总公开模数 $\log_2(|Q_{\max}||P|)$ 的安全预算。
+   - 一条大模数要拆成几十个互异的 RNS 素数（如 CPU 常见的 40–60 位素数，或 GPU 偏好的 ~30 位双素数/复合链），每个素数对应一个多项式分量（limb），还要严格管好 Hybrid KeySwitch 的 digit 分组、旋转密钥方向（`switch-first` 还是 `auto-then-ks`）、以及并集总公开模数 $\log_2(|B_*||P|)$ 的安全预算。
    - **关键特点**：这半段里所有的对错都是纯粹的数论和数值分析问题，**和你有几张卡、卡是 4090 还是 H100、卡间是 NVLink 还是 PCIe 一毛钱关系都没有**。
 
 2. **后半段是“硬核系统与多卡并行题”**：
@@ -104,9 +104,24 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
   1. 早期草稿只写了 `limbs = 12`，这是个隐蔽的致命坑——**同样是 12 个 limb，它到底是 $Q_{11}$、是某个 digit 子集、还是 $Q_8 \| P_3$？** 多卡按 limb 切分时，卡 0 拿 `[q0..q5]`、卡 1 拿 `[q6..q11]`，如果类型里只记个数 `6`，跨卡归约把 `q0` 和 `q6` 加到一起都查不出来！所以必须换成 **`basis_id`（有序素数 ID 向量）**。
   2. **`domain = ntt | coeff`** 绝不能省：逐点乘法 `rns.poly_mul` 只有在 `ntt` 域才是环上的多项式乘法，在 `coeff` 域做逐点乘在数学上完全是错的；而 `rescale_last / mod_up / mod_down` 的居中 CRT 舍入则必须在 `coeff` 域定义。
 - **果断砍掉的过度防御**：
-  - 有人会提议把 `ntt_layout_id`（自然序 vs bit-reversed）、`residue_encoding`（普通域 vs Montgomery 域）和 `lazy_range = k` 全塞进每个 `!rns.poly` 类型，变成 7 个正交属性。
-  - 如果真这么干，v0 里所有 `rns` Pass 都会被各种 `normal↔mont`、`range=2→1` 转换胶水淹没，AI Agent 写一个 Pass 动不动就撞类型组合爆炸。
-  - **更聪明的做法**：把每素数的 $2N$ 次本原单位根 $\psi_m$、bit-reversed NTT 排列序和算子边界的规范余数 `[0, m)`（即 `range = 1`）**全部锁定在模块级 `#hefra.crypto_context` 里**（核内可以自由用 128 位宽乘/Barrett/Montgomery 优化，出口统一归约回 `[0, m)`）。这样 `!rns.poly` 永远只有极其清爽的 **3 个字段：`(ctx, basis_id, domain)`**——零数学歧义，写 Pass 极其顺手！
+  - 有人会提议把 `ntt_layout_id`（自然序 vs bit-reversed）、`residue_encoding`（普通域 vs Montgomery 域）、`lazy_range = k` 甚至物理存储字宽 `u32/u64` 全塞进每个 `!rns.poly` 类型，变成 7~8 个正交属性。
+  - 如果真这么干，v0 里所有 `rns` Pass 都会被各种 `normal↔mont`、`u32↔u64`、`range=2→1` 转换胶水淹没，AI Agent 写一个 Pass 动不动就撞类型组合爆炸。
+  - **更聪明的做法**：把每素数的 $2N$ 次本原单位根 $\psi_m$、bit-reversed NTT 排列序和算子边界的规范余数 `[0, m)`（即 `range = 1`）**全部锁定在模块级 `#hefra.crypto_context` 里**；而**物理存储位宽（`u32` 还是 `u64`）纯粹交给 Stage 2 的硬件表示层决定**（同一套 30-bit 素数链，CPU 可用 `u64` 算真值，GPU 可用 `u32` 跑加速，数学上 100% 等价！）。这样 `!rns.poly` 永远只有极其清爽的 **3 个字段：`(ctx, basis_id, domain)`**——零数学歧义，写 Pass 极其顺手！
+
+---
+
+### 决策 2.5：为什么不把“1 个逻辑层 = 1 个素数”写死？（同时兼容 64-bit、GPU 32-bit 路线 B 与未来的 Cheddar 25–30）
+
+如果按传统 CPU 库习惯，把 `level = ℓ` 死绑成“前 $\ell+1$ 个 60-bit 素数”、每次 Rescale 固定丢 1 个素数，一上 GPU 立刻就会被卡死：
+- GPU 天生擅长 32-bit 原生整数算力（`IMAD` 吞吐高、Shared Memory 装得下 2× 系数），用 ~30-bit 素数收益巨大；
+- 但单个 30-bit 素数装不下 40~58 bit 的 CKKS 精度，所以 GPU 工程上主要走两条路：
+  1. **路线 B（双 30-bit 素数复合缩放，v0 一等支持）**：每次逻辑 Rescale 丢掉**一对** ~27–30 bit 素数（乘积约 54–58 bit），底层 `level = 0` 也允许留 **2~3 个素数**给明文整数位留足空间（2 个 30-bit 素数不到 60 bit，58-bit Scale 下连数字 `2` 都装不下！）；
+  2. **Cheddar 25–30 素数系统（有理数重缩放，v0 留契约、v1 执行）**：为了配出 35/40/45 bit Scale，每次重缩放会**丢掉几个素数、同时换进来几个素数**（比如丢 3 个 30-bit、换进 2 个 25-bit，净除 40 bit），且循环里还会把主素数加回来。
+- **极简的统一解法（零多余 Dialect）**：
+  - 在 `CryptoContext` 里放一张有限表 `basis_at_level[]`，明确“每个逻辑层对应哪几个素数”，不再假设第 $\ell$ 层就是前 $\ell+1$ 个素数；
+  - `fhe.mod_drop` 只有在目标层素数全都在当前层里时才合法；
+  - `rns` 层用一个统一原语 `rns.rescale_basis(src -> dst)` 同时涵盖单素数、双素数尾删和未来的“丢一组+换进一组”有理数重缩放（单素数 `rns.rescale_last` 保留为特例）；
+  - EVK 建在全部层级的素数**并集**上（安全位数也按这个并集算），靠我们已有的 CRT 幂等元格式和多 Span 加载，天然无需为非嵌套基重写底层通信与预取！
 
 ---
 
@@ -119,8 +134,8 @@ v0 务实地从 **槽位级密文（`fhe`）** 起步：
    - 旋转密文有两条路：`auto-then-ks`（先对 `(c0, c1)` 做自同构 $\sigma_g$，再用 $\sigma_g(s) \to s$ 的 key 做 KeySwitch）和 **`switch-first`**（先用 $s \to \sigma_{g^{-1}}(s)$ 的 key 对 `c1` 做 KeySwitch、加回 `c0`，再一起做 $\sigma_g$）。
    - 两者的密钥**方向相反、绝不能混用**！v0 直接锁死 **`switch-first`**，不仅杜绝混用，还有一个白捡的大红利：**同一条密文要做 10 次不同步长旋转时，可以天然复用原 `c1` 的那一次 digit 分解**，未来上 Hoisted Rotations / BSGS 连密钥格式都不用改！
 3. **`key_slice` 绝不是简单的“读文件前 N 字节”**：
-   - Hybrid KeySwitch 的外部评估密钥通常按 `[digit][comp][Q_max || P][N]` 存放。当密文降到低层 $\ell$ 时，确实不需要高位 $Q_{\ell+1..L}$ 了，但**末尾那段辅助素数 $P$ 依然是必须的**！
-   - 如果偷懒把 `key_slice` 当成一个连续字节前缀 `[0, sliced_bytes]`，丢掉的就是末尾的 $P$ 基，算出来的密文必废！所以在 `rns` 里明确把 EVK 绑定到满足投影恒等式的 CRT 幂等元格式，到 `flow`/`stream` 展开为每行每分量的 **“Q 前缀 span + 完整 P 尾 span”** 列表（或预制紧凑分块），既不浪费一字节带宽，又 100% 数学正确。
+   - Hybrid KeySwitch 的外部评估密钥通常按 `[digit][comp][B_* || P][N]` 存放。当密文降到低层基 $B$ 时，确实不需要未激活的高位工作素数了，但**末尾那段辅助素数 $P$ 依然是必须的**（而在未来的非嵌套基里，存活的工作素数本身也可能不连续）！
+   - 如果偷懒把 `key_slice` 当成一个连续字节前缀 `[0, sliced_bytes]`，丢掉的就是末尾的 $P$ 基，算出来的密文必废！所以在 `rns` 里明确把 EVK 绑定到满足任意子集投影恒等式的 CRT 幂等元格式，到 `flow`/`stream` 按活动坐标 `(digit_id, target_prime_id, comp)` 生成多 Span 列表并合并连续段（传统前缀层自然合并成“Q 前缀 + P 尾”两段），既不浪费一字节带宽，又 100% 数学正确。
 
 ---
 
