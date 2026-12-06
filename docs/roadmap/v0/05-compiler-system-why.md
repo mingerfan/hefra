@@ -92,8 +92,13 @@
 3. **开发态 vs 发布态边界透明**：
    - `benchmarks/*` 是 `packaged=False` 的隔离实验区，本地跑 `hefra compile / run` 可以直接加载 `@bench_*`；
    - 真正要打包成独立可部署的 Wheel 时，依赖的外部宿主函数必须 Hoist 到 `extensions/`（`packaged=True`）或随包显式交付版本化原生插件——缺失 provider 时在加载链接期直接报错，绝不默默失效。
-4. **CLI 保持完全向后兼容**：
+4. **CLI 保持完全向后兼容，且编译产物按 Benchmark 物理隔离在 `build/artifacts/` 下**：
    - 在 `python-core/__main__.py` 的旧解析器前分派保留子命令 **`hefra compile / inspect / run`**，同时完整保留现有的 `hefra [flags] script.py`、`--extra-ext` 和 `--build-only`。
+   - **为什么模型编译产物放在 `build/artifacts/benchmarks/<bench_name>/`（缓存放在 `build/cache/`），而不是直接丢进 `build/` 根目录或仓库根的 `.hefra_cache/`？**
+     1. **不和编译器自身构建树混杂**：`hefra/build/` 根目录已经被 `build.py` 用来存放 C++/LLVM 构建树（`build/llvm/`、`build/profiles/`、`build/release/`、`build/clangd/`、`build/hefra.lock`），模型工件统一收口进 `build/artifacts/`，清理或重编互不干扰；
+     2. **保护多 Benchmark 并行隔离**：多个 Benchmark / Agent 同时编译时，如果都写进 `build/model.s1/` 会直接互相覆盖；按 `layers.py` 自动派生到 `build/artifacts/benchmarks/<bench_name>/`（与 `examples/<demo_name>/` 对称），天然零冲突；
+     3. **天然兼容 `.gitignore` 与 `check_merge_gate.py` 门禁**：仓库根 [`.gitignore`](../../../.gitignore) 已忽略 `/build/`，而 `scripts/check_merge_gate.py` 会扫描所有未忽略的 untracked 文件校验目录边界——把模型产物放 `build/artifacts/`、本地缓存放 `build/cache/`（避免在仓库根生成未忽略的 `.hefra_cache/`），既不会误提交几百 MB 的 `.s1/` / `.hefra`，也不会触发合并门禁误报；
+     4. **安装态彻底解耦**：通过 Wheel 安装的外部用户不会依赖源码仓的 `build/`——显式 `-o <path>` 可写任意目录，缓存默认落在 `$XDG_CACHE_HOME/hefra`（或 `--cache-dir`），完全遵守 [AGENTS.md](../../../AGENTS.md) 运行期不假设源码树存在的红线。
 
 ---
 

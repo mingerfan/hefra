@@ -23,27 +23,50 @@
 
 ## 二、CLI 入口与配置格式
 
-### 2.1 CLI 命令（不破坏现有 `hefra [flags] script.py`）
-在 `python-core/__main__.py` 的旧解析器前拦截保留子命令 `compile / inspect / run`（兼容 `hefra [旧选项] script.py`、`--extra-ext` 与 `--build-only`）：
+### 2.1 CLI 命令与产物目录划分（不破坏现有 `hefra [flags] script.py`）
+在 `python-core/__main__.py` 的旧解析器前拦截保留子命令 `compile / inspect / run`（兼容 `hefra [旧选项] script.py`、`--extra-ext` 与 `--build-only`）。
+
+**仓库内产物目录约定**：模型编译产物**不直接写入 `build/` 根目录**，而是统一落在 `build/artifacts/` 下，并按 `layers.py` 中对应扩展层的 `<layer_dir>/<name>/` 隔离（如 `build/artifacts/benchmarks/<bench_name>/`、`build/artifacts/examples/<demo_name>/`；非扩展层临时脚本归入 `build/artifacts/adhoc/<stem>/`）。省去 `-o` 时按此规则自动推导默认输出路径；显式 `-o <path>` 与安装态 Wheel 允许写入任意用户目录（安装态严禁假设仓库 `build/` 存在）：
 
 ```bash
 # 1. Stage 1：产出硬件无关、仅存紧凑 raw_blobs/ 且可跨进程独立重载的 RNS 工件目录
-hefra compile model.py --stage1-only -o build/model.s1/
+hefra compile benchmarks/poly_demo/model.py --stage1-only \
+  -o build/artifacts/benchmarks/poly_demo/model.s1/
 
 # 2. Stage 2：离线 AOT 产出单规格或多 Plan Fat Bundle
 # --plain-encode 可选：offline_rns | coeff_gpu | online_gpu | auto
-hefra compile build/model.s1/ \
+hefra compile build/artifacts/benchmarks/poly_demo/model.s1/ \
   --plan targets/2x_h100_nvlink.toml \
   --plan targets/2x_h100_staged.toml \
-  --placement placement.toml \
+  --placement benchmarks/poly_demo/placement.toml \
   --plain-encode=auto \
-  -o build/model.hefra
+  -o build/artifacts/benchmarks/poly_demo/model.hefra
 
 # 3. 检查离线包 TOC、各明文编码路线、各卡 H2D 字节与显存/workspace 峰值、EVK 需求与导入符号
-hefra inspect build/model.hefra
+hefra inspect build/artifacts/benchmarks/poly_demo/model.hefra
 
 # 4. 运行离线包（可指定 plan 或按本机实测自动选择首个达标 Plan）
-hefra run build/model.hefra --plan 2x_h100_nvlink --params params.json
+hefra run build/artifacts/benchmarks/poly_demo/model.hefra \
+  --plan 2x_h100_nvlink --params benchmarks/poly_demo/params.json
+```
+
+**`build/` 目录整体隔离布局（源码仓开发态，全受根 `.gitignore` `/build/` 覆盖）**：
+```text
+build/
+├── llvm/                               # LLVM/MLIR Ninja 构建树（按 profile 隔离）
+├── profiles/                           # Hefra C++ 扩展构建 Profile（build.py 维护）
+├── release/                            # 默认发布构建（build.py 维护）
+├── clangd/                             # IDE compile_commands
+├── artifacts/                          # 离线 AOT 模型编译产物（按层/名隔离）
+│   ├── benchmarks/<bench_name>/        # 如 model.s1/、model.hefra
+│   ├── examples/<demo_name>/
+│   └── adhoc/<stem>/
+└── cache/                              # 源码仓默认本地缓存与 stat-index（安装态改用 $XDG_CACHE_HOME/hefra 或 --cache-dir）
+    ├── stat_index.json
+    ├── stage1/
+    ├── params/                         # 派生 coeff / pt 内容寻址仓
+    ├── kernels/                        # CPU .so / CUDA .cubin 缓存
+    └── stage2/
 ```
 
 ### 2.2 配置格式：TOML 用于编辑，JSON 用于工件与清单
@@ -73,7 +96,7 @@ hefra run build/model.hefra --plan 2x_h100_nvlink --params params.json
    - 本地维护轻量 `stat-index`（按本机挂载实例隔离，记录 `canonical_path -> dev, ino, size, mtime_ns, ctime_ns, racy_flag, content_sha256`）；
    - 查找时对实际打开的 `fd` 做 `fstat`：元数据全匹配且非 `racy` 时直接复用缓存的 `content_sha256`（**0 字节读盘**）；
    - **仅当元数据缺失、变化或建索引时落在同一文件系统时间刻度（`racy`）时**，才流式重算 SHA-256（哈希前后对同一 `fd` 复核 `fstat`，读到一半被修改则丢弃；当 Stage 1 需要复制权重进 `raw_blobs/` 时，直接对流式复制的那串字节算一次摘要，不重复读盘）。
-3. **不可变内容寻址仓（`raw_blobs/`、`coeff/`、`pt/`、`.hefra_cache/`）**：
+3. **不可变内容寻址仓（`raw_blobs/`、`coeff/`、`pt/`、`build/cache/`，安装态为 `$XDG_CACHE_HOME/hefra`）**：
    - 写入时走同文件系统临时文件边写边算一次 SHA-256，校验字节长度后原子 `rename`（不覆盖已有内容 ID，不建指向可写源的硬链接）；
    - 入库后的大 Blob 在后续 Stage 2 命中和 Runtime 启动时，**只核对清单 ID、文件存在性、字节长度与 Span 边界（校验阶段读取 payload 为 0 字节）**；若遇到长度不符或 Span 越界则直接报错拒用或重建。
 
