@@ -28,6 +28,13 @@ BACKENDS = ("cpu", "cuda", "cuda_multi_p2p", "cuda_multi_staged")
 _LIBRARY = "libhefra_runtime.so"
 
 
+def default_catalog_for_backend(backend: str) -> str:
+    """Default to 64-bit single primes on CPU and 32-bit Route B dual primes on GPU."""
+    if backend not in BACKENDS:
+        raise ValueError(f"unknown backend {backend!r}")
+    return "single" if backend == "cpu" else "dual"
+
+
 def runtime_library_candidates():
     """Local build discovery, with no dependency on build tooling."""
     root = Path(__file__).resolve().parents[1]
@@ -636,11 +643,13 @@ class RuntimeFheEngine:
     allocations even on failure.
     """
 
-    def __init__(self, slots, depth, *, backend="cpu", catalog="single", num_gpus=None,
+    def __init__(self, slots, depth, *, backend="cpu", catalog=None, num_gpus=None,
                  lib_path=None, rotations=(), seed=0):
         start = perf_counter()
         if backend not in BACKENDS:
             raise ValueError(f"unknown backend {backend!r}")
+        if catalog is None:
+            catalog = default_catalog_for_backend(backend)
         self.slots = index(slots)
         self.N = _degree(2 * self.slots)
         self.depth = index(depth)
@@ -1198,7 +1207,8 @@ class RuntimeStageEngine(RuntimeFheEngine):
 
 def add_runtime_arguments(parser):
     parser.add_argument("--backend", choices=("plain", *BACKENDS), default="plain")
-    parser.add_argument("--catalog", choices=("single", "dual"), default="single")
+    parser.add_argument("--catalog", choices=("single", "dual"), default=None,
+                        help="prime catalog (default: single on cpu, dual on cuda*)")
     parser.add_argument("--num-gpus", type=int, help="multi-GPU rank count (default: 2)")
     parser.add_argument("--lib-path", help="path to libhefra_runtime.so")
 

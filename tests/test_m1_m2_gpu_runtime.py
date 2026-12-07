@@ -14,8 +14,8 @@ from benchmarks.resnet20_stage.run import main as b2
 from benchmarks.resnet20_staged.run import main as b3
 from hefra.runtime_bridge import (
     BackendUnavailable, RuntimeFheEngine, RuntimeStageEngine, _Cuda,
-    decode_coeff_fast, encode_coeff_fast, find_runtime_library, generate_prime_catalog,
-    runtime_library_candidates,
+    decode_coeff_fast, default_catalog_for_backend, encode_coeff_fast,
+    find_runtime_library, generate_prime_catalog, runtime_library_candidates,
 )
 from tests.oracle import ckks, rns_math as rns
 from tests.oracle.crypto_context import CryptoContext, scale_bits
@@ -69,6 +69,12 @@ def _context(spec):
 def _slots(n):
     rng = np.random.default_rng(29)
     return rng.uniform(-0.45, 0.45, n//2) + 1j*rng.uniform(-0.2, 0.2, n//2)
+
+
+def test_default_catalog_by_backend():
+    assert default_catalog_for_backend("cpu") == "single"
+    for gpu_backend in ("cuda", "cuda_multi_p2p", "cuda_multi_staged"):
+        assert default_catalog_for_backend(gpu_backend) == "dual"
 
 
 @pytest.mark.parametrize("catalog", CATALOGS)
