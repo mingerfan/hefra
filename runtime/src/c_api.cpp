@@ -1,0 +1,756 @@
+// Integrated HFR0 loader. A candidate owns its entire runtime:
+// neither VM globals nor queue errors can leak across fallback or sessions.
+#include "hefra_rt/bundle.h"
+#include "hefra_rt/channel.h"
+#include "hefra_rt/param_store.h"
+#include "hefra_rt/rns_kernels.h"
+#include "hefra_rt/vm.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <set>
+#include <vector>
+
+#ifndef HEFRA_ENABLE_CUDA
+#define HEFRA_ENABLE_CUDA 0
+#endif
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#if HEFRA_ENABLE_CUDA
+#include <cuda.h>
+#endif
+
+namespace {
+using namespace hefra::rt;
+void must(HefraStatus s) {
+  if (s.code) throw s;
+}
+void require(bool ok, const char *why, HefraStatusCode code = HEFRA_STATUS_VERIFICATION_FAILED) {
+  if (!ok) throw status(code, why);
+}
+template <class F> HefraStatus guard(F &&f) noexcept {
+  try {
+    f();
+    return {};
+  } catch (const HefraStatus &s) {
+    return s;
+  } catch (const std::bad_alloc &) {
+    return status(HEFRA_STATUS_OUT_OF_MEMORY, "session allocation failed");
+  } catch (...) {
+    return status(HEFRA_STATUS_INTERNAL, "unexpected session exception");
+  }
+}
+using Verified = std::unique_ptr<HefraVerifiedBundle, decltype(&hefra_bundle_destroy)>;
+Verified verify(const uint8_t *bytes, size_t n, uint64_t features) {
+  HefraVerifiedBundle *v;
+  must(hefra_bundle_verify(bytes, n, features, &v));
+  return {v, hefra_bundle_destroy};
+}
+HefraBundleSection section(const Verified &v, uint32_t id) {
+  HefraBundleSection s{};
+  if (id) must(hefra_bundle_find(v.get(), id, &s));
+  return s;
+}
+HefraBundleMetadata metadata(const Verified &v, uint32_t id) {
+  HefraBundleMetadata m;
+  must(hefra_bundle_metadata(v.get(), id, &m));
+  return m;
+}
+uint32_t word(const uint8_t *p) {
+  uint32_t v;
+  std::memcpy(&v, p, 4);
+  return v;
+}
+int device_ordinal(const uint8_t uuid_bytes[16], uint32_t target_sm) {
+#if HEFRA_ENABLE_CUDA
+  int n = 0;
+  require(cuInit(0) == CUDA_SUCCESS && cuDeviceGetCount(&n) == CUDA_SUCCESS, "CUDA probe failed",
+          HEFRA_STATUS_DEVICE_ERROR);
+  for (int i = 0; i < n; ++i) {
+    CUdevice dev;
+    CUuuid uuid;
+    int major, minor;
+    if (cuDeviceGet(&dev, i) != CUDA_SUCCESS || cuDeviceGetUuid_v2(&uuid, dev) != CUDA_SUCCESS ||
+        std::memcmp(uuid.bytes, uuid_bytes, 16))
+      continue;
+    require(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
+                cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) ==
+                    CUDA_SUCCESS &&
+                uint32_t(10 * major + minor) == target_sm,
+            "CUDA SM mismatch", HEFRA_STATUS_UNSUPPORTED);
+    return i;
+  }
+  throw status(HEFRA_STATUS_NOT_FOUND, "requested CUDA UUID is not visible");
+#else
+  (void)uuid_bytes;
+  (void)target_sm;
+  throw status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend disabled");
+#endif
+}
+struct ImageFile {
+#ifdef __linux__
+  int fd = -1;
+  ~ImageFile() {
+    if (fd >= 0) close(fd);
+  }
+  std::string materialize(HefraBundleSection image) {
+    fd = memfd_create("hefra-elf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    require(fd >= 0, "cannot create CPU ELF memfd", HEFRA_STATUS_DEVICE_ERROR);
+    for (size_t at = 0; at < image.length;) {
+      auto n = write(fd, image.data + at, std::min<size_t>(image.length - at, 1u << 20));
+      if (n < 0 && errno == EINTR) continue;
+      require(n > 0, "cannot materialize CPU ELF", HEFRA_STATUS_DEVICE_ERROR);
+      at += size_t(n);
+    }
+    require(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0,
+            "cannot seal CPU ELF", HEFRA_STATUS_DEVICE_ERROR);
+    // Keep fd open as long as the DSO is loaded: dlopen caches by name.
+    return "/proc/self/fd/" + std::to_string(fd);
+  }
+#else
+  std::string materialize(HefraBundleSection) {
+    throw status(HEFRA_STATUS_UNSUPPORTED, "CPU ELF needs Linux memfd");
+  }
+#endif
+};
+struct State;
+struct Rank;
+struct Dispatch {
+  Rank *rank;
+  std::string name;
+  uint32_t ordinal, queue, shared, constant_count;
+  Dim3 grid, block;
+  Executable exe;
+  std::vector<HefraBindingSpan> spans;
+};
+struct Rank {
+  State *session = nullptr;
+  Device device;
+  std::string suffix;
+  std::vector<Buffer> roots;
+  std::vector<Dispatch> ops;
+  CommandBuffer begin() {
+    auto cb = std::make_shared<HefraCommandBuffer>(device);
+    must(cb->begin());
+    return cb;
+  }
+  void submit(CommandBuffer cb, uint32_t q = 0);
+  Buffer root(uint64_t i) const {
+    require(i < roots.size() && roots[i], "resource is not reserved");
+    return roots[i];
+  }
+};
+struct Group {
+  State *session;
+  HefraCollective call{};
+  std::vector<Buffer> pins;
+  std::vector<HefraChannelRank> ranks;
+  std::vector<uint64_t> moduli;
+};
+struct Domain {
+  HefraChannel *channel = nullptr;
+  uint64_t next_sequence = 0;
+  std::vector<Group> groups;
+};
+struct State {
+  std::unique_ptr<HalRuntime> hal;
+  std::vector<std::unique_ptr<ImageFile>> files;
+  HefraParamStore store;
+  std::vector<HefraParamRequirement> params;
+  std::vector<Rank> ranks;
+  std::unique_ptr<Domain> domain;
+  std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
+  HefraFence last; // one submission chain, including cross-device queue waits
+  HefraSessionInspection info{};
+  HefraSessionStats &stats = info.stats;
+  ~State() {
+    if (hal) hal->drain();
+    if (domain && domain->channel) {
+      hefra_channel_destroy(&domain->channel);
+      // A lost context may leave DMA unconfirmed. Retain ALL descriptors,
+      // subspan/root references and the channel itself until process exit.
+      if (domain->channel) domain.release();
+    }
+  }
+};
+void Rank::submit(CommandBuffer cb, uint32_t q) {
+  must(cb->finalize());
+  HefraFence next;
+  must(device->queue_execute(q, session->last, std::move(cb), next));
+  session->last = std::move(next);
+}
+void dispatch(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &op = *static_cast<Dispatch *>(data);
+    auto cb = op.rank->begin();
+    std::vector<uint64_t> constants(a->i64_args, a->i64_args + a->num_i64_args);
+    must(cb->dispatch(op.exe, op.ordinal, op.grid, op.block, op.shared, op.spans, constants));
+    op.rank->submit(std::move(cb), op.queue);
+    ++op.rank->session->stats.dispatch_submissions;
+  });
+}
+void copy(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &rank = *static_cast<Rank *>(data);
+    auto cb = rank.begin();
+    const auto *i = a->i64_args;
+    must(cb->copy_buffer(rank.root(i[0]), i[1], rank.root(i[2]), i[3], i[4]));
+    rank.submit(std::move(cb));
+  });
+}
+void fill(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<Rank *>(data);
+    auto cb = s.begin();
+    const auto *i = a->i64_args;
+    must(cb->fill_buffer(s.root(i[0]), i[1], i[2], i[3]));
+    s.submit(std::move(cb));
+  });
+}
+// Synchronous to the caller; the DMA and its retained storage belong to the
+// actual HAL stream, never the legacy default stream. Host views are pageable
+// (the driver may stage synchronously); large parameter loads use the ring.
+void host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host, size_t n, bool upload) {
+  require(off <= b->byte_length && n <= b->byte_length - off, "host transfer outside buffer");
+  auto &session = *s.session;
+  must(session.hal->await(session.last));
+  if (!n) return;
+  auto p = static_cast<uint8_t *>(b->device_ptr) + off;
+  if (!s.device->is_cuda()) {
+    if (upload)
+      std::memcpy(p, host.get(), n);
+    else
+      std::memcpy(host.get(), p, n);
+    return;
+  }
+#if HEFRA_ENABLE_CUDA
+  auto cb = s.begin();
+  must(cb->callback([host, b, p, n, upload](void *stream) {
+    const auto dev = reinterpret_cast<CUdeviceptr>(p);
+    auto st = static_cast<CUstream>(stream);
+    auto rc = upload ? cuMemcpyHtoDAsync(dev, host.get(), n, st) : cuMemcpyDtoHAsync(host.get(), dev, n, st);
+    return rc == CUDA_SUCCESS ? status() : status(HEFRA_STATUS_DEVICE_ERROR, "CUDA host transfer failed");
+  }));
+  s.submit(std::move(cb));
+  must(session.hal->await(session.last));
+  (upload ? session.info.h2d_bytes : session.info.d2h_bytes) += n;
+#else
+  throw status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend disabled");
+#endif
+}
+void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<Rank *>(data);
+    auto word = std::make_shared<int64_t>();
+    host_copy(s, s.root(a->i64_args[0]), a->i64_args[1], word, sizeof(*word), false);
+    a->i64_rets[0] = *word;
+  });
+}
+template <bool upload>
+void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<Rank *>(data);
+    HefraHostBufferView view{};
+    auto *ref = a->ref_args[0];
+    require(ctx->inspect_host_view(ref, &view), "invalid host view");
+    if (!upload) {
+      const auto shape = view;
+      ref = ctx->alloc_host_view(ctx->runtime, shape.dtype, shape.rank, shape.shape, &view);
+      require(ref, "cannot allocate host result", HEFRA_STATUS_OUT_OF_MEMORY);
+      a->ref_rets[0] = ref;
+    }
+    hefra_vm_ref_retain(ref);
+    std::shared_ptr<HefraVmRef> lease(ref, hefra_vm_ref_release);
+    host_copy(s, s.root(a->i64_args[0]), a->i64_args[1], std::shared_ptr<void>(lease, view.data),
+              view.byte_length, upload);
+  });
+}
+void load_param(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &rank = *static_cast<Rank *>(data);
+    auto &s = *rank.session;
+    uint64_t i = a->i64_args[0];
+    require(i < s.params.size(), "parameter ordinal out of range");
+    HefraFence next;
+    must(s.store.async_load_spans(rank.device, 0, s.params[i], s.last, rank.root(i + 2), next));
+    s.last = std::move(next);
+    ++s.stats.parameter_loads;
+  });
+}
+
+void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
+  require(d.exec_count == p.exec_meta_count && (!d.exec_count || d.executables),
+          "missing or surplus executable sidecars");
+  for (uint32_t e = 0; e < d.exec_count; ++e) {
+    const auto &x = d.executables[e];
+    require(x.exec_meta_id == p.exec_meta_ids[e] && x.kernels && x.kernel_count && x.kernel_count <= 4096,
+            "wrong executable id/count/order");
+    for (uint32_t k = 0; k < x.kernel_count; ++k) {
+      const auto &c = x.kernels[k];
+      require(c.constant_count <= 64 && c.queue < p.resources.queue_count && c.binding_count <= 4096 &&
+                  (!c.binding_count || c.bindings),
+              "invalid kernel dispatch sidecar");
+      s.ops.push_back(
+          {&s,
+           "hal.dispatch." + std::to_string(x.exec_meta_id) + "." + std::to_string(k) + s.suffix,
+           k,
+           c.queue,
+           c.shared_bytes,
+           c.constant_count,
+           {c.grid[0], c.grid[1], c.grid[2]},
+           {c.block[0], c.block[1], c.block[2]},
+           {},
+           {}});
+    }
+  }
+}
+void collective(const HefraHostCallContext *, const HefraHostCallArgs *, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &g = *static_cast<Group *>(data);
+    auto &s = *g.session;
+    must(s.hal->drain()); // ready_event=null is now valid on every rank
+    g.call.seq_id = s.domain->next_sequence;
+    HefraChannelBytes b{};
+    must(hefra_channel_collective(s.domain->channel, &g.call, &b)); // synchronous completion
+    ++s.domain->next_sequence;
+    s.info.collective_cpu_copy_bytes += b.cpu_copy;
+    s.info.collective_local_d2d_bytes += b.local_d2d;
+    s.info.collective_p2p_bytes += b.p2p;
+    s.info.collective_d2h_bytes += b.d2h;
+    s.info.collective_h2d_bytes += b.h2d;
+    s.info.d2h_bytes += b.d2h;
+    s.info.h2d_bytes += b.h2d;
+  });
+}
+void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
+                const HefraSessionOptions &o) {
+  std::vector<VmBuiltin> local;
+  std::deque<std::string> names; // stable until vm_prepare copies the linked signatures
+  for (auto &rank : s.ranks) {
+    auto name = [&](const char *base) { return names.emplace_back(base + rank.suffix).c_str(); };
+    local.push_back({name("hal.fill"), 4, 0, fill, &rank});
+    local.push_back({name("hal.copy"), 5, 0, copy, &rank});
+    local.push_back({name("hal.read_i64"), 2, 1, read_i64, &rank});
+    local.push_back({name("param.load"), 1, 0, load_param, &rank});
+    local.push_back({name("hal.upload"), 2, 0, view_io<true>, &rank, 1, 0});
+    local.push_back({name("hal.download_like"), 2, 0, view_io<false>, &rank, 1, 1});
+    prepare_dispatch(rank, p, d);
+    for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
+  }
+  if (s.domain) {
+    for (size_t i = 0; i < s.domain->groups.size(); ++i) {
+      names.emplace_back("hal.collective." + std::to_string(i));
+      local.push_back({names.back().c_str(), 0, 0, collective, &s.domain->groups[i]});
+    }
+  }
+  auto code = section(v, p.vm_code_id), imports = section(v, p.imports_id), ro = section(v, p.rodata_id);
+  HefraVmModule *m;
+  must(vm_prepare(code.data, code.length, imports.data, imports.length, ro.data, ro.length, o.allowlist,
+                  o.allow_count, local.data(), local.size(), &m));
+  s.vm.reset(m);
+}
+void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
+                  uint64_t features) {
+  if (p.param_index_id) must(decode_param_index(v.get(), p.param_index_id, s.params));
+  require(d.mount_count == s.params.size(), "missing or surplus parameter mounts");
+  if (s.params.empty()) {
+    require(!d.manifest_bytes && !d.manifest_size && !d.manifest_id, "unexpected parameter manifest");
+    return;
+  }
+  require(p.resources.staging_chunks && d.mounts, "unreserved staging or missing mounts");
+  auto manifest = verify(d.manifest_bytes, d.manifest_size, features);
+  std::vector<HefraParamRequirement> catalog;
+  must(decode_param_index(manifest.get(), d.manifest_id, catalog));
+  for (size_t i = 0; i < s.params.size(); ++i) {
+    const auto &m = d.mounts[i];
+    require(m.manifest_entry < catalog.size() && m.binding_format <= HEFRA_FORMAT_F32_LE,
+            "bad trusted mount");
+    must(s.store.mount_file(catalog[m.manifest_entry].descriptor, m.immutable_path));
+    must(s.store.validate(s.params[i], HefraBindingFormat(m.binding_format)));
+  }
+}
+void add_bytes(uint64_t &total, uint64_t n) {
+  require(n <= UINT64_MAX - total, "aggregate resource size overflow");
+  total += n;
+}
+void reserve(Rank &s, const HefraPlanResources &r, const HefraPlanDeployment &d) {
+  auto &session = *s.session;
+  s.roots.resize(2 + session.params.size());
+  auto allocate = [&](size_t i, uint64_t bytes, HefraBindingFormat fmt, uint64_t &counter) {
+    if (!bytes) return;
+    must(s.device->allocate(bytes, r.arena_alignment,
+                            HEFRA_BUFFER_USAGE_TRANSFER | HEFRA_BUFFER_USAGE_DISPATCH_RO |
+                                HEFRA_BUFFER_USAGE_DISPATCH_RW |
+                                (session.domain ? HEFRA_BUFFER_USAGE_COLLECTIVE : 0u),
+                            fmt, s.roots[i]));
+    add_bytes(counter, s.roots[i]->byte_length);
+    if (s.device->is_cuda()) add_bytes(session.info.reserved_vram_bytes, s.roots[i]->byte_length);
+  };
+  allocate(0, r.arena_bytes, HEFRA_FORMAT_RAW_BYTES, session.stats.arena_bytes);
+  allocate(1, r.workspace_bytes, HEFRA_FORMAT_RAW_BYTES, session.stats.workspace_bytes);
+  for (size_t i = 0; i < session.params.size(); ++i)
+    allocate(2 + i, session.params[i].slot_bytes, HefraBindingFormat(d.mounts[i].binding_format),
+             session.stats.slot_bytes);
+  auto cb = s.begin();
+  for (auto &b : s.roots)
+    if (b) must(cb->fill_buffer(b, 0, b->byte_length, 0));
+  s.submit(std::move(cb));
+}
+void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
+  size_t pos = 0;
+  for (uint32_t e = 0; e < d.exec_count; ++e) {
+    const auto &x = d.executables[e];
+    auto image = section(v, metadata(v, x.exec_meta_id).image_id);
+    LengthRules rules(x.kernel_count);
+    for (uint32_t k = 0; k < x.kernel_count; ++k) {
+      const auto &c = x.kernels[k];
+      for (uint32_t j = 0; j < c.binding_count; ++j) {
+        const auto &b = c.bindings[j];
+        auto root = s.root(b.resource);
+        require(
+            !b.reserved && b.format <= HEFRA_FORMAT_F32_LE &&
+                (!(b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE) ||
+                 b.format == p.residue_format) &&
+                (b.resource < 2 || b.format == uint32_t(root->format)),
+            "invalid plan binding format");
+        auto fmt = HefraBindingFormat(b.format);
+        rules[k].push_back({b.min_bytes, b.bytes_per_constant, b.constant_index, fmt});
+        Buffer sub;
+        must(root->subspan(b.offset, b.length, fmt, sub));
+        s.ops[pos + k].spans.push_back({sub, 0, b.length});
+      }
+    }
+    Executable exe;
+    if (s.device->is_cuda()) {
+      require(!x.cpu_table && x.cuda_meta && image.kind == HEFRA_SECTION_CUDA_CUBIN,
+              "missing CUDA image/sidecar");
+      must(load_cuda_cubin(s.device, image.data, image.length, x.cuda_meta, x.kernel_count, rules, exe));
+    } else if (!image.id) {
+      require(x.cpu_table && !x.cuda_meta, "missing CPU static export table");
+      must(load_cpu_table(s.device, x.cpu_table, d.cpu_target_hash, rules, exe));
+    } else {
+      require(!x.cpu_table && !x.cuda_meta && image.kind == HEFRA_SECTION_CPU_ELF,
+              "CPU image/sidecar mismatch");
+      s.session->files.push_back(std::make_unique<ImageFile>());
+      auto path = s.session->files.back()->materialize(image);
+      must(load_cpu_dso(s.device, path.c_str(), d.cpu_target_hash, rules, exe));
+    }
+    // Record but never submit a probe: check all static spans, geometry, arity,
+    // aliasing and alignment now. Constant-dependent minima are rechecked on invoke.
+    auto probe = s.begin();
+    for (uint32_t k = 0; k < x.kernel_count; ++k) {
+      auto &op = s.ops[pos++];
+      op.exe = exe;
+      must(probe->dispatch(exe, k, op.grid, op.block, op.shared, op.spans,
+                           std::vector<uint64_t>(op.constant_count)));
+    }
+  }
+}
+// Link without running a collective. All sizes are derived from the operation,
+// not trusted as independent pointer capacities. Each rank has disjoint roots.
+void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindingFormat fmt) {
+  uint32_t n = uint32_t(s.ranks.size());
+  require(
+      c.operands && c.operand_count == n && c.root < n &&
+          (c.op == HEFRA_COLLECTIVE_BROADCAST ||
+           ((c.op == HEFRA_COLLECTIVE_ALL_GATHER || c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD) && !c.root)),
+      "invalid collective operation/domain/root");
+  require(bool(c.moduli) == (c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD), "invalid collective basis");
+  size_t width = fmt == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+  require(c.coeffs && c.limbs && c.coeffs <= size_t(PTRDIFF_MAX) / width / c.limbs,
+          "invalid collective dimensions");
+  size_t payload = c.coeffs * width * c.limbs, parts = c.op == HEFRA_COLLECTIVE_ALL_GATHER ? n : 1;
+  require(payload <= size_t(PTRDIFF_MAX) / parts, "collective output size overflow");
+  size_t output = payload * parts;
+  g.session = &s;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto &o = c.operands[i];
+    auto span = [&](uint32_t id, uint64_t off, size_t bytes) {
+      Buffer root = s.ranks[i].root(id), sub;
+      require(id < 2 || root->format == fmt, "collective parameter slot has wrong format");
+      must(root->subspan(off, bytes, fmt, sub));
+      g.pins.push_back(sub);
+      return sub;
+    };
+    auto recv = span(o.recv_resource, o.recv_offset, output);
+    Buffer send;
+    if (c.op != HEFRA_COLLECTIVE_BROADCAST || c.root == i) {
+      send = span(o.send_resource, o.send_offset, payload);
+      require(send->root_alloc_id != recv->root_alloc_id || o.send_offset + payload <= o.recv_offset ||
+                  o.recv_offset + output <= o.send_offset,
+              "overlapping collective operands");
+    }
+    g.ranks.push_back({send ? send->device_ptr : nullptr, recv->device_ptr, send ? payload : 0, output, fmt,
+                       fmt, nullptr});
+  }
+  if (c.moduli) {
+    const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
+    for (uint32_t l = 0; l < c.limbs; ++l) {
+      auto q = c.moduli[l];
+      require(q > 2 && (q & 1) && q < limit, "invalid collective modulus");
+      g.moduli.push_back(q);
+    }
+  }
+  g.call = {0, c.op, c.root, n, c.limbs, c.coeffs, c.moduli ? g.moduli.data() : nullptr, g.ranks.data()};
+}
+std::unique_ptr<State> candidate(const Verified &v, uint32_t id, const HefraPlanDeployment &d,
+                                 const HefraDomainDeployment *mapping, const HefraSessionOptions &o) {
+  auto p = metadata(v, id);
+  const auto &r = p.resources;
+  auto s = std::make_unique<State>();
+  s->stats.plan_id = id;
+  s->stats.device_kind = r.device_kind;
+  HefraPlanDomain topology{};
+  must(hefra_bundle_plan_domain(v.get(), id, &topology));
+  require(bool(mapping) == bool(topology.transport), "missing or surplus domain mapping");
+  s->info.rank_count = topology.rank_count;
+  s->info.transport = topology.transport;
+  s->ranks.resize(topology.rank_count);
+  if (mapping) {
+    require(std::all_of(std::begin(d.cuda_uuid), std::end(d.cuda_uuid), [](uint8_t b) { return !b; }),
+            "legacy CUDA mapping conflicts with explicit domain");
+    require(!mapping->reserved && mapping->rank_count == topology.rank_count && mapping->ranks &&
+                mapping->collective_count <= 4096 && (!mapping->collective_count || mapping->collectives),
+            "invalid domain sidecar");
+    s->domain = std::make_unique<Domain>();
+    s->domain->groups.resize(mapping->collective_count);
+  }
+  for (uint32_t i = 0; i < topology.rank_count; ++i) {
+    s->ranks[i].session = s.get();
+    if (!mapping) continue;
+    const auto &rank = mapping->ranks[i];
+    require(rank.logical_rank == topology.logical_ranks[i], "logical rank order mismatch");
+    for (uint32_t j = 0; j < i; ++j)
+      require(std::memcmp(rank.uuid, mapping->ranks[j].uuid, 16) != 0, "duplicate rank UUID");
+    s->ranks[i].suffix = ".rank." + std::to_string(rank.logical_rank);
+  }
+  prepare_vm(*s, v, p, d, o); // allowlist, link and verify; no callbacks or VM execution
+  s->hal = std::make_unique<HalRuntime>(r.event_capacity);
+  std::vector<int32_t> ordinals;
+  for (uint32_t i = 0; i < topology.rank_count; ++i) {
+    auto &rank = s->ranks[i];
+    if (r.device_kind == HEFRA_PLAN_CPU) {
+      must(s->hal->cpu_device(r.queue_count, rank.device));
+    } else {
+      require(mapping || d.plan_id, "CUDA requires trusted UUID binding", HEFRA_STATUS_UNSUPPORTED);
+      int ordinal = device_ordinal(mapping ? mapping->ranks[i].uuid : d.cuda_uuid, r.target_sm);
+      ordinals.push_back(ordinal);
+      must(s->hal->cuda_device(ordinal, r.queue_count, rank.device));
+    }
+  }
+  if (mapping) {
+    auto backend = ordinals.empty()                       ? HEFRA_CHANNEL_CPU_SIM
+                   : topology.transport == HEFRA_PLAN_P2P ? HEFRA_CHANNEL_P2P
+                                                          : HEFRA_CHANNEL_HOST_STAGED;
+    must(hefra_channel_create(backend, topology.rank_count, ordinals.empty() ? nullptr : ordinals.data(),
+                              p.residue_format, &s->domain->channel)); // probes/enables every required peer
+  }
+  mount_params(*s, v, p, d, o.enabled_features);
+  require(s->store.validation_bytes_read() == 0, "parameter validation accessed payload");
+  if (r.staging_chunks) {
+    must(s->store.reserve_staging(*s->hal, s->ranks.front().device, r.staging_chunks,
+                                  r.staging_chunk_bytes));
+    s->stats.staging_bytes = r.staging_chunks * r.staging_chunk_bytes;
+  }
+  for (auto &rank : s->ranks) {
+    reserve(rank, r, d);
+    load_code(rank, v, p, d);
+  }
+  if (mapping)
+    for (uint32_t i = 0; i < mapping->collective_count; ++i)
+      link_group(*s, s->domain->groups[i], mapping->collectives[i], HefraBindingFormat(p.residue_format));
+  must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
+  must(vm_initialize(s->vm.get()));
+  must(s->hal->drain());
+  return s;
+}
+} // namespace
+
+struct HefraSession {
+  std::atomic<bool> closing{false};
+  std::mutex gate;
+  std::unique_ptr<State> state;
+};
+extern "C" uint32_t hefra_runtime_abi_version() { return HEFRA_RUNTIME_ABI_VERSION; }
+extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
+                                          HefraSession **out) {
+  if (out) *out = nullptr;
+  return guard([&] {
+    require(out, "missing session output", HEFRA_STATUS_INVALID_ARGUMENT);
+    HefraSessionOptions o{};
+    if (opts) {
+      require(opts->abi_version == HEFRA_RUNTIME_ABI_VERSION &&
+                  (opts->struct_size == sizeof(o) ||
+                   opts->struct_size == offsetof(HefraSessionOptions, domain_count)),
+              "unsupported session options", HEFRA_STATUS_INVALID_ARGUMENT);
+      std::memcpy(&o, opts, opts->struct_size);
+    }
+    require(!o.reserved && !o.reserved2 && (!o.domain_count || (o.domains && o.bundle_sha256)) &&
+                (!o.deployment_count || (o.deployments && o.bundle_sha256)),
+            "invalid session options or unbound sidecars", HEFRA_STATUS_INVALID_ARGUMENT);
+    auto v = verify(bytes, n, o.enabled_features);
+    if (o.bundle_sha256) {
+      uint8_t digest[32];
+      must(hefra_bundle_sha256(bytes, n, digest));
+      require(!std::memcmp(o.bundle_sha256, digest, 32),
+              "bundle does not match trusted deployment SHA-256");
+    }
+    HefraBundleSection index{};
+    for (uint32_t i = 0; i < hefra_bundle_count(v.get()); ++i) {
+      HefraBundleSection s;
+      must(hefra_bundle_at(v.get(), i, &s));
+      if (s.kind == HEFRA_SECTION_PLAN_INDEX) index = s;
+    }
+    require(index.id, "missing PLAN_INDEX");
+    std::set<uint32_t> ids;
+    for (size_t i = 0; i < index.length; i += 4) ids.insert(word(index.data + i));
+    require(o.deployment_count <= ids.size(), "surplus deployments");
+    std::map<uint32_t, const HefraPlanDeployment *> deployments;
+    for (uint32_t i = 0; i < o.deployment_count; ++i) {
+      auto &d = o.deployments[i];
+      require(ids.count(d.plan_id) && deployments.emplace(d.plan_id, &d).second,
+              "unknown or duplicate plan deployment");
+    }
+    require(o.domain_count <= ids.size(), "surplus domain deployments");
+    std::map<uint32_t, const HefraDomainDeployment *> domains;
+    for (uint32_t i = 0; i < o.domain_count; ++i) {
+      const auto &d = o.domains[i];
+      require(ids.count(d.plan_id) && domains.emplace(d.plan_id, &d).second,
+              "unknown or duplicate domain deployment");
+    }
+    auto session = std::make_unique<HefraSession>();
+    HefraStatus last = status(HEFRA_STATUS_NOT_FOUND, "forced plan not in PLAN_INDEX");
+    uint32_t attempts = 0;
+    for (size_t i = 0; i < index.length; i += 4) {
+      auto id = word(index.data + i);
+      if (o.force_plan_id && o.force_plan_id != id) continue;
+      ++attempts;
+      auto it = deployments.find(id);
+      const HefraPlanDeployment none{};
+      auto domain = domains.find(id);
+      last = guard([&] {
+        session->state = candidate(v, id, it == deployments.end() ? none : *it->second,
+                                   domain == domains.end() ? nullptr : domain->second, o);
+      });
+      if (!last.code) {
+        session->state->stats.candidates_tried = attempts;
+        *out = session.release();
+        return;
+      }
+    }
+    throw last;
+  });
+}
+extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, const HefraHostCallArgs *a) {
+  return guard([&] {
+    require(s && a, "missing session/args", HEFRA_STATUS_INVALID_ARGUMENT);
+    std::lock_guard<std::mutex> lock(s->gate);
+    require(!s->closing && s->state && !s->state->stats.quarantined, "session closed or quarantined",
+            HEFRA_STATUS_DEVICE_ERROR);
+    auto &st = *s->state;
+    auto start = std::chrono::steady_clock::now();
+    std::array<int64_t, 64> ii{};
+    std::array<HefraVmRef *, 64> rr{};
+    auto vm_status = guard([&] {
+      require(a->num_i64_rets <= ii.size() && a->num_ref_rets <= rr.size() &&
+                  (!a->num_i64_rets || a->i64_rets) && (!a->num_ref_rets || a->ref_rets),
+              "invalid invoke outputs", HEFRA_STATUS_INVALID_ARGUMENT);
+      for (uint32_t i = 0; i < a->num_ref_rets; ++i)
+        require(!a->ref_rets[i], "occupied output", HEFRA_STATUS_INVALID_ARGUMENT);
+      auto args = *a;
+      args.i64_rets = ii.data();
+      args.ref_rets = rr.data();
+      must(hefra_vm_execute(st.vm.get(), ordinal, &args));
+    });
+    auto hw_status =
+        guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    if (vm_status.code || hw_status.code) {
+      st.stats.quarantined = 1;
+      for (auto *r : rr) hefra_vm_ref_release(r);
+      throw vm_status.code ? vm_status : hw_status;
+    }
+    for (uint32_t i = 0; i < a->num_i64_rets; ++i) a->i64_rets[i] = ii[i];
+    for (uint32_t i = 0; i < a->num_ref_rets; ++i) a->ref_rets[i] = rr[i];
+    ++st.stats.invocations_completed;
+  });
+}
+static HefraStatus inspect(HefraSession *s, HefraSessionInspection *out) {
+  if (out) *out = {};
+  return guard([&] {
+    require(s && out, "missing inspect argument", HEFRA_STATUS_INVALID_ARGUMENT);
+    std::lock_guard<std::mutex> lock(s->gate);
+    require(bool(s->state), "session closed", HEFRA_STATUS_DEVICE_ERROR);
+    auto &st = *s->state;
+    auto info = st.info;
+    for (auto &rank : st.ranks) {
+      info.stats.live_allocations += rank.device->live_allocs();
+      if (rank.device->is_cuda())
+        for (auto &b : rank.roots)
+          if (b) info.current_vram_bytes += b->byte_length;
+    }
+    info.stats.free_events = st.hal->pool_free();
+    info.stats.file_bytes_read = st.store.file_bytes_read();
+    info.validation_bytes_read = st.store.validation_bytes_read();
+    info.h2d_bytes += st.store.h2d_bytes_submitted();
+    *out = info;
+  });
+}
+extern "C" HefraStatus hefra_session_inspect_full(HefraSession *s, HefraSessionInspection *out) {
+  return inspect(s, out);
+}
+extern "C" HefraStatus hefra_session_inspect(HefraSession *s, HefraSessionStats *out) {
+  if (!out) return status(HEFRA_STATUS_INVALID_ARGUMENT, "missing inspect output");
+  HefraSessionInspection info{};
+  auto st = inspect(s, &info);
+  *out = info.stats;
+  return st;
+}
+extern "C" HefraStatus hefra_session_close(HefraSession *s) {
+  return guard([&] {
+    require(s, "null session", HEFRA_STATUS_INVALID_ARGUMENT);
+    s->closing = true;
+    std::lock_guard<std::mutex> lock(s->gate);
+    if (s->state) {
+      auto st = s->state->hal->drain();
+      if (s->state->domain) {
+        auto ch = hefra_channel_destroy(&s->state->domain->channel);
+        if (s->state->domain->channel) must(ch); // keep all operands; close may retry
+        if (!st.code) st = ch;
+      }
+      s->state.reset();
+      must(st);
+    }
+  });
+}
+extern "C" void hefra_session_destroy(HefraSession *s) {
+  if (s) {
+    hefra_session_close(s);
+    delete s;
+  }
+}
+#if !HEFRA_ENABLE_CUDA
+extern "C" int hefra_rns_cuda_create(const HefraRnsContext *, int, HefraCudaRnsContext **out) {
+  if (out) *out = nullptr;
+  return HEFRA_STATUS_UNSUPPORTED;
+}
+extern "C" int hefra_rns_cuda(HefraCudaRnsContext *, const HefraRnsCall *, void *) {
+  return HEFRA_STATUS_UNSUPPORTED;
+}
+extern "C" int hefra_rns_cuda_metrics(const HefraCudaRnsContext *, HefraRnsMetrics *out) {
+  if (out) *out = {};
+  return HEFRA_STATUS_UNSUPPORTED;
+}
+extern "C" void hefra_rns_cuda_destroy(HefraCudaRnsContext *) {}
+#endif

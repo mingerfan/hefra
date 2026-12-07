@@ -1,0 +1,436 @@
+#include "hefra_rt/param_store.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+#include <cuda.h>
+#endif
+
+namespace hefra::rt {
+namespace {
+using Descriptor = HefraParamDescriptor;
+using Requirement = HefraParamRequirement;
+HefraStatus bad(const char *why) { return status(HEFRA_STATUS_VERIFICATION_FAILED, why); }
+HefraStatus invalid(const char *why) { return status(HEFRA_STATUS_INVALID_ARGUMENT, why); }
+HefraStatus io_error(const char *op) {
+  const int err = errno;
+  HefraStatus s = status(err == ENOENT ? HEFRA_STATUS_NOT_FOUND : HEFRA_STATUS_DEVICE_ERROR);
+  std::snprintf(s.message, sizeof(s.message), "%s: errno %d", op, err);
+  return s;
+}
+#define PARAM_TRY(call)                                                                                    \
+  do {                                                                                                     \
+    auto st_ = (call);                                                                                     \
+    if (st_.code) return st_;                                                                              \
+  } while (false)
+template <class F> HefraStatus checked(F &&f) noexcept {
+  try {
+    return f();
+  } catch (const std::bad_alloc &) {
+    return status(HEFRA_STATUS_OUT_OF_MEMORY, "parameter allocation failed");
+  } catch (const std::length_error &) {
+    return invalid("parameter allocation too large");
+  } catch (...) {
+    return status(HEFRA_STATUS_INTERNAL, "unexpected parameter store failure");
+  }
+}
+bool digest(const std::string &s) {
+  return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+           return ('a' <= c && c <= 'f') || ('0' <= c && c <= '9');
+         });
+}
+bool optional_name(const std::string &s) {
+  return s.empty() || (s.size() <= 255 && s.front() != '.' && std::all_of(s.begin(), s.end(), [](char c) {
+                         return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                                ('0' <= c && c <= '9') || c == '.' || c == '_' || c == '-';
+                       }));
+}
+bool distinct(const std::vector<uint32_t> &v) {
+  return std::set<uint32_t>(v.begin(), v.end()).size() == v.size();
+}
+HefraBindingFormat format(const Descriptor &d) {
+  if (d.scope == "raw") {
+    if (d.dtype == "f64_le") return HEFRA_FORMAT_F64_LE;
+    if (d.dtype == "f32_le") return HEFRA_FORMAT_F32_LE;
+    return HEFRA_FORMAT_RAW_BYTES;
+  }
+  if (d.scope == "coeff") return HEFRA_FORMAT_I64_LE;
+  return d.residue_format == "canonical_u32_le" ? HEFRA_FORMAT_CANONICAL_U32_LE
+                                                : HEFRA_FORMAT_CANONICAL_U64_LE;
+}
+size_t width(const Descriptor &d) {
+  switch (format(d)) {
+  case HEFRA_FORMAT_RAW_BYTES:
+    return 1;
+  case HEFRA_FORMAT_F32_LE:
+  case HEFRA_FORMAT_CANONICAL_U32_LE:
+    return 4;
+  default:
+    return 8;
+  }
+}
+HefraStatus check_descriptor(const Descriptor &d) {
+  const bool raw = d.scope == "raw", coeff = d.scope == "coeff", pt = d.scope == "pt",
+             evk = d.scope == "evk";
+  if (!(raw || coeff || pt || evk) || !digest(d.content_id) || !d.byte_length)
+    return bad("invalid parameter identity, scope or length");
+  for (auto s :
+       {&d.context_id, &d.keyset_id, &d.encoder_convention, &d.slot_order, &d.gadget, &d.evk_direction})
+    if (!optional_name(*s)) return bad("invalid descriptor identifier");
+  if (!raw && d.context_id.empty()) return bad("missing context_id");
+  if ((coeff || pt) && (d.encoder_convention.empty() || !d.scale_bits || d.slot_order.empty()))
+    return bad("missing parameter encoding metadata");
+  if (d.scale_bits >= UINT64_C(0x7ff0000000000000)) return bad("scale_bits not positive finite");
+  if (pt || evk) {
+    if ((d.residue_format != "canonical_u32_le" && d.residue_format != "canonical_u64_le") || !d.level ||
+        d.ordered_prime_ids.empty())
+      return bad("incomplete RNS descriptor");
+  } else if (!d.residue_format.empty())
+    return bad("raw and coeff do not contain residues");
+  if (evk && (d.keyset_id.empty() || d.digit_ids.empty() || d.gadget.empty() || d.evk_direction.empty()))
+    return bad("incomplete EVK descriptor");
+  if (!distinct(d.ordered_prime_ids) || !distinct(d.digit_ids))
+    return bad("duplicate descriptor coordinates");
+  if (d.byte_length % width(d)) return bad("partial element in parameter source");
+  if (!d.dtype.empty() || !d.shape.empty()) {
+    if (!raw || (d.dtype != "f32_le" && d.dtype != "f64_le") || d.shape.empty())
+      return bad("invalid raw tensor metadata");
+    uint64_t bytes = width(d);
+    for (uint64_t n : d.shape) {
+      if (!n || n > UINT64_MAX / bytes) return bad("invalid raw tensor shape");
+      bytes *= n;
+    }
+    if (bytes != d.byte_length) return bad("shape disagrees with source length");
+  }
+  return status();
+}
+auto fields(const Descriptor &d) {
+  return std::tie(d.scope, d.content_id, d.byte_length, d.context_id, d.keyset_id, d.encoder_convention,
+                  d.residue_format, d.level, d.scale_bits, d.slot_order, d.gadget, d.evk_direction,
+                  d.ordered_prime_ids, d.digit_ids, d.dtype, d.shape);
+}
+// File and memory payload reads are metered at the read site. A phase flag is
+// thread-local: validation on another thread cannot charge an in-flight load
+// to the validator. fstat/descriptor comparisons are metadata, never payload.
+thread_local unsigned validation_depth = 0;
+struct Validating {
+  Validating() { ++validation_depth; }
+  ~Validating() { --validation_depth; }
+};
+struct Meters {
+  std::atomic<uint64_t> file{0}, validation{0}, h2d{0};
+  void read(size_t bytes, bool from_file) {
+    if (from_file) file.fetch_add(bytes, std::memory_order_relaxed);
+    if (validation_depth) validation.fetch_add(bytes, std::memory_order_relaxed);
+  }
+};
+struct Source {
+  Descriptor desc;
+  int fd = -1;
+  const uint8_t *memory = nullptr;
+  bool pinned = false;
+  void (*release)(void *) = nullptr;
+  void *owner = nullptr;
+  ~Source() {
+    if (fd >= 0) ::close(fd);
+    if (release) release(owner);
+  }
+  HefraStatus check_file_size() const {
+    if (fd < 0) return status();
+    struct stat st{};
+    if (fstat(fd, &st) != 0) return io_error("fstat");
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) != desc.byte_length)
+      return bad("expected regular parameter file of exact manifest length");
+    return status();
+  }
+  HefraStatus read(uint64_t off, uint8_t *dst, size_t n, Meters &meters) const {
+    if (memory) {
+      std::memcpy(dst, memory + off, n);
+      meters.read(n, false);
+      return status();
+    }
+    // Bounds against fstat(st_size) were checked before the first transfer.
+    // Use the mounted fd, never re-open a path on a loader/worker thread.
+    while (n) {
+      ssize_t got = pread(fd, dst, std::min(n, size_t(1) << 30), static_cast<off_t>(off));
+      if (got < 0 && errno == EINTR) continue;
+      if (got < 0) return io_error("pread");
+      if (!got) return bad("short read from immutable parameter file");
+      meters.read(size_t(got), true);
+      dst += got;
+      n -= got;
+      off += got;
+    }
+    return status();
+  }
+};
+using Handle = std::shared_ptr<Source>;
+
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+HefraStatus driver(CUresult r, const char *op) {
+  if (r == CUDA_SUCCESS) return status();
+  auto s = status(r == CUDA_ERROR_OUT_OF_MEMORY ? HEFRA_STATUS_OUT_OF_MEMORY : HEFRA_STATUS_DEVICE_ERROR);
+  std::snprintf(s.message, sizeof(s.message), "%s: CUDA error %d", op, int(r));
+  return s;
+}
+#endif
+// DMA callbacks retain this independent allocation, NOT the store or a
+// pointer to its session. No resizing, registering/unregistering per load,
+// pageable fallback on CUDA errors, or freeing in-flight quarantined chunks.
+struct Slab {
+  uint8_t *base = nullptr;
+  std::unique_ptr<uint8_t[]> cpu;
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+  std::unique_ptr<detail::NativeStream> context; // pins primary context; used only to enter it
+  ~Slab() {
+    if (context && base) {
+      auto s = context->enqueue([this](void *) { return driver(cuMemFreeHost(base), "cuMemFreeHost"); });
+      if (s.code) std::fprintf(stderr, "hefra staging cleanup: %s\n", s.message);
+    }
+  }
+#endif
+  HefraStatus allocate(const Device &dev, size_t n) {
+    if (!dev->is_cuda()) {
+      cpu.reset(new uint8_t[n]()); // no DMA/page-locking for CPU-only sessions
+      base = cpu.get();
+      return status();
+    }
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+    PARAM_TRY(dev->backend()->stream(context));
+    return context->enqueue([&](void *) {
+      void *p = nullptr;
+      auto st = driver(cuMemHostAlloc(&p, n, CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc");
+      if (!st.code) base = static_cast<uint8_t *>(p);
+      return st;
+    });
+#else
+    return status(HEFRA_STATUS_UNSUPPORTED, "CUDA staging not built");
+#endif
+  }
+};
+HefraStatus transfer(void *stream, const uint8_t *src, const Buffer &dst, uint64_t off, size_t n,
+                     [[maybe_unused]] Meters &meters) {
+  auto p = reinterpret_cast<uintptr_t>(dst->device_ptr) + off;
+  if (!dst->owner_device->is_cuda()) {
+    std::memmove(reinterpret_cast<void *>(p), src, n);
+    return status();
+  }
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+  auto st = driver(cuMemcpyHtoDAsync(p, src, n, static_cast<CUstream>(stream)), "cuMemcpyHtoDAsync");
+  if (!st.code) meters.h2d.fetch_add(n, std::memory_order_relaxed);
+  return st;
+#else
+  (void)stream;
+  return status(HEFRA_STATUS_UNSUPPORTED, "CUDA parameter transfer not built");
+#endif
+}
+HefraStatus submit(const Device &dev, uint32_t queue, const HefraFence &wait, QueueCallback fn,
+                   HefraFence &signal) {
+  auto cb = std::make_shared<HefraCommandBuffer>(dev);
+  PARAM_TRY(cb->begin());
+  PARAM_TRY(cb->callback(std::move(fn)));
+  PARAM_TRY(cb->finalize());
+  return dev->queue_execute(queue, wait, std::move(cb), signal);
+}
+} // namespace
+
+HefraStatus check_param_requirement(const Requirement &r) {
+  return checked([&] {
+    const auto &d = r.descriptor;
+    PARAM_TRY(check_descriptor(d));
+    if (r.spans.empty() || r.slot_bytes % width(d)) return bad("invalid parameter spans or slot length");
+    std::vector<std::pair<uint64_t, uint64_t>> intervals;
+    intervals.reserve(r.spans.size());
+    for (auto [src, dst, n] : r.spans) {
+      if (!n || src > d.byte_length || n > d.byte_length - src || dst > r.slot_bytes ||
+          n > r.slot_bytes - dst)
+        return bad("parameter span out of bounds");
+      if ((src | dst | n) % width(d)) return bad("parameter span splits a physical element");
+      intervals.emplace_back(dst, dst + n);
+    }
+    std::sort(intervals.begin(), intervals.end());
+    for (size_t i = 1; i < intervals.size(); ++i)
+      if (intervals[i - 1].second > intervals[i].first) return bad("overlapping parameter destinations");
+    return status();
+  });
+}
+
+struct HefraParamStore::Impl {
+  std::mutex catalog;
+  std::map<std::pair<std::string, std::string>, Handle> entries;
+  // Captured by submitted transfers; never capture the ParamStore itself.
+  std::shared_ptr<Meters> meters = std::make_shared<Meters>();
+  std::mutex producer;
+  HalRuntime *runtime = nullptr;
+  std::shared_ptr<Slab> slab;
+  bool portable = false, failed = false;
+  size_t chunk_bytes = 0, next = 0;
+  std::vector<HefraFence> readers;
+
+  HefraStatus insert(const Handle &h, void (*release)(void *) = nullptr) {
+    std::lock_guard<std::mutex> l(catalog);
+    if (!entries.emplace(std::make_pair(h->desc.scope, h->desc.content_id), h).second)
+      return invalid("duplicate immutable parameter mount");
+    h->release = release; // ownership transfers only when insertion succeeded
+    return status();
+  }
+  HefraStatus resolve(const Requirement &r, HefraBindingFormat binding, Handle &h) {
+    PARAM_TRY(check_param_requirement(r));
+    if (format(r.descriptor) != binding) return bad("kernel/parameter binding format mismatch");
+    {
+      std::lock_guard<std::mutex> l(catalog);
+      auto it = entries.find({r.descriptor.scope, r.descriptor.content_id});
+      if (it == entries.end()) return status(HEFRA_STATUS_NOT_FOUND, "parameter is not mounted");
+      h = it->second;
+    }
+    if (fields(h->desc) != fields(r.descriptor))
+      return bad("parameter manifest disagrees with plan descriptor");
+    return h->check_file_size();
+  }
+};
+HefraParamStore::HefraParamStore() : impl_(std::make_unique<Impl>()) {}
+HefraParamStore::~HefraParamStore() = default;
+
+HefraStatus HefraParamStore::mount_file(const Descriptor &d, const char *path) {
+  return checked([&] {
+    Validating phase;
+    if (!path || !*path) return invalid("missing deployment path");
+    PARAM_TRY(check_descriptor(d));
+    auto h = std::make_shared<Source>();
+    h->desc = d;
+    h->fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (h->fd < 0) return io_error("open");
+    PARAM_TRY(h->check_file_size());
+    return impl_->insert(h);
+  });
+}
+HefraStatus HefraParamStore::mount_memory_entry(const Descriptor &d, const void *ptr, uint64_t bytes,
+                                                bool pinned, void (*release)(void *), void *owner) {
+  return checked([&] {
+    Validating phase;
+    if (!ptr || !release || bytes != d.byte_length ||
+        bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(ptr))
+      return invalid("invalid immutable memory range or lease");
+    PARAM_TRY(check_descriptor(d));
+    auto h = std::make_shared<Source>();
+    h->desc = d;
+    h->memory = static_cast<const uint8_t *>(ptr);
+    h->pinned = pinned;
+    h->owner = owner;
+    return impl_->insert(h, release);
+  });
+}
+HefraStatus HefraParamStore::validate(const Requirement &r, HefraBindingFormat binding) const {
+  return checked([&] {
+    Validating phase;
+    Handle h;
+    return impl_->resolve(r, binding, h);
+  });
+}
+uint64_t HefraParamStore::file_bytes_read() const noexcept {
+  return impl_->meters->file.load(std::memory_order_relaxed);
+}
+uint64_t HefraParamStore::validation_bytes_read() const noexcept {
+  return impl_->meters->validation.load(std::memory_order_relaxed);
+}
+uint64_t HefraParamStore::h2d_bytes_submitted() const noexcept {
+  return impl_->meters->h2d.load(std::memory_order_relaxed);
+}
+HefraStatus HefraParamStore::reserve_staging(HalRuntime &runtime, Device dev, size_t chunks, size_t bytes) {
+  return checked([&] {
+    if (!dev || !chunks || !bytes || chunks > size_t(PTRDIFF_MAX) / bytes)
+      return invalid("invalid staging capacity");
+    auto &s = *impl_;
+    std::lock_guard<std::mutex> l(s.producer);
+    if (s.slab) return invalid("staging already reserved");
+    std::vector<HefraFence> readers(chunks);
+    auto slab = std::make_shared<Slab>();
+    PARAM_TRY(slab->allocate(dev, chunks * bytes));
+    s.slab = std::move(slab);
+    s.chunk_bytes = bytes;
+    s.readers.swap(readers);
+    s.portable = dev->is_cuda();
+    s.runtime = &runtime;
+    return status();
+  });
+}
+HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const Requirement &r,
+                                              const HefraFence &wait, Buffer dst, HefraFence &out) {
+  return checked([&] {
+    if (!dev || !dst || dst->owner_device != dev || !(dst->usage_flags & HEFRA_BUFFER_USAGE_TRANSFER) ||
+        r.slot_bytes > dst->byte_length)
+      return invalid("invalid destination parameter slot");
+    auto &s = *impl_;
+    Handle h;
+    PARAM_TRY(s.resolve(r, dst->format, h));
+    if (!dev->is_cuda() && h->memory) {
+      auto src = reinterpret_cast<uintptr_t>(h->memory),
+           slot = reinterpret_cast<uintptr_t>(dst->device_ptr);
+      // A tenant can also mount a host-mapped CPU allocation as a source.
+      // Don't invalidate that mount via an alias of the destination buffer.
+      for (const auto &span : r.spans) {
+        auto off = slot + span.dst_byte_offset;
+        if (off < src + h->desc.byte_length && src < off + span.byte_length)
+          return invalid("destination aliases immutable parameter source");
+      }
+    }
+    std::lock_guard<std::mutex> l(s.producer);
+    if (!s.slab || (dev->is_cuda() && !s.portable)) return invalid("no suitable staging pool reserved");
+    if (s.failed) return status(HEFRA_STATUS_DEVICE_ERROR, "failed parameter transfer: drain required");
+    // Fail closed even for allocation failures between submissions. In
+    // particular a driver submission failure need not provide a fence for a
+    // partially enqueued DMA. The HAL ticket retains its source and slab.
+    s.failed = true;
+    if (h->pinned) {
+      PARAM_TRY(submit(
+          dev, queue, wait,
+          [h, dst, spans = r.spans, meters = s.meters](void *stream) {
+            for (auto [src, off, n] : spans) {
+              PARAM_TRY(transfer(stream, h->memory + src, dst, off, n, *meters));
+            }
+            return status();
+          },
+          out));
+    } else {
+      const HefraFence *dependency = &wait;
+      for (auto [src, off, remaining] : r.spans) {
+        while (remaining) {
+          const size_t i = s.next, n = std::min<uint64_t>(s.chunk_bytes, remaining);
+          auto &reader = s.readers[i];
+          // Host-side refill, so a queue wait alone would NOT suffice. Await
+          // only this chunk's previous reader, not the whole ring/device.
+          PARAM_TRY(s.runtime->await(reader));
+          uint8_t *p = s.slab->base + i * s.chunk_bytes;
+          PARAM_TRY(h->read(src, p, n, *s.meters));
+          PARAM_TRY(submit(
+              dev, queue, *dependency,
+              [h, slab = s.slab, meters = s.meters, dst, p, dst_offset = off, n](void *stream) {
+                (void)h;
+                (void)slab; // event-owned through completion/quarantine
+                return transfer(stream, p, dst, dst_offset, n, *meters);
+              },
+              reader));
+          s.next = (i + 1) % s.readers.size();
+          dependency = &reader; // same-queue FIFO after first dependency
+          src += n;
+          off += n;
+          remaining -= n;
+        }
+      }
+      out = *dependency;
+    }
+    s.failed = false;
+    return status();
+  });
+}
+#undef PARAM_TRY
+} // namespace hefra::rt

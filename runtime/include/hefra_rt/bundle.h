@@ -1,0 +1,226 @@
+#ifndef HEFRA_RT_BUNDLE_H
+#define HEFRA_RT_BUNDLE_H
+
+#include "hefra_rt/runtime.h"
+
+#if defined(__has_include)
+#if __has_include("hefra/BundleFormat.h")
+#include "hefra/BundleFormat.h"
+#endif
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Internal persistence format, not an extension ABI. All integers on disk are
+ * little endian. These declarations describe the two wire records; readers
+ * must not assume the input pointer is aligned. Offsets are from file byte 0.
+ * Header: HFR0, 1, 0, exact file length, TOC offset, entry count, flags=0,
+ * SHA-256 of the exact concatenated TOC records (raw digest, not hex).
+ * Sections have unique nonzero ids, power-of-two alignment (of offset, not
+ * host pointer), flags=0, and SHA-256 over exactly length bytes. No section,
+ * header or directory may overlap. The TOC is 8-byte aligned, with 1..65536
+ * entries. Unassigned bytes between ranges must be zero; no trailing bytes.
+ * IMPORTS and RODATA alone may be empty. Each metadata JSON is at most 16 MiB.
+ * There is no external payload section: parameters live in a trusted ParamStore.
+ */
+#ifndef HEFRA_BUNDLE_FORMAT_H
+#define HEFRA_BUNDLE_FORMAT_H
+#define HEFRA_BUNDLE_MAGIC "HFR0"
+#define HEFRA_BUNDLE_MAJOR_VERSION 1u
+#define HEFRA_BUNDLE_MINOR_VERSION 0u
+typedef enum HefraTocKind {
+  HEFRA_TOC_PLAN_INDEX = 1,
+  HEFRA_TOC_PLAN_META,
+  HEFRA_TOC_VM_CODE,
+  HEFRA_TOC_IMPORTS,
+  HEFRA_TOC_RODATA,
+  HEFRA_TOC_EXEC_META,
+  HEFRA_TOC_CPU_ELF,
+  HEFRA_TOC_CUDA_CUBIN,
+  HEFRA_TOC_PARAM_INDEX
+} HefraTocKind;
+#define HEFRA_FEATURE_ROUTE_B_DUAL_PRIME (UINT64_C(1) << 0)
+#define HEFRA_FEATURE_RATIONAL_RESCALE (UINT64_C(1) << 1)
+#define HEFRA_FEATURE_OPAQUE_CALL_RESEARCH (UINT64_C(1) << 2)
+typedef struct HefraBundleHeader {
+  char magic[4];
+  uint16_t major_version, minor_version;
+  uint64_t file_bytes, toc_offset;
+  uint32_t toc_count, flags;
+  uint8_t toc_sha256[32];
+} HefraBundleHeader;
+
+typedef struct HefraTocEntry {
+  uint32_t kind, id;
+  uint64_t offset, length;
+  uint32_t alignment, flags;
+  uint8_t content_sha256[32];
+} HefraTocEntry;
+#endif
+
+HEFRA_STATIC_ASSERT(sizeof(HefraBundleHeader) == 64 && offsetof(HefraBundleHeader, toc_sha256) == 32,
+                    "invalid header layout");
+HEFRA_STATIC_ASSERT(sizeof(HefraTocEntry) == 64 && offsetof(HefraTocEntry, content_sha256) == 32,
+                    "invalid TOC layout");
+
+typedef enum HefraSectionKind {
+  HEFRA_SECTION_PLAN_INDEX = 1,
+  HEFRA_SECTION_PLAN_META,
+  HEFRA_SECTION_VM_CODE,
+  HEFRA_SECTION_IMPORTS,
+  HEFRA_SECTION_RODATA,
+  HEFRA_SECTION_EXEC_META,
+  HEFRA_SECTION_CPU_ELF,
+  HEFRA_SECTION_CUDA_CUBIN,
+  HEFRA_SECTION_PARAM_INDEX
+} HefraSectionKind;
+
+#define HEFRA_FEATURE_RNS_OPAQUE_CALL HEFRA_FEATURE_OPAQUE_CALL_RESEARCH
+#define HEFRA_FEATURES_SUPPORTED (HEFRA_FEATURE_ROUTE_B_DUAL_PRIME | HEFRA_FEATURE_OPAQUE_CALL_RESEARCH)
+
+typedef struct HefraBundleSection {
+  uint32_t kind, id, alignment;
+  const uint8_t *data;
+  size_t length;
+} HefraBundleSection;
+
+typedef struct HefraVerifiedBundle HefraVerifiedBundle;
+
+/* Serialize pre-encoded sections, in caller order, into a new contiguous file
+ * (TOC immediately after the header; alignment gaps zero filled). Both writer
+ * and reader validate the same schema. Writer permits known feature bits;
+ * reader permits only known bits explicitly enabled by its TRUSTED caller.
+ * Outputs are NULL/0 on failure. Release successful output with hefra_bundle_free.
+ */
+HefraStatus hefra_bundle_serialize(const HefraBundleSection *sections, uint32_t count, uint8_t **out_bytes,
+                                   size_t *out_size);
+void hefra_bundle_free(void *bytes);
+
+/* Verify the entire directory, every content hash and metadata/reference in
+ * the supplied bytes. No I/O, code execution, VM verification or device/plan
+ * selection. Section sets may be partial (this is NOT a ready Session).
+ * On success the handle borrows bytes: caller MUST keep them alive and
+ * immutable until the handle and all returned views are retired. On failure
+ * *out is NULL. Integrity is not authenticity: trust the producer of code.
+ */
+HefraStatus hefra_bundle_verify(const uint8_t *bytes, size_t size, uint64_t enabled_features,
+                                HefraVerifiedBundle **out);
+void hefra_bundle_destroy(HefraVerifiedBundle *bundle);
+uint32_t hefra_bundle_count(const HefraVerifiedBundle *bundle);
+/* TOC ordinal in [0,count), or unique section id. Outputs zeroed on failure. */
+HefraStatus hefra_bundle_at(const HefraVerifiedBundle *bundle, uint32_t ordinal, HefraBundleSection *out);
+HefraStatus hefra_bundle_find(const HefraVerifiedBundle *bundle, uint32_t id, HefraBundleSection *out);
+/* Parsed metadata for the session linker, keyed by section id (NOT by kind:
+ * a fat bundle can have multiple plans/executables). Absent reference = 0.
+ * exec_meta_ids is a borrowed host-order array valid until bundle destroy.
+ * proven_safe is 1 only for PLAN_META with numerical_status "Proven Safe". */
+enum HefraPlanDeviceKind { HEFRA_PLAN_CPU = 1, HEFRA_PLAN_CUDA = 2 };
+typedef struct HefraPlanResources {
+  uint32_t device_kind, target_sm, queue_count, event_capacity, arena_alignment, staging_chunks;
+  uint64_t arena_bytes, workspace_bytes, staging_chunk_bytes;
+} HefraPlanResources;
+HEFRA_STATIC_ASSERT(sizeof(HefraPlanResources) == 48 && offsetof(HefraPlanResources, arena_bytes) == 24,
+                    "invalid resource layout");
+/* Separate view keeps the v1 metadata ABI usable by single-device clients. */
+enum HefraPlanTransport { HEFRA_PLAN_TRANSPORT_NONE, HEFRA_PLAN_HOST_STAGED, HEFRA_PLAN_P2P };
+typedef struct HefraPlanDomain {
+  uint32_t transport, rank_count;
+  const uint32_t *logical_ranks; /* borrowed in wire order; NULL for legacy rank 0 */
+} HefraPlanDomain;
+HefraStatus hefra_bundle_plan_domain(const HefraVerifiedBundle *, uint32_t plan_id, HefraPlanDomain *out);
+typedef struct HefraBundleMetadata {
+  uint32_t kind, residue_format; /* HefraSectionKind, HefraBindingFormat */
+  uint64_t feature_bits;
+  uint32_t proven_safe, imports_id, param_index_id, rodata_id, vm_code_id;
+  uint32_t image_id, exec_meta_count;
+  const uint32_t *exec_meta_ids;
+  HefraPlanResources resources;
+} HefraBundleMetadata;
+HEFRA_STATIC_ASSERT(sizeof(HefraBundleSection) == 32 && offsetof(HefraBundleSection, data) == 16,
+                    "invalid section view layout");
+HEFRA_STATIC_ASSERT(sizeof(HefraBundleMetadata) == 104 && offsetof(HefraBundleMetadata, resources) == 56,
+                    "invalid metadata layout");
+HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, uint32_t id, HefraBundleMetadata *out);
+/* Binary SHA-256 digest; bytes may be NULL only if size==0. */
+HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_digest[32]);
+
+/* Version 1 control schema (PLAN/EXEC/PARAM JSON keys in ascending ASCII
+ * order, no whitespace/BOM/escapes/trailing bytes/unknown keys). Strings are
+ * UTF-8 restricted to the documented tokens. u32 fields are JSON unsigned
+ * integers; u64 fields are decimal STRINGS. Use shortest decimal, no sign.
+ * No path or URI is ever interpreted. File paths come only from deployment.
+ *
+ * Common required JSON keys: "version":1, "feature_bits":"0" (or a known
+ * required-bit mask), "residue_format":"canonical_u32_le"|"canonical_u64_le".
+ * Bits 0 (route B) and 2 (research opaque_call) require opt-in; rational rescaling is
+ * not supported even with an all-ones enable mask. Unapproved research plans
+ * must be Unknown (this schema carries no numerical approval record).
+ *
+ * PLAN_INDEX, if present, is a single packed array of distinct little-endian
+ * u32 PLAN_META ids in candidate order (count = length/4, at least one).
+ * PLAN_META adds required "numerical_status":"Unknown"|"Proven Safe" and
+ * optional "exec_meta_ids":[u32,...], "imports_id", "param_index_id",
+ * "rodata_id", "vm_code_id" (u32, reference of the named kind). Example:
+ * {"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","version":1}
+ * Optional PLAN_META `resources` has required keys:
+ * arena_alignment:u32, arena_bytes:u64, device_kind:"cpu"|"cuda", event_capacity:u32,
+ * queue_count:u32, staging_chunk_bytes:u64, staging_chunks:u32, target_sm:u32,
+ * workspace_bytes:u64. CPU SM=0; CUDA exact SM. Absent: CPU, 1 queue, 8 events,
+ * alignment 64, no arena/workspace/staging. One additional typed root per PARAM_INDEX
+ * entry (slot_bytes); any nonempty index requires staging. Optional keys, BOTH
+ * or neither: logical_ranks:[u32,...] (1..64 unique logical IDs in channel
+ * order), transport:"p2p"|"host_staged". CPU permits only explicit host_staged
+ * simulation, never a simulated peer probe. CUDA p2p requires all directed
+ * links. One full-domain channel in the plan residue format. Arena, workspace,
+ * queues and all typed slots are reserved on EACH rank; staging ring and event
+ * capacity are shared by the whole plan. Without both keys: legacy single
+ * device and no channel. No automatic transport selection or downgrade.
+ * EXEC_META adds optional "image_id":u32 (CPU_ELF or CUDA_CUBIN). Linked
+ * metadata must agree with the plan's residue_format; a plan must declare
+ * every required feature of its referenced metadata. Binary image, VM_CODE,
+ * IMPORTS and RODATA contents are integrity-checked but opaque here.
+ * PARAM_INDEX adds required "entries":array (can be empty). Each entry's
+ * schema, in wire order (? = optional unless required by the scope below):
+ *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
+ *   dtype?:name, encoder_convention?:name, evk_direction?:name, gadget?:name,
+ *   keyset_id?:name, level?:u32, ordered_prime_ids?:ids,
+ *   residue_format?:format, scale_bits?:hex16, scope:name, shape?:[u64,...], slot_bytes:u64,
+ *   slot_order?:name, spans:[{byte_length:u64,dst_byte_offset:u64,src_byte_offset:u64},...].
+ * A name is 1..255 ASCII letters/digits/_/./- with no leading dot. ids is
+ * an ordered array of distinct u32. Hex strings are fixed width, lowercase.
+ * content_id is the SHA-256 of the externally supplied content, not a path;
+ * the verifier never reads that content. Each (scope,content_id) is unique
+ * within an index. scale_bits denotes a positive finite IEEE binary64 bit
+ * pattern (including subnormals), never a rounded JSON floating-point value.
+ * Spans must be nonempty, positive length, within both byte_length (source)
+ * and slot_bytes (destination); destination spans must not overlap.
+ * Span offsets/lengths, slot_bytes and byte_length are whole physical elements.
+ * Scopes: raw has no extra required fields; if typed, dtype (f32_le/f64_le)
+ * and nonempty shape must both be present and match byte_length. An untyped raw
+ * binds RAW_BYTES. coeff binds I64_LE. coeff/pt/evk require context_id;
+ * coeff/pt also require encoder_convention, slot_order and scale_bits; pt/evk
+ * require level, nonempty ordered_prime_ids and the index's residue_format.
+ * evk additionally requires keyset_id, nonempty digit_ids, gadget and
+ * evk_direction. Optional absent fields are value-initialized in C++.
+ * Example single raw entry:
+ * {"byte_length":"4","content_id":"<64 lowercase hex
+ * digits>","scope":"raw","slot_bytes":"4","spans":[{"byte_length":"4","dst_byte_offset":"0","src_byte_offset":"0"}]}
+ */
+#ifdef __cplusplus
+} // extern "C"
+
+#include <vector>
+namespace hefra::rt {
+struct HefraParamRequirement; // include hefra_rt/param_store.h for its definition
+/* Decode one verified PARAM_INDEX by its section id. Result owns all strings
+ * and arrays and is independent of the bundle. On error out is unchanged.
+ * ParamStore type contract: HefraParamRequirement has descriptor, slot_bytes
+ * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length}).
+ * descriptor has the other fields above with their wire names; scale_bits is
+ * a decoded uint64_t. No pointers into source JSON or parameter payloads. */
+HefraStatus decode_param_index(const HefraVerifiedBundle *bundle, uint32_t section_id,
+                               std::vector<HefraParamRequirement> &out);
+} // namespace hefra::rt
+#endif
+#endif
