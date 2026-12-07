@@ -20,7 +20,7 @@
 | W0-02 | 冻结 C ABI & 64B Bundle 头文件 + TOML `HwQuery` Python 解析 | **PASS** | — | **PASS**（ABI 冻结） |
 | W0-03 | L0 Build Profile 隔离 + 扩展能力位 + manifest v2 + L1 host-only Wheel (`qdai`) | **PASS** | **PASS** | **PASS**（已合唯一注册表并过 `build_wheel --verify`） |
 | M0-01 | 6 套原生 MLIR ODS Dialect（119 Op，3 字段 `!rns.poly`）+ C++ Gate 1A/1B/基础 `fhe→rns`/`flow-fuse` | **PASS** | **PASS** (`qdai`) | PENDING（待补全 `relin/rotate/rescale` 与删平行 IR） |
-| M0-02 | Stage 1 完整规划（`x⁴+x`、`reinterpret_scale`、三态分析、`fhe.nonlinear`、`custom_call` 路线 A/B、`stat-index` 0 字节读盘） | **PASS**（Python 平行原型） | — | PENDING（待迁真 MLIR SSA） |
+| M0-02 | Stage 1 完整规划（`x⁴+x`、`reinterpret_scale`、三态分析、`fhe.nonlinear`、`custom_call` 路线 A/B、`stat-index` 0 字节读盘、L2 C++ Pass、`.mlirbc` + C++ Gate 1A/1B） | **PASS** | **PASS** (`qdai` `test_stage1_native`, 74 passed) | **PASS**（已迁真 MLIR SSA，零影子 IR 导入） |
 | M0-03 | Stage 2 规划（多卡切分、8 卡 `u32` 溢出、混合编码、N 槽判环、Arena 打包）+ CPU AOT `.so` + HVM1 VM 执行 | **PASS**（平行原型 + HVM1 夹具） | — | PENDING（待迁真 MLIR + 自描述 HVM1） |
 
 ## 三、M1 / M2：单卡与单机多卡 GPU 闭环
