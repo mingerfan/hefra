@@ -1,4 +1,5 @@
 #include "hefra_rt/hal.h"
+#include "hefra_rt/bundle.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -132,9 +133,9 @@ public:
 };
 
 template<class Meta>
-HefraStatus contract(const Meta &m, const uint32_t (&fixed)[3], const std::vector<LengthRule> &lengths,
+HefraStatus contract(const Meta &m, const uint32_t (&fixed)[3], const std::vector<LengthRule> *lengths,
                      KernelContract &k) {
-  if (!m.entry_name || !*m.entry_name || lengths.size() != m.binding_count ||
+  if (!m.entry_name || !*m.entry_name || (lengths && lengths->size() != m.binding_count) ||
       (m.binding_count && (!m.binding_access || !m.binding_format || !m.binding_min_align)) ||
       (m.in_place_pair_count && !m.in_place_pairs)) return malformed("incomplete kernel contract");
   k.name = m.entry_name;
@@ -142,15 +143,17 @@ HefraStatus contract(const Meta &m, const uint32_t (&fixed)[3], const std::vecto
   std::copy_n(fixed, 3, k.fixed_block.begin());
   if (k.fixed_block != Dim3{} && (!fixed[0] || !fixed[1] || !fixed[2])) return malformed("partially fixed block size");
   for (uint32_t i = 0; i < m.binding_count; ++i) {
-    if (m.binding_format[i] != lengths[i].format) return malformed("plan/native binding format mismatch");
+    if (lengths && (m.binding_format[i] != (*lengths)[i].format ||
+                    ((*lengths)[i].multiplier && (*lengths)[i].index >= k.constants)))
+      return malformed("plan/native binding format or length rule mismatch");
     if (m.binding_access[i] > HEFRA_BINDING_RW || !element_bytes(m.binding_format[i]) ||
-        !power_of_two(m.binding_min_align[i]) || (lengths[i].multiplier && lengths[i].index >= k.constants))
+        !power_of_two(m.binding_min_align[i]))
       return malformed("invalid binding contract");
     k.access.push_back(m.binding_access[i]);
     k.format.push_back(m.binding_format[i]);
     k.alignment.push_back(m.binding_min_align[i]);
   }
-  k.lengths = lengths;
+  if (lengths) k.lengths = *lengths;
   for (uint32_t i = 0; i < m.in_place_pair_count; ++i) {
     auto a = m.in_place_pairs[i][0], b = m.in_place_pairs[i][1];
     if (a >= k.access.size() || b >= k.access.size() || k.access[a] != HEFRA_BINDING_RO ||
@@ -237,17 +240,21 @@ public:
 std::shared_ptr<detail::Backend> detail::make_cpu_backend() { return std::make_shared<CpuBackend>(); }
 HefraStatus detail::read_contract(const HefraCudaKernelMeta &m, const std::vector<LengthRule> &lengths, KernelContract &out) {
   KernelContract k;
-  if (auto s = contract(m, m.fixed_block_dim, lengths, k); s.code) return s;
+  if (auto s = contract(m, m.fixed_block_dim, &lengths, k); s.code) return s;
   k.max_shared = m.max_dynamic_shared_bytes;
   out = std::move(k);
   return status();
 }
 
-HefraStatus load_cpu_table(Device dev, const HefraCpuExportTable *table, uint64_t target_hash,
-                           const LengthRules &rules, Executable &out, std::shared_ptr<void> owner) {
+// A null rules pointer is exclusive to HDS1: invariant native contracts here,
+// call-site length rules at record time. Empty legacy sidecars still fail closed.
+static HefraStatus link_cpu_table(Device dev, const HefraCpuExportTable *table, uint64_t target_hash,
+                                  const LengthRules *rules, Executable &out, std::shared_ptr<void> owner) {
   if (!dev || dev->is_cuda() || !table) return invalid("expected CPU device and export table");
   if (table->abi_version != HEFRA_DISPATCH_ABI_VERSION || table->struct_size != sizeof(*table) || table->reserved ||
-      !table->kernel_count || !table->kernels || rules.size() != table->kernel_count) return malformed("invalid CPU export table");
+      !table->kernel_count || !table->kernels ||
+      (rules ? rules->size() != table->kernel_count : table->kernel_count > 16384))
+    return malformed("invalid CPU export table");
   if (target_hash != table->target_triple_hash) return status(HEFRA_STATUS_UNSUPPORTED, "CPU triple/ISA fingerprint mismatch");
   return checked([&] {
     std::vector<KernelContract> ks(table->kernel_count);
@@ -257,7 +264,12 @@ HefraStatus load_cpu_table(Device dev, const HefraCpuExportTable *table, uint64_
       const auto &m = table->kernels[i];
       if (!m.fn || ((m.local_scratch_bytes || m.local_scratch_align) && !power_of_two(m.local_scratch_align)))
         return malformed("invalid CPU function or scratch contract");
-      if (auto s = contract(m, m.expected_block_dim, rules[i], ks[i]); s.code) return s;
+      if (!rules && (m.binding_count > 4096 || m.constant_count > 64))
+        return malformed("CPU export exceeds HDS1 arity bounds");
+      if (auto s = contract(m, m.expected_block_dim, rules ? &(*rules)[i] : nullptr, ks[i]); s.code) return s;
+      uint64_t threads;
+      if (ks[i].fixed_block != Dim3{} && !product(ks[i].fixed_block, threads))
+        return malformed("invalid fixed block dimensions");
       if (!names.insert(ks[i].name).second) return malformed("duplicate CPU entry");
       es.push_back({m.fn, m.local_scratch_bytes, m.local_scratch_align});
     }
@@ -266,7 +278,11 @@ HefraStatus load_cpu_table(Device dev, const HefraCpuExportTable *table, uint64_
   });
 }
 
-HefraStatus load_cpu_dso(Device dev, const char *path, uint64_t hash, const LengthRules &rules, Executable &out) {
+HefraStatus load_cpu_table(Device dev, const HefraCpuExportTable *table, uint64_t hash,
+                           const LengthRules &rules, Executable &out, std::shared_ptr<void> owner) {
+  return link_cpu_table(std::move(dev), table, hash, &rules, out, std::move(owner));
+}
+static HefraStatus link_cpu_dso(Device dev, const char *path, uint64_t hash, const LengthRules *rules, Executable &out) {
   if (!dev || dev->is_cuda() || !path || !*path) return invalid("expected trusted CPU DSO path");
   return checked([&] {
     void *p = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -276,8 +292,14 @@ HefraStatus load_cpu_dso(Device dev, const char *path, uint64_t hash, const Leng
     auto query = reinterpret_cast<HefraCpuQueryLibraryFn>(dlsym(p, HEFRA_CPU_DSO_QUERY_SYMBOL));
     const char *error = dlerror();
     if (error || !query) return status(HEFRA_STATUS_NOT_FOUND, error ? error : "missing CPU query function");
-    return load_cpu_table(std::move(dev), query(), hash, rules, out, std::move(owner));
+    return link_cpu_table(std::move(dev), query(), hash, rules, out, std::move(owner));
   });
+}
+HefraStatus load_cpu_dso(Device dev, const char *path, uint64_t hash, const LengthRules &rules, Executable &out) {
+  return link_cpu_dso(std::move(dev), path, hash, &rules, out);
+}
+HefraStatus load_scheduled_cpu_dso(Device dev, const char *path, uint64_t hash, Executable &out) {
+  return link_cpu_dso(std::move(dev), path, hash, nullptr, out);
 }
 #if !defined(HEFRA_ENABLE_CUDA) || !HEFRA_ENABLE_CUDA
 HefraStatus load_cuda_cubin(Device, const void *, size_t, const HefraCudaKernelMeta *, uint32_t, const LengthRules &, Executable &) {
@@ -392,9 +414,11 @@ HefraStatus HefraCommandBuffer::dispatch(Executable exe, uint32_t ordinal, Dim3 
       if (!b.buffer || b.buffer->owner_device != device_ || !(b.buffer->usage_flags & usage) ||
           b.buffer->format != k.format[i] || !in_range(b.buffer->byte_length,b.offset,b.length))
         return invalid("binding device, access, format or range mismatch");
-      const auto &r = k.lengths[i];
-      uint64_t n = r.multiplier ? constants[r.index] : 0;
-      if (b.length < r.base || (n && r.multiplier > (b.length - r.base) / n)) return invalid("binding below required byte length");
+      if (!k.lengths.empty()) { // legacy per-kernel rules; HDS1 rules live on the site
+        const auto &r = k.lengths[i];
+        if (!covers_binding_minimum(b.length, r.base, r.multiplier, r.multiplier ? constants[r.index] : 0))
+          return invalid("binding below required byte length");
+      }
       auto ptr = at(b.buffer, b.offset);
       unsigned width = element_bytes(k.format[i]);
       if (reinterpret_cast<uintptr_t>(ptr) % std::max(width,k.alignment[i]) || b.length % width)

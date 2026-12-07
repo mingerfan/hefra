@@ -174,14 +174,14 @@ typedef struct HefraSessionOptions {
   uint32_t force_plan_id, allow_count; /* 0 = try candidates in index order */
   const char *const *allowlist;        /* includes builtins; empty grants nothing */
   /* Independently trusted digest of the ENTIRE approved bundle (32 raw
-   * bytes), mandatory with sidecars OR when loading an embedded HCL1 CPU
+   * bytes), mandatory with sidecars OR when loading an embedded HCL1/HDS1 CPU
    * executable. dlopen may run native code during open, even if no dispatch
    * is invoked. Do not derive this approval from untrusted input. */
   const uint8_t *bundle_sha256;
   uint32_t deployment_count, reserved;
-  /* S0 single-device CPU plans can supply ALL their launch/binding contracts
-   * via EXEC_META.cpu_launch_id (bundle.h). Use deployment_count=0 and
-   * deployments=NULL if no external parameter mounts are needed. The trusted
+  /* Single-device CPU plans supply all their embedded launch/binding contracts
+   * via EXEC_META.cpu_launch_id or PLAN_META.dispatch_table_id (bundle.h).
+   * Use deployment_count=0 and deployments=NULL if no mounts are needed. The trusted
    * digest, import allowlist and enabled_features still come from the caller.
    * A mounts-only deployment may bind parameters but must not override an
    * embedded schedule. Legacy EXEC_META still needs its original sidecars. */
@@ -248,6 +248,9 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * and param.load) instead carries the suffix .rank.<logical_rank_id>.
  * hal.collective.<sidecar ordinal>() invokes a prelinked full-domain group
  * with the next session channel sequence. No partial-rank or in-place calls.
+ * HDS1 instead uses hal.dispatch(site_id), hal.dispatch_c1..c4(site_id,c...),
+ * and hal.dispatch_range(start_site,count) for a contiguous run of sites with
+ * no constants. These single-CPU imports require explicit allowlist grants.
  * All operations are ordered across queues and ranks.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);
@@ -261,6 +264,6 @@ HefraStatus hefra_session_inspect_full(HefraSession *, HefraSessionInspection *o
 HefraStatus hefra_session_close(HefraSession *);
 void hefra_session_destroy(HefraSession *);
 #ifdef __cplusplus
-}
+} // extern "C"
 #endif
 #endif

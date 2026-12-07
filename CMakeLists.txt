@@ -45,6 +45,7 @@ foreach(target IN LISTS HEFRA_MLIR_TARGETS)
 endforeach()
 
 add_library(hefraCompiler STATIC
+  src/Hardware/HwQuerySnapshot.cpp
   src/Dialect/Registration.cpp
   src/Dialect/FHE/FHEDialect.cpp
   src/Dialect/RNS/RNSDialect.cpp
@@ -56,6 +57,11 @@ add_library(hefraCompiler STATIC
   src/Transforms/VerifyFheCryptoContract.cpp
   src/Transforms/VerifyRnsArtifact.cpp
   src/Transforms/FlowFusePointwise.cpp)
+# Expose the hardware queries through the C adapter, not a C++/STL DSO ABI.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
+  set_property(SOURCE src/Hardware/HwQuerySnapshot.cpp APPEND PROPERTY
+    COMPILE_OPTIONS -fvisibility=hidden -fvisibility-inlines-hidden)
+endif()
 set_target_properties(hefraCompiler PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(hefraCompiler PUBLIC cxx_std_17)
 target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -63,7 +69,7 @@ target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/inc
 target_include_directories(hefraCompiler SYSTEM PUBLIC ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 separate_arguments(_llvm_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(hefraCompiler PUBLIC ${_llvm_definitions})
-target_link_libraries(hefraCompiler PUBLIC ${HEFRA_MLIR_TARGETS})
+target_link_libraries(hefraCompiler PUBLIC ${HEFRA_MLIR_TARGETS} LLVMSupport)
 if(NOT LLVM_ENABLE_RTTI)
   if(MSVC)
     target_compile_options(hefraCompiler PUBLIC /GR-)

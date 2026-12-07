@@ -197,8 +197,9 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * PLAN_INDEX, if present, is a single packed array of distinct little-endian
  * u32 PLAN_META ids in candidate order (count = length/4, at least one).
  * PLAN_META adds required "numerical_status":"Unknown"|"Proven Safe" and
- * optional "exec_meta_ids":[u32,...], "imports_id", "param_index_id",
- * "rodata_id", "vm_code_id" (u32, reference of the named kind). Example:
+ * optional "dispatch_table_id":u32 (dedicated HDS1 RODATA, see below),
+ * "exec_meta_ids":[u32,...], "imports_id", "param_index_id", "rodata_id",
+ * "vm_code_id" (u32, reference of the named kind). Example:
  * {"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","version":1}
  * Optional PLAN_META `resources` has required keys:
  * arena_alignment:u32, arena_bytes:u64, device_kind:"cpu"|"cuda", event_capacity:u32,
@@ -219,10 +220,11 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * or PLAN_META.rodata_id may name that RODATA. Multiple plans may still share
  * the same EXEC_META. image_id must refer to CPU_ELF. Example (keys sorted):
  * {"cpu_launch_id":10,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1}
- * Legacy EXEC_META without cpu_launch_id still uses deployment sidecars. Linked
+ * An HDS1 plan uses only CPU_ELF executables, none with cpu_launch_id. In
+ * the absence of either embedded contract, deployment supplies sidecars. Linked
  * metadata must agree with the plan's residue_format; a plan must declare
  * every required feature of its referenced metadata. Binary image, VM_CODE,
- * IMPORTS and non-HCL1 RODATA contents are integrity-checked but opaque here.
+ * IMPORTS and RODATA other than HCL1/HDS1 are integrity-checked but opaque here.
  * PARAM_INDEX adds required "entries":array (can be empty). Each entry's
  * schema, in wire order (? = optional unless required by the scope below):
  *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
@@ -253,11 +255,50 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 #ifdef __cplusplus
 } // extern "C"
 
+#include <memory>
 #include <string_view>
 #include <vector>
 namespace hefra::rt {
 // Borrowed entry name; empty for legacy external deployments.
 std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);
+
+/* HDS1: packed little-endian RODATA dedicated to exactly one PLAN_META;
+ * cannot also be VM constants or HCL1. At most 16 MiB, no trailing bytes.
+ *   header (<4sIIIQ): "HDS1", version=1, flags=0, site_count, cpu_target_hash
+ *   repeat site_count times in site_id order (1..16384 sites):
+ *     site (<14I): exec_meta_id, kernel_ordinal, rank=0, queue, grid[3],
+ *                  block[3], shared_bytes, constant_count, binding_count, reserved=0
+ *     bindings and length-prefixed entry_name exactly as in HCL1.
+ * Single CPU, no collective domain. The CPU profile and launch fields obey
+ * the HCL1 rules. An HDS1 native export table has 1..16384 kernels.
+ * exec_meta_id must occur in the plan's exec_meta_ids; distinct sites
+ * may call the same export. Bindings must fit the plan's arena, workspace or
+ * typed parameter slots. Native ordinal/name and export ABI are link checks.
+ */
+struct DispatchSite {
+  uint32_t exec_meta_id, kernel_ordinal;
+  HefraSessionKernel launch;
+  std::string_view entry_name;
+};
+struct DispatchTable {
+  uint64_t cpu_target_hash;
+  std::vector<DispatchSite> sites;
+};
+// Null if plan_id has no table. The table, bindings and names are borrowed
+// views valid until the verified bundle is destroyed.
+const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_id);
+
+// Session linker for HDS1. Load only the image's invariant export contracts:
+// span/constant length rules belong to individual sites, not to this DSO.
+class HefraDevice;
+class HefraExecutable;
+// Test base + stride * value <= length without overflowing either operation.
+inline bool covers_binding_minimum(uint64_t length, uint64_t base, uint64_t stride, uint64_t value) {
+  return base <= length && (!value || stride <= (length - base) / value);
+}
+HefraStatus load_scheduled_cpu_dso(std::shared_ptr<HefraDevice>, const char *trusted_path,
+                                   uint64_t target_hash, std::shared_ptr<HefraExecutable> &out);
+
 struct HefraParamRequirement; // include hefra_rt/param_store.h for its definition
 /* Decode one verified PARAM_INDEX by its section id. Result owns all strings
  * and arrays and is independent of the bundle. On error out is unchanged.

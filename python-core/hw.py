@@ -13,12 +13,16 @@ The map follows the domain's rank order; a rank may have no indices. Validation
 against a particular IR value's active index set is left to the compiler.
 """
 
+import ctypes as ct
 from dataclasses import dataclass
+from functools import cache
 from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import struct
 import tomllib
+from weakref import finalize
 
 
 _LINK_TRANSPORTS = {"nvlink", "pcie", "host_staged"}
@@ -287,6 +291,33 @@ class HwQuery:
         """Return an independent normalized dictionary (target/profile/placement)."""
         return json.loads(self._canonical_json)
 
+    def to_snapshot_json(self) -> str:
+        """Serialize just the validated query state, not the TOML or its fingerprint.
+
+        The v1 wire layout is documented in HwQuerySnapshot.h. Array rows
+        avoid duplicate-object-key ambiguity. Device/target/rank order is
+        significant; cost-table order is not. Costs are exact binary64 bits.
+        """
+        def bits(value):
+            return int.from_bytes(struct.pack(">d", value), "big")
+
+        def costs(rows):
+            return [[*key, bits(latency), bits(rate)] for *key, latency, rate in sorted(rows)]
+
+        devices = [[d.id, d.backend, d.exec_targets, d.node_id, d.profile,
+                    [d.limits.memory_bytes, d.limits.compute_units, d.limits.queues,
+                     d.limits.shared_mem_per_block]] for d in self._devices]
+        links = [[link.src, link.dst, link.transport, link.peer_access, link.profile_key]
+                 for link in self._links]
+        domains = [[d.id, d.ordered_members, d.transport] for d in self._domains]
+        return json.dumps([1, devices, links, domains, costs(self._costs.links),
+                           costs(self._costs.collectives), costs(self._costs.kernels)],
+                          separators=(",", ":"), allow_nan=False)
+
+    def to_native(self) -> "NativeHwQuery":
+        """Make an independent, read-only C++ snapshot without reopening any files."""
+        return NativeHwQuery(self.to_snapshot_json())
+
     # Hard legality: consult only the target, never the cost data.
     def devices(self) -> tuple[Device, ...]:
         return self._devices
@@ -346,6 +377,116 @@ class HwQuery:
                             return math.inf
                 break
         return math.inf
+
+
+class _HwString(ct.Structure):
+    _fields_ = (("data", ct.c_char_p), ("size", ct.c_size_t))
+
+    @classmethod
+    def from_bytes(cls, data: bytes):
+        return cls(data, len(data))
+
+
+@cache
+def _native_api():
+    # Loading hw.py and using load_query() remain independent of MLIR. Resolve
+    # the common CAPI *next to the selected registration adapter*: a wheel can
+    # contain only the versioned soname, while a build tree also has symlinks.
+    from .build import load_native
+
+    root = Path(load_native().__file__).parent
+    files = {p.resolve() for pattern in ("libHefraPythonCAPI.so*", "libHefraPythonCAPI*.dylib",
+                                         "HefraPythonCAPI.dll") for p in root.glob(pattern) if p.is_file()}
+    if len(files) != 1:
+        raise RuntimeError(f"expected one HefraPythonCAPI library in {root}, found {len(files)}")
+    lib = ct.CDLL(str(files.pop()))
+    ptr, handle, s = ct.POINTER, ct.c_void_p, _HwString
+
+    def bind(name, result, *args):
+        fn = getattr(lib, "hefra_hw_query_" + name)
+        fn.restype, fn.argtypes = result, args
+
+    bind("create_from_json", ct.c_char_p, s, ptr(handle))
+    bind("destroy", None, handle)
+    bind("free_string", None, ct.c_void_p)
+    for name, args, out in (
+        ("devices", (), ct.c_void_p), ("device_limits", (s,), ct.c_void_p),
+        ("query_link", (s, s), ct.c_void_p), ("domain_members", (s,), ct.c_void_p),
+        ("supports_exec_target", (s, s), ct.c_int), ("has_collective_domain", (s,), ct.c_int),
+        ("estimate_move_us", (s, s, ct.c_uint64), ct.c_double),
+        ("estimate_collective_us", (s, s, ct.c_uint64), ct.c_double),
+        ("estimate_kernel_us", (s, s, ct.c_uint32, ct.c_uint32), ct.c_double),
+    ):
+        bind(name, ct.c_char_p, handle, *args, ptr(out))
+    return lib
+
+
+@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
+class NativeHwQuery:
+    """Read-only compiler snapshot; all query methods execute in HefraPythonCAPI."""
+
+    _lib: ct.CDLL
+    _handle: ct.c_void_p
+
+    def __init__(self, snapshot_json: str | bytes):
+        data = snapshot_json.encode("utf-8") if isinstance(snapshot_json, str) else snapshot_json
+        if not isinstance(data, bytes):
+            raise TypeError("expected snapshot JSON text or bytes")
+        lib = _native_api()
+        handle = ct.c_void_p()
+        error = lib.hefra_hw_query_create_from_json(_HwString.from_bytes(data), ct.byref(handle))
+        if error is not None:
+            raise ValueError(error.decode("utf-8", errors="replace"))
+        # Tie ownership to the handle, not the wrapper (including shallow copies).
+        finalize(handle, lib.hefra_hw_query_destroy, handle.value)
+        object.__setattr__(self, "_lib", lib)
+        object.__setattr__(self, "_handle", handle)
+
+    def _query(self, name, *args):
+        fn = getattr(self._lib, "hefra_hw_query_" + name)
+        # The final parameter is an output pointer of the registered type.
+        out = fn.argtypes[-1]._type_()
+        inputs = [_HwString.from_bytes(x.encode("utf-8")) if isinstance(x, str) else x for x in args]
+        error = fn(self._handle, *inputs, ct.byref(out))
+        if error is not None:
+            if name == "device_limits" and error == b"unknown device":
+                raise KeyError(args[0])
+            raise RuntimeError(error.decode("utf-8", errors="replace"))
+        if isinstance(out, ct.c_void_p):
+            try:
+                return json.loads(ct.string_at(out))
+            finally:
+                self._lib.hefra_hw_query_free_string(out)
+        return out.value
+
+    def devices(self) -> tuple[Device, ...]:
+        return tuple(Device(d["id"], d["backend"], tuple(d["exec_targets"]), d["node_id"],
+                            d["profile"], DeviceLimits(**d["limits"])) for d in self._query("devices"))
+
+    def supports_exec_target(self, dev: str, exec_target: str) -> bool:
+        return bool(self._query("supports_exec_target", dev, exec_target))
+
+    def device_limits(self, dev: str) -> DeviceLimits:
+        return DeviceLimits(**self._query("device_limits", dev))
+
+    def query_link(self, src_dev: str, dst_dev: str) -> LinkLegality | None:
+        link = self._query("query_link", src_dev, dst_dev)
+        return LinkLegality(**link) if link is not None else None
+
+    def has_collective_domain(self, domain_id: str) -> bool:
+        return bool(self._query("has_collective_domain", domain_id))
+
+    def domain_members(self, domain_id: str) -> tuple[str, ...]:
+        return tuple(self._query("domain_members", domain_id))
+
+    def estimate_move_us(self, src_dev: str, dst_dev: str, bytes: int) -> float:
+        return self._query("estimate_move_us", src_dev, dst_dev, _uint(bytes, "bytes", maximum=_U64_MAX))
+
+    def estimate_collective_us(self, domain_id: str, op: str, bytes: int) -> float:
+        return self._query("estimate_collective_us", domain_id, op, _uint(bytes, "bytes", maximum=_U64_MAX))
+
+    def estimate_kernel_us(self, dev: str, op: str, limbs: int, logN: int) -> float:
+        return self._query("estimate_kernel_us", dev, op, _uint(limbs, "limbs"), _uint(logN, "logN"))
 
 
 def load_query(target_path, profile_path=None, placement_path=None) -> HwQuery:

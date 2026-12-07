@@ -39,6 +39,8 @@ typedef struct HefraTocEntry {
 - 所有段引用仅使用整数 `id / offset / length`，严禁写入 `void*`、`size_t` 或编译器相关 struct padding；
 - `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数用规范十进制字符串，正有限 `binary64` Scale 统一用 16 字符小写十六进制 `scale_bits` 字符串；二进制格式固定小端 `u64`），显式携带 `feature_bits`（遇未识别/未启用特性如 v1 有理数重缩放或未授权的研究态 `rns.opaque_call` 须 fail-closed 拒载）、Plan 最终数值结论（如受未经数值审批的路线 B 核影响则记录为 `Unknown`）与物理存储格式 `residue_format`（`canonical_u32_le / canonical_u64_le`）；`PARAM_INDEX` 显式区分 4 类参数 scope：`raw`（紧凑原始权重）、`coeff`（`i64[N]` 舍入整数系数）、`pt`（RNS/NTT 明文）与 `evk`（评估密钥），部署包仅交付所选 Plan 实际用到的内容（Fat Bundle 按内容 SHA-256 共享，不强制同时打包三份表示）；
 - S0 单设备 CPU Plan：`EXEC_META.image_id` 引用内嵌 `CPU_ELF`，`cpu_launch_id` 引用专属 `RODATA` 中的小端 `HCL1` 记录（逐字段编码见 `runtime/include/hefra_rt/bundle.h`）。其中的目标指纹、入口名、launch 几何、队列及绑定跨度与 ELF 导出表在打开时校验；无参数挂载时传 `deployments=NULL`。整包可信 SHA-256 与 import allowlist 始终由部署方提供，不从包内推导。
+- S1 单设备 CPU Plan 可改用 `PLAN_META.dispatch_table_id` 引用专属 `RODATA` 中的小端 `HDS1`（不得混用 `HCL1`）：每个 `EXEC_META` 仅加载一次，每个调度点独立校验入口、绑定及长度规则；仍须整包可信 SHA-256，仅允许无部署或仅挂载参数。
+- `hal.dispatch(site_id)`、`hal.dispatch_c1` 至 `hal.dispatch_c4(site_id, 常量...)` 与 `hal.dispatch_range(start_site, count)` 均受 allowlist 约束；区间只接受零常量点，按序提交、逐点计数，遇错即停。
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
 - 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
 

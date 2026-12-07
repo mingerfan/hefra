@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,25 +23,41 @@ void le(Bytes &b, uint64_t n, unsigned bytes) {
   for (unsigned i = 0; i < bytes; ++i)
     b.push_back(uint8_t(n >> (8 * i)));
 }
+#if defined(__aarch64__)
+constexpr auto baseline = HEFRA_CPU_BASELINE_AARCH64;
+#else
+constexpr auto baseline = HEFRA_CPU_BASELINE_X86_64;
+#endif
+void binding(Bytes &b, const HefraSessionBinding &s) {
+  le(b, s.resource, 4);
+  le(b, s.format, 4);
+  for (auto n : {s.offset, s.length, s.min_bytes, s.bytes_per_constant}) le(b, n, 8);
+  le(b, s.constant_index, 4);
+  le(b, s.reserved, 4);
+}
+void entry(Bytes &b, const char *name) {
+  b.push_back(uint8_t(std::strlen(name)));
+  b.insert(b.end(), name, name + std::strlen(name));
+}
 Bytes launch() {
   auto b = text("HCL1");
   le(b, 1, 4);
-#if defined(__aarch64__)
-  le(b, HEFRA_CPU_BASELINE_AARCH64, 8);
-#else
-  le(b, HEFRA_CPU_BASELINE_X86_64, 8);
-#endif
+  le(b, baseline, 8);
   for (unsigned n : {2, 1, 1, 1, 1, 1, 0, 1, 1, 1})
     le(b, n, 4);
-  le(b, 0, 4); // arena, canonical_u64_le at offset 8
-  le(b, HEFRA_FORMAT_CANONICAL_U64_LE, 4);
-  for (unsigned n : {8, 16, 0, 8})
-    le(b, n, 8);
-  le(b, 0, 4); // min length = 0 + 8 * constants[0]
-  le(b, 0, 4);
-  b.push_back(8);
-  auto name = text("write_id");
-  b.insert(b.end(), name.begin(), name.end());
+  binding(b, {0, HEFRA_FORMAT_CANONICAL_U64_LE, 8, 16, 0, 8, 0, 0});
+  entry(b, "write_id");
+  return b;
+}
+// HCL1 contracts are in native export order. Keep the original one-record
+// wire fixture for the parser tests; describe both exports when loading the ELF.
+Bytes image_launch() {
+  auto b = launch();
+  b[4] = 2;
+  for (unsigned n : {1, 1, 1, 1, 1, 1, 0, 0, 0, 2}) le(b, n, 4);
+  binding(b, {0, HEFRA_FORMAT_CANONICAL_U64_LE, 0, 8, 8, 0, 0, 0});
+  binding(b, {0, HEFRA_FORMAT_RAW_BYTES, 8, 8, 8, 0, 0, 0});
+  entry(b, "advance");
   return b;
 }
 Bytes module() {
@@ -68,19 +86,14 @@ Bytes imports() {
 }
 constexpr char exec_meta[] =
     R"({"cpu_launch_id":10,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})";
-HefraStatus encode(const Bytes &wire, const Bytes &elf, Bytes &file, const std::string &exec = exec_meta) {
-  Bytes index{2, 0, 0, 0}, code = module(), im = imports(), exe = text(exec);
-  auto plan = text(
-      R"({"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","residue_format":"canonical_u64_le","resources":{"arena_alignment":64,"arena_bytes":"24","device_kind":"cpu","event_capacity":4,"queue_count":2,"staging_chunk_bytes":"0","staging_chunks":0,"target_sm":0,"workspace_bytes":"0"},"version":1,"vm_code_id":3})");
-  auto section = [](uint32_t kind, uint32_t id, const Bytes &b) -> HefraBundleSection {
-    return {kind, id, 1, b.data(), b.size()};
-  };
-  HefraBundleSection sections[]{section(1, 1, index), section(2, 2, plan), section(3, 3, code),
-                                section(4, 4, im),    section(6, 6, exe),  section(7, 7, elf),
-                                section(5, 10, wire)};
+HefraBundleSection section(uint32_t kind, uint32_t id, const Bytes &b) {
+  return {kind, id, 1, b.data(), b.size()};
+}
+using Sections = std::vector<HefraBundleSection>;
+HefraStatus serialize(const Sections &sections, Bytes &file) {
   uint8_t *data;
   size_t length;
-  auto st = hefra_bundle_serialize(sections, 7, &data, &length);
+  auto st = hefra_bundle_serialize(sections.data(), uint32_t(sections.size()), &data, &length);
   if (!st.code) {
     file.assign(data, data + length);
     hefra_bundle_free(data);
@@ -88,10 +101,18 @@ HefraStatus encode(const Bytes &wire, const Bytes &elf, Bytes &file, const std::
     check(!data && !length, "serializer published invalid bundle");
   return st;
 }
-void test(const Bytes &elf) {
+HefraStatus encode(const Bytes &wire, const Bytes &elf, Bytes &file, const std::string &exec = exec_meta) {
+  Bytes index{2, 0, 0, 0}, code = module(), im = imports(), exe = text(exec);
+  auto plan = text(
+      R"({"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","residue_format":"canonical_u64_le","resources":{"arena_alignment":64,"arena_bytes":"24","device_kind":"cpu","event_capacity":4,"queue_count":2,"staging_chunk_bytes":"0","staging_chunks":0,"target_sm":0,"workspace_bytes":"0"},"version":1,"vm_code_id":3})");
+  return serialize({section(1, 1, index), section(2, 2, plan), section(3, 3, code), section(4, 4, im),
+                    section(6, 6, exe), section(7, 7, elf), section(5, 10, wire)}, file);
+}
+void test_hcl1(const Bytes &elf) {
   auto wire = launch();
   Bytes file;
   check(wire.size() == 113, "wrong test wire layout");
+  must(encode(wire, elf, file));
   for (size_t n = 0; n < wire.size(); ++n)
     check(encode(Bytes(wire.begin(), wire.begin() + n), elf, file).code, "accepted truncated HCL1");
   auto corrupt = [&](size_t offset, uint8_t value) {
@@ -114,7 +135,7 @@ void test(const Bytes &elf) {
   trailing.push_back(0);
   check(encode(trailing, elf, file).code, "accepted trailing HCL1 data");
   std::string wrong_ref = exec_meta;
-  wrong_ref[wrong_ref.find("\"image_id\":7") + 11] = '4';
+  wrong_ref[wrong_ref.find("\"image_id\":7") + std::strlen("\"image_id\":")] = '4';
   check(encode(wire, elf, file, wrong_ref).code, "accepted non-ELF reference");
 
   uint8_t digest[32];
@@ -132,6 +153,7 @@ void test(const Bytes &elf) {
     must(hefra_bundle_sha256(file.data(), file.size(), digest)); // trusted local fixture only
     options.bundle_sha256 = digest;
   };
+  wire = image_launch();
   auto bad = wire;
   bad.back() = 'x'; // valid contract but not the queried export
   approve(bad);
@@ -168,6 +190,350 @@ void test(const Bytes &elf) {
   check(hefra_session_invoke(s, 0, &args).code && result == 3, "ignored dynamic binding minimum");
   hefra_session_destroy(s);
 }
+
+// HDS1 records are in site order, NOT native export order. No host structs
+// (or their padding/pointers) are copied to the wire.
+struct Site {
+  uint32_t ordinal, queue, grid_x, constants;
+  std::vector<HefraSessionBinding> bindings;
+  const char *name;
+};
+Site writer(uint64_t offset, uint64_t base) {
+  return {0, 1, 2, 1, {{0, HEFRA_FORMAT_CANONICAL_U64_LE, offset, 16, base, 8, 0, 0}}, "write_id"};
+}
+Site advance(uint64_t dst, uint64_t length, uint32_t src_resource, uint64_t src_offset) {
+  return {1, 0, 1, 0, {{0, HEFRA_FORMAT_CANONICAL_U64_LE, dst, length, 8, 0, 0, 0},
+                       {src_resource, HEFRA_FORMAT_RAW_BYTES, src_offset, 8, 8, 0, 0, 0}}, "advance"};
+}
+Bytes schedule(const std::vector<Site> &sites, uint64_t hash = baseline) {
+  auto b = text("HDS1");
+  le(b, 1, 4);
+  le(b, 0, 4);
+  le(b, sites.size(), 4);
+  le(b, hash, 8);
+  for (const auto &s : sites) {
+    for (uint32_t field : {6u, s.ordinal, 0u, s.queue, s.grid_x, 1u, 1u, 1u, 1u, 1u,
+                           0u, s.constants, uint32_t(s.bindings.size()), 0u}) le(b, field, 4);
+    for (const auto &span : s.bindings) binding(b, span);
+    entry(b, s.name);
+  }
+  return b;
+}
+
+// Export a tiny forwarding function per builtin, so the caller can drive
+// bounds/arity cases without manufacturing different VM code for each one.
+struct Builtin { const char *name; uint8_t args, results; };
+constexpr Builtin single{"hal.dispatch", 1, 0}, range{"hal.dispatch_range", 2, 0},
+    c1{"hal.dispatch_c1", 2, 0}, read{read_word, 2, 1}, load{"param.load", 1, 0};
+struct Program {
+  Bytes code = text("HVM1"), im = text("HIM1");
+  std::vector<const char *> allow;
+  Program(std::initializer_list<Builtin> imports) {
+    const auto count = uint8_t(imports.size());
+    code.insert(code.end(), {count, 255, 0, 0});
+    im.push_back(count);
+    Bytes bodies;
+    for (auto fn : imports) {
+      Bytes body{HEFRA_VM_CALL_IMPORT, uint8_t(allow.size())};
+      allow.push_back(fn.name);
+      entry(im, fn.name);
+      im.insert(im.end(), {fn.args, 0, fn.results, 0});
+      auto regs = uint8_t(fn.args + fn.results);
+      for (uint8_t r = 0; r < regs; ++r) body.push_back(r);
+      body.push_back(HEFRA_VM_RETURN);
+      if (fn.results) body.push_back(fn.args);
+      code.insert(code.end(), {1, regs, 0, fn.args, 0, fn.results, 0});
+      le(code, body.size(), 4);
+      bodies.insert(bodies.end(), body.begin(), body.end());
+    }
+    code.insert(code.end(), bodies.begin(), bodies.end());
+  }
+};
+constexpr char plan_meta[] =
+    R"({"dispatch_table_id":10,"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","residue_format":"canonical_u64_le","resources":{"arena_alignment":64,"arena_bytes":"2048","device_kind":"cpu","event_capacity":4,"queue_count":2,"staging_chunk_bytes":"0","staging_chunks":0,"target_sm":0,"workspace_bytes":"0"},"version":1,"vm_code_id":3})";
+constexpr char image_meta[] =
+    R"({"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})";
+struct ScheduledBundle {
+  const Bytes &elf;
+  Program vm;
+  Bytes wire;
+  std::string plan = plan_meta, exec = image_meta;
+  Bytes index{2, 0, 0, 0};
+  HefraStatus encode(Bytes &file, Sections extra = {}) const {
+    auto p = text(plan), x = text(exec);
+    extra.insert(extra.end(), {section(1, 1, index), section(2, 2, p), section(3, 3, vm.code),
+                               section(4, 4, vm.im), section(6, 6, x), section(7, 7, elf),
+                               section(5, 10, wire)});
+    return serialize(extra, file);
+  }
+};
+using Session = std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)>;
+struct Approved {
+  Bytes file;
+  uint8_t digest[32];
+  HefraSessionOptions opts{};
+  Approved(const Approved &) = delete; // opts borrows digest
+  Approved &operator=(const Approved &) = delete;
+  explicit Approved(const ScheduledBundle &bundle, Sections extra = {}) {
+    must(bundle.encode(file, extra));
+    must(hefra_bundle_sha256(file.data(), file.size(), digest)); // trusted local fixture only
+    opts.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+    opts.struct_size = sizeof(opts);
+    opts.bundle_sha256 = digest;
+    opts.allowlist = bundle.vm.allow.data();
+    opts.allow_count = uint32_t(bundle.vm.allow.size());
+  }
+  HefraStatus open(HefraSession **out) const {
+    return hefra_session_open(file.data(), file.size(), &opts, out);
+  }
+  Session open() const {
+    HefraSession *s;
+    must(open(&s));
+    return {s, hefra_session_destroy};
+  }
+  void reject(const char *why) const {
+    HefraSession *s;
+    check(open(&s).code && !s, why);
+  }
+};
+HefraStatus invoke(const Session &s, uint32_t fn, std::initializer_list<int64_t> in, int64_t *out = nullptr) {
+  HefraHostCallArgs args{in.begin(), uint32_t(in.size()), nullptr, 0, out, uint32_t(out != nullptr), nullptr, 0};
+  return hefra_session_invoke(s.get(), fn, &args);
+}
+HefraSessionStats stats(const Session &s) {
+  HefraSessionStats st{};
+  must(hefra_session_inspect(s.get(), &st));
+  return st;
+}
+void test_many_sites(const Bytes &elf) {
+  constexpr int64_t count = 129;
+  std::vector<Site> sites;
+  for (int64_t i = 0; i < count; ++i) {
+    // Distinct destination lengths carry expected results 1..129. The addend
+    // is the zero word immediately beyond the longest span; queues alternate.
+    sites.push_back(advance(0, 8 * (i + 1), 0, 8 * count));
+    sites.back().queue = uint32_t(i % 2);
+  }
+  ScheduledBundle bundle{elf, {single, range}, schedule(sites)};
+  Approved a(bundle);
+  a.opts.bundle_sha256 = nullptr;
+  a.reject("opened HDS1 without trusted digest");
+  a.opts.bundle_sha256 = a.digest;
+  a.digest[0] ^= 1;
+  a.reject("opened HDS1 with wrong trusted digest");
+  a.digest[0] ^= 1;
+  a.opts.allowlist = nullptr;
+  a.opts.allow_count = 0;
+  a.reject("linked HDS1 builtins without an allowlist");
+  a.opts.allowlist = bundle.vm.allow.data();
+  a.opts.allow_count = 1;
+  a.reject("linked dispatch_range without allowlist grant");
+  a.opts.allow_count = 2;
+  auto s = a.open();
+  Bytes{}.swap(a.file);
+  check(!stats(s).dispatch_submissions, "dry-run submitted a kernel");
+  must(invoke(s, 0, {0}));
+  must(invoke(s, 1, {1, count - 1})); // advance checks the exact accumulated value in the ELF
+  auto st = stats(s);
+  check(st.dispatch_submissions == count && st.invocations_completed == 2 && !st.quarantined,
+        "incorrect HDS1 range accounting");
+  // The final site expects exactly 129, not 130. This negative control also
+  // catches a no-op dispatcher that only updates the submission counter.
+  check(invoke(s, 0, {count - 1}).code, "replayed final step without detecting wrong result");
+  // A range that starts at site 1 on a fresh (zero) accumulator fails on
+  // its first kernel. Do not admit any of the remaining sites after failure.
+  Approved fresh(bundle);
+  s = fresh.open();
+  check(invoke(s, 1, {1, count - 1}).code && stats(s).dispatch_submissions == 1,
+        "dispatch_range did not stop at the first failed kernel");
+}
+void test_site_contracts(const Bytes &elf) {
+  // Two distinct sites of ordinal 0: identical native ABI, different spans
+  // and different maximum c0 (2 vs 1). Site 2 consumes site 0's result.
+  auto first = writer(0, 8), second = writer(16, 4);
+  first.bindings[0].bytes_per_constant = 4;
+  ScheduledBundle bundle{elf, {single, range, c1, read},
+                         schedule({first, second, advance(32, 24, 0, 0)})};
+  Approved a(bundle);
+  auto s = a.open();
+  must(invoke(s, 2, {0, 2}));
+  must(invoke(s, 2, {1, 1}));
+  must(invoke(s, 0, {2}));
+  int64_t offset = 0;
+  for (int64_t expected : {2, 3, 1, 2, 3}) {
+    int64_t result = -1;
+    must(invoke(s, 3, {0, offset}, &result));
+    check(result == expected, "incorrect per-site binding or native result");
+    offset += 8;
+  }
+  check(invoke(s, 2, {1, 2}).code, "ignored stricter dynamic minimum at second write_id site");
+  auto st = stats(s);
+  check(st.quarantined && st.dispatch_submissions == 3 && st.invocations_completed == 8,
+        "failed dynamic check submitted work");
+  s.reset();
+  auto reject_call = [&](unsigned fn, std::initializer_list<int64_t> args, const char *why) {
+    auto fresh = a.open(); // an invoke failure quarantines the session
+    check(invoke(fresh, fn, args).code, why);
+    auto failed = stats(fresh);
+    check(failed.quarantined && !failed.invocations_completed && !failed.dispatch_submissions,
+          "invalid HDS1 call submitted work");
+  };
+  reject_call(0, {0}, "dispatch accepted c1 site");
+  reject_call(1, {1, 1}, "dispatch_range accepted c1 site");
+  reject_call(2, {2, 0}, "dispatch_c1 accepted zero-constant site");
+  reject_call(0, {3}, "dispatch accepted out-of-range site");
+  reject_call(2, {-1, 0}, "dispatch_c1 accepted negative site");
+  reject_call(1, {2, 0}, "dispatch_range accepted empty range");
+  reject_call(1, {2, 2}, "dispatch_range ran past the last site");
+  reject_call(1, {2, INT64_MAX}, "dispatch_range accepted excessive count");
+  reject_call(1, {-1, 1}, "dispatch_range accepted negative start");
+}
+
+void replace_field(std::string &json, const std::string &from, const char *to) {
+  json.replace(json.find(from), from.size(), to);
+}
+void test_bad_schedules(const Bytes &elf) {
+  const auto wire = schedule({writer(0, 0)});
+  ScheduledBundle b{elf, {c1}, wire};
+  Bytes file;
+  must(b.encode(file));
+  for (size_t n = 0; n < wire.size(); ++n) {
+    b.wire.assign(wire.begin(), wire.begin() + n);
+    check(b.encode(file).code, "accepted truncated HDS1");
+  }
+  b.wire = wire;
+  b.wire.push_back(0);
+  check(b.encode(file).code, "accepted trailing HDS1 bytes");
+  auto corrupt = [&](size_t offset, uint8_t value, const char *why) {
+    b.wire = wire;
+    b.wire.at(offset) = value;
+    check(b.encode(file).code, why);
+  };
+  constexpr size_t site = 24, span = site + 56;
+  corrupt(0, 'X', "accepted wrong HDS1 magic");
+  corrupt(4, 2, "accepted unknown HDS1 version");
+  corrupt(8, 1, "accepted HDS1 flags");
+  corrupt(12, 0, "accepted empty HDS1");
+  corrupt(16, wire[16] ^ 1, "accepted unknown HDS1 CPU profile");
+  corrupt(site + 8, 1, "accepted nonzero rank");
+  corrupt(site + 12, 2, "accepted queue outside plan");
+  corrupt(site + 16, 0, "accepted empty grid");
+  corrupt(site + 52, 1, "accepted reserved site bits");
+  corrupt(span, 2, "accepted undeclared parameter slot");
+  corrupt(span + 4, HEFRA_FORMAT_CANONICAL_U32_LE, "accepted mismatched residue format");
+  corrupt(span + 8, 1, "accepted partial element offset");
+  corrupt(span + 40, 1, "accepted out-of-range constant index");
+  corrupt(span + 44, 1, "accepted reserved binding bits");
+  b.wire = schedule({writer(2040, 0)});
+  check(b.encode(file).code, "accepted binding past arena end");
+  b.wire = wire;
+  b.wire[site] = 8;
+  auto other_exec = text(image_meta);
+  check(b.encode(file, {section(6, 8, other_exec)}).code, "accepted executable not listed by plan");
+
+  b.wire = wire;
+  replace_field(b.plan, "\"dispatch_table_id\":10", "\"dispatch_table_id\":4");
+  check(b.encode(file).code, "accepted non-RODATA schedule reference");
+  b.plan = plan_meta;
+  replace_field(b.plan, "},\"version\"", "},\"rodata_id\":10,\"version\"");
+  check(b.encode(file).code, "accepted schedule as VM constants");
+  b.plan = plan_meta;
+  check(b.encode(file, {section(5, 10, wire)}).code, "accepted duplicate RODATA id");
+  le(b.index, 12, 4);
+  auto other_plan = text(plan_meta);
+  check(b.encode(file, {section(2, 12, other_plan)}).code, "accepted schedule shared by two plans");
+  std::string vm_only = plan_meta;
+  replace_field(vm_only, "\"dispatch_table_id\":10,", "");
+  replace_field(vm_only, "},\"version\"", "},\"rodata_id\":10,\"version\"");
+  other_plan = text(vm_only);
+  check(b.encode(file, {section(2, 12, other_plan)}).code, "accepted another plan's schedule as VM constants");
+  b.index.resize(4);
+  b.exec = exec_meta;
+  replace_field(b.exec, "\"cpu_launch_id\":10", "\"cpu_launch_id\":11");
+  auto hcl = image_launch();
+  check(b.encode(file, {section(5, 11, hcl)}).code, "accepted HDS1 mixed with valid HCL1");
+  b.exec = image_meta;
+  replace_field(b.exec, "\"image_id\":7,", "");
+  check(b.encode(file).code, "accepted HDS1 without embedded image");
+}
+void test_native_link(const Bytes &elf) {
+  const auto first = writer(0, 0), last = advance(32, 24, 0, 0);
+  ScheduledBundle b{elf, {c1}, schedule({first, last})};
+  // Only dispatch_c1 is imported. Even the last (zero-constant) site must
+  // match the actual export table and pass its dry-run BEFORE open returns.
+  Approved(b).open(); // positive control: importing only dispatch_c1 is legal
+  auto reject_site = [&](const Site &bad, const char *why) {
+    b.wire = schedule({first, bad});
+    Approved(b).reject(why);
+  };
+  auto bad = last;
+  bad.ordinal = 2;
+  reject_site(bad, "opened HDS1 with invalid native ordinal");
+  bad = last;
+  bad.name = "absent";
+  reject_site(bad, "opened HDS1 with wrong native entry name");
+  bad = last;
+  bad.constants = 1;
+  reject_site(bad, "opened HDS1 with wrong native constant count");
+  bad = last;
+  bad.bindings[1].offset = 32;
+  reject_site(bad, "opened HDS1 with overlapping bindings");
+  b.wire = schedule({first, last}, baseline == HEFRA_CPU_BASELINE_X86_64 ? HEFRA_CPU_BASELINE_AARCH64
+                                                                        : HEFRA_CPU_BASELINE_X86_64);
+  Approved(b).reject("loaded HDS1 targeting a different CPU");
+}
+void test_mounts_only(const Bytes &elf) {
+  ScheduledBundle b{elf, {load, single, read}, schedule({advance(0, 32, 2, 0)})};
+  replace_field(b.plan, "\"numerical_status\":\"Unknown\",", "\"numerical_status\":\"Unknown\",\"param_index_id\":9,");
+  replace_field(b.plan, "\"staging_chunk_bytes\":\"0\",\"staging_chunks\":0",
+                "\"staging_chunk_bytes\":\"8\",\"staging_chunks\":1");
+  // Immutable eight-byte little-endian 3, also named by its trusted manifest.
+  const uint64_t weight = 3;
+  auto param = text(R"({"entries":[{"byte_length":"8","content_id":"35be322d094f9d154a8aba4733b8497f180353bd7ae7b0a15f90b586b549f28b","scope":"raw","slot_bytes":"8","spans":[{"byte_length":"8","dst_byte_offset":"0","src_byte_offset":"0"}]}],"feature_bits":"0","residue_format":"canonical_u64_le","version":1})");
+  Bytes manifest;
+  must(serialize({section(9, 25, param)}, manifest));
+  auto close_file = [](FILE *f) { std::fclose(f); };
+  std::unique_ptr<FILE, decltype(close_file)> tmp(std::tmpfile(), close_file);
+  check(tmp && std::fwrite(&weight, sizeof(weight), 1, tmp.get()) == 1 && !std::fflush(tmp.get()),
+        "cannot create parameter fixture");
+  auto path = "/proc/self/fd/" + std::to_string(fileno(tmp.get()));
+  HefraSessionMount mount{path.c_str(), 0, HEFRA_FORMAT_RAW_BYTES};
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, manifest.data(), manifest.size(), 25, 1, &mount};
+  Approved a(b, {section(9, 9, param)});
+  a.reject("opened HDS1 without required mount");
+  a.opts.deployments = &d;
+  a.opts.deployment_count = 1;
+
+  // Supply an otherwise valid legacy sidecar for this very ELF: a deployment
+  // may supply mounts but must not replace (or silently ignore) the schedule.
+  Bytes legacy;
+  must(encode(image_launch(), elf, legacy));
+  HefraVerifiedBundle *v;
+  must(hefra_bundle_verify(legacy.data(), legacy.size(), 0, &v));
+  std::unique_ptr<HefraVerifiedBundle, decltype(&hefra_bundle_destroy)> keep(v, hefra_bundle_destroy);
+  HefraSessionExecutable x;
+  must(hefra_bundle_cpu_launch(v, 6, &x, &d.cpu_target_hash));
+  d.exec_count = 1;
+  d.executables = &x;
+  a.reject("accepted external executable override with HDS1 mounts");
+  d.exec_count = 0;
+  a.reject("accepted non-null external executables with zero count");
+  d.executables = nullptr;
+  d.cpu_target_hash = 0;
+  auto s = a.open();
+  tmp.reset(); // session retained its own read handle
+  HefraSessionInspection info{};
+  must(hefra_session_inspect_full(s.get(), &info));
+  check(!info.validation_bytes_read && !info.stats.file_bytes_read && info.stats.slot_bytes == 8,
+        "incorrect mounts-only reservation or validation I/O");
+  must(invoke(s, 0, {0})); // load the raw parameter into resource 2
+  must(invoke(s, 1, {0})); // advance reads the mounted value
+  int64_t result = -1;
+  must(invoke(s, 2, {0, 0}, &result));
+  auto st = stats(s);
+  check(result == 4 && st.file_bytes_read == 8 && st.parameter_loads == 1 && st.dispatch_submissions == 1,
+        "HDS1 dispatch did not consume mounted parameter");
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -175,7 +541,12 @@ int main(int argc, char **argv) {
     std::ifstream f(argv[1], std::ios::binary);
     check(f.good(), "cannot read CPU ELF fixture");
     Bytes elf{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-    test(elf);
+    test_hcl1(elf);
+    test_many_sites(elf);
+    test_site_contracts(elf);
+    test_bad_schedules(elf);
+    test_native_link(elf);
+    test_mounts_only(elf);
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

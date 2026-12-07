@@ -23,8 +23,13 @@ struct CpuLaunch {
   std::vector<HefraSessionKernel> kernels;
   std::vector<std::vector<HefraSessionBinding>> bindings; // owns kernels[i].bindings
 };
+struct OwnedDispatchTable {
+  hefra::rt::DispatchTable table;
+  std::vector<std::vector<HefraSessionBinding>> bindings; // owns sites[i].launch.bindings
+};
 struct Metadata {
   HefraBundleMetadata fields{};
+  uint32_t dispatch_table_id = 0;
   std::vector<uint32_t> executables, ranks;
   uint32_t transport = HEFRA_PLAN_TRANSPORT_NONE;
 };
@@ -32,6 +37,7 @@ struct Metadata {
 struct HefraVerifiedBundle {
   std::map<uint32_t, Metadata> meta;
   std::map<uint32_t, CpuLaunch> cpu_launches; // keyed by EXEC_META id
+  std::map<uint32_t, OwnedDispatchTable> dispatch_tables; // keyed by PLAN_META id
   std::vector<HefraBundleSection> sections;
   std::map<uint32_t, uint32_t> ordinals;
   std::map<uint32_t, std::vector<HefraParamRequirement>> params;
@@ -396,6 +402,7 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
   return r;
 }
 void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t enabled, Metadata &m) {
+  if (f.opt("dispatch_table_id")) m.dispatch_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   if (f.opt("exec_meta_ids")) {
     std::set<uint32_t> ids;
     j.array([&] {
@@ -421,71 +428,142 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
   if (f.opt("vm_code_id")) m.fields.vm_code_id = link(v, j.u32(), HEFRA_SECTION_VM_CODE);
 }
 
-// HCL1 is independent of native struct layout and section alignment. Check the
-// remaining byte budget before every allocation driven by a wire count.
-void parse_cpu_launch(const HefraBundleSection &wire, uint32_t residue, CpuLaunch &out) {
-  const uint8_t *p = wire.data;
-  size_t left = wire.length;
-  auto take = [&](size_t n) {
-    check(n <= left, "truncated HCL1 records");
+// HCL1 and HDS1 are independent of native struct layout and section alignment.
+// Check the remaining byte budget before every allocation driven by a wire count.
+struct LaunchReader {
+  const uint8_t *p;
+  size_t left;
+  explicit LaunchReader(const HefraBundleSection &wire) : p(wire.data), left(wire.length) {
+    check(left <= kMaxMetadataBytes, "CPU launch section too large");
+  }
+  const uint8_t *take(size_t n) {
+    check(n <= left, "truncated CPU launch records");
     const uint8_t *record = p;
     p += n;
     left -= n;
     return record;
-  };
-  check(left <= kMaxMetadataBytes, "HCL1 too large");
-  const auto *header = take(16);
-  check(!std::memcmp(header, "HCL1", 4), "invalid CPU launch magic/version");
-  const uint32_t count = le32(header + 4);
-  out.target_hash = le64(header + 8);
-  check(out.target_hash == HEFRA_CPU_BASELINE_X86_64 || out.target_hash == HEFRA_CPU_BASELINE_AARCH64,
-        "unknown HCL1 CPU profile");
-  check(count && count <= 4096 && count <= left / 40, "invalid HCL1 kernel count");
-  out.kernels.resize(count);
-  out.bindings.resize(count);
-  auto dims = [](uint32_t (&dst)[3], const uint8_t *src) {
-    uint64_t product = 1;
-    for (unsigned j = 0; j < 3; ++j) {
-      dst[j] = le32(src + 4 * j);
-      check(dst[j] && product <= UINT64_MAX / dst[j], "invalid HCL1 dimensions");
-      product *= dst[j];
-    }
-  };
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto *k = take(40);
-    auto &kernel = out.kernels[i];
-    dims(kernel.grid, k);
-    dims(kernel.block, k + 12);
-    kernel.shared_bytes = le32(k + 24);
-    kernel.queue = le32(k + 28);
-    kernel.constant_count = le32(k + 32);
-    kernel.binding_count = le32(k + 36);
-    check(!kernel.shared_bytes && kernel.queue < 64 && kernel.constant_count <= 64 &&
-              kernel.binding_count <= 4096 && kernel.binding_count <= left / 48,
-          "invalid HCL1 kernel contract");
-    auto &bindings = out.bindings[i];
-    bindings.resize(kernel.binding_count);
+  }
+  // Both layouts have contiguous geometry (grid, block, shared_bytes) and
+  // arity (constant_count, binding_count), but put queue at different offsets.
+  View kernel(const uint8_t *geometry, const uint8_t *arity, uint32_t residue, HefraSessionKernel &k,
+              std::vector<HefraSessionBinding> &bindings) {
+    auto dims = [](uint32_t (&dst)[3], const uint8_t *src) {
+      uint64_t product = 1;
+      for (unsigned j = 0; j < 3; ++j) {
+        dst[j] = le32(src + 4 * j);
+        check(dst[j] && product <= UINT64_MAX / dst[j], "invalid CPU launch dimensions");
+        product *= dst[j];
+      }
+    };
+    dims(k.grid, geometry);
+    dims(k.block, geometry + 12);
+    k.shared_bytes = le32(geometry + 24);
+    k.constant_count = le32(arity);
+    k.binding_count = le32(arity + 4);
+    check(!k.shared_bytes && k.queue < 64 && k.constant_count <= 64 &&
+              k.binding_count <= 4096 && left >= 2 && k.binding_count <= (left - 2) / 48,
+          "invalid CPU launch contract");
+    bindings.resize(k.binding_count);
     for (auto &b : bindings) {
       const auto *r = take(48);
       b = {le32(r), le32(r + 4), le64(r + 8), le64(r + 16), le64(r + 24), le64(r + 32),
            le32(r + 40), le32(r + 44)};
       bool canonical = b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE;
       check(!b.reserved && b.format <= HEFRA_FORMAT_F32_LE && (!canonical || b.format == residue),
-            "invalid HCL1 binding format/flags");
+            "invalid CPU binding format/flags");
       const unsigned width = b.format == HEFRA_FORMAT_RAW_BYTES ? 1 :
                              b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_F32_LE ? 4 : 8;
       check(b.length && b.length <= UINT64_MAX - b.offset && b.length >= b.min_bytes &&
                 b.offset % width == 0 && b.length % width == 0 &&
-                (b.bytes_per_constant ? b.constant_index < kernel.constant_count : !b.constant_index),
-            "invalid HCL1 binding range/length rule");
+                (b.bytes_per_constant ? b.constant_index < k.constant_count : !b.constant_index),
+            "invalid CPU binding range/length rule");
     }
-    kernel.bindings = bindings.empty() ? nullptr : bindings.data();
+    k.bindings = bindings.empty() ? nullptr : bindings.data();
     uint8_t length = *take(1);
     View entry(reinterpret_cast<const char *>(take(length)), length);
-    check(identifier(entry), "invalid HCL1 entry_name");
-    out.entry_names.push_back(entry);
+    check(identifier(entry), "invalid CPU entry_name");
+    return entry;
   }
-  check(!left, "trailing bytes in HCL1 records");
+};
+
+uint64_t cpu_profile(const uint8_t *field) {
+  uint64_t hash = le64(field);
+  check(hash == HEFRA_CPU_BASELINE_X86_64 || hash == HEFRA_CPU_BASELINE_AARCH64, "unknown CPU profile");
+  return hash;
+}
+void parse_cpu_launch(const HefraBundleSection &wire, uint32_t residue, CpuLaunch &out) {
+  LaunchReader in(wire);
+  const auto *header = in.take(16);
+  check(!std::memcmp(header, "HCL1", 4), "invalid CPU launch magic/version");
+  const uint32_t count = le32(header + 4);
+  out.target_hash = cpu_profile(header + 8);
+  check(count && count <= 4096 && count <= in.left / 42, "invalid HCL1 kernel count");
+  out.kernels.resize(count);
+  out.bindings.resize(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto *k = in.take(40);
+    out.kernels[i].queue = le32(k + 28);
+    out.entry_names.push_back(in.kernel(k, k + 32, residue, out.kernels[i], out.bindings[i]));
+  }
+  check(!in.left, "trailing bytes in HCL1 records");
+}
+
+// The PARAM_INDEX descriptors and their agreement with the plan's residue
+// format have already been verified. No mount or parameter payload is needed.
+void check_site_binding(const HefraSessionBinding &b, const HefraBundleMetadata &plan,
+                        const std::vector<HefraParamRequirement> *params) {
+  uint64_t bytes;
+  if (b.resource < 2) {
+    bytes = b.resource == 0 ? plan.resources.arena_bytes : plan.resources.workspace_bytes;
+  } else {
+    uint32_t slot = b.resource - 2;
+    check(params && slot < params->size(), "unknown HDS1 parameter slot");
+    const auto &param = (*params)[slot];
+    bytes = param.slot_bytes;
+    const auto &d = param.descriptor;
+    uint32_t format = plan.residue_format; // pt, evk
+    if (d.scope == "coeff") format = HEFRA_FORMAT_I64_LE;
+    if (d.scope == "raw") {
+      format = d.dtype == "f64_le" ? HEFRA_FORMAT_F64_LE :
+               d.dtype == "f32_le" ? HEFRA_FORMAT_F32_LE : HEFRA_FORMAT_RAW_BYTES;
+    }
+    check(b.format == format, "wrong HDS1 parameter binding format");
+  }
+  check(b.offset <= bytes && b.length <= bytes - b.offset, "HDS1 binding exceeds plan resource");
+}
+void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, OwnedDispatchTable &out) {
+  const auto &p = plan.fields;
+  check(p.resources.device_kind == HEFRA_PLAN_CPU && plan.ranks.empty(),
+        "HDS1 requires a single CPU without a collective domain");
+  std::set<uint32_t> authorized(plan.executables.begin(), plan.executables.end());
+  for (uint32_t id : authorized) {
+    check(!v.cpu_launches.count(id), "HDS1 plan also references HCL1");
+    link(v, v.meta.at(id).fields.image_id, HEFRA_SECTION_CPU_ELF);
+  }
+  const auto *params = p.param_index_id ? &v.params.at(p.param_index_id) : nullptr;
+  LaunchReader in(target(v, plan.dispatch_table_id));
+  const auto *header = in.take(24);
+  check(!std::memcmp(header, "HDS1", 4) && le32(header + 4) == 1 && le32(header + 8) == 0,
+        "invalid HDS1 magic/version/flags");
+  uint32_t count = le32(header + 12);
+  out.table.cpu_target_hash = cpu_profile(header + 16);
+  check(count && count <= 16384 && count <= in.left / 58, "invalid HDS1 site count");
+  out.table.sites.resize(count);
+  out.bindings.resize(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto *s = in.take(56);
+    auto &site = out.table.sites[i];
+    site.exec_meta_id = le32(s);
+    site.kernel_ordinal = le32(s + 4);
+    site.launch.queue = le32(s + 12);
+    check(authorized.count(site.exec_meta_id), "HDS1 executable not in plan");
+    check(!le32(s + 8) && !le32(s + 52), "invalid HDS1 rank/reserved");
+    check(site.launch.queue < p.resources.queue_count, "invalid HDS1 queue");
+    site.entry_name = in.kernel(s + 16, s + 44, p.residue_format, site.launch, out.bindings[i]);
+    for (const auto &b : out.bindings[i])
+      check_site_binding(b, p, params);
+  }
+  check(!in.left, "trailing bytes in HDS1 records");
 }
 
 void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
@@ -512,12 +590,14 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
     switch (s.kind) {
     case HEFRA_SECTION_PLAN_META:
       parse_plan_meta(v, j, f, enabled, m);
+      if (m.dispatch_table_id)
+        check(launch_sections.insert(m.dispatch_table_id).second, "CPU launch section has multiple owners");
       break;
     case HEFRA_SECTION_EXEC_META: {
       uint32_t launch_id = 0;
       if (f.opt("cpu_launch_id")) {
         launch_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
-        check(launch_sections.insert(launch_id).second, "HCL1 section referenced by multiple executables");
+        check(launch_sections.insert(launch_id).second, "CPU launch section has multiple owners");
       }
       feature_bits(j, f, enabled, m);
       if (f.opt("image_id")) {
@@ -557,7 +637,9 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
     for (auto id : kv.second.executables)
       compatible(id);
     if (plan.param_index_id) compatible(plan.param_index_id);
-    check(!launch_sections.count(plan.rodata_id), "HCL1 section reused as VM constants");
+    check(!launch_sections.count(plan.rodata_id), "CPU launch section reused as VM constants");
+    if (kv.second.dispatch_table_id)
+      parse_dispatch_table(v, kv.second, v.dispatch_tables[kv.first]);
   }
 }
 
@@ -702,6 +784,10 @@ extern "C" HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, 
   out->exec_meta_count = static_cast<uint32_t>(it->second.executables.size());
   out->exec_meta_ids = it->second.executables.data();
   return {};
+}
+const hefra::rt::DispatchTable *hefra::rt::dispatch_table(const HefraVerifiedBundle &v, uint32_t plan_id) {
+  auto it = v.dispatch_tables.find(plan_id);
+  return it == v.dispatch_tables.end() ? nullptr : &it->second.table;
 }
 std::string_view hefra::rt::cpu_entry_name(const HefraVerifiedBundle &v, uint32_t id, uint32_t ordinal) {
   auto it = v.cpu_launches.find(id);

@@ -132,6 +132,18 @@ struct Dispatch {
   Dim3 grid, block;
   Executable exe;
   std::vector<HefraBindingSpan> spans;
+  std::vector<LengthRule> site_rules; // HDS1 only; never shared by kernel ordinal
+
+  void record(CommandBuffer cb, const std::vector<uint64_t> &constants) const {
+    require(constants.size() == constant_count, "dispatch site constant count mismatch");
+    for (size_t j = 0; j < site_rules.size(); ++j) {
+      const auto &r = site_rules[j];
+      require(covers_binding_minimum(spans[j].length, r.base, r.multiplier,
+                                     r.multiplier ? constants[r.index] : 0),
+              "dispatch site binding below required byte length");
+    }
+    must(cb->dispatch(exe, ordinal, grid, block, shared, spans, constants));
+  }
 };
 struct Rank {
   State *session = nullptr;
@@ -189,14 +201,40 @@ void Rank::submit(CommandBuffer cb, uint32_t q) {
   must(device->queue_execute(q, session->last, std::move(cb), next));
   session->last = std::move(next);
 }
+void submit_dispatch(const Dispatch &op, const std::vector<uint64_t> &constants) {
+  auto cb = op.rank->begin();
+  op.record(cb, constants);
+  op.rank->submit(std::move(cb), op.queue);
+  ++op.rank->session->stats.dispatch_submissions;
+}
 void dispatch(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &op = *static_cast<Dispatch *>(data);
-    auto cb = op.rank->begin();
-    std::vector<uint64_t> constants(a->i64_args, a->i64_args + a->num_i64_args);
-    must(cb->dispatch(op.exe, op.ordinal, op.grid, op.block, op.shared, op.spans, constants));
-    op.rank->submit(std::move(cb), op.queue);
-    ++op.rank->session->stats.dispatch_submissions;
+    std::vector<uint64_t> constants;
+    if (a->num_i64_args) constants.assign(a->i64_args, a->i64_args + a->num_i64_args);
+    submit_dispatch(*static_cast<Dispatch *>(data), constants);
+  });
+}
+void dispatch_site(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &rank = *static_cast<Rank *>(data);
+    const uint64_t site = a->i64_args[0]; // negative i64s are out of range as u64
+    require(site < rank.ops.size(), "dispatch site out of range");
+    submit_dispatch(rank.ops[site], {a->i64_args + 1, a->i64_args + a->num_i64_args});
+  });
+}
+void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &rank = *static_cast<Rank *>(data);
+    const uint64_t start = a->i64_args[0], count = a->i64_args[1];
+    require(start < rank.ops.size() && count && count <= 16384 && count <= rank.ops.size() - start,
+            "invalid dispatch site range");
+    for (uint64_t i = start; i < start + count; ++i)
+      require(!rank.ops[i].constant_count, "dispatch_range site requires constants");
+    for (uint64_t i = start; i < start + count; ++i) {
+      submit_dispatch(rank.ops[i], {});
+      // Surface even a workgroup failure before admitting the next site.
+      must(rank.session->hal->await(rank.session->last));
+    }
   });
 }
 void copy(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
@@ -288,6 +326,10 @@ void load_param(const HefraHostCallContext *, const HefraHostCallArgs *a, void *
   });
 }
 
+Dispatch make_dispatch(Rank &rank, const HefraSessionKernel &c, uint32_t ordinal, std::string name = {}) {
+  return {&rank, std::move(name), ordinal, c.queue, c.shared_bytes, c.constant_count,
+          {c.grid[0], c.grid[1], c.grid[2]}, {c.block[0], c.block[1], c.block[2]}, {}, {}, {}};
+}
 void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
   require(d.exec_count == p.exec_meta_count && (!d.exec_count || d.executables),
           "missing or surplus executable sidecars");
@@ -300,17 +342,8 @@ void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDepl
       require(c.constant_count <= 64 && c.queue < p.resources.queue_count && c.binding_count <= 4096 &&
                   (!c.binding_count || c.bindings),
               "invalid kernel dispatch sidecar");
-      s.ops.push_back(
-          {&s,
-           "hal.dispatch." + std::to_string(x.exec_meta_id) + "." + std::to_string(k) + s.suffix,
-           k,
-           c.queue,
-           c.shared_bytes,
-           c.constant_count,
-           {c.grid[0], c.grid[1], c.grid[2]},
-           {c.block[0], c.block[1], c.block[2]},
-           {},
-           {}});
+      s.ops.push_back(make_dispatch(s, c, k, "hal.dispatch." + std::to_string(x.exec_meta_id) + "." +
+                                            std::to_string(k) + s.suffix));
     }
   }
 }
@@ -333,7 +366,7 @@ void collective(const HefraHostCallContext *, const HefraHostCallArgs *, void *d
   });
 }
 void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
-                const HefraSessionOptions &o) {
+                const HefraSessionOptions &o, bool scheduled) {
   std::vector<VmBuiltin> local;
   std::deque<std::string> names; // stable until vm_prepare copies the linked signatures
   for (auto &rank : s.ranks) {
@@ -344,8 +377,17 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     local.push_back({name("param.load"), 1, 0, load_param, &rank});
     local.push_back({name("hal.upload"), 2, 0, view_io<true>, &rank, 1, 0});
     local.push_back({name("hal.download_like"), 2, 0, view_io<false>, &rank, 1, 1});
-    prepare_dispatch(rank, p, d);
-    for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
+    if (scheduled) {
+      local.push_back({"hal.dispatch", 1, 0, dispatch_site, &rank});
+      for (uint32_t k = 1; k <= 4; ++k) {
+        names.emplace_back("hal.dispatch_c" + std::to_string(k));
+        local.push_back({names.back().c_str(), 1 + k, 0, dispatch_site, &rank});
+      }
+      local.push_back({"hal.dispatch_range", 2, 0, dispatch_range, &rank});
+    } else {
+      prepare_dispatch(rank, p, d);
+      for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
+    }
   }
   if (s.domain) {
     for (size_t i = 0; i < s.domain->groups.size(); ++i) {
@@ -406,30 +448,53 @@ void reserve(Rank &s, const HefraPlanResources &r, const HefraPlanDeployment &d)
     if (b) must(cb->fill_buffer(b, 0, b->byte_length, 0));
   s.submit(std::move(cb));
 }
+void bind_spans(Dispatch &op, const HefraSessionKernel &c, uint32_t residue, std::vector<LengthRule> &rules) {
+  for (uint32_t j = 0; j < c.binding_count; ++j) {
+    const auto &b = c.bindings[j];
+    auto root = op.rank->root(b.resource);
+    require(!b.reserved && b.format <= HEFRA_FORMAT_F32_LE &&
+                (!(b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE) ||
+                 b.format == residue) && (b.resource < 2 || b.format == uint32_t(root->format)),
+            "invalid plan binding format");
+    auto fmt = HefraBindingFormat(b.format);
+    rules.push_back({b.min_bytes, b.bytes_per_constant, b.constant_index, fmt});
+    Buffer sub;
+    must(root->subspan(b.offset, b.length, fmt, sub));
+    op.spans.push_back({sub, 0, b.length});
+  }
+}
+std::string materialize(State &s, HefraBundleSection image) {
+  s.files.push_back(std::make_unique<ImageFile>());
+  return s.files.back()->materialize(image);
+}
+void load_schedule(Rank &s, const Verified &v, const HefraBundleMetadata &p, const DispatchTable &table) {
+  std::map<uint32_t, Executable> images;
+  for (uint32_t i = 0; i < p.exec_meta_count; ++i) {
+    const auto id = p.exec_meta_ids[i];
+    auto path = materialize(*s.session, section(v, metadata(v, id).image_id));
+    must(load_scheduled_cpu_dso(s.device, path.c_str(), table.cpu_target_hash, images[id]));
+  }
+  s.ops.reserve(table.sites.size());
+  for (const auto &site : table.sites) {
+    auto op = make_dispatch(s, site.launch, site.kernel_ordinal);
+    op.exe = images.at(site.exec_meta_id);
+    require(op.ordinal < op.exe->kernels.size() && site.entry_name == op.exe->kernels[op.ordinal].name,
+            "CPU export ordinal/entry_name mismatch");
+    bind_spans(op, site.launch, p.residue_format, op.site_rules);
+    // Record (never submit) exactly the same command as the builtin, with
+    // zero-valued constants. No probe or borrowed bundle views survive open.
+    op.record(s.begin(), std::vector<uint64_t>(op.constant_count));
+    s.ops.push_back(std::move(op));
+  }
+}
 void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
   size_t pos = 0;
   for (uint32_t e = 0; e < d.exec_count; ++e) {
     const auto &x = d.executables[e];
     auto image = section(v, metadata(v, x.exec_meta_id).image_id);
     LengthRules rules(x.kernel_count);
-    for (uint32_t k = 0; k < x.kernel_count; ++k) {
-      const auto &c = x.kernels[k];
-      for (uint32_t j = 0; j < c.binding_count; ++j) {
-        const auto &b = c.bindings[j];
-        auto root = s.root(b.resource);
-        require(
-            !b.reserved && b.format <= HEFRA_FORMAT_F32_LE &&
-                (!(b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE) ||
-                 b.format == p.residue_format) &&
-                (b.resource < 2 || b.format == uint32_t(root->format)),
-            "invalid plan binding format");
-        auto fmt = HefraBindingFormat(b.format);
-        rules[k].push_back({b.min_bytes, b.bytes_per_constant, b.constant_index, fmt});
-        Buffer sub;
-        must(root->subspan(b.offset, b.length, fmt, sub));
-        s.ops[pos + k].spans.push_back({sub, 0, b.length});
-      }
-    }
+    for (uint32_t k = 0; k < x.kernel_count; ++k)
+      bind_spans(s.ops[pos + k], x.kernels[k], p.residue_format, rules[k]);
     Executable exe;
     if (s.device->is_cuda()) {
       require(!x.cpu_table && x.cuda_meta && image.kind == HEFRA_SECTION_CUDA_CUBIN,
@@ -441,8 +506,7 @@ void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const H
     } else {
       require(!x.cpu_table && !x.cuda_meta && image.kind == HEFRA_SECTION_CPU_ELF,
               "CPU image/sidecar mismatch");
-      s.session->files.push_back(std::make_unique<ImageFile>());
-      auto path = s.session->files.back()->materialize(image);
+      auto path = materialize(*s.session, image);
       must(load_cpu_dso(s.device, path.c_str(), d.cpu_target_hash, rules, exe));
     }
     // Record but never submit a probe: check all static spans, geometry, arity,
@@ -508,32 +572,37 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
 // Adapt the verified embedded records to the SAME VM import, span, export-table
 // and dry-run dispatch checks as legacy sidecars. These are borrowed only during
 // candidate linking: Dispatch/HAL own everything needed after session_open.
+uint64_t host_baseline() {
+#if defined(__linux__) && defined(__x86_64__)
+  return HEFRA_CPU_BASELINE_X86_64;
+#elif defined(__linux__) && defined(__aarch64__)
+  return HEFRA_CPU_BASELINE_AARCH64;
+#else
+  return 0; // no supported embedded CPU profile
+#endif
+}
+void check_embedded_cpu(const HefraSessionOptions &o, const HefraPlanDeployment &d, uint64_t hash) {
+  require(o.bundle_sha256, "embedded CPU code requires a trusted bundle SHA-256");
+  require(!d.exec_count && !d.executables, "cannot override embedded CPU launch contracts");
+  require(hash == host_baseline() && (!d.cpu_target_hash || d.cpu_target_hash == hash),
+          "unsupported embedded CPU target", HEFRA_STATUS_UNSUPPORTED);
+}
 void link_cpu_launches(const Verified &v, const HefraBundleMetadata &p, const HefraSessionOptions &o,
                        const HefraDomainDeployment *mapping, HefraPlanDeployment &d,
                        std::vector<HefraSessionExecutable> &executables) {
-#if defined(__linux__) && defined(__x86_64__)
-  constexpr uint64_t baseline = HEFRA_CPU_BASELINE_X86_64;
-#elif defined(__linux__) && defined(__aarch64__)
-  constexpr uint64_t baseline = HEFRA_CPU_BASELINE_AARCH64;
-#else
-  constexpr uint64_t baseline = 0; // no supported HCL1 profile
-#endif
   for (uint32_t i = 0; i < p.exec_meta_count; ++i) {
     HefraSessionExecutable x;
     uint64_t hash;
     auto st = hefra_bundle_cpu_launch(v.get(), p.exec_meta_ids[i], &x, &hash);
     if (st.code == HEFRA_STATUS_NOT_FOUND) continue; // legacy JSON, caller supplies schedule
     must(st);
-    require(o.bundle_sha256, "embedded CPU code requires a trusted bundle SHA-256");
-    require(!d.exec_count && !d.executables, "cannot override embedded CPU launch contracts");
     require(p.resources.device_kind == HEFRA_PLAN_CPU && !mapping, "HCL1 requires a single CPU device");
-    require(hash == baseline && (!d.cpu_target_hash || d.cpu_target_hash == hash),
-            "unsupported HCL1 CPU target", HEFRA_STATUS_UNSUPPORTED);
+    check_embedded_cpu(o, d, hash);
     executables.push_back(x);
   }
   if (executables.empty()) return;
   require(executables.size() == p.exec_meta_count, "cannot mix embedded and external launch contracts");
-  d.cpu_target_hash = baseline;
+  d.cpu_target_hash = host_baseline();
   d.exec_count = p.exec_meta_count;
   d.executables = executables.data();
 }
@@ -541,7 +610,13 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
                                  const HefraDomainDeployment *mapping, const HefraSessionOptions &o) {
   auto p = metadata(v, id);
   std::vector<HefraSessionExecutable> embedded;
-  link_cpu_launches(v, p, o, mapping, d, embedded);
+  const auto *schedule = dispatch_table(*v, id);
+  if (schedule) {
+    require(!mapping, "HDS1 requires a single CPU device");
+    check_embedded_cpu(o, d, schedule->cpu_target_hash);
+  } else {
+    link_cpu_launches(v, p, o, mapping, d, embedded);
+  }
   const auto &r = p.resources;
   auto s = std::make_unique<State>();
   s->stats.plan_id = id;
@@ -570,7 +645,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
       require(std::memcmp(rank.uuid, mapping->ranks[j].uuid, 16) != 0, "duplicate rank UUID");
     s->ranks[i].suffix = ".rank." + std::to_string(rank.logical_rank);
   }
-  prepare_vm(*s, v, p, d, o); // allowlist, link and verify; no callbacks or VM execution
+  prepare_vm(*s, v, p, d, o, schedule != nullptr); // allowlist, link and verify; no callbacks or VM execution
   s->hal = std::make_unique<HalRuntime>(r.event_capacity);
   std::vector<int32_t> ordinals;
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
@@ -600,7 +675,10 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   for (auto &rank : s->ranks) {
     reserve(rank, r, d);
-    load_code(rank, v, p, d);
+    if (schedule)
+      load_schedule(rank, v, p, *schedule);
+    else
+      load_code(rank, v, p, d);
   }
   if (mapping)
     for (uint32_t i = 0; i < mapping->collective_count; ++i)
