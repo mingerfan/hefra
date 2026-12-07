@@ -1,6 +1,6 @@
-# P03. v0 真机验收与 B1–B3 实测报告（A800 + 3×V100）
+# P03. 硬件算术与 Reference Bridge 基线实测报告（A800 + 3×V100）
 
-本文记录 Hefra v0 在真实多机硬件上的实测结果、发现的硬件边界，以及与原始 v0 蓝图的剩余差距（诚实披露，绝不虚报）。
+> **口径声明（按 P04 严格区分）**：本文记录的是 **组件级测试** 与 **Reference Bridge（`runtime_bridge.py` 直调 `hefra_rns_cuda()`）** 在真实 A800 / 3×V100 硬件上的算术与跨卡通信基线，证明了密码学内核、同密文 PCIe P2P / `host_staged` 多卡归约与 B1–B3 数值精度的可行性；**它不等价于最终发布路径的“单轨 MLIR → 自描述 HVM1 `.hefra` → 异步多队列 VM”过线**（见 [P04](./P04-single-track-mlir-and-path2-scope.md) 与 [acceptance_matrix.md](./acceptance_matrix.md)）。
 
 ## 1. 实测硬件与环境
 

@@ -1,46 +1,41 @@
-# Hefra v0 验收追踪矩阵（M0 / M1 / M2 / B0–B3）
+# Hefra v0 验收追踪矩阵（严格区分三栏，拒绝假绿）
 
-所有标记 `PASS` 的条目均已对应真实自动化测试或真机硬件运行并通过（详见 [P03-hardware-verification-report.md](./P03-hardware-verification-report.md)）。
+按 [P04-single-track-mlir-and-path2-scope.md](./P04-single-track-mlir-and-path2-scope.md) 严格将验收状态拆为三栏：
+- **组件通过（Component）**：独立单元测试 / 独立 Dialect / 独立 Runtime / 平行原型通过；
+- **硬件基线通过（Bridge/HW）**：通过独立 `runtime/` CTest 或 `runtime_bridge.py` 在真机 A800 / 3×V100 跑通；
+- **单轨发布路径通过（Shipping Path）**：真正经由 **原生 MLIR (`hefra._mlir`) → `.mlirbc` → 自描述 HVM1 `.hefra` → C++ `libhefra_runtime.so` 原生 VM** 端到端闭环通过（仅此栏决定 v0 正式发布）。
 
-## W0：底座与独立真值
-| ID | 条目 | 验证载体 | 状态 |
-| :--- | :--- | :--- | :--- |
-| W0-01 | 独立大整数 CKKS/RNS Oracle（64-bit + 路线 B 双素数 + 有理数重缩放 + 真加解密 + 朴素卷积交叉验证） | `tests/test_oracle.py` (16 passed) | **PASS** |
-| W0-02 | C ABI 头文件冻结（`DispatchABI.h` / `ExtFunc.h` / `BundleFormat.h` + `sizeof/offsetof` C11/C++17 校验） | `tests/test_abi_layout.py` | **PASS** |
-| W0-03 | TOML 硬件配置解析与 `HwQuery`（含 `4x_v100_pcie.toml` / `1x_a800_pcie.toml` / `2x_h100_nvlink.toml` + P01 transport） | `tests/test_hw_query.py` (34 passed) | **PASS** |
-| W0-04 | L0 构建 Profile 隔离（`default/aot-cpu/aot-cuda`）+ 扩展能力位 + manifest v2 + `AddHefraDialect.cmake` + L1 host-only Wheel | `test_profiles.py`, `test_extensions.py`, `test_v0_invariants.py`, `qdai build_wheel.py --verify` | **PASS** |
-| W0-05 | 独立零 LLVM Runtime（64B Bundle + 4 步启动校验 + 独占事件池 Fence + 2 槽 VM + ParamStore + CPU/CUDA RNS 核 + `p2p`/`host_staged` 通道） | `runtime/tests/*` (6/6 on A800 & 3×V100) | **PASS** |
+## 一、单轨底座与架构收口（P04 S0–S3）
+| ID | 条目 | 组件 | 硬件基线 | 单轨发布路径 |
+| :--- | :--- | :--- | :--- | :--- |
+| S0-01 | 唯一进程级 `HefraHostFnRegistry`（消除 `HostFnRegistry.cpp` vs `vm.cpp` 双表分裂，Wheel 扩展可在原生 VM 内解析调用） | IN_PROGRESS | — | PENDING |
+| S0-02 | 自描述 HVM1 `.hefra`（`hefra_session_open(..., deployments=NULL)` 直接自解析 launch/binding/CPU ELF，零外部部署结构体） | IN_PROGRESS | — | PENDING |
+| S0-03 | 极瘦单轨 CPU 垂直 Demo：真 `hefra._mlir` → L2 C++ Pass 改写 → 真 `.mlirbc` & Gate 1B → 真 `flow/stream/hal/vm` + CPU ELF → 删 `.s1/` 独立进程原生 VM 跑通对拍 Oracle | IN_PROGRESS | — | PENDING |
+| S0-04 | C++ `HwQuery` 不可变快照实现（与 `python-core/hw.py` 共享 TOML 解析） | PENDING | — | PENDING |
 
-## M0 / B0：Stage 1 + CPU 黄金闭环
-| ID | 条目 | 状态 |
-| :--- | :--- | :--- |
-| M0-01 | 6 套自有原生 MLIR Dialect（`fhe/rns/flow/stream/hal/vm`，119 Op，3 字段 `!rns.poly`）+ C++ Pass（Gate 1A/1B/`fhe-to-rns`/`flow-fuse-pointwise`） | **PASS** (`test_dialects.py`, `test_mlir_passes.py` on `qdai`) |
-| M0-02 | Pass 1.1~1.5 + Gate 1A（硬结构 + 三态分析：`Proven Safe` $T_{16}$、`Proven Broken` 常数翻倍回绕、`Unknown` $T_3$ & `Enc(0)`）+ Gate 1B | **PASS** (`test_stage1.py`) |
-| M0-03 | 删前端源码与源权重后跨进程重载紧凑 `model.s1/`；大 Blob 校验读取 payload `== 0` 字节；同刻度 `racy` 改写不伪命中 | **PASS** (`test_stage1.py`, `test_cache.py`, `test_cli_e2e.py`) |
-| M0-04 | 64-bit 单素数与路线 B 双素数目录逐系数对拍 + 真加解密（`relin`、正负旋转 `switch-first`、共轭、`x⁴+x`、`reinterpret_scale`、25 步平方定宽、`N=4,q0=41,q_top=17`） | **PASS** (`test_oracle.py`, `test_stage1.py`, `test_m1_m2_gpu_runtime.py`) |
-| M0-05 | `fhe.nonlinear` 多段复合配方展开 + `ReLU(ReLU(0))` 域负测；`fhe.custom_call` 路线 A/B 零改对拍 + 未审批替换降 `Unknown` | **PASS** (`test_stage1.py`, `test_cache.py`) |
-| M0-06 | 同 raw 多 scale 克隆；同形动态明文入参不合并；`coeff_gpu` `i64` 越界回退/拒编；`32771*(2^40+1)` 编码契约；有理数重缩放夹具 | **PASS** (`test_oracle.py`, `test_stage1.py`, `test_stage2_compiler.py`) |
-| M0-07 | Stage 2 CPU AOT `.so` + 统一 `HFR0/HVM1` `.hefra` 在 C++ `libhefra_runtime.so` 原生 VM 执行 + 同步外调 + host-only Wheel | **PASS** (`test_codegen.py`, `test_bundle_native_vm.py`, `test_vm_abi`, `qdai build_wheel.py --verify`) |
+## 二、W0 / M0 / B0：底座、Stage 1 与 CPU 黄金闭环
+| ID | 条目 | 组件 | 硬件基线 | 单轨发布路径 |
+| :--- | :--- | :--- | :--- | :--- |
+| W0-01 | 独立大整数 CKKS/RNS Oracle（64-bit + 路线 B + 有理数重缩放 + 朴素卷积） | **PASS** | — | **PASS**（真值基准） |
+| W0-02 | 冻结 C ABI & 64B Bundle 头文件 + TOML `HwQuery` Python 解析 | **PASS** | — | **PASS**（ABI 冻结） |
+| W0-03 | L0 Build Profile 隔离 + 扩展能力位 + manifest v2 + L1 host-only Wheel (`qdai`) | **PASS** | **PASS** | PENDING（待合唯一注册表） |
+| M0-01 | 6 套原生 MLIR ODS Dialect（119 Op，3 字段 `!rns.poly`）+ C++ Gate 1A/1B/基础 `fhe→rns`/`flow-fuse` | **PASS** | **PASS** (`qdai`) | PENDING（待补全 `relin/rotate/rescale` 与删平行 IR） |
+| M0-02 | Stage 1 完整规划（`x⁴+x`、`reinterpret_scale`、三态分析、`fhe.nonlinear`、`custom_call` 路线 A/B、`stat-index` 0 字节读盘） | **PASS**（Python 平行原型） | — | PENDING（待迁真 MLIR SSA） |
+| M0-03 | Stage 2 规划（多卡切分、8 卡 `u32` 溢出、混合编码、N 槽判环、Arena 打包）+ CPU AOT `.so` + HVM1 VM 执行 | **PASS**（平行原型 + HVM1 夹具） | — | PENDING（待迁真 MLIR + 自描述 HVM1） |
 
-## M1：单卡 GPU 闭环（A800 `sm_80` + V100 `sm_70`）
-| ID | 条目 | 状态 |
-| :--- | :--- | :--- |
-| M1-01 | CUDA 64-bit 与真实 `u32` 路线 B 双素数核与 M0 CPU / Oracle 逐 limb bit-exact 一致；`sm_70`/`sm_80` 严格离线 `.cubin` | **PASS** (`test_rns_cuda`, `test_codegen.py`, `test_m1_m2_gpu_runtime.py` on A800 & V100) |
-| M1-02 | `offline_rns` vs `coeff_gpu` bit-exact 一致 + `online_gpu` 误差契约 | **PASS** (`test_m1_m2_gpu_runtime.py`, `test_rns_cuda`) |
-| M1-03 | 错 SM / 错对齐 / `u64-u32` `binding_format` 错配 / RW 部分重叠拒绝 | **PASS** (`test_codegen.py`, `test_vm_abi`, `test_rns_cuda`) |
-| M1-04 | 1-event/queue 小池 `A→B→C` 持旧 B Fence 不死锁 + >256 提交 + 故障注入零泄漏 | **PASS** (`test_fence_pool` on A800 & V100) |
+## 三、M1 / M2：单卡与单机多卡 GPU 闭环
+| ID | 条目 | 组件 | 硬件基线（P03） | 单轨发布路径 |
+| :--- | :--- | :--- | :--- | :--- |
+| M1-01 | 独立 CUDA RNS 核（`u64` & 路线 B `u32` 至 $N=65536$）+ 独占事件池 Fence 压测 + 严格 SM/格式/别名校验 | **PASS** | **PASS** (A800 & 3×V100 6/6) | PENDING（待重算子拆成 `.cubin` + `vm.initializer`） |
+| M1-02 | 真实 `.cu` 扩展走通 `extensions.cmake.j2` `--cubin` 编译与 sidecar 审计 | PENDING | PENDING | PENDING |
+| M2-01 | 3×V100 同密文非对角 EVK 非零 Limb+Digit KeySwitch（`u64` & `u32` 跨卡双素数，`p2p` + `host_staged` 与 M0 逐位一致） | **PASS** | **PASS** (31/31 on 3×V100) | PENDING（待异步三队列重叠时间线 + 编译态 HVM1） |
+| M2-02 | NCCL 后端（`ncclGroupStart/End` + `ncclCommAbort`） | **DEFERRED (P01)** | 无 `libnccl` 机 | **DEFERRED (P01)** |
+| PKG-01 | `manylinux_2_28` `auditwheel repair` 与干净安装验收 | 本地 `build_wheel --verify` PASS | — | PENDING（待进容器） |
 
-## M2：单机多卡异步闭环（3×V100 `sm_70`，按 P01 覆盖 `p2p` + `host_staged`）
-| ID | 条目 | 状态 |
-| :--- | :--- | :--- |
-| M2-01 | 同一密文非对角 EVK 非零的 Limb + Digit Hybrid KeySwitch 跨卡归约（2/3 卡，64-bit 与 `u32` 路线 B 跨卡归属）与 M0 逐系数一致 | **PASS** (`test_m1_m2_gpu_runtime.py` 31/31 on 3×V100) |
-| M2-02 | `p2p` 与强制 `host_staged` 双真机实测通过；8-rank `u32` 溢出决策对抗测试；紧槽判环与分块回退；同图混用 `offline_rns`/`coeff_gpu` | **PASS** (`test_channel` on 3×V100, `test_stage2_compiler.py`) |
-| M2-03 | 实测报告冷启动、实际 H2D/D2H/P2P 字节、每卡峰值显存与稳态耗时（NCCL 待有 NCCL 机补测） | **PASS**（见 P03；NCCL 留待有库环境） |
-
-## Benchmark 阶梯（B1 / B2 / B3 / B4-boot）
-| ID | Benchmark | 单卡（A800 / V100） | 多卡（2×/3×V100 `p2p` & `staged`） | 明文/Oracle 对拍 | 状态 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **B1** | `benchmarks/bsgs_conv_block/`（$N=32768$，depth 4） | **PASS** (`u64`: 3.03s, `u32`: 5.29s) | **PASS** (2×P2P 4.87s / 2×staged 6.37s / 3×P2P `u32` 10.71s) | `3.52e-09` (`u64`) / `2.57e-12` (`u32`) 逐位一致 | **PASS** |
-| **B2** | `benchmarks/resnet20_stage/`（2 BasicBlocks，depth 12） | **PASS** (`u64`: 10.07s, `u32`: 21.08s) | **PASS** (2×P2P 23.46s / 2×staged 25.24s) | `2.15e-09` (`u64`) / `1.35e-12` (`u32`) 逐位一致 | **PASS** |
-| **B3** | `benchmarks/resnet20_staged/`（完整 20 层 ResNet-20，按 P02） | **PASS** (A800 `u64` 179.1s / `u32` 400.0s; V100 242.4s) | **PASS** (2×V100 P2P 346.9s / 2×V100 staged 358.6s) | `3.38e-09` (`u64`) / `1.53e-12` (`u32`) 逐位一致 | **PASS** |
-| **B4** | `boot` 分支：Bootstrapping 设计文档 + `fhe.bootstrap` 原型 | 进行中 | 进行中 | 进行中 | **IN_PROGRESS** |
+## 四、Benchmark 阶梯（B1 / B2 / B3 / B4-boot）
+| ID | Benchmark | 明文对拍 | 硬件基线（`runtime_bridge.py` 真机，见 P03） | 单轨发布路径（编译态 HVM1） |
+| :--- | :--- | :--- | :--- | :--- |
+| **B1** | `benchmarks/bsgs_conv_block/`（$N=32768$, depth 4） | **PASS** (`1.11e-16`) | **PASS** (A800 `u64/u32`, 1/2/3×V100 `p2p/staged`, `3.52e-09` / `2.57e-12`) | PENDING |
+| **B2** | `benchmarks/resnet20_stage/`（2 BasicBlocks, depth 12） | **PASS** (`8.33e-17`) | **PASS** (A800 `u64/u32`, 1/2×V100 `p2p/staged`, `2.15e-09` / `1.35e-12`) | PENDING |
+| **B3** | `benchmarks/resnet20_staged/`（20 层 ResNet-20, P02） | **PASS** (`5.55e-17`) | **PASS** (A800 `u64/u32`, 1×V100, 2×V100 `p2p/staged`, `3.38e-09` / `1.53e-12`) | PENDING |
+| **B4** | `boot` 分支：零作弊 Bootstrapping 原型（`origin/boot` `1d66416`） | **PASS** (Oracle/CPU/CUDA) | 待 3×V100 多卡测 | PENDING（v0 之后） |
