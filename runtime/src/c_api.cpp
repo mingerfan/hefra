@@ -449,6 +449,8 @@ void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const H
     // aliasing and alignment now. Constant-dependent minima are rechecked on invoke.
     auto probe = s.begin();
     for (uint32_t k = 0; k < x.kernel_count; ++k) {
+      auto expected = cpu_entry_name(*v, x.exec_meta_id, k);
+      require(expected.empty() || expected == exe->kernels[k].name, "CPU export entry_name mismatch");
       auto &op = s.ops[pos++];
       op.exe = exe;
       must(probe->dispatch(exe, k, op.grid, op.block, op.shared, op.spans,
@@ -503,9 +505,43 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
   }
   g.call = {0, c.op, c.root, n, c.limbs, c.coeffs, c.moduli ? g.moduli.data() : nullptr, g.ranks.data()};
 }
-std::unique_ptr<State> candidate(const Verified &v, uint32_t id, const HefraPlanDeployment &d,
+// Adapt the verified embedded records to the SAME VM import, span, export-table
+// and dry-run dispatch checks as legacy sidecars. These are borrowed only during
+// candidate linking: Dispatch/HAL own everything needed after session_open.
+void link_cpu_launches(const Verified &v, const HefraBundleMetadata &p, const HefraSessionOptions &o,
+                       const HefraDomainDeployment *mapping, HefraPlanDeployment &d,
+                       std::vector<HefraSessionExecutable> &executables) {
+#if defined(__linux__) && defined(__x86_64__)
+  constexpr uint64_t baseline = HEFRA_CPU_BASELINE_X86_64;
+#elif defined(__linux__) && defined(__aarch64__)
+  constexpr uint64_t baseline = HEFRA_CPU_BASELINE_AARCH64;
+#else
+  constexpr uint64_t baseline = 0; // no supported HCL1 profile
+#endif
+  for (uint32_t i = 0; i < p.exec_meta_count; ++i) {
+    HefraSessionExecutable x;
+    uint64_t hash;
+    auto st = hefra_bundle_cpu_launch(v.get(), p.exec_meta_ids[i], &x, &hash);
+    if (st.code == HEFRA_STATUS_NOT_FOUND) continue; // legacy JSON, caller supplies schedule
+    must(st);
+    require(o.bundle_sha256, "embedded CPU code requires a trusted bundle SHA-256");
+    require(!d.exec_count && !d.executables, "cannot override embedded CPU launch contracts");
+    require(p.resources.device_kind == HEFRA_PLAN_CPU && !mapping, "HCL1 requires a single CPU device");
+    require(hash == baseline && (!d.cpu_target_hash || d.cpu_target_hash == hash),
+            "unsupported HCL1 CPU target", HEFRA_STATUS_UNSUPPORTED);
+    executables.push_back(x);
+  }
+  if (executables.empty()) return;
+  require(executables.size() == p.exec_meta_count, "cannot mix embedded and external launch contracts");
+  d.cpu_target_hash = baseline;
+  d.exec_count = p.exec_meta_count;
+  d.executables = executables.data();
+}
+std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeployment d,
                                  const HefraDomainDeployment *mapping, const HefraSessionOptions &o) {
   auto p = metadata(v, id);
+  std::vector<HefraSessionExecutable> embedded;
+  link_cpu_launches(v, p, o, mapping, d, embedded);
   const auto &r = p.resources;
   auto s = std::make_unique<State>();
   s->stats.plan_id = id;
@@ -580,6 +616,7 @@ struct HefraSession {
   std::atomic<bool> closing{false};
   std::mutex gate;
   std::unique_ptr<State> state;
+  HefraSessionInspection closed_info{};
 };
 extern "C" uint32_t hefra_runtime_abi_version() { return HEFRA_RUNTIME_ABI_VERSION; }
 extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
@@ -686,25 +723,26 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
     ++st.stats.invocations_completed;
   });
 }
+static HefraSessionInspection snapshot(State &st) {
+  auto info = st.info;
+  for (auto &rank : st.ranks) {
+    info.stats.live_allocations += rank.device->live_allocs();
+    if (rank.device->is_cuda())
+      for (auto &b : rank.roots)
+        if (b) info.current_vram_bytes += b->byte_length;
+  }
+  info.stats.free_events = st.hal->pool_free();
+  info.stats.file_bytes_read = st.store.file_bytes_read();
+  info.validation_bytes_read = st.store.validation_bytes_read();
+  info.h2d_bytes += st.store.h2d_bytes_submitted();
+  return info;
+}
 static HefraStatus inspect(HefraSession *s, HefraSessionInspection *out) {
   if (out) *out = {};
   return guard([&] {
     require(s && out, "missing inspect argument", HEFRA_STATUS_INVALID_ARGUMENT);
     std::lock_guard<std::mutex> lock(s->gate);
-    require(bool(s->state), "session closed", HEFRA_STATUS_DEVICE_ERROR);
-    auto &st = *s->state;
-    auto info = st.info;
-    for (auto &rank : st.ranks) {
-      info.stats.live_allocations += rank.device->live_allocs();
-      if (rank.device->is_cuda())
-        for (auto &b : rank.roots)
-          if (b) info.current_vram_bytes += b->byte_length;
-    }
-    info.stats.free_events = st.hal->pool_free();
-    info.stats.file_bytes_read = st.store.file_bytes_read();
-    info.validation_bytes_read = st.store.validation_bytes_read();
-    info.h2d_bytes += st.store.h2d_bytes_submitted();
-    *out = info;
+    *out = s->state ? snapshot(*s->state) : s->closed_info;
   });
 }
 extern "C" HefraStatus hefra_session_inspect_full(HefraSession *s, HefraSessionInspection *out) {
@@ -729,7 +767,17 @@ extern "C" HefraStatus hefra_session_close(HefraSession *s) {
         if (s->state->domain->channel) must(ch); // keep all operands; close may retry
         if (!st.code) st = ch;
       }
+      // Keep the device counters (not buffers) alive across disposal. Report
+      // measured post-close liveness rather than assuming a drain freed roots.
+      std::array<Device, 64> devices;
+      for (size_t i = 0; i < s->state->ranks.size(); ++i) devices[i] = s->state->ranks[i].device;
+      s->closed_info = snapshot(*s->state);
       s->state.reset();
+      auto &info = s->closed_info;
+      info.stats.live_allocations = 0;
+      for (auto &dev : devices)
+        if (dev) info.stats.live_allocations += dev->live_allocs();
+      if (!info.stats.live_allocations) info.current_vram_bytes = 0;
       must(st);
     }
   });

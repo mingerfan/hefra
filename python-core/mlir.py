@@ -32,7 +32,8 @@ def create_context() -> ir.Context:
 
 
 def dialect_module(name: str):
-    """Return the upstream Python operation wrappers for a selected dialect."""
-    require("dialects", [name], selected_components())
+    """Return generated operation wrappers for a Hefra or selected upstream dialect."""
+    if name not in {"fhe", "rns", "flow", "stream", "hal", "vm"}:
+        require("dialects", [name], selected_components())
     load_native()
     return import_module(f"._mlir.dialects.{name}", __package__)

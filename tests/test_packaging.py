@@ -70,6 +70,11 @@ def _write_fake_bundle(
     ext_suffix = py_meta["ext_suffix"]
     libs_dir = base_dir / "_mlir" / "_mlir_libs"
     libs_dir.mkdir(parents=True, exist_ok=True)
+    (libs_dir / build_wheel._RUNTIME_NAME).write_bytes(b"fake-cpu-runtime")
+    abi_headers = base_dir / "include" / "hefra"
+    abi_headers.mkdir(parents=True, exist_ok=True)
+    for header in ("DispatchABI.h", "ExtFunc.h"):
+        (abi_headers / header).write_bytes(b"/* fake SDK header */")
     reg_file = libs_dir / f"_hefraRegistration{ext_suffix}"
     if create_reg_binary:
         reg_file.write_bytes(b"fake-native-module")
@@ -401,6 +406,9 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
         self.assertNotIn("License-File: licenses/", meta_text)
         self.assertIn("hefra/_mlir/_mlir_libs/libHefraPythonCAPI.so.23.1", names)
         self.assertNotIn("hefra/_mlir/_mlir_libs/libHefraPythonCAPI.so", names)
+        self.assertIn(f"hefra/_mlir/_mlir_libs/{build_wheel._RUNTIME_NAME}", names)
+        self.assertIn("hefra/include/hefra/DispatchABI.h", names)
+        self.assertIn("hefra/include/hefra/ExtFunc.h", names)
         for lic in build_wheel._REQUIRED_LICENSE_FILES:
             self.assertTrue(any(n.endswith(f".dist-info/licenses/{lic}") for n in names), lic)
 
@@ -454,6 +462,7 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
                 stdout=(
                     " 0x0000000000000001 (NEEDED)             Shared library: [/opt/custom/libfoo.so]\n"
                     " 0x0000000000000001 (NEEDED)             Shared library: [libzstd.so.1]\n"
+                    " 0x0000000000000001 (NEEDED)             Shared library: [libcudart.so.12]\n"
                     " 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN/../../../../etc:/abs/dir:]\n"
                 ),
                 stderr="",
@@ -474,6 +483,9 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
         self.assertIn("Non-relocatable ELF RPATH/RUNPATH entry", joined)
         self.assertIn("contains empty path segment", joined)
         self.assertIn("Non-relocatable pathname DT_NEEDED", joined)
+        self.assertIn("Missing direct DT_NEEDED", joined)
+        self.assertIn("Missing $ORIGIN search path", joined)
+        self.assertIn("mandatory GPU dependency", joined)
 
         # --skip-build rejects a build directory belonging to a different checkout.
         foreign_build = self.tmp / "foreign_build"
@@ -488,6 +500,16 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
                 build_dir=foreign_build,
                 skip_build=True,
             )
+
+    def test_incomplete_runtime_install_cannot_be_packaged(self):
+        installed = self.tmp / "install" / "python" / "hefra"
+        for rel in build_wheel._RUNTIME_PAYLOAD:
+            with self.subTest(rel=rel):
+                _write_fake_bundle(installed)
+                (installed / rel).unlink()
+                with self.assertRaisesRegex(RuntimeError, "Missing runtime artifact"):
+                    build_wheel.assemble_wheel(repo_root=self.repo_root, installed_hefra_dir=installed,
+                                               output_dir=self.tmp / "dist", license_files=_FAKE_LICENSES)
 
     def test_failed_verification_does_not_publish_wheel_to_output_dir(self):
         installed = self.tmp / "fake_install" / "python" / "hefra"

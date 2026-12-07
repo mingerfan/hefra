@@ -11,6 +11,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -110,6 +111,22 @@ bool valid_name(const std::string& name) {
 bool builtin(const std::string& s) {
   return s.compare(0, 4, "hal.") == 0 || s.compare(0, 6, "param.") == 0;
 }
+#ifdef HEFRA_ENFORCE_SELECTED_HOST_PREFIXES
+// Generated from the selected LayerSpec extensions at build time. An empty
+// selection is deliberately deny-all; there is no environment override.
+// Standalone VMs have no Python bundle selection and retain their existing
+// registration contract. In both cases link() requires a trusted allowlist.
+bool selected_name(std::string_view name) {
+  constexpr std::string_view prefixes[] = {
+#include "HostFnPrefixes.inc"
+    {} // sentinel; the generated include may be empty
+  };
+  for (auto prefix : prefixes)
+    if (!prefix.empty() && name.size() > prefix.size() && name.substr(0, prefix.size()) == prefix)
+      return true;
+  return false;
+}
+#endif
 struct Binding {
   Signature sig;
   HefraHostFn fn;
@@ -363,6 +380,10 @@ extern "C" const char* hefra_register_host_fn(const char* name, HefraHostFn fn,
         s->num_ref_rets > kRegs || (s->num_ref_args && !s->ref_arg_types) ||
         (s->num_ref_rets && !s->ref_ret_types))
       return "invalid host function registration";
+#ifdef HEFRA_ENFORCE_SELECTED_HOST_PREFIXES
+    if (!selected_name(name))
+      return "host function name lacks a selected extension prefix";
+#endif
     bool user = !builtin(name);
     auto copy = [&](const HefraRefTypeId* p, unsigned n, Bytes& out) {
       for (unsigned i = 0; i < n; ++i) {

@@ -7,6 +7,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringSet.h"
@@ -79,16 +80,16 @@ struct LowerPrimitive : ConversionPattern {
     if (isa<fhe::AddOp, fhe::SubOp>(op)) {
       auto y = unpack(args[1]);
       bool sub = isa<fhe::SubOp>(op);
-      for (auto [a, b] : llvm::zip(x, y)) {
-        if (sub)
-          a = rns::PolySubOp::create(r, loc, a, b);
+      // Missing high components are zero. In particular a larger RHS
+      // contributes *negated* high parts to a subtraction introduced by L2.
+      for (auto [i, b] : llvm::enumerate(y)) {
+        if (i == x.size())
+          x.push_back(sub ? rns::PolyNegOp::create(r, loc, b).getOut() : b);
+        else if (sub)
+          x[i] = rns::PolySubOp::create(r, loc, x[i], b);
         else
-          a = rns::PolyAddOp::create(r, loc, a, b);
+          x[i] = rns::PolyAddOp::create(r, loc, x[i], b);
       }
-      // Missing high components are zero, including on the LHS of sub.
-      for (Value b :
-           ArrayRef<Value>(y).drop_front(std::min(x.size(), y.size())))
-        x.push_back(sub ? rns::PolyNegOp::create(r, loc, b).getOut() : b);
     } else if (isa<fhe::NegOp>(op)) {
       for (Value &v : x)
         v = rns::PolyNegOp::create(r, loc, v);
@@ -201,8 +202,17 @@ llvm::Error registerPasses() {
           PassPipelineInfo::lookup(entry.name))
         return std::string("Pass registration conflict: ") + entry.name;
     }
+    // Accept the hefra-prefixed pipeline spelling without registering the
+    // same Pass TypeID twice. Existing pipelines keep convert-fhe-to-rns.
+    constexpr StringLiteral lower = "hefra-convert-fhe-to-rns";
+    if (!seen.insert(lower).second || PassInfo::lookup(lower) ||
+        PassPipelineInfo::lookup(lower))
+      return std::string("Pass registration conflict: ") + lower.str();
     for (const auto &entry : passes)
       mlir::registerPass(entry.create);
+    PassPipelineRegistration<>(
+        lower, "Lower CKKS arithmetic to RNS SSA",
+        [](OpPassManager &pm) { pm.addPass(createConvertFheToRnsPass()); });
     return {};
   }();
   if (!registrationError.empty())

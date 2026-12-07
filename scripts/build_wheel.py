@@ -45,7 +45,7 @@ from hefra import build as hefra_build
 from hefra.dependencies import build_lock
 from hefra.layers import get_layers
 
-_TEXT_SUFFIXES = frozenset({".py", ".json", ".txt", ".j2", ".cfg", ".toml", ".md"})
+_TEXT_SUFFIXES = frozenset({".py", ".json", ".txt", ".j2", ".cfg", ".toml", ".md", ".h"})
 _TEXT_BASENAMES = frozenset({"METADATA", "WHEEL", "RECORD"})
 _SKIP_DIR_NAMES = frozenset({"__pycache__"})
 _SKIP_FILE_SUFFIXES = frozenset({".pyc", ".pyo"})
@@ -83,7 +83,9 @@ _MANYLINUX_CORE_LIBS = frozenset({
     "libresolv.so.2",
 })
 _MANYLINUX_LOADER_RE = re.compile(r"^ld-linux(?:-[a-z0-9_-]+)?\.so\.\d+$")
-_INTERNAL_LIB_PREFIXES = ("libHefra", "libMLIR", "libnanobind")
+_INTERNAL_LIB_PREFIXES = ("libHefra", "libhefra_runtime", "libMLIR", "libnanobind")
+_RUNTIME_NAME = "libhefra_runtime.dylib" if sys.platform == "darwin" else "libhefra_runtime.so"
+_RUNTIME_PAYLOAD = (f"_mlir/_mlir_libs/{_RUNTIME_NAME}", "include/hefra/DispatchABI.h", "include/hefra/ExtFunc.h")
 
 
 def _c_locale_env() -> dict[str, str]:
@@ -355,6 +357,10 @@ def _validate_installed_bundle(
     if not expected_core.is_file():
         raise RuntimeError(f"Missing core MLIR Python extension binary: {expected_core}")
 
+    for rel in _RUNTIME_PAYLOAD:
+        if not (installed_hefra_dir / rel).is_file():
+            raise RuntimeError(f"Missing runtime artifact in install tree: {rel}")
+
     layers_by_dir = {item["directory"]: item for item in manifest["layers"]}
     for ext_id, meta in manifest["extensions"].items():
         if not allow_non_packaged and (not meta["packaged"] or not layers_by_dir[meta["layer"]]["packaged"]):
@@ -515,6 +521,7 @@ def assemble_wheel(
 
 _SMOKE_SCRIPT = """
 import configparser
+import ctypes as ct
 import importlib
 import importlib.util
 import io
@@ -562,6 +569,23 @@ for ext_id, meta in manifest["extensions"].items():
         if meta[bit]:
             register()
             register()
+
+# Resolve through the installed VM handle, not the extension's own handle.
+# This fails if registration and VM lookup are backed by different tables.
+libs = site_dir / "hefra" / "_mlir" / "_mlir_libs"
+rt = ct.CDLL(str(libs / ("libhefra_runtime.dylib" if sys.platform == "darwin" else "libhefra_runtime.so")))
+if any(m["python_module"] == "hefra.ext.hefra_host_summary" for m in manifest["extensions"].values()):
+    class Signature(ct.Structure):
+        _fields_ = [("ia", ct.c_uint32), ("ra", ct.c_uint32), ("args", ct.POINTER(ct.c_uint32)),
+                    ("ir", ct.c_uint32), ("rr", ct.c_uint32), ("rets", ct.POINTER(ct.c_uint32))]
+    view = ct.pointer(ct.c_uint32(8))  # HEFRA_REF_HOST_VIEW
+    sig = Signature(0, 1, view, 0, 1, view)
+    fn, data = ct.c_void_p(), ct.c_void_p()
+    lookup = rt.hefra_lookup_host_fn
+    lookup.argtypes = [ct.c_char_p, ct.POINTER(Signature), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+    lookup.restype = ct.c_char_p
+    error = lookup(b"ext_hefra_host_summary_l2_stats", ct.byref(sig), ct.byref(fn), ct.byref(data))
+    assert error is None and fn.value, error
 
 with create_context() as ctx:
     ctx.enable_multithreading(False)
@@ -691,6 +715,13 @@ def _audit_linux_elf_binaries(
             errors.append(f"readelf failed for {rel} (exit {probe.returncode}): {probe.stderr.strip()}")
             continue
 
+        if so_path.name.startswith("libHefraPythonCAPI.so"):
+            if _RUNTIME_NAME not in _DT_NEEDED_RE.findall(probe.stdout):
+                errors.append(f"Missing direct DT_NEEDED on {_RUNTIME_NAME} in {rel}")
+        if so_path.name.startswith("libHefraPythonCAPI.so") or so_path.name == _RUNTIME_NAME:
+            if not any("$ORIGIN" in paths.split(":") for paths in _RPATH_RE.findall(probe.stdout)):
+                errors.append(f"Missing $ORIGIN search path in {rel}")
+
         for line in probe.stdout.splitlines():
             rpath_match = _RPATH_RE.search(line)
             if rpath_match:
@@ -718,6 +749,8 @@ def _audit_linux_elf_binaries(
                     errors.append(
                         f"Non-relocatable pathname DT_NEEDED entry in {rel}: {lib_name!r}"
                     )
+                elif lib_name.startswith(("libcuda.so", "libcudart.so", "libnccl.so")):
+                    errors.append(f"CPU wheel has a mandatory GPU dependency {lib_name!r} in {rel}")
                 elif lib_name.startswith(_INTERNAL_LIB_PREFIXES):
                     if lib_name not in packaged_lib_names:
                         errors.append(f"Missing internal shared library {lib_name!r} required by {rel}")
@@ -894,9 +927,9 @@ def verify_wheel(
 
             reg_entry = f"hefra/_mlir/_mlir_libs/_hefraRegistration{ext_suffix}"
             core_entry = f"hefra/_mlir/_mlir_libs/_mlir{ext_suffix}"
-            for required in (reg_entry, core_entry):
+            for required in (reg_entry, core_entry, *(f"hefra/{rel}" for rel in _RUNTIME_PAYLOAD)):
                 if required not in info_by_name:
-                    errors.append(f"Missing native runtime binary in wheel: {required}")
+                    errors.append(f"Missing runtime artifact in wheel: {required}")
 
             for ext_id, meta in manifest["extensions"].items():
                 if not allow_non_packaged and not meta["packaged"]:

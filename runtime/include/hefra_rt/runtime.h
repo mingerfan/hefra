@@ -174,9 +174,17 @@ typedef struct HefraSessionOptions {
   uint32_t force_plan_id, allow_count; /* 0 = try candidates in index order */
   const char *const *allowlist;        /* includes builtins; empty grants nothing */
   /* Independently trusted digest of the ENTIRE approved bundle (32 raw
-   * bytes), mandatory with sidecars. Do not derive this from untrusted input. */
+   * bytes), mandatory with sidecars OR when loading an embedded HCL1 CPU
+   * executable. dlopen may run native code during open, even if no dispatch
+   * is invoked. Do not derive this approval from untrusted input. */
   const uint8_t *bundle_sha256;
   uint32_t deployment_count, reserved;
+  /* S0 single-device CPU plans can supply ALL their launch/binding contracts
+   * via EXEC_META.cpu_launch_id (bundle.h). Use deployment_count=0 and
+   * deployments=NULL if no external parameter mounts are needed. The trusted
+   * digest, import allowlist and enabled_features still come from the caller.
+   * A mounts-only deployment may bind parameters but must not override an
+   * embedded schedule. Legacy EXEC_META still needs its original sidecars. */
   const HefraPlanDeployment *deployments;
   /* Optional tail. The original 56-byte options record is also accepted.
    * Domains, like ALL deployments (even without executables/mounts), must
@@ -243,6 +251,8 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * All operations are ordered across queues and ranks.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);
+/* Remains inspectable after close (until destroy): cumulative counters and
+ * reservation sizes are retained, live_allocations is sampled after teardown. */
 HefraStatus hefra_session_inspect(HefraSession *, HefraSessionStats *out);
 HefraStatus hefra_session_inspect_full(HefraSession *, HefraSessionInspection *out);
 /* Close may race with invoke; rejects new calls, waits for admission holder,

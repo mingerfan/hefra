@@ -142,6 +142,43 @@ HEFRA_STATIC_ASSERT(sizeof(HefraBundleSection) == 32 && offsetof(HefraBundleSect
 HEFRA_STATIC_ASSERT(sizeof(HefraBundleMetadata) == 104 && offsetof(HefraBundleMetadata, resources) == 56,
                     "invalid metadata layout");
 HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, uint32_t id, HefraBundleMetadata *out);
+
+/* HCL1: exact S0 CPU launch encoding referenced by EXEC_META.cpu_launch_id.
+ * Packed bytes, no padding, all integers unsigned little-endian. Not a dump of
+ * host structs. No pointer fields, alignment gaps or trailing bytes.
+ * In order (Python struct format in parentheses):
+ *   header (<4sIQ): "HCL1", kernel_count, cpu_target_hash
+ *   repeat kernel_count times IN NATIVE EXPORT ORDINAL ORDER:
+ *     kernel (<10I): grid_x,y,z, block_x,y,z, shared_bytes, queue,
+ *                    constant_count, binding_count
+ *     immediately followed by binding_count bindings in native operand order:
+ *       binding (<IIQQQQII): resource, format, offset, length, min_bytes,
+ *                            bytes_per_constant, constant_index, reserved
+ *     entry_name: one byte length, then that many ASCII identifier bytes;
+ *                 must match the queried CPU export at this ordinal
+ * HCL1 <=16 MiB, 1..4096 kernels; nonzero grid/block dims (each product fits
+ * u64), shared_bytes=0, queue < plan.queue_count, <=64 constants, <=4096
+ * bindings/kernel. Resources are numbered as for HefraSessionBinding; formats
+ * are HefraBindingFormat values 0..5. Canonical residues must match EXEC_META.
+ * Offset and positive length are whole elements within the resource. At call
+ * time length must cover min_bytes + bytes_per_constant * constants[index]
+ * without overflow. If multiplier=0, index=0; else index < constant_count.
+ * reserved=0. No ABI/schedule is inferred from import names or ELF symbols.
+ *
+ * cpu_target_hash must equal the native export table fingerprint AND the host
+ * baseline below. Emit baseline Linux ELF64 PIC code only (no -march=native
+ * or optional ISA extensions). Values are the first eight SHA-256 digest bytes,
+ * interpreted as little-endian u64, of ASCII "<triple>\0compiler-default"
+ * (one NUL, no terminator),
+ * with triple x86_64-linux-gnu or aarch64-linux-gnu respectively. Native
+ * code is trusted: this compatibility check is not an ELF sandbox.
+ */
+#define HEFRA_CPU_BASELINE_X86_64 UINT64_C(0xf5f1722889ca197a)
+#define HEFRA_CPU_BASELINE_AARCH64 UINT64_C(0x23afebea58df38d8)
+/* Borrowed host-order view (valid until bundle destroy), keyed by EXEC_META id.
+ * NOT_FOUND for a legacy or absent contract; both outputs cleared on error. */
+HefraStatus hefra_bundle_cpu_launch(const HefraVerifiedBundle *bundle, uint32_t exec_meta_id,
+                                    HefraSessionExecutable *out, uint64_t *cpu_target_hash);
 /* Binary SHA-256 digest; bytes may be NULL only if size==0. */
 HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_digest[32]);
 
@@ -176,10 +213,16 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * queues and all typed slots are reserved on EACH rank; staging ring and event
  * capacity are shared by the whole plan. Without both keys: legacy single
  * device and no channel. No automatic transport selection or downgrade.
- * EXEC_META adds optional "image_id":u32 (CPU_ELF or CUDA_CUBIN). Linked
+ * EXEC_META adds optional "image_id":u32 (CPU_ELF or CUDA_CUBIN). S0 CPU
+ * EXEC_META may also add "cpu_launch_id":u32, referencing a RODATA section
+ * dedicated to that EXEC_META's HCL1 records (see above). No other EXEC_META
+ * or PLAN_META.rodata_id may name that RODATA. Multiple plans may still share
+ * the same EXEC_META. image_id must refer to CPU_ELF. Example (keys sorted):
+ * {"cpu_launch_id":10,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1}
+ * Legacy EXEC_META without cpu_launch_id still uses deployment sidecars. Linked
  * metadata must agree with the plan's residue_format; a plan must declare
  * every required feature of its referenced metadata. Binary image, VM_CODE,
- * IMPORTS and RODATA contents are integrity-checked but opaque here.
+ * IMPORTS and non-HCL1 RODATA contents are integrity-checked but opaque here.
  * PARAM_INDEX adds required "entries":array (can be empty). Each entry's
  * schema, in wire order (? = optional unless required by the scope below):
  *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
@@ -210,8 +253,11 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 #ifdef __cplusplus
 } // extern "C"
 
+#include <string_view>
 #include <vector>
 namespace hefra::rt {
+// Borrowed entry name; empty for legacy external deployments.
+std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);
 struct HefraParamRequirement; // include hefra_rt/param_store.h for its definition
 /* Decode one verified PARAM_INDEX by its section id. Result owns all strings
  * and arrays and is independent of the bundle. On error out is unchanged.

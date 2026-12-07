@@ -323,7 +323,7 @@ class HygieneCheckTest(unittest.TestCase):
         self.assertTrue(audit_object_files([obj], register_symbol='undeclared', **audit))
 
     @unittest.skipUnless(shutil.which('c++'), 'requires a C++ compiler')
-    def test_no_exception_registry_links_and_calls_a_host_function(self):
+    def test_no_exception_client_links_and_calls_runtime_registry(self):
         repo = Path(__file__).resolve().parents[1]
         (self.root / 'HostFnPrefixes.inc').write_text('"test_demo_",\n')
         harness = self.root / 'probe.cpp'
@@ -338,6 +338,8 @@ int main() {
   HefraRefTypeId ref = 8;
   HefraHostFnSignature sig{0, 1, &ref, 0, 0, nullptr};
   assert(hefra_register_host_fn("wrong", call, &sig, &calls));
+  assert(hefra_register_host_fn("test_demo_", call, &sig, &calls));
+  assert(hefra_register_host_fn("hal.spoof", call, &sig, &calls));
   assert(!hefra_register_host_fn("test_demo_fn", call, &sig, &calls));
   assert(!hefra_register_host_fn("test_demo_fn", call, &sig, nullptr));
   assert(hefra_register_host_fn("test_demo_fn", other, &sig, &calls));
@@ -351,12 +353,14 @@ int main() {
   assert(calls == 1);
 }
 ''')
-        flags = ['c++', '-std=c++17', '-fno-exceptions', '-I', str(repo / 'include')]
-        subprocess.run([*flags, '-fPIC', '-shared', '-fvisibility=hidden', '-I', str(self.root),
-                        str(repo / 'src/Runtime/HostFnRegistry.cpp'), '-o', str(self.root / 'libregistry.so')],
+        flags = ['c++', '-std=c++17', '-I', str(repo / 'include')]
+        subprocess.run([*flags, '-fPIC', '-shared', '-pthread', '-DHEFRA_ENFORCE_SELECTED_HOST_PREFIXES=1',
+                        '-I', str(self.root), '-I', str(repo / 'runtime/include'),
+                        str(repo / 'runtime/src/vm.cpp'), '-o', str(self.root / 'libhefra_runtime.so')],
                        check=True)
         exe = self.root / 'probe'
-        subprocess.run([*flags, str(harness), '-L', str(self.root), '-lregistry', '-Wl,-rpath,$ORIGIN',
+        subprocess.run([*flags, '-fno-exceptions', str(harness), '-L', str(self.root),
+                        '-lhefra_runtime', '-Wl,-rpath,$ORIGIN',
                         '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 

@@ -72,6 +72,17 @@ if(NOT LLVM_ENABLE_RTTI)
   endif()
 endif()
 
+# Link the same VM/registry as the standalone runtime. The Python bundle
+# never requires a CUDA driver, even when compiling offline CUDA sidecars.
+block()
+  set(HEFRA_ENABLE_CUDA OFF)
+  set(BUILD_TESTING OFF)
+  add_subdirectory(runtime EXCLUDE_FROM_ALL)
+endblock()
+target_include_directories(hefra_runtime PRIVATE
+  "${PROJECT_SOURCE_DIR}/include" "${HEFRA_COMPONENT_OUTPUT_DIR}")
+target_compile_definitions(hefra_runtime PRIVATE HEFRA_ENFORCE_SELECTED_HOST_PREFIXES=1)
+
 include(cmake/PythonBindings.cmake)
 # BuildMLIR consumes this tool target alongside the selected upstream libraries.
 list(APPEND HEFRA_MLIR_TARGETS mlir-tblgen)

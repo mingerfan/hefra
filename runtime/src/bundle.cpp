@@ -17,6 +17,12 @@
 using hefra::rt::HefraParamRequirement;
 
 namespace {
+struct CpuLaunch {
+  uint64_t target_hash;
+  std::vector<std::string_view> entry_names;
+  std::vector<HefraSessionKernel> kernels;
+  std::vector<std::vector<HefraSessionBinding>> bindings; // owns kernels[i].bindings
+};
 struct Metadata {
   HefraBundleMetadata fields{};
   std::vector<uint32_t> executables, ranks;
@@ -25,6 +31,7 @@ struct Metadata {
 } // namespace
 struct HefraVerifiedBundle {
   std::map<uint32_t, Metadata> meta;
+  std::map<uint32_t, CpuLaunch> cpu_launches; // keyed by EXEC_META id
   std::vector<HefraBundleSection> sections;
   std::map<uint32_t, uint32_t> ordinals;
   std::map<uint32_t, std::vector<HefraParamRequirement>> params;
@@ -33,7 +40,7 @@ struct HefraVerifiedBundle {
 namespace {
 using View = std::string_view;
 constexpr uint32_t kMaxSections = 65536;
-constexpr size_t kMaxJson = 16 * 1024 * 1024;
+constexpr size_t kMaxMetadataBytes = 16 * 1024 * 1024;
 constexpr uint64_t kMaxBytes = UINT64_MAX / 8; // SHA-256's 64-bit bit length
 constexpr size_t kHeader = 64, kEntry = 64;
 
@@ -414,8 +421,76 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
   if (f.opt("vm_code_id")) m.fields.vm_code_id = link(v, j.u32(), HEFRA_SECTION_VM_CODE);
 }
 
+// HCL1 is independent of native struct layout and section alignment. Check the
+// remaining byte budget before every allocation driven by a wire count.
+void parse_cpu_launch(const HefraBundleSection &wire, uint32_t residue, CpuLaunch &out) {
+  const uint8_t *p = wire.data;
+  size_t left = wire.length;
+  auto take = [&](size_t n) {
+    check(n <= left, "truncated HCL1 records");
+    const uint8_t *record = p;
+    p += n;
+    left -= n;
+    return record;
+  };
+  check(left <= kMaxMetadataBytes, "HCL1 too large");
+  const auto *header = take(16);
+  check(!std::memcmp(header, "HCL1", 4), "invalid CPU launch magic/version");
+  const uint32_t count = le32(header + 4);
+  out.target_hash = le64(header + 8);
+  check(out.target_hash == HEFRA_CPU_BASELINE_X86_64 || out.target_hash == HEFRA_CPU_BASELINE_AARCH64,
+        "unknown HCL1 CPU profile");
+  check(count && count <= 4096 && count <= left / 40, "invalid HCL1 kernel count");
+  out.kernels.resize(count);
+  out.bindings.resize(count);
+  auto dims = [](uint32_t (&dst)[3], const uint8_t *src) {
+    uint64_t product = 1;
+    for (unsigned j = 0; j < 3; ++j) {
+      dst[j] = le32(src + 4 * j);
+      check(dst[j] && product <= UINT64_MAX / dst[j], "invalid HCL1 dimensions");
+      product *= dst[j];
+    }
+  };
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto *k = take(40);
+    auto &kernel = out.kernels[i];
+    dims(kernel.grid, k);
+    dims(kernel.block, k + 12);
+    kernel.shared_bytes = le32(k + 24);
+    kernel.queue = le32(k + 28);
+    kernel.constant_count = le32(k + 32);
+    kernel.binding_count = le32(k + 36);
+    check(!kernel.shared_bytes && kernel.queue < 64 && kernel.constant_count <= 64 &&
+              kernel.binding_count <= 4096 && kernel.binding_count <= left / 48,
+          "invalid HCL1 kernel contract");
+    auto &bindings = out.bindings[i];
+    bindings.resize(kernel.binding_count);
+    for (auto &b : bindings) {
+      const auto *r = take(48);
+      b = {le32(r), le32(r + 4), le64(r + 8), le64(r + 16), le64(r + 24), le64(r + 32),
+           le32(r + 40), le32(r + 44)};
+      bool canonical = b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE;
+      check(!b.reserved && b.format <= HEFRA_FORMAT_F32_LE && (!canonical || b.format == residue),
+            "invalid HCL1 binding format/flags");
+      const unsigned width = b.format == HEFRA_FORMAT_RAW_BYTES ? 1 :
+                             b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_F32_LE ? 4 : 8;
+      check(b.length && b.length <= UINT64_MAX - b.offset && b.length >= b.min_bytes &&
+                b.offset % width == 0 && b.length % width == 0 &&
+                (b.bytes_per_constant ? b.constant_index < kernel.constant_count : !b.constant_index),
+            "invalid HCL1 binding range/length rule");
+    }
+    kernel.bindings = bindings.empty() ? nullptr : bindings.data();
+    uint8_t length = *take(1);
+    View entry(reinterpret_cast<const char *>(take(length)), length);
+    check(identifier(entry), "invalid HCL1 entry_name");
+    out.entry_names.push_back(entry);
+  }
+  check(!left, "trailing bytes in HCL1 records");
+}
+
 void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
   bool have_plan_index = false;
+  std::set<uint32_t> launch_sections;
   for (const auto &s : v.sections) {
     if (s.kind == HEFRA_SECTION_PLAN_INDEX) {
       check(!have_plan_index && s.length % 4 == 0 && s.length / 4 <= v.sections.size(),
@@ -429,7 +504,7 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
     if (s.kind != HEFRA_SECTION_PLAN_META && s.kind != HEFRA_SECTION_EXEC_META &&
         s.kind != HEFRA_SECTION_PARAM_INDEX)
       continue;
-    check(s.length <= kMaxJson, "metadata section too large");
+    check(s.length <= kMaxMetadataBytes, "metadata section too large");
     Json j{View(reinterpret_cast<const char *>(s.data), s.length)};
     Fields f(j);
     Metadata &m = v.meta[s.id];
@@ -438,7 +513,12 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
     case HEFRA_SECTION_PLAN_META:
       parse_plan_meta(v, j, f, enabled, m);
       break;
-    case HEFRA_SECTION_EXEC_META:
+    case HEFRA_SECTION_EXEC_META: {
+      uint32_t launch_id = 0;
+      if (f.opt("cpu_launch_id")) {
+        launch_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
+        check(launch_sections.insert(launch_id).second, "HCL1 section referenced by multiple executables");
+      }
       feature_bits(j, f, enabled, m);
       if (f.opt("image_id")) {
         m.fields.image_id = j.u32();
@@ -449,7 +529,12 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
       residue_format(j, f, m);
       f.key("version");
       check(j.u32() == 1, "unsupported JSON version");
+      if (launch_id) {
+        link(v, m.fields.image_id, HEFRA_SECTION_CPU_ELF);
+        parse_cpu_launch(target(v, launch_id), m.fields.residue_format, v.cpu_launches[s.id]);
+      }
       break;
+    }
     case HEFRA_SECTION_PARAM_INDEX:
       param_entries(j, f, v, s.id);
       feature_bits(j, f, enabled, m);
@@ -472,6 +557,7 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
     for (auto id : kv.second.executables)
       compatible(id);
     if (plan.param_index_id) compatible(plan.param_index_id);
+    check(!launch_sections.count(plan.rodata_id), "HCL1 section reused as VM constants");
   }
 }
 
@@ -615,6 +701,22 @@ extern "C" HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, 
   *out = it->second.fields;
   out->exec_meta_count = static_cast<uint32_t>(it->second.executables.size());
   out->exec_meta_ids = it->second.executables.data();
+  return {};
+}
+std::string_view hefra::rt::cpu_entry_name(const HefraVerifiedBundle &v, uint32_t id, uint32_t ordinal) {
+  auto it = v.cpu_launches.find(id);
+  return it == v.cpu_launches.end() ? std::string_view{} : it->second.entry_names.at(ordinal);
+}
+extern "C" HefraStatus hefra_bundle_cpu_launch(const HefraVerifiedBundle *bundle, uint32_t id,
+                                               HefraSessionExecutable *out, uint64_t *hash) {
+  if (out) *out = {};
+  if (hash) *hash = 0;
+  if (!bundle || !out || !hash) return error(HEFRA_STATUS_INVALID_ARGUMENT, "invalid CPU launch arguments");
+  auto it = bundle->cpu_launches.find(id);
+  if (it == bundle->cpu_launches.end()) return error(HEFRA_STATUS_NOT_FOUND, "no HCL1 CPU contract");
+  const auto &launch = it->second;
+  *out = {id, uint32_t(launch.kernels.size()), launch.kernels.data(), nullptr, nullptr};
+  *hash = launch.target_hash;
   return {};
 }
 extern "C" HefraStatus hefra_bundle_plan_domain(const HefraVerifiedBundle *bundle, uint32_t id,

@@ -85,6 +85,14 @@ function(hefra_add_python_bindings)
   endif()
   file(CONFIGURE OUTPUT "${package_groups}" CONTENT "${flat_groups}\n")
   set(package_install "python/hefra/_mlir")
+  set_target_properties(hefra_runtime PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${package_dir}/_mlir_libs" INSTALL_RPATH "$ORIGIN")
+  install(TARGETS hefra_runtime LIBRARY DESTINATION "${package_install}/_mlir_libs"
+    COMPONENT HefraPythonModules)
+  install(FILES "${PROJECT_SOURCE_DIR}/include/hefra/DispatchABI.h"
+                "${PROJECT_SOURCE_DIR}/include/hefra/ExtFunc.h"
+    DESTINATION "python/hefra/include/hefra" COMPONENT HefraPythonModules)
+
   set(MLIR_BINDINGS_PYTHON_NB_DOMAIN hefra)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set(LLVM_COMPILER_IS_GCC_COMPATIBLE ON)
@@ -105,19 +113,25 @@ function(hefra_add_python_bindings)
   cmake_path(GET mlir_include PARENT_PATH mlir_source)
   target_sources(HefraPythonCAPI PRIVATE
     "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
-    "${PROJECT_SOURCE_DIR}/src/Runtime/HostFnRegistry.cpp"
     "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp"
     ${hefra_extension_objects})
   target_include_directories(HefraPythonCAPI PRIVATE "${HEFRA_COMPONENT_OUTPUT_DIR}")
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    set_source_files_properties("${PROJECT_SOURCE_DIR}/src/Runtime/HostFnRegistry.cpp"
-      PROPERTIES COMPILE_OPTIONS -fno-exceptions)
-  endif()
   if(hefra_extension_check_targets)
     add_dependencies(HefraPythonCAPI ${hefra_extension_check_targets})
   endif()
   target_link_libraries(HefraPythonCAPI PRIVATE
     hefraCompiler MLIRTransformUtils ${hefra_extension_link_libs})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Even an empty extension selection has one runtime owner; don't let
+    # --as-needed discard it just because there are no registration thunks.
+    target_link_libraries(HefraPythonCAPI PRIVATE
+      "-Wl,--push-state,--no-as-needed" hefra_runtime "-Wl,--pop-state")
+  else()
+    target_link_libraries(HefraPythonCAPI PRIVATE hefra_runtime)
+  endif()
+  # Upstream sets INSTALL_RPATH to $ORIGIN. Also keep the build-tree
+  # dependency on the colocated runtime relocatable.
+  set_property(TARGET HefraPythonCAPI PROPERTY BUILD_RPATH_USE_ORIGIN ON)
   add_mlir_python_modules(HefraPythonModules
     ROOT_PREFIX "${package_dir}"
     INSTALL_PREFIX "${package_install}"

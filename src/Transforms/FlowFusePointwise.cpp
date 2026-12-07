@@ -13,6 +13,7 @@
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 using namespace mlir;
 
@@ -21,6 +22,15 @@ namespace {
 struct Chain {
   flow::DeviceAffinityAttr affinity;
   SmallVector<Operation *, 4> ops;
+  bool packedComponent;
+};
+
+// Adjacent ciphertext components commonly implement the same expression. Reuse
+// the entry (not the result): each dispatch retains its own operand bindings.
+struct PreviousEntry {
+  Operation *scope = nullptr;
+  func::FuncOp fn;
+  SymbolRefAttr callee;
 };
 
 // Use the innermost placement annotation, stopping at the owning module. An
@@ -46,37 +56,26 @@ getAffinity(Operation *op, flow::DeviceAffinityAttr defaultAffinity) {
   return defaultAffinity;
 }
 
-bool extendsChain(const Chain &chain, Operation *op,
-                  flow::DeviceAffinityAttr affinity) {
-  Operation *prev = chain.ops.back();
-  Value result = prev->getResult(0);
-  // Poly type equality checks context and *ordered* basis as well as domain.
-  return prev->getNextNode() == op && chain.affinity == affinity &&
-         result.getType() == op->getResult(0).getType() && result.hasOneUse() &&
-         *result.user_begin() == op;
-}
-
 Value bridge(OpBuilder &b, Location loc, Type type, Value value) {
   return UnrealizedConversionCastOp::create(b, loc, TypeRange{type},
                                             ValueRange{value})
       .getResult(0);
 }
 
-void outline(const Chain &chain, SymbolTable &symbols) {
-  Operation *first = chain.ops.front();
-  Location loc = first->getLoc();
-  OpBuilder host(first), device(first->getContext());
-
-  // Only the immediately preceding result can be internal to a linear chain.
-  // Keep captures in first-use order, including just one binding for x+x.
+void outline(const Chain &chain, SymbolTable &symbols, PreviousEntry &prev) {
+  Operation *sink = chain.ops.back();
+  Location loc = sink->getLoc();
+  // Insert at the sink: all captures dominate it, including those defined
+  // between computations of independent ciphertext components.
+  OpBuilder host(sink), device(sink->getContext());
   llvm::SmallSetVector<Value, 4> captures;
-  Value result;
-  for (Operation *op : chain.ops) {
+  llvm::SmallPtrSet<Operation *, 8> internal(chain.ops.begin(),
+                                             chain.ops.end());
+  for (Operation *op : chain.ops)
     for (Value operand : op->getOperands())
-      if (operand != result)
+      if (!internal.contains(operand.getDefiningOp()))
         captures.insert(operand);
-    result = op->getResult(0);
-  }
+  Value result = sink->getResult(0);
 
   // Dispatch only accepts tensor ports. Box *one logical polynomial* per
   // port rather than guessing a byte size or erasing its ctx/basis/domain.
@@ -85,12 +84,7 @@ void outline(const Chain &chain, SymbolTable &symbols) {
   };
   auto port = box(result);
   auto argTypes = llvm::map_to_vector(captures, box);
-  auto exe = flow::ExecutableOp::create(device, loc, "pointwise");
-  StringAttr name = symbols.insert(exe); // uniquify in the dispatch's scope
-  SymbolTable::setSymbolVisibility(exe, SymbolTable::Visibility::Private);
-  device.createBlock(&exe.getBody());
-  auto entry = FlatSymbolRefAttr::get(first->getContext(), "entry");
-  flow::ExecutableExportOp::create(device, loc, entry);
+  auto entry = FlatSymbolRefAttr::get(sink->getContext(), "entry");
   auto fn = func::FuncOp::create(device, loc, entry.getValue(),
                                  device.getFunctionType(argTypes, {port}));
   Block *body = fn.addEntryBlock();
@@ -107,13 +101,28 @@ void outline(const Chain &chain, SymbolTable &symbols) {
   Value output = bridge(device, loc, port, mapping.lookup(result));
   func::ReturnOp::create(device, loc, ValueRange{output});
 
+  if (prev.scope == symbols.getOp() &&
+      OperationEquivalence::isEquivalentTo(
+          prev.fn, fn, OperationEquivalence::IgnoreLocations)) {
+    fn.erase();
+  } else {
+    device.clearInsertionPoint();
+    auto exe = flow::ExecutableOp::create(device, loc, "pointwise");
+    StringAttr name = symbols.insert(exe);
+    SymbolTable::setSymbolVisibility(exe, SymbolTable::Visibility::Private);
+    device.createBlock(&exe.getBody());
+    flow::ExecutableExportOp::create(device, loc, entry);
+    device.insert(fn);
+    prev = {symbols.getOp(), fn, SymbolRefAttr::get(name, {entry})};
+  }
+
   // A single work item operates on whole polynomials. This conservative
   // geometry needs neither a target-specific tile size nor the ring degree.
   Value one = arith::ConstantIndexOp::create(host, loc, 1);
   Value zero = arith::ConstantIndexOp::create(host, loc, 0);
-  auto dispatch = flow::DispatchOp::create(
-      host, loc, TypeRange{port}, SymbolRefAttr::get(name, {entry}), one, one,
-      one, one, one, one, zero, inputs, chain.affinity);
+  auto dispatch = flow::DispatchOp::create(host, loc, TypeRange{port},
+                                           prev.callee, one, one, one, one, one,
+                                           one, zero, inputs, chain.affinity);
   auto dims = host.getDenseI32ArrayAttr({1, 1, 1});
   dispatch->setAttr("grid", dims);
   dispatch->setAttr("block", dims);
@@ -129,8 +138,8 @@ struct FlowFusePointwisePass final
 
   StringRef getArgument() const final { return "hefra-flow-fuse-pointwise"; }
   StringRef getDescription() const final {
-    return "Outline consecutive single-use RNS pointwise chains into Flow "
-           "dispatches";
+    return "Outline RNS pointwise chains and packed component expressions "
+           "into Flow dispatches";
   }
   void getDependentDialects(DialectRegistry &registry) const final {
     registry.insert<arith::ArithDialect, func::FuncDialect, flow::FlowDialect,
@@ -142,12 +151,17 @@ struct FlowFusePointwisePass final
     auto defaultAffinity = flow::DeviceAffinityAttr::get(
         &getContext(), FlatSymbolRefAttr::get(&getContext(), "gpu0"),
         b.getI64ArrayAttr({0}));
-    SmallVector<Chain> chains;
+    SmallVector<std::pair<Operation *, flow::DeviceAffinityAttr>> candidates;
+    SmallVector<Operation *> deadPacks;
     // Collect before inserting or erasing ops. In particular, never re-outline
     // the RNS implementation inside an existing flow.executable on a rerun.
     auto walk = getOperation().walk<WalkOrder::PreOrder>([&](Operation *op) {
       if (op->hasTrait<OpTrait::SymbolTable>() && !isa<ModuleOp>(op))
         return WalkResult::skip();
+      // Conversion bypasses intermediate packs when lowering the next op.
+      // Drop unused packs so they do not masquerade as escaping poly uses.
+      if (isa<rns::CtPackOp>(op) && op->use_empty())
+        deadPacks.push_back(op);
       if (!isa<rns::PolyAddOp, rns::PolySubOp, rns::PolyNegOp, rns::PolyMulOp,
                rns::PolyMaddOp>(op))
         return WalkResult::advance();
@@ -156,25 +170,56 @@ struct FlowFusePointwisePass final
       auto affinity = getAffinity(op, defaultAffinity);
       if (failed(affinity))
         return WalkResult::interrupt();
-      if (chains.empty() || !extendsChain(chains.back(), op, *affinity))
-        chains.push_back({*affinity, {}});
-      chains.back().ops.push_back(op);
+      candidates.emplace_back(op, *affinity);
       return WalkResult::advance();
     });
     if (walk.wasInterrupted())
       return signalPassFailure();
 
+    for (Operation *op : deadPacks)
+      op->erase();
+
+    // A live ct_pack identifies component sinks. Grow each expression from
+    // its sink through same-block, single-use pure SSA edges, allowing the
+    // other components' computations to be interleaved. Outside component
+    // trees the original consecutive-chain fusion policy is unchanged.
+    SmallVector<Chain> chains;
+    DenseMap<Operation *, size_t> group;
+    for (auto [op, affinity] : llvm::reverse(candidates)) {
+      Value result = op->getResult(0);
+      size_t index = chains.size();
+      if (result.hasOneUse()) {
+        Operation *user = *result.user_begin();
+        auto it = group.find(user);
+        if (it != group.end() && op->getBlock() == user->getBlock() &&
+            (chains[it->second].packedComponent || op->getNextNode() == user) &&
+            chains[it->second].affinity == affinity &&
+            result.getType() == user->getResult(0).getType())
+          index = it->second;
+      }
+      if (index == chains.size()) {
+        bool packed = llvm::any_of(result.getUsers(), [](Operation *user) {
+          return isa<rns::CtPackOp>(user);
+        });
+        chains.push_back({affinity, {}, packed});
+      }
+      chains[index].ops.push_back(op);
+      group[op] = index;
+    }
+
     SymbolTableCollection tables;
-    for (const Chain &chain : chains) {
-      if (chain.ops.size() < 2)
+    PreviousEntry prev;
+    for (Chain &chain : llvm::reverse(chains)) {
+      if (!chain.packedComponent && chain.ops.size() < 2)
         continue;
+      std::reverse(chain.ops.begin(), chain.ops.end());
       Operation *scope = SymbolTable::getNearestSymbolTable(chain.ops.front());
       if (!isa_and_nonnull<ModuleOp>(scope)) {
         chain.ops.front()->emitOpError(
             "cannot resolve a module for the Flow executable");
         return signalPassFailure();
       }
-      outline(chain, tables.getSymbolTable(scope));
+      outline(chain, tables.getSymbolTable(scope), prev);
     }
   }
 };
