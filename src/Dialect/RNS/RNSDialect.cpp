@@ -242,6 +242,15 @@ LogicalResult RescaleLastOp::verify() {
     return emitOpError("must remove exactly the final prime");
   return success();
 }
+LogicalResult ModRaiseOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  if (failed(verifyCoeffMap(*this, in, out)))
+    return failure();
+  auto src = in.getBasis().getIds();
+  if (src.size() != 1 || !isProperPrefix(src, out.getBasis().getIds()))
+    return emitOpError("must extend the singleton bottom working basis in order");
+  return success();
+}
 LogicalResult ModUpOp::verify() {
   auto in = getInput().getType(), out = getOut().getType();
   if (failed(verifyCoeffMap(*this, in, out)))
@@ -333,14 +342,14 @@ LogicalResult RawRefOp::verify() {
     return emitOpError(
         "requires a raw_id and a 64-character lowercase hex sha256");
   auto type = getRaw().getType();
+  bool complex = isa<ComplexType>(type.getElementType());
   if (!type.hasStaticShape() || getShape() != type.getShape() ||
-      getDtype() != "f64")
-    return emitOpError("shape and dtype must describe the static f64 result");
-  int64_t slots = type.getDimSize(0);
-  if (slots <= 0 || slots > std::numeric_limits<int64_t>::max() / 8 ||
-      getByteLenAttr().getInt() != slots * 8)
-    return emitOpError(
-        "byte_len must equal the positive compact f64 payload size");
+      getDtype() != (complex ? "complex<f64>" : "f64"))
+    return emitOpError("shape and dtype must describe the static slot tensor");
+  int64_t slots = type.getDimSize(0), width = complex ? 16 : 8;
+  if (slots <= 0 || slots > std::numeric_limits<int64_t>::max() / width ||
+      getByteLenAttr().getInt() != slots * width)
+    return emitOpError("byte_len must equal the positive compact payload size");
   return success();
 }
 LogicalResult EncodeCkksOp::verify() {

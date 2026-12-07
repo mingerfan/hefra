@@ -16,7 +16,7 @@ hefra = "hefra.__main__:main"
 
 [tool.setuptools]
 package-dir = {hefra = "python-core"}
-packages = ["hefra", "hefra.components", "hefra.stage1", "hefra.dsl", "hefra.stage2", "hefra.codegen"]
+packages = ["hefra", "hefra.boot", "hefra.components", "hefra.stage1", "hefra.dsl", "hefra.stage2", "hefra.codegen"]
 include-package-data = false
 
 [tool.setuptools.package-data]

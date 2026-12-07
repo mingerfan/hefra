@@ -945,7 +945,13 @@ class RuntimeFheEngine:
         step_id = step % self.slots
         if step_id not in self._galois:
             self._galois[step_id] = pow(5, step_id, 2*self.N)
-        g = self._galois[step_id]
+        return self._automorph(a, self._galois[step_id])
+
+    def conjugate(self, a):
+        self._validate(a)
+        return self._automorph(a, 2*self.N - 1)
+
+    def _automorph(self, a, g):
         if g == 1:
             return a
         c0, c1 = a.components

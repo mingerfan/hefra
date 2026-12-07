@@ -50,11 +50,13 @@ struct LowerPrimitive : ConversionPattern {
       return op->emitOpError("result level is outside basis_at_level");
     if (auto raw = dyn_cast<fhe::ConstRawOp>(op)) {
       int64_t n = raw.getShape().front();
-      if (n > INT64_MAX / 8)
+      bool complex = isa<ComplexType>(raw.getResult().getType().getElementType());
+      int64_t width = complex ? 16 : 8;
+      if (n > INT64_MAX / width)
         return raw.emitOpError("raw_ref byte_len exceeds i64");
       r.replaceOpWithNewOp<rns::RawRefOp>(op, out, raw.getRawId(),
                                           raw.getSha256(), raw.getShape(),
-                                          "f64", n * 8);
+                                          complex ? "complex<f64>" : "f64", n * width);
       return success();
     }
     if (isa<fhe::EncodeOp>(op)) {

@@ -130,7 +130,8 @@ def plan_plain_encoding(flow, query, program, *, policy="auto", overrides=None,
                                   query.device_limits(op.device).memory_bytes for op in ops)
         def prep_key(op, candidate, contract):
             b, = op.outputs
-            return (raw_id, coeffs if raw_id is None and const else None, op.inputs, bits,
+            return (raw_id, a.get('dtype'), tuple(a.get('shape', ())),
+                    coeffs if raw_id is None and const else None, op.inputs, bits,
                     repr(descriptor["slot_map"]), b.device, b.basis, b.batch, candidate,
                     contract.integer_identity if candidate == "online_gpu" else None)
 

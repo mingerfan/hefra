@@ -32,7 +32,7 @@ from .sharding import Evk, select_residue_format
 
 _BUILD = "python-aot-bridge-v1"
 _SLOTS = 2
-_FORMATS = {"f16": "e", "f32": "f", "f64": "d", "i32": "i", "i64": "q", "ui32": "I", "ui64": "Q"}
+_FORMATS = {"f16": "e", "f32": "f", "f64": "d", "complex<f64>": "dd", "i32": "i", "i64": "q", "ui32": "I", "ui64": "Q"}
 
 
 def _digest(value):
@@ -115,9 +115,11 @@ def _reference_encoder(artifact):
         key = attrs["sha256"], shape, dtype, bits
         if key not in coefficients:
             data = _payload(artifact, "raw_blobs", attrs)
-            slots = tuple(x for (x,) in struct.iter_unpack("<" + _FORMATS[dtype], data))
+            entries = struct.iter_unpack("<" + _FORMATS[dtype], data)
+            slots = tuple(complex(*z) if len(z) == 2 else z[0] for z in entries)
             scale = scale_from_bits(bits)
-            if len(slots) == artifact.context.N // 2 and slots.count(slots[0]) == len(slots) and math.isfinite(slots[0]):
+            if (not isinstance(slots[0], complex) and len(slots) == artifact.context.N // 2 and
+                    slots.count(slots[0]) == len(slots) and math.isfinite(slots[0])):
                 # Full real broadcasts have only a DC coefficient.
                 coefficients[key] = (round(Fraction(slots[0]) * Fraction(scale)),) + (0,) * (artifact.context.N - 1)
             else:

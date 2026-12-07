@@ -205,7 +205,7 @@ def _nonnegative(x):
     return type(x) in (int, float) and 0 <= x <= float.fromhex('0x1.fffffffffffffp+1023')
 
 
-_RAW_BYTES = {'f16': 2, 'f32': 4, 'f64': 8}
+_RAW_BYTES = {'f16': 2, 'f32': 4, 'f64': 8, 'complex<f64>': 16}
 _SHA = re.compile('[0-9a-f]{64}\\Z')
 
 
@@ -228,7 +228,7 @@ def _real_sequence(xs, n=None):
 
 def _raw_size(t, ctx):
     require(type(t) is Tensor and t.dtype in _RAW_BYTES and type(t.shape) is tuple and len(t.shape) == 1
-            and _integer(t.shape[0], 1, ctx.N//2 + 1), 'expected a compact real slot tensor fitting N/2')
+            and _integer(t.shape[0], 1, ctx.N//2 + 1), 'expected a compact slot tensor fitting N/2')
     return math.prod(t.shape) * _RAW_BYTES[t.dtype]
 
 
@@ -257,9 +257,17 @@ class Anchor:
 
 
 @dataclass(frozen=True)
+class BootstrapSite:
+    inp: object
+    out: object
+    target_level: int
+
+
+@dataclass(frozen=True)
 class Expanded:
     program: Program
     anchors: tuple[Anchor, ...]
+    boot_sites: tuple[BootstrapSite, ...] = ()
 
 
 _BASIC = {'add': 2, 'sub': 2, 'neg': 1, 'mul': 2, 'square': 1, 'mul_plain': 2,
@@ -267,10 +275,11 @@ _BASIC = {'add': 2, 'sub': 2, 'neg': 1, 'mul': 2, 'square': 1, 'mul_plain': 2,
           'rescale_next': 1, 'mod_drop': 1, 'encode': 1, 'const_raw': 0}
 
 
-def fhe_expand_and_inline(program, context, *, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS):
+def fhe_expand_and_inline(program, context, *, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS,
+                          bootstrap_profile=None):
     """Pass 1.1: only isolated declarative recipe/region graphs are inlined."""
     b = Builder(program.name, [v.type for v in program.args])
-    anchors, literals = [], {}
+    anchors, literals, boot_sites = [], {}, []
 
     def ct(op, *xs):
         t = xs[0].type
@@ -337,6 +346,17 @@ def fhe_expand_and_inline(program, context, *, recipes=DEFAULT_RECIPES, custom_c
                         and tuple(v.type for v in a['body'].args) == tuple(v.type for v in xs),
                         'invalid isolated fhe.region contract or ports')
                 ys = inline(a['body'], xs, in_region=True, stack=(*stack, id(p)))
+            elif name == 'bootstrap':
+                require(bootstrap_profile is not None, 'unverified fhe.bootstrap')
+                require(_fields(a, ('target_level',)) and len(xs) == len(op.results) == 1 and
+                        type(xs[0].type) is FheCT, 'invalid fhe.bootstrap')
+                recipe = _bootstrap_recipe(context, bootstrap_profile, xs[0].type, a['target_level'])
+                local = {recipe.args[0]: xs[0]}
+                for node in recipe.ops:
+                    out, = node.results
+                    local[out], = b.emit(node.name, (local[v] for v in node.operands), (out.type,), node.attrs)
+                ys = (local[recipe.returns[0]],)
+                boot_sites.append(BootstrapSite(xs[0], ys[0], a['target_level']))
             elif name == 'nonlinear':
                 require(len(xs) == len(op.results) == 1 and type(xs[0].type) is FheCT
                         and _fields(a, ('fn', 'profile'), ('params', 'domain'))
@@ -381,7 +401,19 @@ def fhe_expand_and_inline(program, context, *, recipes=DEFAULT_RECIPES, custom_c
             env.update(zip(op.results, ys, strict=True))
         return tuple(env[x] for x in p.returns)
 
-    return Expanded(b.finish(inline(program, b.args)), tuple(anchors))
+    return Expanded(b.finish(inline(program, b.args)), tuple(anchors), tuple(boot_sites))
+
+
+def _bootstrap_recipe(context, profile, input_type, target):
+    from ..boot.bootstrap import build_program
+    require(context.security_profile == 'test-only-ternary' and context.catalog == 'single',
+            'bootstrap profile is test-only, single-prime CKKS')
+    require(type(target) is int, 'bootstrap requires integer target_level')
+    try:
+        return build_program(context.N, context.basis_at_level, profile, keyset=input_type.keyset,
+                             target_level=target)
+    except ValueError as exc:
+        raise Stage1Error(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -389,6 +421,7 @@ class Planned:
     program: Program
     anchors: tuple[Anchor, ...]
     reinterpret_ops: frozenset[int]
+    boot_sites: tuple[BootstrapSite, ...] = ()
 
 
 def _fhe_type(t, context, *, frozen=True):
@@ -432,7 +465,7 @@ def _result_types(name, ts, a, ctx, profile, custom_calls):
             require(len(ts) == len(c.inputs) and type(ts[e.input_index]) is FheCT, 'invalid custom call EVK input')
             _evk_type(ts[e.input_index], e.kind, e.step, ctx)
         return c.infer(ts, ctx)
-    arity = _BASIC.get(name, 1 if name == 'reinterpret_scale' else None)
+    arity = _BASIC.get(name, 1 if name in ('reinterpret_scale', 'mod_raise') else None)
     attrs = {'mod_drop': ('target_level',), 'rotate': ('step',), 'reinterpret_scale': ('target_scale',)}.get(name, ())
     require(arity == len(ts) and bool(ts) and type(ts[0]) is FheCT and _fields(a, attrs), f'invalid fhe.{name}')
     t = ts[0]
@@ -466,6 +499,9 @@ def _result_types(name, ts, a, ctx, profile, custom_calls):
         require(_integer(l, 0, t.level) and set(_basis(ctx, l)) < set(_basis(ctx, t.level)),
                 'mod_drop target must be a lower strict subset')
         t = replace(t, level=l)
+    elif name == 'mod_raise':
+        require(t.level == 0 and t.ncomp == 2 and ctx.catalog == 'single', 'mod_raise needs two B_0 components')
+        t = replace(t, level=len(ctx.basis_at_level)-1)
     elif name == 'reinterpret_scale':
         target = positive(a['target_scale'])
         require(target > t.scale and (target - t.scale)/target <= profile.rel_tol,
@@ -646,7 +682,8 @@ def fhe_level_and_scale_plan(expanded, context, profile=Profile(), *, custom_cal
                 origins[ys[0]] = origins.get(xs[0], xs[0])
         env.update(zip(op.results, ys, strict=True))
     returns = tuple(env[v] if v in env else recover(v) for v in p.returns)
-    return Planned(b.finish(returns), tuple(Anchor(env[a.inp], env[a.out], a.recipe) for a in expanded.anchors), frozenset(views))
+    return Planned(b.finish(returns), tuple(Anchor(env[a.inp], env[a.out], a.recipe) for a in expanded.anchors),
+                   frozenset(views), tuple(replace(s, inp=env[s.inp], out=env[s.out]) for s in expanded.boot_sites))
 
 
 @dataclass(frozen=True)
@@ -752,12 +789,61 @@ def _steady(t, profile):
             f'post-rescale steady scale outside drift band at level {t.level}')
 
 
+def _verify_bootstrap_sites(planned, context, profile):
+    """Match each frozen sub-DAG to the built-in recipe, including literal identity.
+
+    Match SSA edges rather than a textual op list: Pass 1.2 can intern encodes.
+    A lift is never a standalone level-reset entitlement.
+    """
+    require(profile is not None, 'Gate 1A: unverified bootstrap decomposition')
+    p = planned.program
+    defs = {v: op for op in p.ops for v in op.results}
+    lifts = {v for v, op in defs.items() if op.name == 'fhe.mod_raise'}
+    uses = {}
+    for op in p.ops:
+        for v in op.operands:
+            uses.setdefault(v, set()).update(op.results)
+    for site in planned.boot_sites:
+        recipe = _bootstrap_recipe(context, profile, site.inp.type, site.target_level)
+        nodes = {op.results[0]: op for op in recipe.ops}
+        stack = [(recipe.returns[0], site.out)]
+        matched = {recipe.args[0]: site.inp}
+        require(site.inp.type == recipe.args[0].type, 'Gate 1A: bootstrap input contract mismatch')
+        while stack:
+            ref, actual = stack.pop()
+            require(ref.type == actual.type, 'Gate 1A: bootstrap type mismatch')
+            if ref in matched:
+                require(matched[ref] is actual, 'Gate 1A: bootstrap SSA mismatch')
+                continue
+            expected, op = nodes[ref], defs.get(actual)
+            require(op and op.name == expected.name, 'Gate 1A: bootstrap primitive mismatch')
+            if op.name == 'fhe.const_raw':
+                require(op.attrs.get('sha256') == sha256(expected.attrs['data']).hexdigest(),
+                        'Gate 1A: bootstrap constant mismatch')
+            else:
+                require(op.attrs == expected.attrs, 'Gate 1A: bootstrap attributes mismatch')
+            matched[ref] = actual
+            stack.extend(zip(expected.operands, op.operands, strict=True))
+            if op.name == 'fhe.mod_raise':
+                require(actual in lifts, 'Gate 1A: shared or invalid bootstrap lift')
+                lifts.remove(actual)
+        region = set(matched.values())
+        for v in region - {site.inp, site.out}:
+            if type(v.type) is FheCT:
+                require(v not in p.returns and uses.get(v, set()) <= region,
+                        'Gate 1A: escaping bootstrap intermediate')
+    require(not lifts, 'Gate 1A: unverified standalone mod_raise')
+
+
 def verify_fhe_crypto_contract(planned, context, profile=Profile(), *, input_bounds=None,
-                               custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, warn=True):
+                               custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, warn=True,
+                               bootstrap_profile=None):
     """Gate 1A. Hard replay first; a single analytical walk follows."""
     p = planned.program
     _ssa(p)
     context.security_check()
+    if planned.boot_sites or any(op.name == 'fhe.mod_raise' for op in p.ops):
+        _verify_bootstrap_sites(planned, context, bootstrap_profile)
     for a, out in [(x, False) for x in p.args] + [(x, True) for x in p.returns]:
         _fhe_type(a.type, context)
         require(not out or type(a.type) in (FheCT, FhePT), 'Stage 1 must return CKKS values')
@@ -846,13 +932,19 @@ def verify_fhe_crypto_contract(planned, context, profile=Profile(), *, input_bou
             a = raw.get(vs[0], {})
             if 'data' in a:
                 from .evaluator import encode_coeff
-                values = tuple(v[0] for v in struct.iter_unpack({'f16': '<e', 'f32': '<f', 'f64': '<d'}[vs[0].type.dtype], a['data']))
-                require(all(map(math.isfinite, values)), 'nonfinite inline raw value')
-                full = len(values) == context.N//2
-                lo = min(values) if full else min(0., *values)
-                hi = max(values) if full else max(0., *values)
-                x = Bound(lo, hi, 0.)
-                if full and lo == hi:
+                dtype = vs[0].type.dtype
+                if dtype == 'complex<f64>':
+                    values = tuple(complex(*v) for v in struct.iter_unpack('<dd', a['data']))
+                    require(all(math.isfinite(v.real) and math.isfinite(v.imag) for v in values), 'nonfinite inline raw value')
+                    magnitude = max(Fraction(abs(v.real)) + Fraction(abs(v.imag)) for v in values)
+                    x = Bound(None, _round_bound(magnitude), 0.)
+                else:
+                    values = tuple(v[0] for v in struct.iter_unpack({'f16': '<e', 'f32': '<f', 'f64': '<d'}[dtype], a['data']))
+                    require(all(map(math.isfinite, values)), 'nonfinite inline raw value')
+                    full = len(values) == context.N//2
+                    x = Bound(min(values) if full else min(0., *values), max(values) if full else max(0., *values), 0.)
+                if len(values) == context.N//2 and x.lo == x.hi:
+                    lo = x.lo
                     c = (round(Fraction(lo)*Fraction(t.scale)),) + (0,) * (context.N-1)
                 elif context.N <= 64:
                     c = tuple(encode_coeff(values, t.scale, N=context.N))
@@ -889,6 +981,11 @@ def verify_fhe_crypto_contract(planned, context, profile=Profile(), *, input_bou
             y = _scale_error(x, Fraction(vs[0].type.scale)/(factor*Fraction(t.scale)), e)
             if x.coeffs is not None:
                 c = tuple(round(Fraction(v)/factor) for v in x.coeffs)
+        elif name == 'mod_raise':
+            # A centered component lift introduces encrypted multiples of q0.
+            # v0's ordinary slot-bound transfer cannot certify EvalMod precision.
+            y = _UNBOUNDED
+            warn_first(op.results[0], 'bootstrap carry and approximation error not certified')
         elif name == 'mod_drop':
             y, c = x, x.coeffs
         elif name == 'custom_call':
@@ -1088,6 +1185,8 @@ def convert_fhe_to_rns(planned, context, analysis, *, custom_calls=DEFAULT_CUSTO
                 z0, z1 = switch(x[-1], e)
                 parts = (arith('add', x[0], z0), arith('add', x[1], z1)) if kind == 'relin' else tuple(
                     emit('automorphism', (u,), u.type, galois_elt=e.type.galois_elt) for u in (arith('add', x[0], z0), z1))
+            elif name == 'mod_raise':
+                parts = tuple(fft(emit('mod_raise', (fft(u, 'coeff'),), replace(_poly_type(t), domain='coeff')), 'ntt') for u in x)
             elif name == 'mod_drop':
                 parts = tuple(emit('drop_limbs', (u,), _poly_type(t), target_basis=t.basis) for u in x)
             elif name == 'reinterpret_scale':
@@ -1254,6 +1353,11 @@ def _verify_rns_ops(p, ctx, interface, root, allow_research):
                 ok = (poly and len(ts) == len(rs) == 1 and x.domain == y.domain == 'coeff' and not a
                       and set(x.basis) <= set(ctx.working_prime_universe)
                       and _rescale_supported(x.basis, y.basis, last=n == 'rescale_last'))
+            elif n == 'mod_raise':
+                ok = (poly and len(ts) == len(rs) == 1 and not a and x.domain == y.domain == 'coeff'
+                      and ctx.security_profile == 'test-only-ternary' and ctx.catalog == 'single'
+                      and x.basis == ctx.basis_at_level[0] and y.basis == ctx.basis_at_level[-1]
+                      and set(x.basis) < set(y.basis))
             elif n == 'mod_up':
                 ok = (poly and len(ts) == len(rs) == 1 and x.domain == y.domain == 'coeff'
                       and set(x.basis) <= set(ctx.working_prime_universe) and y.basis == x.basis + ctx.ordered_P and bool(ctx.ordered_P) and _fields(a, ('digit_idx',))
@@ -1404,6 +1508,9 @@ def verify_rns_artifact(root, *, allow_research=False):
                 and _same_json(d['required_evks'], _evk_manifest(p)), 'blob/EVK manifest mismatch')
         _host_manifest(d['host_pipeline'])
         num = d['numerical']
+        if any(op.name == 'rns.mod_raise' for op in p.ops):
+            require(isinstance(num, dict) and num.get('conditional_conclusion') == 'Unknown',
+                    'no certified numerical transfer for bootstrap carry removal')
         require(_fields(num, ('conclusion', 'diagnostic', 'conditional_conclusion'))
                 and num['conclusion'] in ('Proven Safe', 'Unknown') and num['conditional_conclusion'] in ('Proven Safe', 'Unknown')
                 and (bool(d['imports']) or num['conditional_conclusion'] == num['conclusion'])
@@ -1462,7 +1569,8 @@ class PrimeCatalog:
 
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, host_pipeline=None, cache_dir=None,
-                   racy_window_ns=2_000_000_000, hefra_build_id='python-stage1-v1', extensions=None):
+                   racy_window_ns=2_000_000_000, hefra_build_id='python-stage1-v1', extensions=None,
+                   bootstrap_profile=None):
     """Trace and compile a DSL function or an SSA Program into an absent directory.
 
     ``context`` is an explicit CryptoContext or ordered PrimeCatalog. Test
@@ -1482,7 +1590,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     require(all(type(c) is CryptoContext and (isinstance(source, Program) or c.N == 1 << source.logN) for c in contexts),
             'Stage 1 source ring degree and catalog must agree')
     first = contexts[0]
-    expanded = fhe_expand_and_inline(p, first, recipes=recipes, custom_calls=custom_calls)
+    require(bootstrap_profile is None or len(contexts) == 1, 'bootstrap requires an explicit fixed context')
+    expanded = fhe_expand_and_inline(p, first, recipes=recipes, custom_calls=custom_calls,
+                                     bootstrap_profile=bootstrap_profile)
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
     cache_dir = None if cache_dir is None else Path(cache_dir)
@@ -1545,7 +1655,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     continue
                 raise
             analysis = verify_fhe_crypto_contract(planned, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
-                                                  allow_research=allow_research)
+                                                  allow_research=allow_research, bootstrap_profile=bootstrap_profile)
             lowered = convert_fhe_to_rns(planned, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research)
             dest = root if cached is None else cached
             try:

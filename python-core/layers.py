@@ -26,6 +26,7 @@ _RESERVED_HEFRA_PACKAGES = frozenset({
     "UnsupportedComponentError",
     "UnsupportedExtensionError",
     "_mlir",
+    "boot",
     "build",
     "cache",
     "check_extension",

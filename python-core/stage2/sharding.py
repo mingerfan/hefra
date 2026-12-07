@@ -555,7 +555,7 @@ class _Lower:
 
     def generic(self, op):
         name = op.op
-        require(name in POINTWISE | {"ntt", "intt", "automorphism", "drop_limbs", "mod_up", "mod_down",
+        require(name in POINTWISE | {"ntt", "intt", "automorphism", "drop_limbs", "mod_raise", "mod_up", "mod_down",
                                       "ct_pack", "ct_unpack", "pt_unpack"}, f"unsupported rns.{name}")
         first = self.types[op.inputs[0]]
         prev = self.layouts[first.name]
@@ -566,8 +566,12 @@ class _Lower:
                     and (name not in ("poly_mul", "poly_madd") or t.domain == "ntt"), "pointwise type mismatch")
         if name == "drop_limbs":
             require(set(t.basis) <= set(first.basis), "drop_limbs is not a subset")
-        if name in ("mod_up", "mod_down"):
+        if name in ("mod_raise", "mod_up", "mod_down"):
             require(first.domain == t.domain == "coeff", "base conversion requires coeff domain")
+        if name == "mod_raise":
+            require(len(op.inputs) == len(op.outputs) == 1 and len(first.basis) == 1 and
+                    t.basis == self.p.working_prime_universe and first.basis == t.basis[:1] and len(t.basis) > 1,
+                    "bootstrap lift requires B_0 -> B_boot")
         if name in ("ntt", "intt"):
             require((first.domain, t.domain) == (("coeff", "ntt") if name == "ntt" else ("ntt", "coeff"))
                     and first.basis == t.basis, "invalid NTT transition")
@@ -582,6 +586,8 @@ class _Lower:
                 args = (inp,)
             elif not row:
                 continue
+            elif name == "mod_raise" and layout.axis == "limb":
+                args = (self.align(first.name, layout, d, first.basis),)
             elif name == "mod_up" and layout.axis == "limb":
                 args = (self.align(first.name, layout, d, tuple(op.attrs["source_basis"])),)
             elif name == "mod_down" and layout.axis == "limb":

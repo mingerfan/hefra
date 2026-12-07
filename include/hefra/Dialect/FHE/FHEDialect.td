@@ -52,7 +52,7 @@ def FHE_CustomContract : FHE_Attr<"CustomContract", "custom_contract"> {
 }
 
 def FHE_Encoded : AnyTypeOf<[FHE_Ct, FHE_Pt]>;
-def FHE_Slots : RankedTensorOf<[F64], [HasAnyRankOfPred<[1]>, HasStaticShapePred]>;
+def FHE_Slots : RankedTensorOf<[F64, Complex<F64>], [HasAnyRankOfPred<[1]>, HasStaticShapePred]>;
 def FHE_Port : AnyTypeOf<[FHE_Ct, FHE_Pt, FHE_Slots]>;
 
 class FHE_Op<string mnem, list<Trait> traits = [Pure]> : Op<FHE_Dialect, mnem, traits>;

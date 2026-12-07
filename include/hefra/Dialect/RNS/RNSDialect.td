@@ -87,6 +87,8 @@ def RNS_InttOp : RNS_PolyMap<"intt">;
 def RNS_DropLimbsOp : RNS_PolyMap<"drop_limbs", (ins RNS_Poly:$input, RNS_BasisAttr:$target_basis)>;
 def RNS_RescaleBasisOp : RNS_PolyMap<"rescale_basis">;
 def RNS_RescaleLastOp : RNS_PolyMap<"rescale_last">;
+// Centered lift of the full bottom working basis; not digit ModUp into B || P.
+def RNS_ModRaiseOp : RNS_PolyMap<"mod_raise">;
 def RNS_ModUpOp : RNS_PolyMap<"mod_up", (ins RNS_Poly:$input, ConfinedAttr<I32Attr, [IntNonNegative]>:$digit_idx)>;
 def RNS_KeySwitchInnerOp : RNS_Op<"key_switch_inner", (ins Variadic<RNS_Poly>:$digits,
   RNS_Evk:$evk, I32ElementsAttr:$active_digit_ids), (outs RNS_Poly:$u0, RNS_Poly:$u1), [Pure]>;
@@ -101,8 +103,8 @@ def RNS_CtUnpackOp : RNS_Op<"ct_unpack", (ins RNS_Ct:$ct), (outs Variadic<RNS_Po
 def RNS_PtUnpackOp : RNS_Op<"pt_unpack", (ins RNS_Pt:$pt), (outs RNS_Poly:$out), [Pure]>;
 
 def RNS_RawRefOp : RNS_Op<"raw_ref", (ins StrAttr:$raw_id, StrAttr:$sha256,
-  DenseI64ArrayAttr:$shape, StrAttr:$dtype, I64Attr:$byte_len), (outs 1DTensorOf<[F64]>:$raw), [Pure]>;
-def RNS_EncodeCkksOp : RNS_Op<"encode_ckks", (ins 1DTensorOf<[F64]>:$raw), (outs RNS_Pt:$pt), [Pure]>;
+  DenseI64ArrayAttr:$shape, StrAttr:$dtype, I64Attr:$byte_len), (outs 1DTensorOf<[F64, Complex<F64>]>:$raw), [Pure]>;
+def RNS_EncodeCkksOp : RNS_Op<"encode_ckks", (ins 1DTensorOf<[F64, Complex<F64>]>:$raw), (outs RNS_Pt:$pt), [Pure]>;
 def RNS_PtRefOp : RNS_Op<"pt_ref", (ins StrAttr:$pt_id, StrAttr:$sha256, I64Attr:$byte_len),
   (outs RNS_Pt:$pt), [Pure]>;
 // dir spells the type's key expression pair as "src->dst". Metadata on a

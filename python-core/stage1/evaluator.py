@@ -533,6 +533,9 @@ class _Execution:
             if len(dropped) not in (1, 2) or (name == "rescale_last" and dropped != src[-1:]):
                 raise ValueError(f"unsupported {name} basis transition")
             return (_centered_divide(args[0], dst, dropped),)
+        if name == "mod_raise":
+            coeffs = _centered_crt(args[0], args[0].basis)
+            return (_from_coeffs(coeffs, tuple(ty.basis), self.ctx),)
         if name == "mod_up":
             digit = self.ctx.active_digits(args[0].basis)[attrs["digit_idx"]]
             coeffs = _centered_crt(args[0], tuple(digit))
