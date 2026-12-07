@@ -6,7 +6,13 @@ import unittest
 
 
 def ct(scale="1.0", *, ncomp=2, level=1):
-    return f"!fhe.ct<ctx=@ctx, keyset=@ks, level={level}, ncomp={ncomp}, scale={scale} : f64>"
+    fields = ["ctx=@ctx", "keyset=@ks"]
+    if level is not None:
+        fields.append(f"level={level}")
+    fields.append(f"ncomp={ncomp}")
+    if scale is not None:
+        fields.append(f"scale={scale} : f64")
+    return f"!fhe.ct<{', '.join(fields)}>"
 
 
 def basis(ids):
@@ -105,7 +111,17 @@ class DialectTest(unittest.TestCase):
         module attributes {fhe.crypto_context=#ctx} {"""
         text += input_value("x", ct(level=2)) + (
             f"%v = fhe.mod_drop %x {{target_level=0:i32}} : ({ct(level=2)}) -> {ct(level=0)} }}")
-        self.round_trip(text)
+        from hefra.mlir import inspect_attr
+
+        mod = self.round_trip(text)
+        self.assertEqual(inspect_attr(mod.operation.attributes['fhe.crypto_context']), {
+            'kind': 'fhe.crypto_context', 'spec': {
+                'scheme': 'CKKS', 'ring': {'N': 8, 'polynomial': 'X^N+1'},
+                'working_prime_universe': [17, 97, 113], 'ordered_P': [193],
+                'basis_at_level': [[17], [97, 113], [17, 97, 113]], 'digit_partition': [[17, 97], [113]],
+                'ntt_convention': 'bit-reversed', 'arith_convention': 'canonical', 'slot_map': 'pow5',
+                'rotation_order': 'switch-first', 'encoder_convention': 'RN64-v1',
+                'ks_gadget': 'hybrid-crt-idempotent', 'security_profile': 'test-only', 'default_input_bound': 1}})
         self.reject(text.replace(ct(level=2), ct(level=1)), "proper subset")
         self.reject(text.replace("[[17,97],[113]]", "[[17,97],[17,113]]"), "disjoint")
 
@@ -128,6 +144,76 @@ class DialectTest(unittest.TestCase):
         for ty, diagnostic in ((ct(level=-1), "nonnegative"), (ct(ncomp=1), "2 or 3"),
                                (ct().replace(": f64", ": f32"), "positive finite f64")):
             self.reject("module {" + input_value("a", ty) + "}", diagnostic)
+
+    def test_partial_planning(self):
+        from hefra.mlir import inspect_type
+
+        for name in ('ct', 'pt'):
+            for level in (None, 0):  # 0 is a concrete level, not the sentinel.
+                for scale in (None, '1.0'):
+                    fields = ['ctx=@ctx'] + (['keyset=@ks', 'ncomp=2'] if name == 'ct' else [])
+                    if level is not None:
+                        fields.append('level=0')
+                    if scale:
+                        fields.append('scale=1.0:f64')
+                    ty = self.ir.Type.parse(f"!fhe.{name}<{', '.join(fields)}>")
+                    with self.subTest(ty=ty):
+                        self.assertEqual('level =' in str(ty), level is not None)
+                        self.assertEqual('scale =' in str(ty), scale is not None)
+                        self.assertEqual(ty, self.ir.Type.parse(str(ty)))
+                        expected = dict(kind=f'fhe.{name}', ctx='ctx', level=level,
+                                        scale=1.0 if scale else None, scale_bits=0x3ff0000000000000 if scale else None)
+                        if name == 'ct':
+                            expected.update(keyset='ks', ncomp=2)
+                        self.assertEqual(inspect_type(ty), expected)
+        for ty, diag in [('!fhe.pt<ctx=@ctx, level=-1>', 'nonnegative'),
+                         ('!fhe.pt<ctx=@ctx, scale=1.0:f32>', 'positive finite f64'),
+                         (ct(None, level=None, ncomp=4), '2 or 3')]:
+            self.reject('module {' + input_value('a', ty) + '}', diag)
+
+    def test_unplanned_op_verification(self):
+        a, b = ct(None, level=None), ct(None, level=None, ncomp=3)
+
+        def unary(op, x, result):
+            return 'module {' + input_value('x', x) + f'%r = fhe.{op} %x : ({x}) -> {result} }}'
+
+        self.round_trip(unary('square', a, b))
+        self.round_trip(unary('relin', b, ct()))
+        self.round_trip(unary('neg', ct(), a))
+        for op, x, result in [('square', a, a), ('relin', a, a), ('conjugate', b, b),
+                              ('neg', a, a.replace('@ks', '@other')), ('neg', a, a.replace('@ctx', '@other'))]:
+            self.reject(unary(op, x, result), 'error:')
+        for op in ('add', 'sub'):
+            self.reject('module {' + input_value('x', a) + input_value('y', b)
+                        + f'%r = fhe.{op} %x,%y : ({a},{b}) -> {a} }}', 'component')
+        self.reject(unary('neg', ct(None), ct(None, level=0)), 'unchanged')
+        self.reject(unary('square', ct('2.0', level=None), ct('0x4010000000000001', level=None, ncomp=3)),
+                    'scale product')  # One ULP from 4, even with all levels unknown.
+
+    def test_inspect_rns_types_and_attrs(self):
+        from hefra.mlir import inspect_attr, inspect_type
+
+        ids = [4294967311, 17]
+        b = basis('4294967311, 17')
+        p = dict(ctx='ctx', basis=ids, domain='ntt')
+        scale = dict(scale=float.fromhex('0x1.0000000000001p+0'), scale_bits=0x3ff0000000000001)
+        suffix = f'basis={b},domain=ntt,scale=0x3ff0000000000001:f64>'
+        for source, expected in [
+            (poly('ntt', '4294967311, 17'), dict(kind='rns.poly', **p)),
+            ('!rns.pt<ctx=@ctx,' + suffix, dict(kind='rns.pt', **p, **scale)),
+            ('!rns.ct<ctx=@ctx,keyset=@ks,ncomp=3,' + suffix, dict(kind='rns.ct', keyset='ks', ncomp=3, **p, **scale)),
+            (f'!rns.evk<ctx=@ctx,keyset=@k,kind=rot,galois_elt=5,src="s",dst="inv_sigma_s",basis={b},active_digits=[3]>',
+             dict(kind='rns.evk', ctx='ctx', keyset='k', evk_kind='rot', galois_elt=5,
+                  src='s', dst='inv_sigma_s', basis=ids, active_digits=[3])),
+            ('!stream.resource<slot>', dict(kind='stream.resource', resource_kind='slot')),
+            ('!vm.ref<2>', dict(kind='vm.ref', type_id=2)), ('i64', None),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(inspect_type(self.ir.Type.parse(source)), expected)
+        self.assertEqual(inspect_attr(self.ir.Attribute.parse(b)), dict(kind='rns.basis', ids=ids))
+        self.assertEqual(inspect_attr(self.ir.Attribute.parse('#flow.device_affinity<@gpu0,[1,2]>')),
+                         dict(kind='flow.device_affinity', device='gpu0', queues=[1, 2]))
+        self.assertIsNone(inspect_attr(self.ir.Attribute.parse('"unsupported"')))
 
     def test_rns_arithmetic(self):
         # Non-prefix order and IDs wider than i32 survive the printer.

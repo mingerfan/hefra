@@ -19,15 +19,20 @@ class FHE_Type<string name, string mnem> : TypeDef<FHE_Dialect, name> {
   let genVerifyDecl = 1;
 }
 
+def FHE_Level : OptionalParameter<"std::optional<int32_t>"> {
+  let parser = [{parseLevel($_parser)}];
+  let printer = [{$_printer << *$_self}];
+}
+
 def FHE_Ct : FHE_Type<"Ct", "ct"> {
   let parameters = (ins "::mlir::FlatSymbolRefAttr":$ctx,
                         "::mlir::FlatSymbolRefAttr":$keyset,
-                        "int32_t":$level, "int32_t":$ncomp,
-                        "::mlir::FloatAttr":$scale);
+                        FHE_Level:$level, "int32_t":$ncomp,
+                        OptionalParameter<"::mlir::FloatAttr">:$scale);
 }
 def FHE_Pt : FHE_Type<"Pt", "pt"> {
-  let parameters = (ins "::mlir::FlatSymbolRefAttr":$ctx, "int32_t":$level,
-                        "::mlir::FloatAttr":$scale);
+  let parameters = (ins "::mlir::FlatSymbolRefAttr":$ctx, FHE_Level:$level,
+                        OptionalParameter<"::mlir::FloatAttr">:$scale);
 }
 
 class FHE_Attr<string name, string mnem> : AttrDef<FHE_Dialect, name> {
@@ -117,6 +122,9 @@ def FHE_YieldOp : FHE_Op<"yield", [Pure, Terminator, HasParent<"RegionOp">]> {
 }
 def FHE_CustomCallOp : FHE_Op<"custom_call"> {
   // Resolving the versioned semantic contract of callee is a Stage 1 check.
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult verifyRouteB(::mlir::Operation *module);
+  }];
   let arguments = (ins Variadic<FHE_Encoded>:$args, SymbolRefAttr:$callee,
                        OptionalAttr<DictionaryAttr>:$params);
   let results = (outs Variadic<FHE_Ct>:$outputs);

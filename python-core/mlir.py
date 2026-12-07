@@ -15,7 +15,10 @@ from .components import require
 _registration = load_native()
 from ._mlir import ir, passmanager, rewrite
 
-__all__ = ["ir", "passmanager", "rewrite", "create_context", "dialect_module"]
+inspect_type = _registration.inspect_type
+inspect_attr = _registration.inspect_attr
+
+__all__ = ["ir", "passmanager", "rewrite", "create_context", "dialect_module", "inspect_type", "inspect_attr"]
 
 
 def create_context() -> ir.Context:

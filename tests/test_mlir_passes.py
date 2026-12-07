@@ -1,6 +1,12 @@
 """Native L0 passes: HEFRA_TEST_NATIVE=1 python -m unittest discover -s tests -p test_mlir_passes.py"""
 
+import io
+import math
 import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -43,6 +49,8 @@ class MlirPassesTest(unittest.TestCase):
 
     def test_gate_a_residuals(self):
         for op, diag in [
+            ('fhe.poly_eval %x {coeffs=dense<[1.0,2.0]>:tensor<2xf64>, basis="monomial", '
+             'domain=[-1.0:f64,1.0:f64]}', 'expanded'),
             ('fhe.nonlinear %x {fn="sin", profile="p"}', 'expanded'),
             ('fhe.bootstrap %x {target_level=1:i32, verified=true}', 'unverified bootstrap'),
             ('fhe.region(%x) attributes {contract=#fhe.region_contract<depth_cost=0, '
@@ -69,6 +77,20 @@ class MlirPassesTest(unittest.TestCase):
                             '{target_level=0:i32} : (!c) -> !d\n return } }')
         module.operation.attributes['fhe.crypto_context'] = self.mlir.ir.Attribute.parse(CONTEXT)
         self.rejects(module, GATE_A, 'proper subset')
+
+    def test_gate_a_requires_planned_ports(self):
+        # Declarations have no SSA values. Their type attrs (and other nested
+        # type attrs) must be checked, not just the ops that compute ciphertexts.
+        for source in [CT.replace('level=1, ', ''), CT.replace(', scale=1.0:f64', ''),
+                       '!fhe.pt<ctx=@ctx>', '!fhe.pt<ctx=@ctx,scale=1.0:f64>', '!fhe.pt<ctx=@ctx,level=0>']:
+            for body in [f'module {{ func.func private @f() -> {source} }}',
+                         f'module {{ func.func @f(%unused: {source}) {{ return }} }}',
+                         f'module attributes {{hefra.extra={{nested=[{source}]}}}} {{}}']:
+                with self.subTest(body=body):
+                    self.rejects(self.parse(body), GATE_A, 'level and scale')
+            with self.subTest(lower=source):
+                self.rejects(self.parse(f'module attributes {{fhe.crypto_context={CONTEXT}}} '
+                                        f'{{ func.func private @f({source}) }}'), LOWER, 'legalize')
 
     def test_basic_lowering(self):
         module = self.parse(f'''!c = {CT}
@@ -108,12 +130,200 @@ class MlirPassesTest(unittest.TestCase):
         self.assertEqual(pack.operands[0], ops['rns.poly_sub'].results[0])
         self.assertEqual(pack.operands[1], ops['rns.ct_unpack'].results[1])
 
+    def unary_module(self, op, source=CT, dest=CT, ctx=CONTEXT):
+        return self.parse(f'''!a = {source}
+          !b = {dest}
+          module attributes {{fhe.crypto_context={ctx}}} {{ func.func @f(%x: !a) -> !b {{
+            %y = fhe.{op} : (!a) -> !b
+            return %y : !b }} }}''')
+
+    def lower_and_reload(self, module):
+        self.pipeline(module, GATE_A, LOWER, GATE_B)
+        with io.BytesIO() as stream:
+            module.operation.write_bytecode(stream)
+            data = stream.getvalue()
+        self.assertTrue(data.startswith(b'ML\xefR'))
+        loaded = self.parse(data)
+        self.pipeline(loaded, GATE_B)
+        self.assertEqual(str(loaded), str(module))
+        return loaded
+
+    @staticmethod
+    def body_ops(module):
+        return list(module.body.operations[0].regions[0].blocks[0].operations)
+
+    def test_key_switch_lowerings(self):
+        # At L1 digit 1 disappears. EVK rows 0 and 2 both survive: the
+        # sparse indices must be used at every mod_up and on the inner op.
+        ctx = CONTEXT.replace('[[17,97],[113]]', '[[97],[113],[17]]').replace('[193]', '[{id=9,value=193}]')
+        for kind, step, g in [('relin', None, None), ('rot', 1, 5), ('rot', -1, 13), ('conj', None, 15)]:
+            with self.subTest(kind=kind, step=step):
+                source = CT.replace('ncomp=2', 'ncomp=3') if kind == 'relin' else CT
+                op = {'rot': f'rotate %x {{step={step}:i32}}', 'conj': 'conjugate %x', 'relin': 'relin %x'}[kind]
+                module = self.lower_and_reload(self.unary_module(op, source, ctx=ctx))
+                ops = self.body_ops(module)
+
+                def named(name):
+                    return [v for v in ops if v.operation.name == 'rns.' + name]
+
+                unpack, = named('ct_unpack')
+                ref, = named('evk_ref')
+                sw, = named('key_switch_inner')
+                pack, = named('ct_pack')
+                ups = named('mod_up')
+                key = self.mlir.inspect_type(ref.results[0].type)
+                src, dst = ('s^2', 's') if g is None else ('s', 'inv_sigma_s')
+                self.assertEqual(key, dict(kind='rns.evk', ctx='ctx', keyset='ks', evk_kind=kind,
+                                           src=src, dst=dst, active_digits=[0, 2], basis=[97, 17, 9], galois_elt=g))
+                self.assertEqual(ref.attributes['key_name'].value, f'ks.{kind}' + ('' if g is None else f'.{g}'))
+                self.assertEqual(ref.attributes['dir'].value, src + '->' + dst)
+                self.assertEqual(list(ref.attributes['active_digits']), [0, 2])
+                self.assertEqual(list(self.mlir.ir.DenseIntElementsAttr(sw.attributes['active_digit_ids'])), [0, 2])
+                self.assertEqual([int(u.attributes['digit_idx']) for u in ups], [0, 2])
+                coeff = named('intt')[0]
+                self.assertEqual(coeff.operands[0], unpack.results[-1])
+                for i, up in enumerate(ups):
+                    self.assertEqual(up.operands[0], coeff.results[0])
+                    self.assertEqual(sw.operands[i].owner.operation.name, 'rns.ntt')
+                    self.assertEqual(sw.operands[i].owner.operands[0], up.results[0])
+                self.assertEqual(sw.operands[-1], ref.results[0])
+
+                down = named('mod_down')
+                self.assertEqual(len(down), 2)
+                switched = []
+                for i, d in enumerate(down):
+                    self.assertEqual(d.operands[0].owner.operation.name, 'rns.intt')
+                    self.assertEqual(d.operands[0].owner.operands[0], sw.results[i])
+                    ntt, = [n for n in named('ntt') if n.operands[0] == d.results[0]]
+                    switched.append(ntt.results[0])
+                sums = named('poly_add')
+                self.assertEqual(list(sums[0].operands), [unpack.results[0], switched[0]])
+                if g is None:
+                    self.assertEqual(list(sums[1].operands), [unpack.results[1], switched[1]])
+                    self.assertEqual(list(pack.operands), [s.results[0] for s in sums])
+                else:
+                    autos = named('automorphism')
+                    self.assertEqual([int(a.attributes['galois_elt']) for a in autos], [g, g])
+                    self.assertEqual([a.operands[0] for a in autos], [sums[0].results[0], switched[1]])
+                    self.assertEqual(list(pack.operands), [a.results[0] for a in autos])
+
+    def test_rotation_identity_and_degree(self):
+        for step in [0, 4, -8]:
+            module = self.lower_and_reload(self.unary_module(f'rotate %x {{step={step}:i32}}'))
+            ops = self.body_ops(module)
+            self.assertEqual([op.operation.name for op in ops], ['rns.ct_unpack', 'rns.ct_pack', 'func.return'])
+            self.assertEqual(list(ops[0].results), list(ops[1].operands))
+        self.rejects(self.unary_module('rotate %x {step=0:i32}', ctx=CONTEXT.replace('N=8', 'N=2')),
+                     LOWER, 'N >= 4')
+
+    def rescale_cases(self):
+        # Compact IDs are intentionally not the prime values. Actual u64 and
+        # u32 tail primes from test_oracle; the dual product exceeds 53 bits.
+        for primes, dst, src in [([17, 97, 1125899906842273], [0, 1], [0, 1, 2]),
+                                 ([17, 97, 536870849, 536870657], [0, 1], [0, 1, 2, 3]),
+                                 ([17, 97, 113], [2], [0, 1])]:  # non-nested (logical IR)
+            records = ','.join(f'{{id={i},value={p}}}' for i, p in enumerate(primes))
+            ctx = (CONTEXT.replace('universe=[17,97,113]', f'universe=[{records}]')
+                   .replace('[[113],[97,17],[97,17,113]]', str([dst, src]))
+                   .replace('[[17,97],[113]]', str([[i] for i in range(len(primes))])))
+            divisor = (math.prod(primes[i] for i in set(src) - set(dst)) /
+                       math.prod(primes[i] for i in set(dst) - set(src)))
+            dest = CT.replace('level=1', 'level=0').replace('1.0', repr(1.0 / divisor))
+            yield ctx, dest, src, dst
+
+    def test_rescale_lowerings(self):
+        for ctx, dest, src, dst in self.rescale_cases():
+            expected = 'last' if src[:-1] == dst else 'basis'
+            with self.subTest(src=src, dst=dst):
+                module = self.lower_and_reload(self.unary_module('rescale_next %x', CT, dest, ctx))
+                unpack, *parts, pack, ret = self.body_ops(module)
+                self.assertEqual(unpack.operation.name, 'rns.ct_unpack')
+                for i in (0, 1):
+                    c, r, n = parts[3*i:3*i+3]
+                    self.assertEqual(self.mlir.inspect_type(c.results[0].type)['basis'], src)
+                    self.assertEqual(self.mlir.inspect_type(r.results[0].type)['basis'], dst)
+                    self.assertEqual([op.operation.name for op in (c, r, n)],
+                                     ['rns.intt', 'rns.rescale_' + expected, 'rns.ntt'])
+                    self.assertEqual([c.operands[0], r.operands[0], n.operands[0], pack.operands[i]],
+                                     [unpack.results[i], c.results[0], r.results[0], n.results[0]])
+                self.assertEqual(ret.operands[0], pack.results[0])
+                with self.assertRaisesRegex(self.mlir.ir.MLIRError, 'scale bits'):
+                    scale = self.mlir.inspect_type(pack.results[0].type)['scale']
+                    self.unary_module('rescale_next %x', CT, dest.replace(repr(scale), repr(math.nextafter(scale, math.inf))), ctx)
+
+    def custom_call_module(self):
+        return self.parse(f'''!c = {CT}
+          !p = !fhe.pt<ctx=@ctx,level=1,scale=1.0:f64>
+          module attributes {{fhe.crypto_context={CONTEXT}, hefra.research_opaque=true}} {{
+            func.func @f(%x: !c, %p: !p) -> (!c, !c) {{
+              %r:2 = fhe.custom_call @transform(%x,%p) {{contract_sha256="{'a' * 64}", params={{k=2}}}}
+                  : (!c,!p) -> (!c,!c)
+              return %r#0,%r#1 : !c,!c }} }}''')
+
+    def test_custom_call_authorization(self):
+        module = self.lower_and_reload(self.custom_call_module())
+        call, ret = self.body_ops(module)
+        self.assertEqual(call.operation.name, 'rns.opaque_call')
+        self.assertEqual(call.attributes['callee'].value, 'transform')
+        self.assertEqual(int(call.attributes['params']['k']), 2)
+        self.assertEqual(call.attributes['contract_sha256'].value, 'a' * 64)
+        self.assertEqual([self.mlir.inspect_type(x.type)['kind'] for x in call.operands], ['rns.ct', 'rns.pt'])
+        self.assertEqual(list(call.results), list(ret.operands))
+        for name in [GATE_A, LOWER]:
+            for field, invalid, diag in [('hefra.research_opaque', [None, 'false', '1:i64', '"true"'], 'authorization'),
+                                         ('contract_sha256', [None, '42', '"short"', f'"{"A" * 64}"'], 'contract_sha256')]:
+                for bad in invalid:
+                    with self.subTest(name=name, field=field, bad=bad):
+                        m = self.custom_call_module()
+                        op = m.body.operations[0].regions[0].blocks[0].operations[0]
+                        if field == 'hefra.research_opaque':
+                            op.attributes[field] = self.mlir.ir.BoolAttr.get(True)  # not module authorization
+                            attrs = m.operation.attributes
+                        else:
+                            attrs = op.attributes
+                        if bad is None:
+                            del attrs[field]
+                        else:
+                            attrs[field] = self.mlir.ir.Attribute.parse(bad)
+                        self.rejects(m, name, diag)
+
+    def test_bytecode_gate_b_in_fresh_process(self):
+        producers = [self.unary_module('relin %x', CT.replace('ncomp=2', 'ncomp=3')),
+                     self.unary_module('rotate %x {step=-1:i32}'), self.unary_module('conjugate %x'),
+                     self.custom_call_module()]
+        producers.extend(self.unary_module('rescale_next %x', CT, dest, ctx)
+                         for ctx, dest, _, _ in self.rescale_cases())
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i, producer in enumerate(producers):
+                self.pipeline(producer, GATE_A, LOWER)
+                path = Path(tmp) / f'program{i}.rns.mlirbc'
+                with path.open('wb') as stream:
+                    producer.operation.write_bytecode(stream)
+                paths.append(str(path))
+            script = '''from pathlib import Path
+import sys
+from hefra.mlir import create_context, ir, passmanager
+with create_context():
+    gate = passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)')
+    for path in sys.argv[1:]:
+        data = Path(path).read_bytes()
+        assert data.startswith(b'ML\\xefR')
+        module = ir.Module.parse(data)
+        gate.run(module.operation)
+        assert module.operation.verify()
+'''
+            subprocess.run([sys.executable, '-c', script, *paths], check=True)
+
+    def test_lower_rejects_residual_fhe_metadata(self):
+        m = self.custom_call_module()
+        op = self.body_ops(m)[0]
+        op.attributes['params'] = self.mlir.ir.Attribute.parse(f'{{bad_type={CT}}}')
+        self.pipeline(m, GATE_A)  # planned, but not legal in the output artifact
+        self.rejects(m, LOWER, 'non-Stage 1 type')
+
     def test_unsupported_lowering_fails_closed(self):
-        module = self.parse(f'''!c = {CT}
-        module attributes {{fhe.crypto_context={CONTEXT}}} {{ func.func @f(%x: !c) {{
-          %y = fhe.rotate %x {{step=1:i32}} : (!c) -> !c
-          return }} }}''')
-        self.rejects(module, LOWER, 'fhe.rotate')
+        self.rejects(self.unary_module('nonlinear %x {fn="sin", profile="p"}'), LOWER, 'fhe.nonlinear')
 
     def test_gate_b_dialect_whitelist(self):
         for op in ('%s = stream.timepoint_immediate', '%f = hal.fence_create : () -> !hal.fence',

@@ -7,10 +7,20 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
-#include "llvm/ADT/bit.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
+
+namespace hefra::fhe {
+namespace {
+FailureOr<std::optional<int32_t>> parseLevel(AsmParser &parser) {
+  int32_t level;
+  if (parser.parseInteger(level))
+    return failure();
+  return std::optional<int32_t>(level);
+}
+} // namespace
+} // namespace hefra::fhe
 
 #include "fhe/Dialect.cpp.inc"
 #define GET_TYPEDEF_CLASSES
@@ -45,19 +55,60 @@ bool validScale(FloatAttr scale) {
          !scale.getValue().isNegative() && !scale.getValue().isZero();
 }
 
-uint64_t scaleBits(const APFloat &value) {
-  return llvm::bit_cast<uint64_t>(value.convertToDouble());
+bool isSha256(StringRef digest) {
+  return digest.size() == 64 && llvm::all_of(digest, [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
 }
 
-bool sameScale(FloatAttr a, FloatAttr b) {
-  return scaleBits(a.getValue()) == scaleBits(b.getValue());
+// Level and scale are inferred independently. A rule is decidable when all
+// participating ports carry its field. FloatAttr equality on finite positive
+// f64 values compares the uniqued bit patterns.
+template <typename T, typename... Rest>
+bool agreeIfKnown(T first, Rest... rest) {
+  return !first || (!rest || ...) || ((first == rest) && ...);
 }
 
 bool productScale(FloatAttr a, FloatAttr b, FloatAttr result) {
+  if (!a || !b || !result)
+    return true;
   APFloat product = a.getValue();
   product.multiply(b.getValue(), APFloat::rmNearestTiesToEven);
   return product.isFinite() && !product.isZero() &&
-         scaleBits(product) == scaleBits(result.getValue());
+         product.bitwiseIsEqual(result.getValue());
+}
+
+// RN64(numerator / denominator), rounding the exact quotient of catalogue
+// products, not the two products separately. In particular two u32 primes
+// need not have a binary64-exact product. Round once at the final exponent.
+APFloat roundedRatio(APInt numerator, APInt denominator) {
+  constexpr auto rn = APFloat::rmNearestTiesToEven;
+  APFloat result(0.0);
+  if (denominator.isOne()) {
+    result.convertFromAPInt(numerator, /*isSigned=*/false, rn);
+    return result;
+  }
+  unsigned n = numerator.getActiveBits(), d = denominator.getActiveBits();
+  int exp = static_cast<int>(n) - static_cast<int>(d);
+  unsigned width = std::max(n, d);
+  if (numerator.zextOrTrunc(width).shl(width - n).ult(
+          denominator.zextOrTrunc(width).shl(width - d)))
+    --exp;
+  if (exp > 1023)
+    return APFloat::getInf(APFloat::IEEEdouble());
+  if (exp < -1075)
+    return result;
+  int shift = std::min(52 - exp, 1074); // respect the subnormal spacing
+  width = std::max(n + std::max(shift, 0), d + std::max(-shift, 0)) + 1;
+  numerator = numerator.zextOrTrunc(width).shl(std::max(shift, 0));
+  denominator = denominator.zextOrTrunc(width).shl(std::max(-shift, 0));
+  APInt q, rem;
+  APInt::udivrem(numerator, denominator, q, rem);
+  auto otherHalf = denominator - rem;
+  if (rem.ugt(otherHalf) || (rem == otherHalf && q[0]))
+    ++q;
+  result.convertFromAPInt(q, /*isSigned=*/false, rn);
+  return scalbn(result, -shift, rn);
 }
 
 bool sameIdentity(CtType a, CtType b) {
@@ -65,12 +116,12 @@ bool sameIdentity(CtType a, CtType b) {
 }
 
 LogicalResult verifyEncoded(EmitError emit, FlatSymbolRefAttr ctx,
-                            int32_t level, FloatAttr scale) {
+                            std::optional<int32_t> level, FloatAttr scale) {
   if (!ctx || ctx.getValue().empty())
     return emit() << "expected a nonempty ctx symbol";
-  if (level < 0)
+  if (level && *level < 0)
     return emit() << "level must be nonnegative";
-  if (!validScale(scale))
+  if (scale && !validScale(scale))
     return emit() << "scale must be positive finite f64";
   return success();
 }
@@ -94,29 +145,32 @@ LogicalResult verifyDomain(Operation *op, ArrayAttr domain) {
 }
 
 LogicalResult verifySum(Operation *op, CtType lhs, CtType rhs, CtType out) {
-  if (!sameIdentity(lhs, rhs) || lhs.getLevel() != rhs.getLevel() ||
-      !sameScale(lhs.getScale(), rhs.getScale()))
+  if (!sameIdentity(lhs, rhs) || !sameIdentity(lhs, out) ||
+      !agreeIfKnown(lhs.getLevel(), rhs.getLevel(), out.getLevel()) ||
+      !agreeIfKnown(lhs.getScale(), rhs.getScale(), out.getScale()))
     return op->emitOpError(
-        "operands must agree in ctx, keyset, level and scale bits");
+        "operands and result must agree in ctx, keyset, level and scale bits");
   // A missing high component contributes zero, as in the CKKS oracle.
-  if (out != (lhs.getNcomp() >= rhs.getNcomp() ? lhs : rhs))
+  if (out.getNcomp() != std::max(lhs.getNcomp(), rhs.getNcomp()))
     return op->emitOpError(
         "result must preserve metadata and the larger component count");
   return success();
 }
 
 LogicalResult verifyPlainSum(Operation *op, CtType ct, PtType pt, CtType out) {
-  if (ct.getCtx() != pt.getCtx() || ct.getLevel() != pt.getLevel() ||
-      !sameScale(ct.getScale(), pt.getScale()))
-    return op->emitOpError("operands must agree in ctx, level and scale bits");
-  if (out != ct)
+  if (ct.getCtx() != pt.getCtx() ||
+      !agreeIfKnown(ct.getLevel(), pt.getLevel(), out.getLevel()) ||
+      !agreeIfKnown(ct.getScale(), pt.getScale(), out.getScale()))
+    return op->emitOpError(
+        "operands and result must agree in ctx, level and scale bits");
+  if (!sameIdentity(ct, out) || out.getNcomp() != ct.getNcomp())
     return op->emitOpError("result must preserve the ciphertext type");
   return success();
 }
 
 LogicalResult verifyProduct(Operation *op, CtType lhs, CtType rhs, CtType out) {
   if (!sameIdentity(lhs, rhs) || !sameIdentity(lhs, out) ||
-      lhs.getLevel() != rhs.getLevel() || lhs.getLevel() != out.getLevel())
+      !agreeIfKnown(lhs.getLevel(), rhs.getLevel(), out.getLevel()))
     return op->emitOpError(
         "operands and result must agree in ctx, keyset and level");
   if (lhs.getNcomp() != 2 || rhs.getNcomp() != 2 || out.getNcomp() != 3)
@@ -128,8 +182,14 @@ LogicalResult verifyProduct(Operation *op, CtType lhs, CtType rhs, CtType out) {
   return success();
 }
 
+bool preservesPort(CtType in, CtType out) {
+  return sameIdentity(in, out) && in.getNcomp() == out.getNcomp() &&
+         agreeIfKnown(in.getLevel(), out.getLevel()) &&
+         agreeIfKnown(in.getScale(), out.getScale());
+}
+
 LogicalResult verifyGalois(Operation *op, CtType in, CtType out) {
-  if (in.getNcomp() != 2 || out != in)
+  if (in.getNcomp() != 2 || !preservesPort(in, out))
     return op->emitOpError(
         "requires a two-component ciphertext and unchanged result type");
   return success();
@@ -137,8 +197,9 @@ LogicalResult verifyGalois(Operation *op, CtType in, CtType out) {
 } // namespace
 
 LogicalResult CtType::verify(EmitError emit, FlatSymbolRefAttr ctx,
-                             FlatSymbolRefAttr keyset, int32_t level,
-                             int32_t ncomp, FloatAttr scale) {
+                             FlatSymbolRefAttr keyset,
+                             std::optional<int32_t> level, int32_t ncomp,
+                             FloatAttr scale) {
   if (!keyset || keyset.getValue().empty())
     return emit() << "expected a nonempty keyset symbol";
   if (ncomp != 2 && ncomp != 3)
@@ -147,7 +208,7 @@ LogicalResult CtType::verify(EmitError emit, FlatSymbolRefAttr ctx,
 }
 
 LogicalResult PtType::verify(EmitError emit, FlatSymbolRefAttr ctx,
-                             int32_t level, FloatAttr scale) {
+                             std::optional<int32_t> level, FloatAttr scale) {
   return verifyEncoded(emit, ctx, level, scale);
 }
 
@@ -265,7 +326,7 @@ LogicalResult SubOp::verify() {
                    getResult().getType());
 }
 LogicalResult NegOp::verify() {
-  if (getResult().getType() != getIn().getType())
+  if (!preservesPort(getIn().getType(), getResult().getType()))
     return emitOpError("requires an unchanged ciphertext type");
   return success();
 }
@@ -290,7 +351,7 @@ LogicalResult MulPlainOp::verify() {
   auto pt = getPt().getType();
   auto out = getResult().getType();
   if (!sameIdentity(ct, out) || ct.getCtx() != pt.getCtx() ||
-      ct.getLevel() != pt.getLevel() || ct.getLevel() != out.getLevel() ||
+      !agreeIfKnown(ct.getLevel(), pt.getLevel(), out.getLevel()) ||
       ct.getNcomp() != out.getNcomp())
     return emitOpError("requires common ctx/level and unchanged keyset/ncomp");
   if (!productScale(ct.getScale(), pt.getScale(), out.getScale()))
@@ -308,9 +369,7 @@ LogicalResult ConjugateOp::verify() {
 LogicalResult ConstRawOp::verify() {
   if (getRawId().empty())
     return emitOpError("raw_id must be nonempty");
-  if (getSha256().size() != 64 || !llvm::all_of(getSha256(), [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-      }))
+  if (!isSha256(getSha256()))
     return emitOpError("sha256 must contain 64 lowercase hex digits");
   if (getShape() != getResult().getType().getShape() || getShape().front() <= 0)
     return emitOpError("shape must match the nonempty result tensor");
@@ -320,10 +379,12 @@ LogicalResult EncodeOp::verify() {
   auto out = getResult().getType();
   if (getRaw().getType().getDimSize(0) <= 0)
     return emitOpError("expected nonempty slot tensor");
-  if (auto level = getLevelAttr(); level && level.getInt() != out.getLevel())
+  if (auto level = getLevelAttr();
+      level && (level.getInt() < 0 ||
+                (out.getLevel() && level.getInt() != *out.getLevel())))
     return emitOpError("explicit level must equal result level");
   if (auto scale = getScaleAttr();
-      scale && (!validScale(scale) || !sameScale(scale, out.getScale())))
+      scale && (!validScale(scale) || !agreeIfKnown(scale, out.getScale())))
     return emitOpError("explicit scale must equal the positive finite result "
                        "scale bit-for-bit");
   return success();
@@ -355,8 +416,8 @@ LogicalResult NonlinearOp::verify() {
 LogicalResult RelinOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
   if (in.getNcomp() != 3 || out.getNcomp() != 2 || !sameIdentity(in, out) ||
-      in.getLevel() != out.getLevel() ||
-      !sameScale(in.getScale(), out.getScale()))
+      !agreeIfKnown(in.getLevel(), out.getLevel()) ||
+      !agreeIfKnown(in.getScale(), out.getScale()))
     return emitOpError(
         "requires 3 -> 2 components with unchanged ctx/keyset/level/scale");
   return success();
@@ -364,30 +425,70 @@ LogicalResult RelinOp::verify() {
 LogicalResult RescaleNextOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
   if (!sameIdentity(in, out) || in.getNcomp() != out.getNcomp() ||
-      in.getLevel() <= 0 || out.getLevel() != in.getLevel() - 1)
+      (in.getLevel() &&
+       (*in.getLevel() == 0 ||
+        (out.getLevel() && *out.getLevel() != *in.getLevel() - 1))))
     return emitOpError(
         "requires level L -> L-1 with unchanged ctx/keyset/ncomp");
-  // RN64 division requires the basis_at_level table from the resolved context.
+  auto mod = (*this)->getParentOfType<ModuleOp>();
+  auto context =
+      mod ? mod->getAttrOfType<CryptoContextAttr>("fhe.crypto_context")
+          : nullptr;
+  if (!context || !in.getLevel() || !out.getLevel())
+    return success(); // No resolved transition yet.
+  auto spec = context.getSpec();
+  auto levels = spec.getAs<ArrayAttr>("basis_at_level");
+  if (static_cast<size_t>(*in.getLevel()) >= levels.size())
+    return emitOpError("level outside the module context");
+  auto src = cast<ArrayAttr>(levels[*in.getLevel()]);
+  auto dst = cast<ArrayAttr>(levels[*out.getLevel()]);
+  APInt dropped(1, 1), added(1, 1);
+  for (Attribute entry : spec.getAs<ArrayAttr>("working_prime_universe")) {
+    auto record = dyn_cast<DictionaryAttr>(entry);
+    auto id = record ? record.get("id") : entry;
+    bool before = llvm::is_contained(src, id),
+         after = llvm::is_contained(dst, id);
+    if (before != after) {
+      auto m =
+          cast<IntegerAttr>(record ? record.get("value") : entry).getValue();
+      APInt &p = before ? dropped : added;
+      unsigned bits = p.getActiveBits() + m.getActiveBits();
+      p = p.zextOrTrunc(bits) * m.zextOrTrunc(bits);
+    }
+  }
+  if (dropped.isOne())
+    return emitOpError("rescaling must drop at least one source prime");
+  if (in.getScale() && out.getScale()) {
+    auto divisor = roundedRatio(dropped, added);
+    auto expected = in.getScale().getValue();
+    expected.divide(divisor, APFloat::rmNearestTiesToEven);
+    if (!expected.bitwiseIsEqual(out.getScale().getValue()))
+      return emitOpError(
+          "result scale bits must equal the RN64 rescale quotient");
+  }
   return success();
 }
 LogicalResult ModDropOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
-  if (out.getLevel() != getTargetLevelAttr().getInt() ||
-      out.getLevel() >= in.getLevel())
+  int64_t target = getTargetLevelAttr().getInt();
+  if (target < 0 || (out.getLevel() && *out.getLevel() != target) ||
+      (in.getLevel() && target >= *in.getLevel()))
     return emitOpError(
         "target_level must equal the strictly lower result level");
   if (!sameIdentity(in, out) || in.getNcomp() != out.getNcomp() ||
-      !sameScale(in.getScale(), out.getScale()))
+      !agreeIfKnown(in.getScale(), out.getScale()))
     return emitOpError("must preserve ctx/keyset/ncomp and scale bits");
   // With a resolved module context, a lower level need not be a subset.
+  if (!in.getLevel())
+    return success();
   if (auto mod = (*this)->getParentOfType<ModuleOp>()) {
     if (auto context =
             mod->getAttrOfType<CryptoContextAttr>("fhe.crypto_context")) {
       auto levels = context.getSpec().getAs<ArrayAttr>("basis_at_level");
-      if (static_cast<size_t>(in.getLevel()) >= levels.size())
+      if (static_cast<size_t>(*in.getLevel()) >= levels.size())
         return emitOpError("level outside the module context");
-      auto src = cast<ArrayAttr>(levels[in.getLevel()]);
-      auto dst = cast<ArrayAttr>(levels[out.getLevel()]);
+      auto src = cast<ArrayAttr>(levels[*in.getLevel()]);
+      auto dst = cast<ArrayAttr>(levels[target]);
       if (dst.size() >= src.size() || !llvm::all_of(dst, [&](Attribute id) {
             return llvm::is_contained(src, id);
           }))
@@ -399,20 +500,20 @@ LogicalResult ModDropOp::verify() {
 }
 LogicalResult ReinterpretScaleOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
-  if (!sameIdentity(in, out) || in.getLevel() != out.getLevel() ||
+  if (!sameIdentity(in, out) || !agreeIfKnown(in.getLevel(), out.getLevel()) ||
       in.getNcomp() != out.getNcomp())
     return emitOpError("must preserve ctx/keyset/level/ncomp");
   if (!validScale(getTargetScaleAttr()) ||
-      !sameScale(getTargetScaleAttr(), out.getScale()))
+      !agreeIfKnown(getTargetScaleAttr(), out.getScale()))
     return emitOpError(
         "target_scale must equal the positive finite result scale bit-for-bit");
   return success();
 }
 LogicalResult BootstrapOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
-  if (!sameIdentity(in, out) ||
-      out.getLevel() != getTargetLevelAttr().getInt() || in.getNcomp() != 2 ||
-      out.getNcomp() != 2)
+  if (!sameIdentity(in, out) || getTargetLevelAttr().getInt() < 0 ||
+      (out.getLevel() && *out.getLevel() != getTargetLevelAttr().getInt()) ||
+      in.getNcomp() != 2 || out.getNcomp() != 2)
     return emitOpError("requires two-component ports, unchanged ctx/keyset and "
                        "result at target_level");
   // Reserved syntax only: Gate 1A rejects bootstraps without a validated
@@ -443,6 +544,19 @@ LogicalResult RegionOp::verifyRegions() {
     return WalkResult::interrupt();
   });
   return failure(walk.wasInterrupted());
+}
+
+LogicalResult CustomCallOp::verifyRouteB(Operation *module) {
+  auto research = module->getAttrOfType<BoolAttr>("hefra.research_opaque");
+  if (!research || !research.getValue())
+    return emitOpError(
+        "requires module authorization hefra.research_opaque = true");
+  auto hash = (*this)->getAttrOfType<StringAttr>("contract_sha256");
+  if (!hash || !isSha256(hash.getValue()))
+    return emitOpError("requires a 64-lowercase-hex contract_sha256");
+  if (getOutputs().empty())
+    return emitOpError("Route B requires at least one ciphertext result");
+  return success();
 }
 
 LogicalResult CustomCallOp::verify() {

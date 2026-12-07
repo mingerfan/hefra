@@ -11,14 +11,18 @@ using namespace mlir;
 namespace hefra {
 namespace {
 
-WalkResult checkContract(Operation *op) {
+WalkResult checkContract(Operation *op, ModuleOp module) {
   if (!op->isRegistered() && op->getName().getDialectNamespace() == "fhe")
     return op->emitOpError("unregistered FHE operation at Gate 1A");
-  if (isa<fhe::NonlinearOp, fhe::RegionOp>(op))
+  if (isa<fhe::PolyEvalOp, fhe::NonlinearOp, fhe::RegionOp>(op))
     return op->emitOpError("must be expanded or inlined before Gate 1A");
   if (isa<fhe::BootstrapOp>(op))
     return op->emitOpError("unverified bootstrap at Gate 1A: no validated "
                            "decomposition is available");
+
+  if (auto call = dyn_cast<fhe::CustomCallOp>(op);
+      call && failed(call.verifyRouteB(module)))
+    return WalkResult::interrupt();
 
   auto emitError = [&] { return op->emitOpError(); };
   if (isa<ModuleOp>(op)) {
@@ -41,10 +45,16 @@ WalkResult checkContract(Operation *op) {
     return WalkResult::advance();
   });
   types.addWalk([&](fhe::CtType ct) -> WalkResult {
+    if (!ct.getLevel() || !ct.getScale())
+      return op->emitOpError(
+          "Gate 1A requires a planned fhe.ct with level and scale");
     return ct.verify(emitError, ct.getCtx(), ct.getKeyset(), ct.getLevel(),
                      ct.getNcomp(), ct.getScale());
   });
   types.addWalk([&](fhe::PtType pt) -> WalkResult {
+    if (!pt.getLevel() || !pt.getScale())
+      return op->emitOpError(
+          "Gate 1A requires a planned fhe.pt with level and scale");
     return pt.verify(emitError, pt.getCtx(), pt.getLevel(), pt.getScale());
   });
   for (Type type : op->getResultTypes())
@@ -75,8 +85,9 @@ public:
     // Replay the dialect verifiers even when pass-manager verification is off.
     // They own bit-exact scale/identity matching and the context-aware strict
     // basis subset test for mod_drop; do not maintain a second implementation.
-    if (module.walk<WalkOrder::PreOrder>(checkContract).wasInterrupted() ||
-        failed(mlir::verify(module)))
+    auto policy = module.walk<WalkOrder::PreOrder>(
+        [&](Operation *op) { return checkContract(op, module); });
+    if (policy.wasInterrupted() || failed(mlir::verify(module)))
       return signalPassFailure();
     markAllAnalysesPreserved();
   }
