@@ -2,6 +2,8 @@
 
 The Python runner is a reference executor, not a HAL/VM runtime. Raw payloads
 stay in the Stage 1 artifact; only cold materialization and execution read them.
+For session-ready HAL use bundle_emit.emit_native_runtime_bundle and invoke
+its export with libhefra_runtime; do not reinterpret a native plan as Stage 1.
 """
 from collections.abc import Mapping
 from dataclasses import replace
@@ -22,7 +24,7 @@ from ..stage1 import ir as s1
 from ..stage1.evaluator import Ciphertext, EvaluationKey, Evaluator, Plaintext, Poly, _psi, encode_coeff
 from ..stage1.passes import scale_bits, scale_from_bits, verify_rns_artifact
 from . import RnsOp, RnsProgram, Tensor, compile_plan
-from .bundle_emit import Kind, Section, _json, _read_metadata, encode_bundle, read_bundle, write_bundle
+from .bundle_emit import Kind, Section, _json, _read_metadata, emit_bundle, encode_bundle, read_bundle
 from .encode_plan import ROUTES
 from .ir import CompileError, require
 from .sharding import Evk, select_residue_format
@@ -126,7 +128,9 @@ def _reference_encoder(artifact):
 
 
 def _index(sections):
-    return _read_metadata(next(s.data for s in sections.values() if s.kind == Kind.PLAN_INDEX))["plans"]
+    index = next(s.data for s in sections.values() if s.kind == Kind.PLAN_INDEX)
+    require(index.startswith(b'{"plans":'), "native HVM1 plans require hefra_session_invoke, not Stage 1 replay")
+    return _read_metadata(index)["plans"]
 
 
 def _record(sections, plan, kind):
@@ -285,7 +289,7 @@ def compile_stage1_to_bundle(s1_dir, plan_targets, *, profile_path=None, placeme
                     "stage1_root_sha256": artifact.root_digest, "plain_encode_policy": plain_encode})
                 for (scope, key), data in (stream.param_blobs | pt_blobs).items():
                     ContentStore(store / scope).put(BytesIO(data), expected_sha256=key, expected_size=len(data))
-                single = write_bundle(Path(tmp) / "plan.hefra", {name: stream}, require_native=False)
+                single = emit_bundle(Path(tmp) / "plan.hefra", {name: stream}, require_native=False)
                 sections = validate(single)
             actual = _identity(sections, name, artifact, query, fmt, plain_encode, research_opaque, store)
             if cached_key is not None:
