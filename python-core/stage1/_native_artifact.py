@@ -1,0 +1,487 @@
+"""Portable native Stage 1 handoff. Gate 1B reads controls, never payloads.
+
+The manifest identifies the exact bytecode; conversely a module attribute binds
+all the logical metadata, including assertions (e.g. the Gate 1A conclusion)
+which cannot be recovered from RNS SSA. These are content identities, not a
+signature from a trusted compiler. Payloads belong to an immutable content
+store; mutable source files and their filesystem StatIndex stay on the producer.
+"""
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from io import BytesIO
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+from ..cache import ContentStore, canonical_json, stage1_root_digest
+from ..mlir import create_context, ir, passmanager
+from ._native_contracts import CustomContract, logical_data, logical_id
+from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
+                           _nonnegative, _real_sequence, require, scale_bits)
+from ._native_mlir import attr, info, unpack
+
+
+__all__ = ['serialize_stage1_artifact', 'verify_rns_artifact', 'VerifiedNativeArtifact']
+
+_PROGRAM = 'program.rns.mlirbc'
+_MANIFEST = 'manifest.json'
+_INDEX = 'stat-index.json'
+_BINDING = 'hefra.handoff_sha256'
+_RESEARCH = 'hefra.research_opaque'
+_CONTEXT = 'rns.crypto_context'
+
+
+@dataclass(frozen=True)
+class VerifiedNativeArtifact:
+    module: ir.Module
+    root: Path
+    context: CryptoContext
+    manifest: dict
+    root_digest: str
+    cache_hit: bool = False
+
+
+def _sha(data):
+    return sha256(data).hexdigest()
+
+
+def _digest(s):
+    return type(s) is str and re.fullmatch('[0-9a-f]{64}', s) is not None
+
+
+def _same(a, b):
+    # In particular, reject bool vs int substitutions and negative zero edits.
+    return canonical_json(a) == canonical_json(b)
+
+
+def _control(root, name):
+    path = root / name
+    require(stat.S_ISREG(path.lstat().st_mode), f'{name}: expected regular control file')
+    return path.read_bytes()
+
+
+def _json(data):
+    obj = json.loads(data)
+    # Also excludes duplicate keys, NaNs, trailing bytes and non-UTF-8 inputs.
+    require(canonical_json(obj) == data, 'expected canonical JSON control file')
+    return obj
+
+
+def _contracts(records, allow_research):
+    require(type(records) is list, 'expected custom contract list')
+    opaque, seen = {}, set()
+    for rec in records:
+        require(_fields(rec, ('fingerprint', 'contract')), 'invalid custom contract record')
+        c = CustomContract.from_manifest(rec['contract'])
+        fp = rec['fingerprint']
+        require(_same(c.manifest(), rec['contract']) and c.semantic_id not in seen,
+                'noncanonical or duplicate custom contract')
+        seen.add(c.semantic_id)
+        route = fp['route']
+        impl = 'rns_template_sha256' if route == 'A' else 'logical_import'
+        require(route in ('A', 'B') and _fields(fp, ('route', impl, 'semantic_id', 'contract_sha256',
+                                                     'numerical_transfer_sha256', 'authorization_policy'))
+                and fp['contract_sha256'] == c.sha256 and fp['semantic_id'] == c.semantic_id,
+                'custom contract fingerprint mismatch')
+        tx = c.manifest()['numerical_transfer']
+        require(fp['numerical_transfer_sha256'] == (None if tx is None else _sha(canonical_json(tx))),
+                'numerical transfer digest mismatch')
+        policy = fp['authorization_policy']
+        require(_fields(policy, ('allow_research',)) and type(policy['allow_research']) is bool,
+                'invalid custom contract authorization policy')
+        if route == 'A':
+            require(_digest(fp[impl]), 'invalid RNS template digest')
+            if tx is not None:
+                from ._native_contracts import SelfAddTemplate
+                require(fp[impl] == SelfAddTemplate(tx['doublings']).sha256,
+                        'RNS template digest does not implement the certified transfer')
+        else:
+            require(allow_research is True and policy['allow_research'], 'opaque import requires research opt-in')
+            require(fp[impl] == c.semantic_id, 'invalid logical import')
+            opaque[c.semantic_id] = c
+    return opaque
+
+
+def _check_metadata(m):
+    require(_fields(m, ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
+                        'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
+                        'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status',
+                        'stat_index_sha256')) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
+    require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
+    ctx = CryptoContext.from_dict(m['crypto_context'])
+    ctx.security_check()
+    require(ctx.context_id == m['context_id'], 'crypto context digest mismatch')
+    require(_same(Profile.from_manifest(m['profile']).manifest(), m['profile']), 'invalid numerical profile')
+    _host_manifest(m['host_pipeline'])
+    require(type(m['recipes']) is list, 'expected recipe fingerprints')
+    hashes = ('recipe_sha256', 'coefficients_sha256', 'template_sha256', 'evidence_sha256')
+    for r in m['recipes']:
+        require(_fields(r, ('recipe_id', *hashes)) and type(r['recipe_id']) is str
+                and all(map(logical_id, r['recipe_id'].split(':'))) and all(_digest(r[k]) for k in hashes),
+                'invalid recipe fingerprint')
+    status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
+    require(status in ('Unknown', 'Verified') and conditional in ('Unknown', 'Verified')
+            and (diag is None) == (status == 'Verified') and (diag is None or type(diag) is str and
+            re.fullmatch(r'%[A-Za-z0-9_.#-]+: [A-Za-z0-9 ._-]+', diag)), 'invalid numerical summary')
+    require(type(m['research']) is bool and type(m['imports']) is list and m['research'] == bool(m['imports'])
+            and (status == 'Unknown' if m['research'] else status == conditional), 'invalid opaque numerical status')
+    return ctx
+
+
+def _check_inputs(names, bounds, arity):
+    require(type(names) is list and len(names) == arity and all(map(logical_id, names))
+            and len(set(names)) == arity, 'invalid input names')
+    require(type(bounds) is list and len(bounds) == arity, 'invalid input bound count')
+    for b in bounds:
+        require((_fields(b, ('max_abs_bound', 'error')) and _nonnegative(b['max_abs_bound']) or
+                 _fields(b, ('real_interval', 'error')) and _real_sequence(b['real_interval'], 2)
+                 and b['real_interval'][0] <= b['real_interval'][1]) and _nonnegative(b['error']),
+                'invalid input bounds')
+
+
+def _port(ty, ctx):
+    """Validate *every* SSA type relative to the catalog, not just the ABI."""
+    if isinstance(ty, ir.RankedTensorType):
+        dims, dtype = list(ty.shape), str(ty.element_type)
+        require(dims and all(i > 0 for i in dims) and ty.encoding is None, 'expected plain static tensor')
+        if dtype == 'f64':
+            require(len(dims) == 1 and dims[0] <= ctx.N//2, 'raw tensor exceeds slot capacity')
+        else:
+            require(dtype in ('i32', 'ui32', 'i64', 'ui64'), 'unsupported RNS tensor type')
+        return dict(kind='tensor', shape=dims, dtype=dtype)
+    d = info(ty)
+    require(d and d['kind'] in ('rns.poly', 'rns.ct', 'rns.pt', 'rns.evk') and d['ctx'] == 'ctx0',
+            'unexpected RNS port type or context')
+    d = dict(d)
+    b = tuple(d['basis'])
+    require(b and b == tuple(i for i in ctx.working_prime_universe + ctx.ordered_P if i in b),
+            'invalid ordered RNS basis')
+    if 'keyset' in d:
+        require(logical_id(d['keyset']), 'invalid RNS keyset')
+    if d['kind'] == 'rns.evk':
+        p = ctx.ordered_P
+        work = b[:-len(p)] if p else ()
+        require(p and work in ctx.basis_at_level and b == work + p and
+                list(ctx.active_digits(work)) == d['active_digits'], 'EVK basis/active digit mismatch')
+        kind, g, direction = d['evk_kind'], d['galois_elt'], (d['src'], d['dst'])
+        require((kind == 'relin' and g is None and direction == ('s^2', 's')) or
+                (direction == ('s', 'inv_sigma_s') and type(g) is int and 0 < g < 2*ctx.N
+                 and (kind == 'rot' and g % 4 == 1 or kind == 'conj' and g == 2*ctx.N-1)),
+                'invalid EVK kind, direction or Galois element')
+    elif d['kind'] in ('rns.ct', 'rns.pt'):
+        require(d['domain'] == 'ntt' and b in ctx.basis_at_level, 'invalid aggregate domain or working level')
+        d['scale_bits'] = scale_bits(d.pop('scale'))
+    return d
+
+
+_NO_ATTRS = ('poly_add', 'poly_sub', 'poly_neg', 'poly_mul', 'poly_madd', 'ntt', 'intt',
+             'rescale_basis', 'rescale_last', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks')
+_OP_ATTRS = {k: () for k in _NO_ATTRS} | {
+    'drop_limbs': ('target_basis',), 'mod_up': ('digit_idx',), 'key_switch_inner': ('active_digit_ids',),
+    'automorphism': ('galois_elt',), 'mod_reduce': ('basis',),
+    'evk_ref': ('key_name', 'kind', 'dir', 'basis', 'active_digits', 'galois_elt'),
+    'raw_ref': ('raw_id', 'shape', 'dtype', 'sha256', 'byte_len'), 'pt_ref': ('pt_id', 'sha256', 'byte_len'),
+    'opaque_call': ('callee', 'contract_sha256', 'params'),
+}
+
+
+def _rescale(src, dst):
+    return set(dst) < set(src) and len(set(src)-set(dst)) in (1, 2)
+
+
+def _opaque(op, ins, ctx, contracts):
+    callee = unpack(op.attributes['callee'])
+    c = contracts.get(callee)
+    require(c is not None and unpack(op.attributes['contract_sha256']) == c.sha256,
+            'unknown opaque import or contract digest mismatch')
+    params = unpack(op.attributes['params']) if 'params' in op.attributes else {}
+    require(type(params) is dict and logical_data(params) and
+            ('params' not in op.attributes or op.attributes['params'] == attr(params)), 'non-logical opaque parameters')
+    n = len(c.inputs)
+    require(len(ins) == n + len(c.required_evks), 'opaque operand/EVK count mismatch')
+    outputs = c.infer(tuple(v.type for v in op.operands[:n]), ctx)
+    require(tuple(outputs) == tuple(v.type for v in op.results), 'opaque result contract mismatch')
+    for rule in c.outputs:
+        if rule.level_rule == 'rescale':
+            levels = ctx.basis_at_level
+            src = levels.index(tuple(ins[rule.input_index]['basis']))
+            require(all(_rescale(levels[i], levels[i-1]) for i in range(src, src-rule.levels, -1)),
+                    'unsupported opaque rescale transition')
+    for e, key in zip(c.required_evks, ins[n:], strict=True):
+        x = ins[e.input_index]
+        g = (pow(5, e.step % (ctx.N//2), 2*ctx.N) if e.kind == 'rot' else
+             2*ctx.N-1 if e.kind == 'conj' else None)
+        require(key['kind'] == 'rns.evk' and key['evk_kind'] == e.kind and key['keyset'] == x['keyset']
+                and key['galois_elt'] == g and tuple(key['basis']) == tuple(x['basis']) + ctx.ordered_P,
+                'opaque EVK requirement mismatch')
+    return dict(callee=callee, contract_sha256=c.sha256, params=params, approval='pending')
+
+
+def _function(module):
+    ops = list(module.body.operations)
+    require(len(ops) == 1 and ops[0].operation.name == 'func.func' and len(ops[0].regions[0].blocks) == 1,
+            'expected one single-block Stage 1 entry point')
+    return ops[0].operation
+
+
+def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
+    # Replay the registered C++ dialect verifiers before inspecting any assumed
+    # operand arities or properties. C++ does not have the disk manifest.
+    try:
+        pm = passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)')
+        pm.run(module.operation)
+    except Exception as exc:
+        raise Stage1Error(f'native Gate 1B rejected the RNS module: {exc}') from exc
+    a = module.operation.attributes
+    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
+            'module crypto context or attributes mismatch')
+    research = unpack(a[_RESEARCH]) if _RESEARCH in a else False
+    require(type(research) is bool, 'invalid module research authorization')
+    fn = _function(module)
+    name = unpack(fn.attributes['sym_name'])
+    require(logical_id(name) and set(fn.attributes) <= {'sym_name', 'function_type'}, 'invalid function metadata')
+    b = fn.regions[0].blocks[0]
+    ops = [v.operation for v in b.operations]
+    unknown = ir.Location.unknown()
+    require(module.operation.location == fn.location == unknown and all(v.location == unknown for v in b.arguments)
+            and all(op.location == unknown for op in ops), 'nonportable debug locations in bytecode')
+    require(ops and ops[-1].name == 'func.return' and not ops[-1].attributes and len(ops[-1].operands),
+            'expected nonempty static returns')
+    # Type identity is interned in this MLIR context. Catalog checks need only
+    # run once per distinct type, even for very large arithmetic programs.
+    types = {}
+
+    def port(v):
+        ty = v.type
+        if ty not in types:
+            types[ty] = _port(ty, ctx)
+        return types[ty]
+
+    inputs = [port(v) for v in b.arguments]
+    require(all(t['kind'] in ('rns.ct', 'rns.pt', 'tensor') for t in inputs), 'invalid function input type')
+    _check_inputs(names, bounds, len(inputs))
+    ports = dict(zip(b.arguments, inputs, strict=True))
+    evks, raw, pt, imports = [], [], [], []
+    raw_ids = {}
+    # Track which returned values depend on each pending provider approval.
+    dependencies = {}
+    # A key switch must use *the original digit IDs of the same source*;
+    # matching the count and the common extended polynomial type is not enough.
+    digits, roles, switched = {}, {}, {}
+    for op in ops[:-1]:
+        k = op.name.removeprefix('rns.')
+        attrs = op.attributes
+        require(op.name.startswith('rns.') and k in _OP_ATTRS and not op.regions and set(attrs) <= set(_OP_ATTRS[k]),
+                f'unexpected Stage 1 operation or attributes: {op.name}')
+        xs, ys = list(op.operands), list(op.results)
+        ins, outs = [ports[v] for v in xs], [port(v) for v in ys]
+        ports.update(zip(ys, outs, strict=True))
+        out = outs[0]
+        dep = set().union(*(dependencies.get(v, ()) for v in xs))
+        if k == 'opaque_call':
+            require(research and allow_research is True, 'opaque call requires research opt-in')
+            record = _opaque(op, ins, ctx, contracts)
+            dep.add(len(imports))
+            imports.append(record)
+        elif k in ('raw_ref', 'pt_ref'):
+            rec = {key: unpack(attrs[key]) for key in attrs}
+            if k == 'raw_ref':
+                require(logical_id(rec['raw_id']) and rec['dtype'] == out['dtype'] and tuple(rec['shape']) == tuple(out['shape'])
+                        and rec['byte_len'] == 8*math.prod(out['shape']), 'raw reference type mismatch')
+                require(raw_ids.setdefault(rec['raw_id'], rec) == rec, 'conflicting raw_id references')
+                raw.append(rec)
+            else:
+                words = ctx.N * len(out['basis'])
+                require(logical_id(rec['pt_id']) and (rec['byte_len'] == 8*words or
+                        rec['byte_len'] == 4*words and max(out['basis']) < 2**32), 'pt reference type mismatch')
+                pt.append(dict(rec, port=out))
+        elif k == 'evk_ref':
+            g, kind = out['galois_elt'], out['evk_kind']
+            key_name = out['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+            require(unpack(attrs['key_name']) == key_name, 'EVK logical key name mismatch')
+            # C++ has compared every other op attribute to this exact type.
+            evks.append(dict(ctx=out['ctx'], keyset=out['keyset'], key_name=key_name, kind=kind, galois_elt=g,
+                             basis=out['basis'], active_digits=out['active_digits'], src=out['src'], dst=out['dst'],
+                             dir=out['src']+'->'+out['dst']))
+        elif k in ('mod_up', 'mod_down'):
+            short, long = (ins[0], out) if k == 'mod_up' else (out, ins[0])
+            work = tuple(short['basis'])
+            require(ctx.ordered_P and work in ctx.basis_at_level and tuple(long['basis']) == work + ctx.ordered_P,
+                    'invalid B || P transition')
+            if k == 'mod_up':
+                j = unpack(attrs['digit_idx'])
+                require(j in ctx.active_digits(work), 'inactive mod_up digit')
+                digits[ys[0]] = (xs[0], j)
+        elif k == 'key_switch_inner':
+            key = ins[-1]
+            entries = [digits.get(v) for v in xs[:-1]]
+            require(all(entries) and [e[1] for e in entries] == key['active_digits']
+                    and len({e[0] for e in entries}) == 1, 'key switch digit source/order mismatch')
+            src = entries[0][0]
+            if src in roles:
+                require((key['keyset'], 2 if key['evk_kind'] == 'relin' else 1) in roles[src],
+                        'EVK source component or keyset mismatch')
+            if key['evk_kind'] != 'relin':
+                switched.update((v, key['galois_elt']) for v in ys)
+        elif k in ('rescale_basis', 'rescale_last'):
+            levels = ctx.basis_at_level
+            src, dst = tuple(ins[0]['basis']), tuple(out['basis'])
+            require(src in levels and levels.index(src) > 0 and levels[levels.index(src)-1] == dst
+                    and _rescale(src, dst), 'unsupported RNS rescale transition')
+        elif k == 'mod_reduce':
+            require(math.prod(ins[0]['shape']) == ctx.N * len(out['basis']), 'mod_reduce accumulator size mismatch')
+        if k == 'ntt' and xs[0] in digits:
+            digits[ys[0]] = digits[xs[0]]
+        if k in ('ct_pack', 'ct_unpack'):
+            parts, ct = (xs, out) if k == 'ct_pack' else (ys, ins[0])
+            for i, v in enumerate(parts):
+                roles.setdefault(v, set()).add((ct['keyset'], i))
+        elif k in ('ntt', 'intt', 'drop_limbs') and xs[0] in roles:
+            roles[ys[0]] = roles[xs[0]].copy()
+        labels = {switched[v] for v in xs if v in switched}
+        if k == 'automorphism':
+            g = unpack(attrs['galois_elt'])
+            require(0 < g < 2*ctx.N and (not labels or labels == {g}), 'invalid switch-first automorphism')
+        elif labels:
+            require(k in ('ntt', 'intt', 'mod_down', 'poly_add') and len(labels) == 1, 'unresolved EVK direction')
+            switched[ys[0]] = labels.pop()
+        if dep:
+            dependencies.update((v, dep) for v in ys)
+    returns = list(ops[-1].operands)
+    outputs = [ports[v] for v in returns]
+    require(all(t['kind'] in ('rns.ct', 'rns.pt') for t in outputs), 'invalid function output type')
+    require(research == bool(imports) and set(contracts) == {r['callee'] for r in imports},
+            'opaque import declarations or research authorization do not match bytecode')
+    for i, (rec, proven) in enumerate(zip(imports, proofs, strict=True)):
+        require(type(proven) is bool and (not proven or contracts[rec['callee']].numerical_transfer is not None),
+                'invalid opaque call site proof')
+        rec.update(call_site_proven=proven, dependent_outputs=[j for j,v in enumerate(returns)
+                                                               if i in dependencies.get(v, ())])
+    return dict(interface=dict(function=name, inputs=inputs, outputs=outputs, input_names=names, input_bounds=bounds),
+                raw_blobs=raw, pt_blobs=pt, evks=evks, imports=imports, research=bool(imports))
+
+
+def _index(refs):
+    # This is a portable projection, NOT a trusted source-path-to-digest memo.
+    return {'version': 1, 'entries': [dict(raw_id=r['raw_id'], sha256=r['sha256'], size=r['byte_len'],
+                                          dtype=r['dtype'], shape=r['shape']) for r in refs]}
+
+
+def _stores(m):
+    yield 'raw', 'raw_id', m['raw_blobs']
+    if m['pt_blobs']:
+        yield 'pt', 'pt_id', m['pt_blobs']
+
+
+def _check_files(root, m):
+    require({p.name for p in root.iterdir()} == {_MANIFEST, _PROGRAM, _INDEX, *(s for s, _, _ in _stores(m))},
+            'missing or unexpected Stage 1 artifact files')
+    for directory, _, refs in _stores(m):
+        store = ContentStore(root / directory)
+        require(stat.S_ISDIR(store.directory.lstat().st_mode), f'{directory} is not a blob directory')
+        paths = {store.validate(ref['sha256'], ref['byte_len']) for ref in refs}
+        require(set(store.directory.iterdir()) == paths, f'unexpected {directory} blobs')
+
+
+def verify_rns_artifact(root, *, allow_research=False):
+    """Reopen an immutable directory in a fresh registered MLIR context."""
+    root = Path(root)
+    try:
+        require(type(allow_research) is bool, 'research authorization must be boolean')
+        require(stat.S_ISDIR(root.lstat().st_mode), 'expected regular artifact directory')
+        controls = {name: _control(root, name) for name in (_MANIFEST, _INDEX, _PROGRAM)}
+        program = controls[_PROGRAM]
+        manifest = _json(controls[_MANIFEST])
+        require(type(manifest) is dict, 'expected a Stage 1 manifest object')
+        m = manifest.copy()
+        require(program.startswith(b'ML\xefR') and m.pop('program_sha256') == _sha(program), 'bytecode digest mismatch')
+        ctx = _check_metadata(m)
+        require(m['stat_index_sha256'] == _sha(controls[_INDEX]) and
+                _same(_json(controls[_INDEX]), _index(m['raw_blobs'])), 'stat-index/raw reference mismatch')
+        contracts = _contracts(m['custom_contracts'], allow_research)
+        with create_context(), ir.Location.unknown():
+            module = ir.Module.parse(program)
+            binding = module.operation.attributes.get(_BINDING)
+            require(isinstance(binding, ir.StringAttr) and binding.value == _sha(canonical_json(m)),
+                    'bytecode/manifest metadata digest mismatch')
+            face = m['interface']
+            derived = _scan(module, ctx, face['input_names'], face['input_bounds'], contracts,
+                            [r['call_site_proven'] for r in m['imports']], allow_research)
+            require(all(_same(m[k], v) for k, v in derived.items()), 'manifest/program interface or metadata mismatch')
+            require(m['conditional_status'] != 'Verified' or all(r['call_site_proven'] for r in derived['imports']),
+                    'unproven opaque numerical condition')
+        _check_files(root, m)
+        h = stage1_root_digest(control_artifacts=controls, blob_refs=[
+            dict(sha256=r['sha256'], shape=r['shape'], dtype=r['dtype'], size=r['byte_len']) for r in m['raw_blobs']])
+        return VerifiedNativeArtifact(module, root, ctx, manifest, h)
+    except Exception as exc:
+        raise Stage1Error(f'Gate 1B: {exc}') from exc
+
+
+def _collect(directory, m, sources, staged):
+    for subdir, id_key, refs in _stores(m):
+        store = ContentStore(directory / subdir)
+        store.directory.mkdir()
+        for ref in refs:
+            h, size = ref['sha256'], ref['byte_len']
+            if store.path(h).exists():
+                store.validate(h, size)
+            elif staged is not None and staged.path(h).exists():
+                # Only a private immutable staged copy may be hard-linked.
+                os.link(staged.validate(h, size), store.path(h))
+            else:
+                src = sources[ref[id_key]]
+                with (BytesIO(src) if isinstance(src, bytes) else Path(src).open('rb')) as stream:
+                    store.put(stream, expected_sha256=h, expected_size=size)
+
+
+def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
+                              input_names, input_records, recipes, custom_contracts, host_pipeline=None,
+                              allow_research=False, cache_key=None):
+    """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
+    root = Path(root)
+    require(type(allow_research) is bool, 'research authorization must be boolean')
+    require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.s1-', dir=root.parent) as tmp:
+        dest = Path(tmp) / 'artifact'
+        dest.mkdir()
+        contracts = _contracts(custom_contracts, allow_research)
+        with module.context, ir.Location.unknown() as loc:
+            attrs = module.operation.attributes
+            if 'hefra.recipes' in attrs:
+                require(_same(unpack(attrs['hefra.recipes']), recipes), 'module recipe fingerprints mismatch')
+            for key in ('hefra.recipe_selectors', 'hefra.recipes'):
+                if key in attrs:
+                    del attrs[key]  # source-only anchors/selectors, not the RNS ABI
+            fn = _function(module)
+            block = fn.regions[0].blocks[0]
+            if _RESEARCH in attrs and not contracts:
+                del attrs[_RESEARCH]  # a portable program needs no standing research authorization
+            module.operation.location = fn.location = loc
+            for v in block.arguments:
+                v.set_location(loc)
+            for op in block.operations:
+                op.operation.location = loc
+            derived = _scan(module, context, list(input_names), list(input_records), contracts,
+                            list(analysis.pending.values()), allow_research)
+            index = canonical_json(_index(derived['raw_blobs']))
+            m = dict(version=1, cache_key=cache_key, context_id=context.context_id, crypto_context=context.to_dict(),
+                     profile=profile.manifest(), recipes=recipes, custom_contracts=custom_contracts,
+                     host_pipeline=[] if host_pipeline is None else host_pipeline, numerical_status=analysis.conclusion,
+                     diagnostic=analysis.diagnostic, conditional_status=analysis.conditional_conclusion,
+                     stat_index_sha256=_sha(index), **derived)
+            _check_metadata(m)
+            attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
+            with (dest / _PROGRAM).open('wb') as f:
+                module.operation.write_bytecode(f)
+        _collect(dest, m, raw_sources, staged)
+        (dest / _INDEX).write_bytes(index)
+        (dest / _MANIFEST).write_bytes(canonical_json(dict(m, program_sha256=_sha((dest / _PROGRAM).read_bytes()))))
+        artifact = verify_rns_artifact(dest, allow_research=allow_research)
+        dest.rename(root)
+        return replace(artifact, root=root)
