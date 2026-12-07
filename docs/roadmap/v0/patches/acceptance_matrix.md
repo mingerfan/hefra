@@ -11,7 +11,7 @@
 | S0-01 | 唯一进程级 `HefraHostFnRegistry`（删除 `HostFnRegistry.cpp`，唯一 owner `runtime/src/vm.cpp`，Wheel 安装 `libhefra_runtime.so` + `$ORIGIN` RPATH + 无 CUDA 依赖，`build_wheel --verify` 与原生 VM 均验证解析调用） | **PASS** | **PASS** (`qdai` Wheel & ELF audit) | **PASS** |
 | S0-02 | 自描述 HVM1 `.hefra`（`EXEC_META.cpu_launch_id` → `HCL1` RODATA，`hefra_session_open(..., deployments=NULL)` 直接校验/加载内嵌 CPU ELF，零外部部署结构体） | **PASS** | **PASS** (`test_session_cpu` A800 & 3×V100 7/7) | **PASS** |
 | S0-03 | 极瘦单轨 CPU 垂直 Demo（`tests/test_single_track_demo.py`）：真 `hefra._mlir` → L2 `bench-single-track-neg-opt-fold` → Gate 1A & `hefra-convert-fhe-to-rns` → 真 `.mlirbc` 重载 & Gate 1B → `flow/stream/hal/vm` + PIC CPU ELF → 删 `model.s1/` 后 `PATH=""` 独立进程原生 HVM1 执行（`u32`/`u64` 逐位一致 Oracle + 同 VM 内执行 L1 `ext_hefra_host_summary_l2_stats`） | **PASS** | **PASS** (`qdai` 3-process wheel test, 44/44 native pytest) | **PASS** |
-| S0-04 | C++ `HwQuery` 不可变快照实现（与 `python-core/hw.py` 共享 TOML 解析） | PENDING | — | PENDING |
+| S0-04 | C++ `HwQuery` 不可变快照实现（`HwQuerySnapshot` + `HwQueryCAPI`，与 `python-core/hw.py` 共享单次 TOML 解析，3 套目标 TOML 全量一致性校验） | **PASS** | **PASS** (`qdai` `test_hw_cpp` & Wheel) | **PASS** |
 
 ## 二、W0 / M0 / B0：底座、Stage 1 与 CPU 黄金闭环
 | ID | 条目 | 组件 | 硬件基线 | 单轨发布路径 |
