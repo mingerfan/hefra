@@ -1,16 +1,19 @@
 """HAL/VM lowering and the HFR0 little-endian bundle codec.
 
-VM_CODE v1 is a static two-bank instruction stream. Device operations are
-calls to typed imports; instruction operands are register indices, not pointers.
-EXEC_META indexes the immutable command descriptors passed to those imports.
+write_bundle preserves the planner's descriptor-based HVM0 representation.
+emit_native_runtime_bundle lowers session HAL operations to the runtime's HVM1
+ABI. These are distinct contracts: a planner descriptor is not a native import.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path, PureWindowsPath
 import json
+import math
 import os
+import re
 import struct
 import tempfile
 
@@ -48,8 +51,8 @@ class HalProgram:
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
     refs: dict[str, str]
-    globals: dict
-    stream: object
+    globals: dict = field(default_factory=dict)
+    stream: object = None
 
     def to_mlir(self):
         args = ", ".join(f"%{n}: {self.refs[n]}" for n in self.inputs)
@@ -249,7 +252,11 @@ def _initializer(hal):
     return HalProgram(tuple(ops), (), tuple(outputs[n] for n in hal.globals), refs, {}, hal.stream)
 
 
-def lower_to_vm(hal):
+def lower_to_vm(hal, *, native=False, views=None):
+    """Lower planner HAL to HVM0, or session-ABI HAL to HVM1 with native=True."""
+    if native:
+        return _lower_session(hal, views or {})
+    require(views is None, "static view contracts require native=True")
     refs = {n: i for i, n in enumerate(hal.refs)}
     globals_, global_ids = [], {}
     for n, item in hal.globals.items():
@@ -475,13 +482,14 @@ def _sections(plans, *, native_link=None, require_native=False):
 def encode_bundle(sections):
     """Encode sections at aligned offsets; header and entries are exactly 64 B."""
     sections = tuple(sections)
-    require(sections and len({s.id for s in sections}) == len(sections), "empty TOC or duplicate ID")
+    require(0 < len(sections) <= 65536 and len({s.id for s in sections}) == len(sections), "invalid TOC count or duplicate ID")
     end = HEADER.size + len(sections) * TOC_ENTRY.size
     toc, payload = bytearray(), bytearray()
     for s in sections:
         require(isinstance(s.kind, Kind) and type(s.id) is int and 0 < s.id < 2**32 and
                 type(s.alignment) is int and 0 < s.alignment < 2**32 and s.alignment & (s.alignment - 1) == 0,
                 "invalid section identifier/alignment")
+        require(s.data or s.kind in (Kind.IMPORTS, Kind.RODATA), "empty bundle section")
         offset = (end + s.alignment - 1) & -s.alignment
         toc.extend(TOC_ENTRY.pack(s.kind, s.id, offset, len(s.data), s.alignment, 0, sha256(s.data).digest()))
         payload.extend(bytes(offset - end))
@@ -490,10 +498,8 @@ def encode_bundle(sections):
     return HEADER.pack(b"HFR0", 1, 0, end, HEADER.size, len(sections), 0, sha256(toc).digest()) + toc + payload
 
 
-def write_bundle(path, plans, *, native_link=None, require_native=True):
-    """Write a Plan mapping atomically. Explicitly opt out of linking for a planning-only bundle."""
-    require(plans and all(isinstance(name, str) and name for name in plans), "bundle requires named Plans")
-    data = encode_bundle(_sections(plans, native_link=native_link, require_native=require_native))
+def _write_sections(path, sections):
+    data = encode_bundle(sections)
     path = Path(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
@@ -506,6 +512,303 @@ def write_bundle(path, plans, *, native_link=None, require_native=True):
     return path
 
 
+def write_bundle(path, plans, *, native_link=None, require_native=True):
+    """Write a planner Plan mapping atomically. Opt out of kernel linking for reference execution."""
+    require(plans and all(isinstance(name, str) and name for name in plans), "bundle requires named Plans")
+    return _write_sections(path, _sections(plans, native_link=native_link, require_native=require_native))
+
+
+def emit_bundle(path, plans, **options):
+    """Emit either a planner mapping or a session-ABI HalProgram."""
+    if isinstance(plans, HalProgram):
+        return emit_native_runtime_bundle(path, plans, **options)
+    return write_bundle(path, plans, **options)
+
+
+# Session ABI subset of vm.h: one exported straight-line function, separate
+# scalar and HOST_VIEW banks, no initializer/globals. Session roots are bound
+# by PLAN_META/deployment, not allocated by synthetic VM imports.
+_VIEW = "!hal.host_view"
+_VIEW_ID = 8
+_DTYPES = {"i64": (1, 8), "u64": (2, 8), "f64": (3, 8), "i32": (4, 4),
+           "f32": (5, 4), "u8": (6, 1), "u32": (7, 4)}
+_ALU = {"arith.addi": 2, "arith.subi": 3, "arith.muli": 4, "arith.divsi": 5}
+_BUILTIN_SIGS = {"hal.fill": (4, 0, 0, 0), "hal.copy": (5, 0, 0, 0), "hal.read_i64": (2, 0, 1, 0),
+                 "hal.upload": (2, 1, 0, 0), "hal.download_like": (2, 1, 0, 1), "param.load": (1, 0, 0, 0)}
+
+
+@dataclass(frozen=True)
+class NativeVmProgram:
+    code: bytes
+    imports: bytes
+    rodata: bytes
+    symbols: tuple[str, ...]
+
+
+def _signature(args, rets):
+    ia, ra = args
+    io, ro = rets
+    counts = tuple(map(len, (ia, ra, io, ro)))
+    require(max(counts) <= 64, "native VM signature too large")
+    return bytes(counts) + bytes([_VIEW_ID]) * (len(ra) + len(ro))
+
+
+def _view_contract(spec):
+    dtype, shape = spec
+    require(dtype in _DTYPES and len(shape) <= 8 and
+            all(type(n) is int and 0 <= n < 2**63 for n in shape), "invalid native view type/shape")
+    tag, width = _DTYPES[dtype]
+    require(width * math.prod(shape) <= 64 << 20, "native view too large")
+    return struct.pack(f"<BB{len(shape)}q", tag, len(shape), *shape)
+
+
+def _check_import(name, counts, shapes):
+    require(re.fullmatch(r"[A-Za-z0-9_.]{1,255}", name), "invalid native import name")
+    if name.startswith(("hal.", "param.")):
+        expected = _BUILTIN_SIGS.get(name)
+        dispatch = re.fullmatch(r"hal\.dispatch\.6\.(0|[1-9][0-9]{0,3})", name)
+        if dispatch and int(dispatch[1]) < 4096:
+            expected = (counts[0], 0, 0, 0)
+        require(tuple(counts) == expected, f"unsupported session builtin or signature: {name}")
+        if name == "hal.download_like":
+            require(shapes[0] == shapes[1], "download_like result must match its template view")
+
+
+def _lower_session(hal, views):
+    require(not hal.globals and len(hal.ops) < 8192, "native VM requires bounded, session-local operations")
+    regs, counts, symbols, contracts, constants = {}, [0, 0], {}, [], {}
+    body = bytearray()
+
+    def banks(names, define=False):
+        groups = ([], [])
+        for n in names:
+            ty = hal.refs.get(n)
+            require(ty in ("i64", _VIEW), f"unsupported native VM type for {n}: {ty}")
+            bank = int(ty == _VIEW)
+            if define:
+                require(n not in regs and counts[bank] < 64, "duplicate SSA value or exhausted native VM bank")
+                regs[n] = counts[bank]
+                counts[bank] += 1
+            require(n in regs, f"undefined native VM operand: {n}")
+            groups[bank].append(regs[n])
+        return groups
+
+    inputs = banks(hal.inputs, True)
+    for op in hal.ops:
+        a, r = banks(op.inputs)
+        b, s = banks(op.outputs, True)
+        sig = _signature((a, r), (b, s))
+        if op.op == "arith.constant":
+            v = op.attrs.get("value")
+            require(sig == bytes((0, 0, 1, 0)) and op.attrs.keys() == {"value"} and
+                    type(v) is int and -2**63 <= v < 2**63, "expected i64 constant")
+            body.extend(struct.pack("<BBI", 21, b[0], constants.setdefault(v, len(constants))))  # RODATA
+        elif op.op in _ALU:
+            require(sig == bytes((2, 0, 1, 0)) and not op.attrs, "invalid native i64 arithmetic")
+            body.extend((_ALU[op.op], *b, *a))
+        else:
+            builtin = op.op.startswith(("hal.", "param."))
+            require(op.attrs == ({} if builtin else {"host_import": True}), "invalid native import attributes")
+            view_names = [n for n in (*op.inputs, *op.outputs) if hal.refs[n] == _VIEW]
+            require(all(n in views for n in view_names), "missing static native import view contract")
+            shapes = [_view_contract(views[n]) for n in view_names]
+            _check_import(op.op, sig[:4], shapes)
+            contract = sig + b"".join(shapes)
+            ordinal = symbols.setdefault(op.op, len(symbols))
+            if ordinal == len(contracts):
+                require(ordinal < 64, "too many native imports")
+                contracts.append(contract)
+            require(contract == contracts[ordinal], f"inconsistent import contract: {op.op}")
+            body.extend((15, ordinal, *a, *r, *b, *s))  # CALL_IMPORT
+    outputs = banks(hal.outputs)
+    body.extend((16, *outputs[0], *outputs[1]))  # RETURN
+    code = (b"HVM1" + bytes((1, 255, 0, 0, 1, *counts)) + _signature(inputs, outputs) +
+            bytes([_VIEW_ID]) * counts[1] + struct.pack("<I", len(body)) + body)
+    imports = bytearray(b"HIM1" + bytes([len(symbols)]) if symbols else b"")
+    for name, contract in zip(symbols, contracts, strict=True):
+        imports.extend(bytes([len(name)]) + name.encode("ascii") + contract)
+    return NativeVmProgram(code, bytes(imports), struct.pack(f"<{len(constants)}q", *constants), tuple(symbols))
+
+
+def _wire_u64(value):
+    require(isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value) and
+            int(value) < 2**64, "invalid native decimal u64")
+    return int(value)
+
+
+def _check_raw_entries(entries):
+    seen = set()
+    for entry in entries:
+        require(entry.keys() == {"scope", "byte_length", "content_id", "slot_bytes", "spans"} and
+                entry["scope"] == "raw", "expected a native raw parameter descriptor")
+        content = entry["content_id"]
+        require(re.fullmatch("[0-9a-f]{64}", content) and content not in seen, "invalid/duplicate raw content_id")
+        seen.add(content)
+        size, slot = map(_wire_u64, (entry["byte_length"], entry["slot_bytes"]))
+        ranges = []
+        for span in entry["spans"]:
+            require(span.keys() == {"src_byte_offset", "dst_byte_offset", "byte_length"}, "invalid native span")
+            src, dst, n = (_wire_u64(span[k]) for k in ("src_byte_offset", "dst_byte_offset", "byte_length"))
+            require(n and src+n <= size and dst+n <= slot, "native parameter span out of bounds")
+            ranges.append((dst, dst+n))
+        ranges.sort()
+        require(ranges and all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "empty/overlapping native spans")
+
+
+def _session_controls(symbols, entries, arena_bytes, staging_chunk_bytes, residue_format, feature_bits):
+    require(residue_format in (U32, U64) and type(feature_bits) is int and feature_bits >= 0 and
+            not feature_bits & ~(DUAL_PRIME | OPAQUE_RESEARCH), "invalid native residue format or feature_bits")
+    require(type(arena_bytes) is int and 0 <= arena_bytes < 2**64 and type(staging_chunk_bytes) is int and
+            0 <= staging_chunk_bytes < 2**63 and (not entries or staging_chunk_bytes), "invalid native resource sizes")
+    _check_raw_entries(entries)
+    common = dict(feature_bits=str(feature_bits), residue_format=residue_format, version=1)
+    resources = dict(arena_alignment=64, arena_bytes=str(arena_bytes), device_kind="cpu", event_capacity=8,
+                     queue_count=1, staging_chunk_bytes=str(staging_chunk_bytes), staging_chunks=int(bool(staging_chunk_bytes)),
+                     target_sm=0, workspace_bytes="0")
+    # IDs deliberately stable for separately approved mounts/executable sidecars.
+    meta = dict(common, imports_id=4, numerical_status="Unknown", param_index_id=9, resources=resources,
+                rodata_id=5, vm_code_id=3)
+    controls = {Kind.PLAN_INDEX: struct.pack("<I", 2), Kind.PARAM_INDEX: canonical_json(dict(common, entries=entries))}
+    if any(s.startswith("hal.dispatch.") for s in symbols):
+        meta["exec_meta_ids"] = [6]
+        controls[Kind.EXEC_META] = canonical_json(common)  # static CPU table supplied by deployment
+    controls[Kind.PLAN_META] = canonical_json(meta)
+    require(all(len(data) <= 16 << 20 for data in controls.values()), "native metadata too large")
+    return controls
+
+
+def emit_native_runtime_bundle(path, hal, *, views=None, param_entries=(), arena_bytes=0, staging_chunk_bytes=0,
+                               residue_format=U64, feature_bits=0):
+    """Emit one executable CPU session plan (id 2, export ordinal 0), without loading a DSO.
+
+    hal is a straight-line HalProgram of i64 and !hal.host_view SSA values.
+    arith.constant/addi/subi/muli/divsi lower to VM instructions. Session HAL
+    builtins and explicit host_import operations use exact names and inferred
+    two-bank signatures. views maps imported view values to (dtype, shape).
+    param_entries are untyped raw bundle.h descriptors, never paths/payloads.
+    Nonempty entries require staging; hal.dispatch.6.N requires a trusted
+    static executable sidecar for EXEC_META 6. No permissions come from here.
+    """
+    vm = lower_to_vm(hal, native=True, views=views)
+    parts = _session_controls(vm.symbols, tuple(param_entries), arena_bytes, staging_chunk_bytes,
+                              residue_format, feature_bits)
+    parts.update({Kind.VM_CODE: vm.code, Kind.IMPORTS: vm.imports, Kind.RODATA: vm.rodata})
+    return _write_sections(path, [Section(k, int(k), data) for k, data in sorted(parts.items())])
+
+
+class _Reader(BytesIO):
+    def take(self, n):
+        data = self.read(n)
+        require(len(data) == n, "truncated native VM section")
+        return data
+
+    def signature(self):
+        ia, ra, io, ro = self.take(4)
+        require(max(ia, ra, io, ro) <= 64 and self.take(ra + ro) == bytes([_VIEW_ID]) * (ra + ro),
+                "unsupported native VM signature")
+        return ia, ra, io, ro
+
+
+def _native_imports(data):
+    if not data:
+        return {}
+    r = _Reader(data)
+    require(r.take(4) == b"HIM1", "invalid native import section")
+    count, = r.take(1)
+    require(count <= 64, "too many native imports")
+    imports = {}
+    for _ in range(count):
+        name = r.take(r.take(1)[0]).decode("ascii")
+        require(name not in imports, "duplicate native import")
+        sig, shapes = r.signature(), []
+        for _ in range(sig[1] + sig[3]):
+            tag, rank = r.take(2)
+            dtype = next((k for k, (v, _) in _DTYPES.items() if v == tag), None)
+            require(rank <= 8, "invalid native view rank")
+            shapes.append(_view_contract((dtype, struct.unpack(f"<{rank}q", r.take(8 * rank)))))
+        _check_import(name, sig, shapes)
+        imports[name] = sig
+    require(not r.read(1), "trailing native import bytes")
+    return imports
+
+
+def _inspect_function(code, sigs, rodata):
+    """Offline checks for the straight-line HVM1 profile generated here, not a session linker."""
+    r = _Reader(code)
+    require(r.take(9) == b"HVM1\x01\xff\0\0\x01", "unsupported native VM module")
+    ni, nr = r.take(2)
+    ia, ra, io, ro = r.signature()
+    require(ia <= ni <= 64 and ra <= nr <= 64 and r.take(nr) == bytes([_VIEW_ID]) * nr,
+            "invalid native VM register declaration")
+    body_len, = struct.unpack("<I", r.take(4))
+    require(body_len == len(code) - r.tell() and len(rodata) % 8 == 0, "invalid native VM body/rodata size")
+    defined = [set(range(ia)), set(range(ra))]
+
+    def operands(sig):
+        for j, n in enumerate(sig):
+            regs = r.take(n)
+            bank = j % 2
+            if j < 2:
+                require(defined[bank].issuperset(regs), "undefined native VM operand")
+            else:
+                require(all(v < (nr if bank else ni) for v in regs) and len(set(regs)) == n,
+                        "invalid native VM destination")
+                defined[bank].update(regs)
+
+    for _ in range(8192):
+        op, = r.take(1)
+        if op == 21:  # RODATA dst, u32 word index
+            operands((0, 0, 1, 0))
+            require(struct.unpack("<I", r.take(4))[0] < len(rodata)//8, "invalid native RODATA index")
+        elif op in _ALU.values():
+            dst, x, y = r.take(3)
+            require(dst < ni and {x, y} <= defined[0], "invalid native arithmetic operand")
+            defined[0].add(dst)
+        elif op == 15:
+            ordinal, = r.take(1)
+            require(ordinal < len(sigs), "invalid native import ordinal")
+            operands(sigs[ordinal])
+        elif op == 16:
+            operands((io, ro))
+            require(not r.read(1), "trailing instructions after native return")
+            return
+        else:
+            raise CompileError(f"unsupported native VM opcode {op}")
+    raise CompileError("native VM instruction limit exceeded")
+
+
+def _inspect_native(sections, index, allow_research):
+    # The stage2 native CPU profile uses stable IDs. Rebuild its canonical
+    # control records to check every reference, key, type and feature claim.
+    try:
+        require(index.data == struct.pack("<I", 2) and all(s.id == s.kind for s in sections.values()),
+                "unsupported native plan directory")
+        def data(kind):
+            return sections[kind].data
+
+        require(all(len(s.data) <= 16 << 20 for s in sections.values()), "native section too large")
+        meta = json.loads(data(Kind.PLAN_META))
+        bits = _wire_u64(meta["feature_bits"])
+        require(allow_research or not bits & OPAQUE_RESEARCH, "disabled native feature_bits")
+        resources = meta["resources"]
+        entries = json.loads(data(Kind.PARAM_INDEX))["entries"]
+        require(isinstance(entries, list), "invalid native parameter entries")
+        vm_kinds = (Kind.VM_CODE, Kind.IMPORTS, Kind.RODATA)
+        require(all(len(data(k)) <= 1 << 20 for k in vm_kinds), "native VM section too large")
+        imports = _native_imports(data(Kind.IMPORTS))
+        controls = _session_controls(imports, entries, _wire_u64(resources["arena_bytes"]),
+                                     _wire_u64(resources["staging_chunk_bytes"]), meta["residue_format"], bits)
+        require(sections.keys() == controls.keys() | set(vm_kinds) and all(data(k) == v for k, v in controls.items()),
+                "inconsistent or noncanonical native controls")
+        _inspect_function(data(Kind.VM_CODE), tuple(imports.values()), data(Kind.RODATA))
+    except (KeyError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise CompileError(f"invalid native plan: {exc}") from exc
+    return {"2": dict(metadata=dict(meta, numeric_conclusion=meta["numerical_status"], memory={}),
+                      h2d_bytes={}, peak_vram={}, encoding_routes={}, evk_requirements={},
+                      param_entries=entries, imports=[dict(symbol=s, signature=sig) for s, sig in imports.items()],
+                      executables=meta.get("exec_meta_ids", []))}
+
+
 def _read_metadata(data):
     try:
         value = json.loads(data)
@@ -516,14 +819,13 @@ def _read_metadata(data):
     return value
 
 
-def read_bundle(path, *, allow_research=False):
-    """Verify the bounded control plane and return sections by unique TOC ID."""
+def _read_sections(path):
     data = Path(path).read_bytes()
     require(len(data) >= HEADER.size, "truncated bundle header")
     magic, major, minor, size, offset, count, flags, digest = HEADER.unpack_from(data)
     require((magic, major, minor, size, flags) == (b"HFR0", 1, 0, len(data), 0), "invalid bundle header")
     toc_end = offset + count * TOC_ENTRY.size
-    require(offset >= HEADER.size and offset % 8 == 0 and count and toc_end <= size, "invalid TOC bounds/alignment")
+    require(offset >= HEADER.size and offset % 8 == 0 and 0 < count <= 65536 and toc_end <= size, "invalid TOC bounds/alignment")
     toc = data[offset:toc_end]
     require(sha256(toc).digest() == digest, "TOC SHA-256 mismatch")
     sections, ranges = {}, [(0, HEADER.size), (offset, toc_end)]
@@ -531,14 +833,25 @@ def read_bundle(path, *, allow_research=False):
         require(kind in Kind._value2member_map_ and id_ and id_ not in sections and not flags,
                 "invalid TOC kind, ID or flags")
         require(alignment and alignment & (alignment-1) == 0 and off % alignment == 0 and off >= HEADER.size and
-                off + length <= size and (length or off >= toc_end), "invalid section alignment or bounds")
+                off + length <= size and (length or kind in (Kind.IMPORTS, Kind.RODATA)), "invalid section alignment or bounds")
+        ranges.append((off, off+length))
+        sections[id_] = (Kind(kind), off, length, alignment, content)
+    end = 0
+    for start, stop in sorted(ranges):
+        require(start >= end, "overlapping bundle sections")
+        require(not any(memoryview(data)[end:start]), "nonzero bundle padding")
+        end = stop
+    require(end == size, "unassigned trailing bytes")
+    for id_, (kind, off, length, alignment, content) in sections.items():
         section = data[off:off+length]
         require(sha256(section).digest() == content, "section SHA-256 mismatch")
-        if length:
-            ranges.append((off, off+length))
-        sections[id_] = Section(Kind(kind), id_, section, alignment)
-    ranges.sort()
-    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping bundle sections")
+        sections[id_] = Section(kind, id_, section, alignment)
+    return sections
+
+
+def read_bundle(path, *, allow_research=False):
+    """Verify the bounded control plane and return sections by unique TOC ID."""
+    sections = _read_sections(path)
     _verify_plans(sections, allow_research)
     return sections
 
@@ -546,6 +859,8 @@ def read_bundle(path, *, allow_research=False):
 def _verify_plans(sections, allow_research):
     indices = [s for s in sections.values() if s.kind == Kind.PLAN_INDEX]
     require(len(indices) == 1, "bundle requires one PLAN_INDEX")
+    if not indices[0].data.startswith(b'{"plans":'):
+        return _inspect_native(sections, indices[0], allow_research)
     by_plan, referenced = {}, {indices[0].id}
 
     def find(i, kind):
@@ -614,7 +929,7 @@ def _verify_plans(sections, allow_research):
 
 
 def inspect_bundle(path, *, allow_research=False):
-    sections = read_bundle(path, allow_research=allow_research)
+    sections = _read_sections(path)
     return dict(magic="HFR0", version=[1, 0], file_bytes=Path(path).stat().st_size, toc_count=len(sections),
                 toc=[dict(id=s.id, kind=s.kind.name, length=len(s.data), alignment=s.alignment,
                           sha256=sha256(s.data).hexdigest()) for s in sections.values()],
