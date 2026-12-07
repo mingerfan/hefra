@@ -8,9 +8,9 @@
 ## 一、单轨底座与架构收口（P04 S0–S3）
 | ID | 条目 | 组件 | 硬件基线 | 单轨发布路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| S0-01 | 唯一进程级 `HefraHostFnRegistry`（消除 `HostFnRegistry.cpp` vs `vm.cpp` 双表分裂，Wheel 扩展可在原生 VM 内解析调用） | IN_PROGRESS | — | PENDING |
-| S0-02 | 自描述 HVM1 `.hefra`（`hefra_session_open(..., deployments=NULL)` 直接自解析 launch/binding/CPU ELF，零外部部署结构体） | IN_PROGRESS | — | PENDING |
-| S0-03 | 极瘦单轨 CPU 垂直 Demo：真 `hefra._mlir` → L2 C++ Pass 改写 → 真 `.mlirbc` & Gate 1B → 真 `flow/stream/hal/vm` + CPU ELF → 删 `.s1/` 独立进程原生 VM 跑通对拍 Oracle | IN_PROGRESS | — | PENDING |
+| S0-01 | 唯一进程级 `HefraHostFnRegistry`（删除 `HostFnRegistry.cpp`，唯一 owner `runtime/src/vm.cpp`，Wheel 安装 `libhefra_runtime.so` + `$ORIGIN` RPATH + 无 CUDA 依赖，`build_wheel --verify` 与原生 VM 均验证解析调用） | **PASS** | **PASS** (`qdai` Wheel & ELF audit) | **PASS** |
+| S0-02 | 自描述 HVM1 `.hefra`（`EXEC_META.cpu_launch_id` → `HCL1` RODATA，`hefra_session_open(..., deployments=NULL)` 直接校验/加载内嵌 CPU ELF，零外部部署结构体） | **PASS** | **PASS** (`test_session_cpu` A800 & 3×V100 7/7) | **PASS** |
+| S0-03 | 极瘦单轨 CPU 垂直 Demo（`tests/test_single_track_demo.py`）：真 `hefra._mlir` → L2 `bench-single-track-neg-opt-fold` → Gate 1A & `hefra-convert-fhe-to-rns` → 真 `.mlirbc` 重载 & Gate 1B → `flow/stream/hal/vm` + PIC CPU ELF → 删 `model.s1/` 后 `PATH=""` 独立进程原生 HVM1 执行（`u32`/`u64` 逐位一致 Oracle + 同 VM 内执行 L1 `ext_hefra_host_summary_l2_stats`） | **PASS** | **PASS** (`qdai` 3-process wheel test, 44/44 native pytest) | **PASS** |
 | S0-04 | C++ `HwQuery` 不可变快照实现（与 `python-core/hw.py` 共享 TOML 解析） | PENDING | — | PENDING |
 
 ## 二、W0 / M0 / B0：底座、Stage 1 与 CPU 黄金闭环
@@ -18,7 +18,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | W0-01 | 独立大整数 CKKS/RNS Oracle（64-bit + 路线 B + 有理数重缩放 + 朴素卷积） | **PASS** | — | **PASS**（真值基准） |
 | W0-02 | 冻结 C ABI & 64B Bundle 头文件 + TOML `HwQuery` Python 解析 | **PASS** | — | **PASS**（ABI 冻结） |
-| W0-03 | L0 Build Profile 隔离 + 扩展能力位 + manifest v2 + L1 host-only Wheel (`qdai`) | **PASS** | **PASS** | PENDING（待合唯一注册表） |
+| W0-03 | L0 Build Profile 隔离 + 扩展能力位 + manifest v2 + L1 host-only Wheel (`qdai`) | **PASS** | **PASS** | **PASS**（已合唯一注册表并过 `build_wheel --verify`） |
 | M0-01 | 6 套原生 MLIR ODS Dialect（119 Op，3 字段 `!rns.poly`）+ C++ Gate 1A/1B/基础 `fhe→rns`/`flow-fuse` | **PASS** | **PASS** (`qdai`) | PENDING（待补全 `relin/rotate/rescale` 与删平行 IR） |
 | M0-02 | Stage 1 完整规划（`x⁴+x`、`reinterpret_scale`、三态分析、`fhe.nonlinear`、`custom_call` 路线 A/B、`stat-index` 0 字节读盘） | **PASS**（Python 平行原型） | — | PENDING（待迁真 MLIR SSA） |
 | M0-03 | Stage 2 规划（多卡切分、8 卡 `u32` 溢出、混合编码、N 槽判环、Arena 打包）+ CPU AOT `.so` + HVM1 VM 执行 | **PASS**（平行原型 + HVM1 夹具） | — | PENDING（待迁真 MLIR + 自描述 HVM1） |
@@ -26,7 +26,7 @@
 ## 三、M1 / M2：单卡与单机多卡 GPU 闭环
 | ID | 条目 | 组件 | 硬件基线（P03） | 单轨发布路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| M1-01 | 独立 CUDA RNS 核（`u64` & 路线 B `u32` 至 $N=65536$）+ 独占事件池 Fence 压测 + 严格 SM/格式/别名校验 | **PASS** | **PASS** (A800 & 3×V100 6/6) | PENDING（待重算子拆成 `.cubin` + `vm.initializer`） |
+| M1-01 | 独立 CUDA RNS 核（`u64` & 路线 B `u32` 至 $N=65536$）+ 独占事件池 Fence 压测 + 严格 SM/格式/别名校验 | **PASS** | **PASS** (A800 & 3×V100 7/7) | PENDING（待重算子拆成 `.cubin` + `vm.initializer`） |
 | M1-02 | 真实 `.cu` 扩展走通 `extensions.cmake.j2` `--cubin` 编译与 sidecar 审计 | PENDING | PENDING | PENDING |
 | M2-01 | 3×V100 同密文非对角 EVK 非零 Limb+Digit KeySwitch（`u64` & `u32` 跨卡双素数，`p2p` + `host_staged` 与 M0 逐位一致） | **PASS** | **PASS** (31/31 on 3×V100) | PENDING（待异步三队列重叠时间线 + 编译态 HVM1） |
 | M2-02 | NCCL 后端（`ncclGroupStart/End` + `ncclCommAbort`） | **DEFERRED (P01)** | 无 `libnccl` 机 | **DEFERRED (P01)** |
