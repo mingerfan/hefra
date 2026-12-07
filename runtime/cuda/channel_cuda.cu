@@ -1,0 +1,421 @@
+#include <cuda.h>
+#include <cuda_runtime.h>
+#define HEFRA_RT_CHANNEL_IMPL
+#include "hefra_rt/channel.h"
+
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace hefra::rt::channel {
+namespace {
+constexpr size_t chunk_bytes = 256 * 1024;
+HefraStatus checked(cudaError_t e, const char *op) {
+  if (e == cudaSuccess)
+    return result();
+  auto s = result(e == cudaErrorMemoryAllocation ? HEFRA_STATUS_OUT_OF_MEMORY : HEFRA_STATUS_DEVICE_ERROR);
+  std::snprintf(s.message, sizeof(s.message), "%s: %s", op, cudaGetErrorString(e));
+  return s;
+}
+#define CUDA_TRY(expr) do { auto e_ = (expr); if (e_ != cudaSuccess) return checked(e_, #expr); } while (0)
+void keep_first(HefraStatus &s, HefraStatus next) {
+  if (s.code == HEFRA_STATUS_OK)
+    s = next;
+}
+struct DeviceScope {
+  int original = -1;
+  HefraStatus enter() { return checked(cudaGetDevice(&original), "cudaGetDevice"); }
+  HefraStatus restore(HefraStatus s) {
+    if (original >= 0) {
+      auto e = cudaSetDevice(original);
+      keep_first(s, checked(e, "restore CUDA device"));
+      if (e == cudaSuccess)
+        original = -1; // on error the scope guard retries after rollback
+    }
+    return s;
+  }
+  ~DeviceScope() { if (original >= 0) cudaSetDevice(original); }
+};
+
+// Peer enables belong to a primary context, not to a stream. Two independent
+// sessions sharing a link must not revoke it from each other on teardown. An
+// enable already present on first acquisition is borrowed, never disabled.
+using Link = std::pair<int, int>; // current device -> peer
+struct Lease { size_t users = 0; bool owned = false; };
+std::map<Link, Lease> leases;
+std::mutex lease_mutex;
+HefraStatus acquire(Link link) {
+  int can = 0;
+  CUDA_TRY(cudaDeviceCanAccessPeer(&can, link.first, link.second));
+  if (!can)
+    return result(HEFRA_STATUS_UNSUPPORTED, "required directed CUDA peer link is unavailable");
+  CUDA_TRY(cudaSetDevice(link.first));
+  std::lock_guard<std::mutex> lock(lease_mutex);
+  auto it = leases.try_emplace(link).first; // allocate before mutating device state
+  if (!it->second.users) {
+    auto e = cudaDeviceEnablePeerAccess(link.second, 0);
+    if (e == cudaErrorPeerAccessAlreadyEnabled)
+      cudaGetLastError(); // expected non-fatal status; do not leak it to a later launch check
+    else if (e != cudaSuccess) {
+      leases.erase(it);
+      return checked(e, "cudaDeviceEnablePeerAccess");
+    }
+    it->second.owned = e == cudaSuccess;
+  }
+  ++it->second.users;
+  return result();
+}
+HefraStatus release(Link link) {
+  std::lock_guard<std::mutex> lock(lease_mutex);
+  auto it = leases.find(link);
+  if (--it->second.users)
+    return result();
+  bool owned = it->second.owned;
+  leases.erase(it);
+  if (owned) {
+    CUDA_TRY(cudaSetDevice(link.first));
+    CUDA_TRY(cudaDeviceDisablePeerAccess(link.second));
+  }
+  return result();
+}
+struct Rank {
+  int device = -1;
+  CUcontext context = nullptr;
+  cudaStream_t stream = nullptr;
+  void *scratch = nullptr;
+};
+} // namespace
+
+struct CudaChannel {
+  uint32_t backend;
+  std::vector<Rank> ranks;
+  std::vector<Link> links;
+  unsigned char *pinned = nullptr; // [accumulator chunk | incoming partial chunk]
+  bool in_flight = false;
+
+  HefraStatus drain() {
+    HefraStatus s = result();
+    for (const auto &r : ranks) {
+      auto e = cudaSetDevice(r.device);
+      if (e == cudaSuccess)
+        e = cudaStreamSynchronize(r.stream);
+      keep_first(s, checked(e, "drain collective stream"));
+    }
+    if (s.code == HEFRA_STATUS_OK)
+      in_flight = false;
+    return s;
+  }
+  // Used for full teardown after drain, and rollback of any prefix of init.
+  HefraStatus close() {
+    HefraStatus s = result();
+    for (auto &r : ranks) {
+      if (!r.scratch && !r.stream)
+        continue;
+      auto e = cudaSetDevice(r.device);
+      keep_first(s, checked(e, "select device for collective teardown"));
+      if (e != cudaSuccess)
+        continue;
+      if (r.scratch)
+        keep_first(s, checked(cudaFree(r.scratch), "free reduction scratch"));
+      if (r.stream)
+        keep_first(s, checked(cudaStreamDestroy(r.stream), "destroy collective stream"));
+    }
+    ranks.clear();
+    if (pinned) {
+      keep_first(s, checked(cudaFreeHost(pinned), "free pinned collective staging"));
+      pinned = nullptr;
+    }
+    while (!links.empty()) {
+      keep_first(s, release(links.back()));
+      links.pop_back();
+    }
+    return s;
+  }
+  ~CudaChannel() { close(); }
+};
+
+namespace {
+HefraStatus init(CudaChannel &h, uint32_t n, const int32_t *ordinals) {
+  int visible = 0;
+  CUDA_TRY(cudaGetDeviceCount(&visible));
+  if (n > static_cast<unsigned>(visible))
+    return result(HEFRA_STATUS_UNSUPPORTED, "collective needs more distinct CUDA devices than visible");
+  for (uint32_t i = 0; i < n; ++i)
+    if (ordinals[i] < 0 || ordinals[i] >= visible ||
+        std::find(ordinals, ordinals + i, ordinals[i]) != ordinals + i)
+      return result(HEFRA_STATUS_INVALID_ARGUMENT, "invalid or duplicate mapped ordinal");
+  h.ranks.resize(n);
+  if (h.backend == HEFRA_CHANNEL_P2P) {
+    h.links.reserve(size_t(n) * (n - 1));
+    for (uint32_t i = 0; i < n; ++i)
+      for (uint32_t j = 0; j < n; ++j) {
+        if (i == j)
+          continue;
+        Link link{ordinals[i], ordinals[j]};
+        auto s = acquire(link);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+        h.links.push_back(link); // capacity pre-reserved; rollback knows every acquired link
+      }
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    auto &r = h.ranks[i];
+    r.device = ordinals[i];
+    CUDA_TRY(cudaSetDevice(r.device));
+    CUDA_TRY(cudaStreamCreateWithFlags(&r.stream, cudaStreamNonBlocking));
+    if (cuCtxGetCurrent(&r.context) != CUDA_SUCCESS || !r.context)
+      return result(HEFRA_STATUS_DEVICE_ERROR, "could not identify the channel stream's CUDA context");
+    if (h.backend == HEFRA_CHANNEL_P2P && n > 1)
+      CUDA_TRY(cudaMalloc(&r.scratch, chunk_bytes));
+  }
+  if (h.backend == HEFRA_CHANNEL_HOST_STAGED) {
+    CUDA_TRY(cudaSetDevice(ordinals[0]));
+    CUDA_TRY(cudaHostAlloc(&h.pinned, 2 * chunk_bytes, cudaHostAllocPortable));
+  }
+  return result();
+}
+
+HefraStatus check_ptr(const void *p, uint64_t capacity, const Rank &rank) {
+  cudaPointerAttributes attr{};
+  auto e = cudaPointerGetAttributes(&attr, p);
+  if (e != cudaSuccess && e != cudaErrorInvalidValue)
+    return checked(e, "cudaPointerGetAttributes");
+  if (e == cudaErrorInvalidValue)
+    cudaGetLastError();
+  if (e != cudaSuccess || attr.type != cudaMemoryTypeDevice || attr.device != rank.device)
+    return result(HEFRA_STATUS_INVALID_ARGUMENT, "operand is not device memory on its mapped rank");
+  // Pointer attributes identify the first byte only. A subspan starting in
+  // the right cudaMalloc must not run off its end during a copy or kernel.
+  CUdeviceptr base = 0, addr = reinterpret_cast<CUdeviceptr>(p);
+  CUcontext owner = nullptr;
+  if (cuPointerGetAttribute(&owner, CU_POINTER_ATTRIBUTE_CONTEXT, addr) != CUDA_SUCCESS)
+    return result(HEFRA_STATUS_DEVICE_ERROR, "could not query operand's CUDA context");
+  if (owner != rank.context)
+    return result(HEFRA_STATUS_INVALID_ARGUMENT, "operand belongs to a different CUDA context");
+  size_t allocation = 0;
+  const CUresult rc = cuMemGetAddressRange(&base, &allocation, addr);
+  if (rc == CUDA_ERROR_NOT_FOUND || rc == CUDA_ERROR_INVALID_VALUE)
+    return result(HEFRA_STATUS_INVALID_ARGUMENT, "operand is not in a mapped allocation");
+  if (rc != CUDA_SUCCESS)
+    return result(HEFRA_STATUS_DEVICE_ERROR, "cuMemGetAddressRange failed");
+  if (addr < base || addr - base >= allocation || capacity > allocation - (addr - base))
+    return result(HEFRA_STATUS_INVALID_ARGUMENT, "operand length exceeds its allocation");
+  return result();
+}
+HefraStatus check_ptrs(const CudaChannel &h, const HefraCollective &c) {
+  for (uint32_t i = 0; i < c.rank_count; ++i) {
+    const auto &rank = h.ranks[i];
+    CUDA_TRY(cudaSetDevice(rank.device));
+    auto s = check_ptr(c.ranks[i].recv, c.ranks[i].recv_bytes, rank);
+    if (s.code != HEFRA_STATUS_OK)
+      return s;
+    if (c.op != HEFRA_COLLECTIVE_BROADCAST || i == c.root) {
+      s = check_ptr(c.ranks[i].send, c.ranks[i].send_bytes, rank);
+      if (s.code != HEFRA_STATUS_OK)
+        return s;
+    }
+  }
+  return result();
+}
+HefraStatus wait_ready(const CudaChannel &h, const HefraCollective &c) {
+  for (uint32_t dst = 0; dst < c.rank_count; ++dst) {
+    const auto &r = h.ranks[dst];
+    CUDA_TRY(cudaSetDevice(r.device));
+    for (uint32_t src = 0; src < c.rank_count; ++src) {
+      // Peer copies run on the destination stream and read remote inputs.
+      // Staged D2H/H2D each run on the stream of their local device endpoint.
+      if (src != dst && (h.backend == HEFRA_CHANNEL_HOST_STAGED ||
+                          (c.op == HEFRA_COLLECTIVE_BROADCAST && src != c.root)))
+        continue;
+      if (c.ranks[src].ready_event)
+        CUDA_TRY(cudaStreamWaitEvent(r.stream, static_cast<cudaEvent_t>(c.ranks[src].ready_event), 0));
+    }
+  }
+  return result();
+}
+const unsigned char *input(const HefraCollective &c, uint32_t rank, size_t off = 0) {
+  return static_cast<const unsigned char *>(c.ranks[rank].send) + off;
+}
+unsigned char *output(const HefraCollective &c, uint32_t rank, size_t off = 0) {
+  return static_cast<unsigned char *>(c.ranks[rank].recv) + off;
+}
+template <typename T> __global__ void add_partial(T *acc, const T *partial, size_t n, uint64_t q) {
+  size_t i = threadIdx.x + blockIdx.x * size_t(blockDim.x);
+  if (i < n)
+    acc[i] = static_cast<T>(add_mod(acc[i], partial[i], q));
+}
+HefraStatus device_copy(const Rank &dst, void *to, const Rank &src, const void *from, size_t bytes,
+                        HefraChannelBytes &m) {
+  if (src.device == dst.device) {
+    CUDA_TRY(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, dst.stream));
+    m.local_d2d += bytes;
+  } else {
+    CUDA_TRY(cudaMemcpyPeerAsync(to, dst.device, from, src.device, bytes, dst.stream));
+    m.p2p += bytes;
+  }
+  return result();
+}
+HefraStatus peer_group(const CudaChannel &h, const HefraCollective &c, size_t width, HefraChannelBytes &m) {
+  const size_t limb = c.coeffs * width, payload = c.limbs * limb;
+  for (uint32_t dst = 0; dst < c.rank_count; ++dst) {
+    const Rank &r = h.ranks[dst];
+    CUDA_TRY(cudaSetDevice(r.device));
+    if (c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD) {
+      auto s = device_copy(r, output(c, dst), r, input(c, dst), payload, m);
+      if (s.code != HEFRA_STATUS_OK)
+        return s;
+    }
+    for (uint32_t src = 0; src < c.rank_count; ++src) {
+      if (c.op != HEFRA_COLLECTIVE_ALL_REDUCE_MOD) {
+        if (c.op == HEFRA_COLLECTIVE_BROADCAST && src != c.root)
+          continue;
+        size_t off = c.op == HEFRA_COLLECTIVE_ALL_GATHER ? src * payload : 0;
+        auto s = device_copy(r, output(c, dst, off), h.ranks[src], input(c, src), payload, m);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+        continue;
+      }
+      if (src == dst)
+        continue;
+      for (uint32_t l = 0; l < c.limbs; ++l) {
+        for (size_t pos = 0; pos < limb; pos += chunk_bytes) {
+          size_t len = std::min(limb - pos, chunk_bytes), off = l * limb + pos, n = len / width;
+          auto s = device_copy(r, r.scratch, h.ranks[src], input(c, src, off), len, m);
+          if (s.code != HEFRA_STATUS_OK)
+            return s;
+          // Same stream: next inbound chunk cannot overwrite the partial until
+          // this local modular add is done. No unsigned wraparound reduction.
+          auto *out = output(c, dst, off);
+          unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+          if (width == 4)
+            add_partial<<<blocks, 256, 0, r.stream>>>(reinterpret_cast<uint32_t *>(out),
+                static_cast<const uint32_t *>(r.scratch), n, c.moduli[l]);
+          else
+            add_partial<<<blocks, 256, 0, r.stream>>>(reinterpret_cast<uint64_t *>(out),
+                static_cast<const uint64_t *>(r.scratch), n, c.moduli[l]);
+          CUDA_TRY(cudaGetLastError());
+        }
+      }
+    }
+  }
+  return result();
+}
+
+// Bounded portable pinned staging, deliberately synchronous at chunk reuse
+// boundaries. Host never reads DMA-in-flight data and no device sees a chunk
+// overwritten by the next D2H. Forced staging takes this path even on PIX.
+HefraStatus download(const Rank &r, void *host, const void *device, size_t len, HefraChannelBytes &m) {
+  CUDA_TRY(cudaSetDevice(r.device));
+  CUDA_TRY(cudaMemcpyAsync(host, device, len, cudaMemcpyDeviceToHost, r.stream));
+  CUDA_TRY(cudaStreamSynchronize(r.stream));
+  m.d2h += len;
+  return result();
+}
+HefraStatus distribute(const CudaChannel &h, const HefraCollective &c, size_t off, size_t len,
+                       HefraChannelBytes &m) {
+  for (uint32_t dst = 0; dst < c.rank_count; ++dst) {
+    const Rank &r = h.ranks[dst];
+    CUDA_TRY(cudaSetDevice(r.device));
+    CUDA_TRY(cudaMemcpyAsync(output(c, dst, off), h.pinned, len, cudaMemcpyHostToDevice, r.stream));
+    m.h2d += len;
+  }
+  for (const Rank &r : h.ranks) {
+    CUDA_TRY(cudaSetDevice(r.device));
+    CUDA_TRY(cudaStreamSynchronize(r.stream));
+  }
+  return result();
+}
+HefraStatus staged_group(const CudaChannel &h, const HefraCollective &c, size_t width, HefraChannelBytes &m) {
+  const size_t limb = c.coeffs * width, payload = c.limbs * limb;
+  if (c.op != HEFRA_COLLECTIVE_ALL_REDUCE_MOD) {
+    for (uint32_t src = 0; src < c.rank_count; ++src) {
+      if (c.op == HEFRA_COLLECTIVE_BROADCAST && src != c.root)
+        continue;
+      size_t base = c.op == HEFRA_COLLECTIVE_ALL_GATHER ? src * payload : 0;
+      for (size_t pos = 0; pos < payload; pos += chunk_bytes) {
+        size_t len = std::min(payload - pos, chunk_bytes);
+        auto s = download(h.ranks[src], h.pinned, input(c, src, pos), len, m);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+        s = distribute(h, c, base + pos, len, m);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+      }
+    }
+  } else {
+    auto *partial = h.pinned + chunk_bytes;
+    for (uint32_t l = 0; l < c.limbs; ++l) {
+      for (size_t pos = 0; pos < limb; pos += chunk_bytes) {
+        size_t len = std::min(limb - pos, chunk_bytes), off = l * limb + pos;
+        for (uint32_t src = 0; src < c.rank_count; ++src) {
+          auto s = download(h.ranks[src], src ? partial : h.pinned, input(c, src, off), len, m);
+          if (s.code != HEFRA_STATUS_OK)
+            return s;
+          if (src && width == 4)
+            accumulate<uint32_t>(h.pinned, partial, len / width, c.moduli[l]);
+          if (src && width == 8)
+            accumulate<uint64_t>(h.pinned, partial, len / width, c.moduli[l]);
+        }
+        auto s = distribute(h, c, off, len, m);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+      }
+    }
+  }
+  return result();
+}
+} // namespace
+
+HefraStatus create_cuda(uint32_t backend, uint32_t count, const int32_t *ordinals, CudaChannel *&out) {
+  DeviceScope device;
+  auto s = device.enter();
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+  auto h = std::make_unique<CudaChannel>();
+  h->backend = backend;
+  s = init(*h, count, ordinals);
+  if (s.code != HEFRA_STATUS_OK)
+    h.reset(); // rollback on owning devices before restoring caller's device
+  s = device.restore(s);
+  if (s.code == HEFRA_STATUS_OK)
+    out = h.release();
+  return s;
+}
+HefraStatus run_cuda(CudaChannel &h, const HefraCollective &c, size_t width, HefraChannelBytes &m,
+                     bool &poisoned) {
+  DeviceScope device;
+  auto s = device.enter();
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+  s = check_ptrs(h, c);
+  if (s.code != HEFRA_STATUS_OK)
+    return device.restore(s);
+  poisoned = h.in_flight = true; // fail closed from first possible enqueue
+  s = wait_ready(h, c);
+  if (s.code == HEFRA_STATUS_OK)
+    s = h.backend == HEFRA_CHANNEL_P2P ? peer_group(h, c, width, m) : staged_group(h, c, width, m);
+  keep_first(s, h.drain()); // also drain every rank on partial submission failure
+  s = device.restore(s);
+  poisoned = s.code != HEFRA_STATUS_OK;
+  return s;
+}
+HefraStatus destroy_cuda(CudaChannel *&h) {
+  DeviceScope device;
+  auto s = device.enter();
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+  if (h->in_flight) {
+    s = h->drain();
+    if (s.code != HEFRA_STATUS_OK)
+      return device.restore(s); // cannot prove DMA stopped: do not unpin/reuse storage
+  }
+  s = h->close();
+  delete h;
+  h = nullptr;
+  return device.restore(s);
+}
+#undef CUDA_TRY
+} // namespace hefra::rt::channel
