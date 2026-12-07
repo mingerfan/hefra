@@ -1,0 +1,206 @@
+"""Resolve the verified Flow host and pack its MLIR SSA values into Stream resources."""
+from ..mlir import inspect_attr, inspect_type, ir
+from .._single_track_lower import _block, _constant, _geometry, _host, _integer, _op
+from ._native_kernels import workspace_size
+from ._native_math import require
+from ._native_schedule import pack, prefetch
+
+
+def _attrs(op):
+    return dict(op.attributes)
+
+
+def _types(vs):
+    return tuple(v.type for v in vs)
+
+
+def _info(t):
+    if isinstance(t, ir.RankedTensorType) and not t.rank:
+        t = t.element_type
+    return inspect_type(t)
+
+
+def _size(v, ctx, width):
+    t = _info(v.type)
+    require(t and t['kind'] in ('rns.poly', 'rns.ct', 'rns.pt'), 'expected a static RNS data port')
+    return width * ctx.N * len(t['basis']) * t.get('ncomp', 1)
+
+
+def _function(symbol, inputs, outputs):
+    return _op('func.func', regions=1, sym_name=ir.StringAttr.get(symbol),
+               function_type=ir.TypeAttr.get(ir.FunctionType.get(inputs, outputs)))
+
+
+def _entry(module, ordinal, impl, ins, outs, route):
+    """Materialize the device implementation in the output module's symbol table."""
+    symbol = f'm0_k{ordinal}'
+    with ir.InsertionPoint(module.body):
+        if impl.name == 'flow.executable':
+            exe = impl.clone()
+            exe.attributes['sym_name'] = ir.StringAttr.get(symbol)
+        else:
+            exe = _op('flow.executable', regions=1, sym_name=ir.StringAttr.get(symbol),
+                      **{'hefra.primitive': ir.StringAttr.get(route or impl.name)})
+            with ir.InsertionPoint(ir.Block.create_at_start(exe.regions[0])):
+                _op('flow.executable_export', entry=ir.FlatSymbolRefAttr.get('entry'))
+                fn = _function('entry', ins, outs)
+            b = ir.Block.create_at_start(fn.regions[0], ins)
+            with ir.InsertionPoint(b):
+                op = _op(impl.name, b.arguments, outs, **_attrs(impl))
+                _op('func.return', op.results)
+    return ir.SymbolRefAttr.get([symbol, 'entry'])
+
+
+def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
+    fn = _host(flow)
+    src = _block(fn)
+    module = ir.Module.create()
+    module.operation.attributes['rns.crypto_context'] = flow.operation.attributes['rns.crypto_context']
+    fmt = 1 if width == 4 else 2
+    starts = {v: -1 for v in src.arguments}
+    ends = starts.copy()
+    sizes = {v: _size(v, ctx, width) for v in src.arguments}
+    inputs = list(src.arguments)
+    # Slot references participate in scheduling but never in arena liveness.
+    aliases, external, entries, sites, readers = {}, {}, {}, [], []
+    max_work = 0
+    affinity = flow.operation.attributes['flow.affinity']
+    for view in src.operations:
+        op = view.operation
+        route = None
+        impl = op
+        args, outputs = tuple(op.operands), tuple(op.results)
+        if op.name == 'func.return':
+            require(len(args) == 1 and _info(args[0].type)['kind'] == 'rns.ct', 'expected one returned ciphertext')
+            result = aliases.get(args[0], args[0])
+            ends[result] = len(sites)
+            continue
+        if op.name in ('arith.constant', 'rns.raw_ref'):
+            continue
+        if op.name == 'builtin.unrealized_conversion_cast':
+            arg, = args
+            require(_info(arg.type) == _info(op.result.type), 'invalid polynomial boxing cast')
+            aliases[op.result] = aliases.get(arg, arg)
+            continue
+        if op.name in ('rns.pt_ref', 'rns.evk_ref'):
+            external[op.result] = params.external(op)
+            continue
+        if op.name == 'rns.encode_ckks':
+            route, index = params.encode(op)
+            if route == 'pt':
+                external[op.result] = index
+                continue
+        elif op.name == 'flow.dispatch':
+            _geometry(args[:7])
+            require(op.attributes['affinity'] == affinity, 'nonlocal CPU dispatch')
+            symbol, entry = op.attributes['callee'].value
+            require(entry == 'entry', 'unknown pointwise export')
+            impl = ir.SymbolTable(flow.operation)[symbol].operation
+            args = args[7:]
+        elif op.name not in ('rns.poly_neg', 'rns.poly_add', 'rns.poly_sub', 'rns.poly_mul', 'rns.poly_madd',
+                             'rns.drop_limbs', 'rns.automorphism', 'rns.ntt', 'rns.intt', 'rns.mod_up',
+                             'rns.key_switch_inner', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis',
+                             'rns.ct_pack', 'rns.ct_unpack', 'rns.pt_unpack'):
+            raise ValueError(f'unsupported CPU instruction {op.name}')
+        ins, outs = _types(args), _types(outputs)
+        key = (impl.name, ins, outs, tuple(sorted(_attrs(impl).items())), route)
+        if key not in entries:
+            i = len(entries)
+            ref = _entry(module, i, impl, ins, outs, route)
+            work = workspace_size((impl, route) if route else impl, ctx)
+            entries[key] = (i, ref, work)
+            max_work = max(max_work, work)
+        ordinal, ref, work = entries[key]
+        reads = []
+        for arg in args:
+            v = aliases.get(arg, arg)
+            if route or v in external:
+                p = index if route else external[v]
+                rec = params.parameters[p]
+                form = {'coeff': 3, 'raw': 4}.get(rec['scope'], fmt)
+                reads.append((p+2, form, rec['byte_length']))
+            else:
+                ends[v] = len(sites)
+                reads.append((0, fmt, v))
+        writes = [(0, fmt, v) for v in outputs]
+        if work:
+            writes.append((1, 0, work))
+        for v in outputs:
+            starts[v] = ends[v] = len(sites)
+            sizes[v] = _size(v, ctx, width)
+        readers.append(tuple(r-2 for r, _, _ in reads if r >= 2))
+        sites.append((ordinal, ref, reads, writes))
+
+    # ABI v1 maps each distinct parameter identity to a dedicated typed root.
+    # Never silently allocate more physical slots than a caller's hard cap.
+    nparams = len(params.parameters)
+    num_slots = max(nparams, 1) if num_slots is None else num_slots
+    schedule = prefetch(readers, num_slots)
+    require(nparams <= num_slots, 'HDS1 v1 needs one physical slot per parameter; slot count exceeds budget')
+    caps = [p['byte_length'] for p in params.parameters]
+    if slot_bytes is not None:
+        require(type(slot_bytes) is int and slot_bytes > 0 and all(n <= slot_bytes for n in caps),
+                'parameter does not fit slot byte capacity')
+    offsets, arena = pack(sizes, starts, ends)
+    res, slot, tp = map(ir.Type.parse, ('!stream.resource<transient>', '!stream.resource<slot>', '!stream.timepoint'))
+    with ir.InsertionPoint(module.body):
+        host = _function(fn.attributes['sym_name'].value, [], [res])
+    host.attributes['hefra.input_offsets'] = ir.DenseI64ArrayAttr.get([offsets[v] for v in inputs])
+    host.attributes['hefra.input_lengths'] = ir.DenseI64ArrayAttr.get([sizes[v] for v in inputs])
+    host.attributes['hefra.naive_arena_bytes'] = _integer(sum(sizes.values()))
+    with ir.InsertionPoint(ir.Block.create_at_start(host.regions[0])):
+        placement = inspect_attr(affinity)
+        require(placement['queues'] == [0], 'CPU whole-polynomial dispatch requires a single queue')
+        owner = ir.FlatSymbolRefAttr.get(placement['device'])
+
+        def extent(resource, off, length):
+            return dict(owner_device=owner, alloc_id=_integer(resource), checked_abs_offset=_integer(off), length=_integer(length))
+
+        roots, views = {}, {}
+        for r, cap in enumerate((arena, max_work, *caps)):
+            if cap:
+                ty = slot if r >= 2 else res
+                roots[r] = _op('stream.resource_alloc', results=[ty], **extent(r, 0, cap)).result
+
+        def resource(r, off, length):
+            key = r, off, length
+            if key not in views:
+                root = roots[r]
+                views[key] = _op('stream.resource_subview', [root], [root.type], **extent(*key)).result
+            return views[key]
+
+        one, zero = (_constant(n, ir.IndexType.get()) for n in (1, 0))
+        geom = [one]*6 + [zero]
+        done = _op('stream.timepoint_immediate', results=[tp]).result
+        for event, i in schedule:
+            if event == 'load':
+                p = params.parameters[i]
+                span = ir.ArrayAttr.get([_integer(n) for n in (0, p['byte_length'], 0)])
+                done = _op('stream.param_load', [roots[2+i], done], [tp], scope=ir.StringAttr.get(p['scope']),
+                           key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity).result
+                continue
+            ordinal, ref, reads, writes = sites[i]
+            ports, formats, spans = [], [], []
+            for j, (r, form, value) in enumerate((*reads, *writes)):
+                off, n = (offsets[value], sizes[value]) if r == 0 else (0, value)
+                if j >= len(reads):
+                    require(all(r != rr or end <= off or off+n <= start for rr, start, end in spans),
+                            'aliased CPU dispatch result or workspace')
+                spans.append((r, off, off+n))
+                ports.append(resource(r, off, n))
+                formats.append(form)
+            operands = geom + ports
+            captures = list(dict.fromkeys(operands))
+            execute = _op('stream.cmd_execute', [done, *captures], [tp], regions=1, affinity=affinity)
+            body = ir.Block.create_at_start(execute.regions[0], _types(captures))
+            mapping = dict(zip(captures, body.arguments, strict=True))
+            with ir.InsertionPoint(body):
+                _op('stream.cmd_dispatch', [mapping[v] for v in operands], entry_point=ref,
+                    binding_access=ir.DenseI8ArrayAttr.get([0]*len(reads)+[1]*len(writes)),
+                    operandSegmentSizes=ir.DenseI32ArrayAttr.get([1]*7+[len(ports), 0]),
+                    **{'hefra.ordinal': _integer(ordinal, 32), 'hefra.formats': ir.DenseI8ArrayAttr.get(formats)})
+            done = execute.result
+        _op('stream.timepoint_await', [done])
+        _op('func.return', [resource(0, offsets[result], sizes[result])])
+    module.operation.verify()
+    return module
