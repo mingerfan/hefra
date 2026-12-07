@@ -11,3 +11,4 @@
 | [P00](./P00-implementation-staging.md) | 实施分期：v0-alpha 执行路径与 Benchmark 阶梯 B0–B4 | 生效 |
 | [P01](./P01-v100-pcie-host-staged.md) | 4×V100（无 NVLink）拓扑：PCIe P2P / host-staged 集合通信后端 | 生效 |
 | [P02](./P02-b3-staged-refresh.md) | B3 分段刷新 ResNet-20 的测试夹具边界 | 生效 |
+| [P03](./P03-hardware-verification-report.md) | v0 真机验收与 B1–B3 实测报告（A800 + 3×V100） | 已实测 |
