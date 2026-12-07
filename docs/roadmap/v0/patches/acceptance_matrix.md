@@ -19,9 +19,9 @@
 | W0-01 | 独立大整数 CKKS/RNS Oracle（64-bit + 路线 B + 有理数重缩放 + 朴素卷积） | **PASS** | — | **PASS**（真值基准） |
 | W0-02 | 冻结 C ABI & 64B Bundle 头文件 + TOML `HwQuery` Python 解析 | **PASS** | — | **PASS**（ABI 冻结） |
 | W0-03 | L0 Build Profile 隔离 + 扩展能力位 + manifest v2 + L1 host-only Wheel (`qdai`) | **PASS** | **PASS** | **PASS**（已合唯一注册表并过 `build_wheel --verify`） |
-| M0-01 | 6 套原生 MLIR ODS Dialect（119 Op，3 字段 `!rns.poly`）+ C++ Gate 1A/1B/基础 `fhe→rns`/`flow-fuse` | **PASS** | **PASS** (`qdai`) | PENDING（待补全 `relin/rotate/rescale` 与删平行 IR） |
-| M0-02 | Stage 1 完整规划（`x⁴+x`、`reinterpret_scale`、三态分析、`fhe.nonlinear`、`custom_call` 路线 A/B、`stat-index` 0 字节读盘、L2 C++ Pass、`.mlirbc` + C++ Gate 1A/1B） | **PASS** | **PASS** (`qdai` `test_stage1_native`, 74 passed) | **PASS**（已迁真 MLIR SSA，零影子 IR 导入） |
-| M0-03 | Stage 2 规划（多卡切分、8 卡 `u32` 溢出、混合编码、N 槽判环、Arena 打包）+ CPU AOT `.so` + HVM1 VM 执行 | **PASS**（平行原型 + HVM1 夹具） | — | PENDING（待迁真 MLIR + 自描述 HVM1） |
+| M0-01 | 6 套原生 Dialect、Gate 1A/1B、`fhe→rns` 与 `flow-fuse` | **PASS**（S1a `test_dialects` / `test_mlir_passes`：含 relin、旋转/共轭、单/双素数 rescale） | **PASS**（既有 `qdai` 原生 MLIR 基线） | **PASS**（S1e 默认 DSL/CLI 产出真 `.mlirbc`；`test_v0_invariants` 禁止平行 IR、文本解析器及 HVM0 回流） |
+| M0-02 | Stage 1 原生 SSA 规划、数值三态、nonlinear / custom_call A/B、内容缓存 | **PASS**（S1c `test_stage1_native`：含 `x⁴+x`、`reinterpret_scale`、stat-index 零载荷读取） | **PASS**（既有 S1c `qdai` 原生验证） | **PASS**（L2 C++ Pass 改写实际程序；S1e `hefra compile --stage1-only` 落盘，独立 Stage 2 重载并通过 Gate 1B） |
+| M0-03 | 单 CPU Stage 2：编码路线、槽依赖、Arena 与 CPU ELF / HDS1 / HVM1 | **PASS**（S1b `HwQuery` / HDS1；S1d 原生规划检查 N 槽环、8×u32 溢出，拒编不支持的多卡计划） | **PASS**（既有 A800 / 3×V100 主机上的独立 Runtime CTest 基线，含 `test_session_cpu`；不表示 GPU HVM1） | **PASS**（S1d `test_m0_golden` 三进程 Wheel：删 `.s1` 后 mounts-only / 无挂载 VM 与 Oracle 逐位一致；S1e `test_cli_e2e` 从默认入口编译、检查并执行实包） |
 
 ## 三、M1 / M2：单卡与单机多卡 GPU 闭环
 | ID | 条目 | 组件 | 硬件基线（P03） | 单轨发布路径 |

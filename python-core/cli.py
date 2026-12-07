@@ -1,20 +1,18 @@
 """Offline AOT commands. The legacy build-and-run launcher lives in __main__."""
 import argparse
 from contextlib import chdir
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from . import build, layers
-from .dsl import FheFunction
-from .stage1 import CryptoContext, PrimeCatalog, Profile, compile_stage1, scale_bits
-from .stage1.evaluator import Ciphertext, Plaintext, Poly
-from .stage1.passes import _SECURITY_BITS
-from .stage2.bundle_emit import inspect_bundle
-from .stage2.encode_plan import ROUTES
-from .stage2.pipeline import compile_stage1_to_bundle, run_bundle
+from .hw import load_query
+from .stage2 import inspect_bundle
 
 
 # Fixed primes near the scale ladder, all 1 mod 2**17. Never generate a
@@ -59,6 +57,9 @@ def _cache_path(root):
 
 
 def _catalog(model, requested):
+    from .stage1 import CryptoContext, PrimeCatalog, Profile
+    from .stage1._native_data import _SECURITY_BITS
+
     context = model.metadata.get("context")
     if context is not None:
         if not isinstance(context, (CryptoContext, PrimeCatalog)):
@@ -98,6 +99,9 @@ def _catalog(model, requested):
 def _compile_source(source, out, cache, catalog):
     if source.suffix != ".py" or not source.is_file():
         raise ValueError(f"--stage1-only requires a Python source file: {source}")
+    from .dsl import FheFunction
+    from .stage1 import compile_stage1
+
     out.parent.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     if cache.stat().st_dev != out.parent.stat().st_dev:
@@ -120,17 +124,67 @@ def _compile_source(source, out, cache, catalog):
         sys.path = old_path
 
 
-def _result(value):
-    if isinstance(value, (Ciphertext, Plaintext, Poly)):
-        record = dict(context_id=value.ctx.context_id, basis=value.basis, domain=value.domain)
-        if isinstance(value, (Ciphertext, Plaintext)):
-            record["scale_bits"] = scale_bits(value.scale)
-        if isinstance(value, Ciphertext):
-            record.update(keyset=value.keyset, components=[p.limbs for p in value.components])
-        else:
-            record["limbs"] = value.limbs
-        return record
-    return value
+def _default_store(out, cache):
+    # A native PARAM_INDEX catalog is per bundle. Unrelated outputs must not
+    # overwrite each other's manifest.json in a shared cache directory.
+    return cache / 'params' / sha256(os.fsencode(out.resolve())).hexdigest()
+
+
+def _compile_bundle(source, out, cache, args):
+    if len(args.plan) != 1:
+        raise ValueError('M0 supports one CPU Plan per bundle')
+    target, = args.plan
+    if target == Path('cpu'):
+        if args.profile or args.placement:
+            raise ValueError('--profile and --placement require a target TOML')
+        query = None
+    else:
+        # Pass the complete topology to the native planner. Never pick a host
+        # device from a requested GPU/multi-device topology as a fallback.
+        query = load_query(target, profile_path=args.profile, placement_path=args.placement)
+    if not source.is_dir():
+        raise ValueError(f'expected a Stage 1 artifact directory: {source}')
+    if out.resolve().is_relative_to(source):
+        raise ValueError('bundle output must be outside the Stage 1 artifact')
+    ids = json.loads(args.evk_content_ids.read_bytes()) if args.evk_content_ids else None
+    if ids is not None and not isinstance(ids, dict):
+        raise ValueError('--evk-content-ids requires a JSON object')
+    route = args.encode_route or 'auto'
+    if route in ('coeff_gpu', 'online_gpu'):
+        raise ValueError(f'{route} requires a GPU backend')
+    from .stage2 import compile_stage2_cpu
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    store = args.param_store or _default_store(out, cache)
+    with TemporaryDirectory(dir=out.parent, prefix='.stage2-') as tmp:
+        bundle = compile_stage2_cpu(source, Path(tmp) / 'program.hefra', hw_query=query,
+                                    residue_format=args.residue_format or 'canonical_u64_le',
+                                    encode_route='pt' if route == 'offline_rns' else route,
+                                    param_store_dir=store, evk_content_ids=ids)
+        bundle.replace(out)
+    if args.param_store is None:
+        print(f'ParamStore: {store}', file=sys.stderr)
+
+
+def _run(args):
+    # Never derive the allowed imports or trusted digest from a bundle we're
+    # about to dlopen. Flat input words and deployment policy come from the caller.
+    if args.params is None:
+        raise ValueError('native execution requires --params with trusted deployment policy and inputs')
+    request = json.loads(args.params.read_bytes())
+    required = {'inputs', 'allowlist', 'bundle_sha256', 'residue_format'}
+    if not isinstance(request, dict) or not required <= request.keys():
+        raise ValueError('--params requires inputs, allowlist, bundle_sha256 and residue_format')
+    if args.plan not in (None, 'cpu', '2'):
+        raise ValueError(f'unknown Plan: {args.plan}')
+    from .stage2 import run_cpu_bundle
+
+    output, summary, _ = run_cpu_bundle(
+        args.bundle, *request['inputs'], bundle_sha256=bytes.fromhex(request['bundle_sha256']),
+        residue_format=request['residue_format'], allowlist=tuple(request['allowlist']),
+        param_store_dir=request.get('param_store_dir'), output_words=request.get('output_words'),
+        summary=request.get('summary'))
+    print(json.dumps([output] if summary is None else [output, summary], allow_nan=False))
 
 
 def _inspect(path, as_json):
@@ -143,41 +197,46 @@ def _inspect(path, as_json):
         print(f"  {entry['id']:3}  {entry['kind']:12}  {entry['length']} bytes")
     for name, plan in report["plans"].items():
         meta = plan["metadata"]
-        print(f"Plan {name}: {meta['residue_format']}, {meta.get('transport', 'unknown transport')}, {meta['numeric_conclusion']}")
-        for label, value in (("H2D bytes", plan["h2d_bytes"]), ("peak VRAM", plan["peak_vram"]),
-                             ("library workspace", {d: m.get('library_workspace', 0) for d, m in meta['memory'].items()}),
-                             ("encoding routes", plan["encoding_routes"]),
-                             ("EVKs", list(plan['evk_requirements'])),
-                             ("imports", [i['symbol'] for i in plan['imports']])):
-            print(f"  {label}: {json.dumps(value)}")
+        print(f"Plan {name}: {meta['residue_format']}, {meta['numerical_status']}, {plan['vm_format']}")
+        if 'dispatch_format' in plan:
+            print(f"  {plan['dispatch_format']}: {plan['dispatch_sites']} dispatch sites")
+        print(f"  resources: {json.dumps(meta['resources'])}")
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="hefra", description="Offline AOT compilation and CPU reference execution.")
+    parser = argparse.ArgumentParser(prog="hefra", description="Offline MLIR compilation and native CPU execution.")
     commands = parser.add_subparsers(dest="command", required=True)
     compile_ = commands.add_parser("compile", help="Compile a Python model or a verified Stage 1 artifact")
     compile_.add_argument("input", type=Path)
     mode = compile_.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage1-only", action="store_true", help="Trace trusted Python; raw paths are source-relative")
-    mode.add_argument("--plan", type=Path, action="append", metavar="TARGET", help="Target TOML (repeat for a fat bundle)")
+    mode.add_argument("--plan", "--target", type=Path, action="append", metavar="TARGET",
+                      help="Single CPU target TOML or 'cpu' for the baseline CPU")
     compile_.add_argument("-o", type=Path, dest="output")
     compile_.add_argument("--catalog", choices=("single", "dual"))
     compile_.add_argument("--profile", type=Path)
     compile_.add_argument("--placement", type=Path)
-    compile_.add_argument("--plain-encode", choices=(*ROUTES, "auto"))
+    compile_.add_argument("--encode-route", "--plain-encode",
+                          choices=('auto', 'pt', 'coeff', 'raw', 'offline_rns', 'coeff_gpu', 'online_gpu'))
+    compile_.add_argument("--residue-format", choices=('canonical_u64_le', 'canonical_u32_le'))
+    compile_.add_argument("--param-store", type=Path, help="Directory for this bundle's immutable parameter mounts")
+    compile_.add_argument("--evk-content-ids", type=Path, help="JSON mapping logical EVK names to provisioned SHA-256s")
+    compile_.add_argument("--inspect", action="store_true", help="Inspect the emitted Stage 2 bundle")
     compile_.add_argument("--cache-dir", type=Path)
     inspect = commands.add_parser("inspect", help="Check and display a bundle's TOC and Plans")
     inspect.add_argument("bundle", type=Path)
     inspect.add_argument("--json", action="store_true")
-    run = commands.add_parser("run", help="Run Stage 1 via the CPU reference evaluator (no native dispatch)")
+    run = commands.add_parser("run", help="Invoke a trusted native CPU bundle")
     run.add_argument("bundle", type=Path)
-    run.add_argument("--plan", metavar="NAME", help="Select a Plan (default: first in the bundle)")
-    run.add_argument("--params", type=Path, help="Reference input/EVK JSON; defaults to the sibling .s1 artifact")
+    run.add_argument("--plan", metavar="NAME", help="Select the M0 CPU Plan")
+    run.add_argument("--params", type=Path, help="Trusted JSON: inputs (flat word vectors), bundle_sha256 (hex), "
+                     "residue_format, allowlist; optionally param_store_dir, output_words, summary")
     args = parser.parse_args(argv)
     try:
         if args.command == "compile":
-            if args.stage1_only and any(v is not None for v in (args.profile, args.placement, args.plain_encode)):
-                compile_.error("--profile, --placement and --plain-encode require --plan")
+            if args.stage1_only and any((args.profile, args.placement, args.encode_route, args.param_store,
+                                         args.residue_format, args.inspect, args.evk_content_ids)):
+                compile_.error("Stage 2 options require --plan/--target")
             if args.plan and args.catalog is not None:
                 compile_.error("--catalog requires --stage1-only")
             root = _repo_root()
@@ -187,16 +246,16 @@ def main(argv):
             if args.stage1_only:
                 _compile_source(source, out.resolve(), cache.resolve(), args.catalog)
             else:
-                compile_stage1_to_bundle(source, args.plan, out_path=out, cache_dir=cache,
-                                         profile_path=args.profile, placement_path=args.placement,
-                                         plain_encode=args.plain_encode or "auto")
+                _compile_bundle(source, out, cache, args)
+                if args.inspect:
+                    _inspect(out, False)
             print(out)
         elif args.command == "inspect":
             _inspect(args.bundle, args.json)
         else:
-            outputs = run_bundle(args.bundle, plan_name=args.plan, params_path=args.params)
-            print(json.dumps([_result(v) for v in outputs], allow_nan=False))
-    except (OSError, ValueError, TypeError, ImportError, RuntimeError, SyntaxError, OverflowError) as exc:
+            _run(args)
+    except (OSError, ValueError, TypeError, ImportError, RuntimeError, SyntaxError, OverflowError,
+            KeyError, subprocess.CalledProcessError) as exc:
         print(f"hefra {args.command}: {exc}", file=sys.stderr)
         return 1
     return 0

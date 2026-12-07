@@ -140,6 +140,25 @@ src/
 生成本地方言。`hefraCompiler` 不包含 Python 头文件，由共享运行时 `libHefraPythonCAPI` 链接；
 Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静态 MLIR。
 
+## M0 单轨编译与测试分层
+
+`hefra.dsl` 直接追踪原生 MLIR。`hefra compile model.py --stage1-only -o model.s1` 生成 `program.rns.mlirbc`；
+`hefra compile model.s1 --target cpu --param-store params -o model.hefra` 生成内嵌 CPU ELF 的 HDS1/HVM1 包。
+`--plan` 也可指定单 CPU 目标 TOML；不会把 CUDA 或多设备请求回退到 CPU。含 KeySwitch 的模型还须用
+`--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
+`hefra inspect model.hefra --json` 可在不加载 ELF 的情况下查看包目录与元数据。部署时向 `hefra.stage2.run_cpu_bundle`
+单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
+
+- **无 MLIR 层**：不设置 `HEFRA_TEST_NATIVE`。Oracle、硬件配置、缓存、CLI 参数/路径、打包及单轨静态守卫无需构建 LLVM。
+- **原生编译器层**：初始化后运行默认 Profile，设置 `HEFRA_TEST_NATIVE=1`；验证真实 Dialect/Pass、Stage 1 字节码、CPU AOT 和原生 VM 结果。独立 GPU 硬件基线不属于这两组命令。
+
+```bash
+uv run --locked --with pytest python -m pytest tests/ --ignore=tests/test_m1_m2_gpu_runtime.py -q
+HEFRA_JOBS=4 uv run --locked hefra --build-only
+HEFRA_TEST_NATIVE=1 HEFRA_JOBS=4 uv run --locked --with pytest python -m pytest \\
+  tests/test_{dialects,mlir_passes,native,hw_cpp,single_track_demo,stage1_native,m0_golden,cli_e2e}.py
+```
+
 ## 手动构建与测试
 
 已运行 `./scripts/init` 时，可用以下命令显式配置、构建和测试。可在配置时传入

@@ -323,14 +323,15 @@ def selected_extensions() -> dict:
 
 
 def status(message: str) -> None:
-    print(f"[hefra] {message}", flush=True)
+    print(f"[hefra] {message}", file=sys.stderr, flush=True)
 
 
 def command(label: str, args: list[str]) -> None:
     status(label)
     env = dict(os.environ, LC_ALL="C", NINJA_STATUS="[build %f/%t | %p] ")
     try:
-        result = subprocess.run(args, cwd=ROOT, env=env)
+        # Keep stdout usable for CLI artifact paths and machine-readable results.
+        result = subprocess.run(args, cwd=ROOT, env=env, stdout=2)
     except OSError as error:
         raise BuildError(f"Could not start {args[0]}: {error}") from error
     if result.returncode:

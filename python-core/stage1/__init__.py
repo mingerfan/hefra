@@ -1,18 +1,14 @@
-"""Hardware-independent CKKS compilation and exact RNS artifact execution."""
+"""Hardware-independent CKKS compilation on registered native MLIR."""
 
-__all__ = ['CryptoContext', 'Evaluator', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error',
-           'compile_stage1', 'evaluate_artifact', 'scale_bits', 'scale_from_bits', 'verify_rns_artifact']
-
-_PASSES = frozenset({'CryptoContext', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error',
-                     'compile_stage1', 'scale_bits', 'scale_from_bits', 'verify_rns_artifact'})
-_EVAL = frozenset({'Evaluator', 'evaluate_artifact'})
+__all__ = ['CryptoContext', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error', 'scale_bits', 'scale_from_bits',
+           'DEFAULT_RECIPES', 'Recipe', 'RecipeRegistry', 'RecipeStep', 'CustomCall', 'CustomContract', 'CustomRegistry',
+           'DEFAULT_CUSTOM_CALLS', 'EVKRequirement', 'NumericalTransfer', 'OutputRule', 'RnsTemplate', 'SelfAddTemplate',
+           'TemplateStep', 'TemplateType', 'fhe_expand_and_inline', 'fhe_level_and_scale_plan', 'verify_fhe_crypto_contract',
+           'convert_fhe_to_rns', 'VerifiedNativeArtifact', 'serialize_stage1_artifact', 'verify_rns_artifact', 'compile_stage1']
 
 
 def __getattr__(name):
-    if name in _PASSES:
-        from . import passes
-        return getattr(passes, name)
-    if name in _EVAL:
-        from . import evaluator
-        return getattr(evaluator, name)
+    if name in __all__:
+        from . import native
+        return getattr(native, name)
     raise AttributeError(name)

@@ -1,7 +1,7 @@
 # S1 实施规划草案：收口 M0 单轨原生 MLIR 闭环（供跨 AI 审阅）
 
 > **基线提交**：`origin/main` @ `b49e58d`（S0 已闭环，[P04-single-track-mlir-and-path2-scope.md](./P04-single-track-mlir-and-path2-scope.md) 生效）  
-> **状态**：DRAFT（待审阅定稿，尚未开始编码）
+> **状态**：COMPLETED（S1a–S1e：默认 DSL/CLI 已切换至原生 MLIR → CPU HDS1/HVM1，平行影子 IR 已删除。留给 S2/S3 的 ABI 约束：v1 `param.load(i)` 加载条目 i 到固定物理资源 `2+i`；不能把不同条目轮换到同一物理槽。）
 
 ---
 

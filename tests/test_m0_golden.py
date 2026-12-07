@@ -190,8 +190,8 @@ def _stage2(keysets):
     # version before acquiring the second. One slot would deadlock.
     with case.assertRaisesRegex(ValueError, 'cyclic parameter slot'):
         prefetch([(0, 1)], 1)
-    events = prefetch([(0,), (1,)], 1)
-    assert events.index(('dispatch', 0)) < events.index(('load', 1))
+    events = prefetch([(0,), (0,), (1,)], 1)
+    assert all(events.index(('dispatch', reader)) < events.index(('load', 1)) for reader in (0, 1))
     assert set(prefetch([(0, 1)], 2)[:2]) == {('load', 0), ('load', 1)}
     # Native placement legality is separate from costs. Never implicitly
     # forward missing directed links or silently simulate a multi-rank plan.
@@ -205,6 +205,26 @@ def _stage2(keysets):
         select_cpu(dual, checked.context, 8, collective_domain='mesh')
     with case.assertRaisesRegex(ValueError, 'unknown collective domain'):
         select_cpu(dual, checked.context, 8, collective_domain='absent')
+    # The overflow proof must include P even if every working prime is tiny.
+    small_q = replace(checked.context, working_prime_universe=(97,), basis_at_level=((97,),),
+                      digit_partition=((97,),), ordered_P=(1073739649,))
+    with case.assertRaisesRegex(ValueError, 'u32 collective overflow'):
+        select_cpu(mesh, small_q, 4)
+    with case.assertRaisesRegex(ValueError, 'single CPU target'):
+        select_cpu(mesh, replace(small_q, ordered_P=(193,)), 4)
+    # Offline PT can reduce a coefficient modulo q even if that same exact
+    # coefficient cannot go through a signed i64 transfer slot.
+    from hefra.stage2._native_math import encode_constant
+    slots = struct.pack('<4d', *([1.] * 4))
+    args = (slots, float(2**63), (97,), small_q, 4)
+    with case.assertRaisesRegex(ValueError, 'exceeds signed i64'):
+        encode_constant(*args, 'coeff')
+    assert encode_constant(*args, 'pt') == struct.pack('<8I', *([2**63 % 97] * 8))
+    # Budget includes the actual arena, not merely the parameter slots.
+    tiny = NativeHwQuery(json.dumps([1, [[*cpu[:-1], [1, 1, 1, None]]], [], [], [], [], []]))
+    with case.assertRaisesRegex(ValueError, 'memory capacity'):
+        compile_stage2_cpu(_s1('unmounted'), bad, hw_query=tiny)
+    assert not bad.exists()
     q = checked.context.working_prime_universe
     rational = replace(checked.context, basis_at_level=(q[:1], q[1:]), catalog='rational')
     with case.assertRaisesRegex(ValueError, 'nested'):
