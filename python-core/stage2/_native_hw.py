@@ -16,8 +16,8 @@ _DEFAULT = [1, [['cpu', 'cpu', ['llvm-cpu'], 0, 'unprofiled',
                  [8 << 30, 1, 1, None]]], [], [], [], [], []]
 
 
-def select_cpu(hw_query, context, word_bytes, *, device=None, collective_domain=None):
-    """Return the selected CPU's byte budget, or reject the requested plan.
+def select_cpu_limits(hw_query, context, word_bytes, *, device=None, collective_domain=None):
+    """Return the selected CPU and its target limits, or reject the requested plan.
 
     Accept a target TOML path, a validated Python query, a native snapshot,
     or None. Check the complete Q and P catalog, not only the largest
@@ -78,4 +78,9 @@ def select_cpu(hw_query, context, word_bytes, *, device=None, collective_domain=
     limits = hw_query.device_limits(dev)
     if limits.queues < 1:
         raise ValueError('selected CPU lacks a dispatch queue')
+    return dev, limits
+
+
+def select_cpu(hw_query, context, word_bytes, *, device=None, collective_domain=None):
+    dev, limits = select_cpu_limits(hw_query, context, word_bytes, device=device, collective_domain=collective_domain)
     return dev, limits.memory_bytes

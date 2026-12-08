@@ -1,7 +1,8 @@
 """Resolve the verified Flow host and pack its MLIR SSA values into Stream resources."""
 from ..mlir import inspect_attr, inspect_type, ir
-from .._single_track_lower import _block, _constant, _geometry, _host, _integer, _op
-from ._native_kernels import workspace_size
+from .._single_track_lower import _block, _constant, _host, _integer, _op
+from ._native_geometry import plan_geometry, read_launch_geometry
+from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
 from ._native_schedule import pack, prefetch
 
@@ -31,7 +32,7 @@ def _function(symbol, inputs, outputs):
                function_type=ir.TypeAttr.get(ir.FunctionType.get(inputs, outputs)))
 
 
-def _entry(module, ordinal, impl, ins, outs, route):
+def _entry(module, ordinal, impl, ins, outs, route, geometry):
     """Materialize the device implementation in the output module's symbol table."""
     symbol = f'm0_k{ordinal}'
     with ir.InsertionPoint(module.body):
@@ -48,10 +49,14 @@ def _entry(module, ordinal, impl, ins, outs, route):
             with ir.InsertionPoint(b):
                 op = _op(impl.name, b.arguments, outs, **_attrs(impl))
                 _op('func.return', op.results)
+    # The launch operands belong to the site; these constants specialize
+    # the executable and travel with its symbol through HAL cloning.
+    for field in ('tile_n', 'local_scratch_bytes', 'local_scratch_align'):
+        exe.attributes[f'hefra.{field}'] = _integer(getattr(geometry, field))
     return ir.SymbolRefAttr.get([symbol, 'entry'])
 
 
-def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
+def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False):
     fn = _host(flow)
     src = _block(fn)
     module = ir.Module.create()
@@ -91,7 +96,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
                 external[op.result] = index
                 continue
         elif op.name == 'flow.dispatch':
-            _geometry(args[:7])
+            # Flow's logical dispatch is specialized to the selected CPU below.
+            read_launch_geometry(args[:7])
             require(op.attributes['affinity'] == affinity, 'nonlocal CPU dispatch')
             symbol, entry = op.attributes['callee'].value
             require(entry == 'entry', 'unknown pointwise export')
@@ -106,11 +112,13 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
         key = (impl.name, ins, outs, tuple(sorted(_attrs(impl).items())), route)
         if key not in entries:
             i = len(entries)
-            ref = _entry(module, i, impl, ins, outs, route)
+            geometry = plan_geometry(impl.name, ctx.N, len(_info(outs[0])['basis']), width,
+                                     scratch_count(impl, ctx), hw, force_single_workgroup=force_single_workgroup)
+            ref = _entry(module, i, impl, ins, outs, route, geometry)
             work = workspace_size((impl, route) if route else impl, ctx)
-            entries[key] = (i, ref, work)
+            entries[key] = (i, ref, work, geometry)
             max_work = max(max_work, work)
-        ordinal, ref, work = entries[key]
+        ordinal, ref, work, geometry = entries[key]
         reads = []
         for arg in args:
             v = aliases.get(arg, arg)
@@ -129,7 +137,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
             starts[v] = ends[v] = len(sites)
             sizes[v] = _size(v, ctx, width)
         readers.append(tuple(r-2 for r, _, _ in reads if r >= 2))
-        sites.append((ordinal, ref, reads, writes))
+        sites.append((ordinal, ref, geometry, reads, writes))
 
     # ABI v1 maps each distinct parameter identity to a dedicated typed root.
     # Never silently allocate more physical slots than a caller's hard cap.
@@ -150,7 +158,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
     host.attributes['hefra.naive_arena_bytes'] = _integer(sum(sizes.values()))
     with ir.InsertionPoint(ir.Block.create_at_start(host.regions[0])):
         placement = inspect_attr(affinity)
-        require(placement['queues'] == [0], 'CPU whole-polynomial dispatch requires a single queue')
+        require(placement['queues'] == [0], 'CPU dispatch requires a single queue')
         owner = ir.FlatSymbolRefAttr.get(placement['device'])
 
         def extent(resource, off, length):
@@ -169,8 +177,13 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
                 views[key] = _op('stream.resource_subview', [root], [root.type], **extent(*key)).result
             return views[key]
 
-        one, zero = (_constant(n, ir.IndexType.get()) for n in (1, 0))
-        geom = [one]*6 + [zero]
+        constants = {}
+
+        def index_constant(n):
+            if n not in constants:
+                constants[n] = _constant(n, ir.IndexType.get())
+            return constants[n]
+
         done = _op('stream.timepoint_immediate', results=[tp]).result
         for event, i in schedule:
             if event == 'load':
@@ -179,7 +192,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
                 done = _op('stream.param_load', [roots[2+i], done], [tp], scope=ir.StringAttr.get(p['scope']),
                            key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity).result
                 continue
-            ordinal, ref, reads, writes = sites[i]
+            ordinal, ref, geometry, reads, writes = sites[i]
             ports, formats, spans = [], [], []
             for j, (r, form, value) in enumerate((*reads, *writes)):
                 off, n = (offsets[value], sizes[value]) if r == 0 else (0, value)
@@ -189,7 +202,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes):
                 spans.append((r, off, off+n))
                 ports.append(resource(r, off, n))
                 formats.append(form)
-            operands = geom + ports
+            geom = (*geometry.grid, *geometry.block, geometry.shared_bytes)
+            operands = [index_constant(n) for n in geom] + ports
             captures = list(dict.fromkeys(operands))
             execute = _op('stream.cmd_execute', [done, *captures], [tp], regions=1, affinity=affinity)
             body = ir.Block.create_at_start(execute.regions[0], _types(captures))

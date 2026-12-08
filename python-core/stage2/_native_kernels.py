@@ -1,4 +1,4 @@
-"""M0 whole-polynomial CPU entries, specialized directly from native MLIR SSA.
+"""Tiled CPU workgroup entries, specialized directly from native MLIR SSA.
 
 One PIC image per Plan. Each k<i> takes its RO ports, its RW results, then its
 optional RAW_BYTES scratch span. Each EVK is ONE full canonical binding
@@ -11,6 +11,7 @@ import platform
 import subprocess
 import tempfile
 
+from ._native_geometry import CRT, geometry_for_tile
 from ._native_math import degree, encode_constant, encoder_source, ntt_tables, require, validate_basis
 
 
@@ -75,34 +76,39 @@ def _crt_indices(op, context):
     return tuple(src.index(x) for x in ids)
 
 
-_CRT = {'rns.mod_up', 'rns.mod_down', 'rns.rescale_basis', 'rns.rescale_last'}
+def scratch_count(op, context):
+    return len(_crt_indices(op, context)) if op.name in CRT else 0
 
 
 def workspace_size(op, context):
     op, route = _unwrap(op)
     if op.name == 'rns.encode_ckks' and route == 'raw':
         return 40*degree(context)  # two i128 coordinates + an i64 coefficient
-    if op.name in _CRT:
-        return 8*len(_crt_indices(op, context))
     return 0
 
 
 _CORE = r'''
-static inline word addm(word a, word b, word q) { return a+b >= q ? a+b-q : a+b; }
-static inline word subm(word a, word b, word q) { return a>=b ? a-b : a+q-b; }
-static inline word mulm(word a, word b, word q) { return ((dword)a*b)%q; }
-static size_t reverse_bits(size_t x) {
+// Not every specialized image needs every arithmetic primitive.
+#define HELPER static inline __attribute__((unused))
+HELPER word addm(word a, word b, word q) { return a+b >= q ? a+b-q : a+b; }
+HELPER word subm(word a, word b, word q) { return a>=b ? a-b : a+q-b; }
+HELPER word mulm(word a, word b, word q) { return ((dword)a*b)%q; }
+HELPER size_t reverse_bits(size_t x) {
   size_t y=0;
   for (unsigned i=0; i<LOGN; ++i,x>>=1) y=(y<<1)|(x&1);
   return y;
 }
 static int check(const HefraCpuDispatchState *s, const HefraCpuWorkgroupState *wg,
-                 size_t argc, size_t reads, const uint64_t *lens, const uint32_t *align) {
+                 size_t argc, size_t reads, const uint64_t *lens, const uint32_t *align,
+                 uint32_t gx, uint32_t gy, uint32_t gz, uint32_t scratch_bytes, uint32_t scratch_align) {
   if (!s || s->abi_version!=HEFRA_DISPATCH_ABI_VERSION || s->struct_size<sizeof(*s) ||
       !wg || wg->struct_size<sizeof(*wg) || s->binding_count!=argc || s->constant_count ||
       !s->binding_ptrs || !s->binding_lengths) return 0;
+  const uint32_t grid[3]={gx,gy,gz};
   for (unsigned d=0; d<3; ++d)
-    if (s->workgroup_count[d]!=1 || s->workgroup_size[d]!=1 || wg->workgroup_id[d]) return 0;
+    if (s->workgroup_count[d]!=grid[d] || s->workgroup_size[d]!=1 || wg->workgroup_id[d]>=grid[d]) return 0;
+  if (scratch_bytes && (!wg->local_scratch || wg->local_scratch_bytes<scratch_bytes ||
+      !scratch_align || (uintptr_t)wg->local_scratch%scratch_align)) return 0;
   for (size_t i=0; i<argc; ++i) {
     uintptr_t p=(uintptr_t)s->binding_ptrs[i];
     if (!p || p%align[i] || s->binding_lengths[i]!=lens[i] || p>UINTPTR_MAX-lens[i]) return 0;
@@ -113,17 +119,18 @@ static int check(const HefraCpuDispatchState *s, const HefraCpuWorkgroupState *w
   }
   return 1;
 }
-static int canonical(const word *a, const word *primes, size_t limbs, size_t parts) {
-  for (size_t c=0; c<parts; ++c) for (size_t l=0; l<limbs; ++l) {
-    word q=primes[l];
-    for (size_t j=0; j<N; ++j) if (*a++ >= q) return 0;
+HELPER int copy_canonical(word *dst, const word *src, size_t n, word q) {
+  for (size_t j=0; j<n; ++j) {
+    word x=src[j];
+    if (x>=q) return 0;
+    dst[j]=x;
   }
   return 1;
 }
 // At stage h, twiddle i is psi^bitrev(2^h+i). The first twiddle is
 // precomputed; incrementing i flips its low t ones and the following zero.
 // Storing the LOGN multiplicative deltas avoids an N-word table per prime.
-static void transform(word *a, word q, const word *first, const word *delta, word inv_n, int inverse) {
+HELPER void transform(word *a, word q, const word *first, const word *delta, word inv_n, int inverse) {
   for (unsigned s=0; s<LOGN; ++s) {
     unsigned h=inverse ? LOGN-1-s : s;
     size_t groups=(size_t)1<<h, stride=N/(2*groups);
@@ -140,7 +147,7 @@ static void transform(word *a, word q, const word *first, const word *delta, wor
   }
   if (inverse) for (size_t j=0; j<N; ++j) a[j]=mulm(a[j],inv_n,q);
 }
-static word project(const uint64_t *digits, const word *radix, size_t k, word q, int negative) {
+HELPER word project(const uint64_t *digits, const word *radix, size_t k, word q, int negative) {
   // Horner from -1 projects the representative minus the full CRT product.
   word x=negative ? q-1 : 0;
   while (k) { --k; x=((dword)x*radix[k]+digits[k])%q; }
@@ -178,7 +185,7 @@ class _Image:
         require(len(outputs) == 1, 'expected one pointwise result')
         basis = self.basis(outputs[0])
         qs = self.array('word', basis)
-        lines = [f'for (size_t l=0;l<{len(basis)};++l) for (size_t j=0;j<N;++j) {{ word q={qs}[l];']
+        lines = [f'for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) {{ word q={qs}[l];']
         cache = {}
 
         def scalar(v, limb, j):
@@ -220,6 +227,10 @@ class _Image:
             else:
                 ident = cache[key] = f'v{len(cache)}'
                 lines.append(f'word {ident}=' + expr.format(*(cache[d] for d in deps)) + ';')
+                if key[0] in params:
+                    # Drops preserve the prime value; check the demanded *source*
+                    # coordinate, including any composed automorphism permutation.
+                    lines.append(f'if ({ident}>=q) return HEFRA_STATUS_VERIFICATION_FAILED;')
         return '\n'.join([*lines, f'out0[l*N+j]={cache[result]}; }}'])
 
     def crt(self, op, src, dst):
@@ -232,23 +243,27 @@ class _Image:
         lift = op.name == 'rns.mod_up'
         count = len(indices)
         if lift:
-            store = 't'
+            store = 'out0[l*N+j]=t;'
         else:
             divisor = math.prod(rad)
             inv_d = self.array('word', (pow(divisor, -1, q) for q in dst))
             keep = self.array('uint32_t', map(src.index, dst))
-            store = f'mulm(subm(in0[{keep}[l]*N+j],t,q),{inv_d}[l],q)'
-        return f'''uint64_t *digit=scratch;
-          for (size_t j=0;j<N;++j) {{
+            store = f'''word v=in0[{keep}[l]*N+j];
+              if (v>=q) return HEFRA_STATUS_VERIFICATION_FAILED;
+              out0[l*N+j]=mulm(subm(v,t,q),{inv_d}[l],q);'''
+        return f'''uint64_t *digit=wg->local_scratch;
+          for (size_t j=j0;j<j1;++j) {{
             int negative=0;
             for (size_t k=0;k<{count};++k) {{
               word q={rads}[k], x=project(digit,{rads},k,q,0);
-              digit[k]=mulm(subm(in0[{ids}[k]*N+j],x,q),{inv}[k],q);
+              word v=in0[{ids}[k]*N+j];
+              if (v>=q) return HEFRA_STATUS_VERIFICATION_FAILED;
+              digit[k]=mulm(subm(v,x,q),{inv}[k],q);
               // Most significant differing mixed-radix digit decides center.
               if (digit[k]!=q/2) negative=digit[k]>q/2;
             }}
             for (size_t l=0;l<{len(dst)};++l) {{ word q={qs}[l];
-              word t=project(digit,{rads},{count},q,negative); out0[l*N+j]={store};
+              word t=project(digit,{rads},{count},q,negative); {store}
             }}
           }}'''
 
@@ -278,12 +293,19 @@ class _Image:
             basis = self.basis(outputs[0])
             qs = self.array('word', basis)
             expr = _ARITH[name].format(*(f'in{i}[k]' for i in range(len(inputs))))
-            return f'for (size_t k=0;k<N*{len(basis)};++k) {{ word q={qs}[k/N]; out0[k]={expr}; }}'
+            invalid = ' || '.join(f'in{i}[k]>=q' for i in range(len(inputs)))
+            return f'''for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) {{
+              size_t k=l*N+j; word q={qs}[l];
+              if ({invalid}) return HEFRA_STATUS_VERIFICATION_FAILED;
+              out0[k]={expr}; }}'''
         dst = self.basis(outputs[0]); qs = self.array('word', dst)
         if name in ('rns.ntt', 'rns.intt'):
-            return '\n'.join([f'memcpy(out0,in0,N*{len(dst)}*sizeof(word));',
-                              *(self.transform(f'out0+{i}*N', q, name=='rns.intt') for i,q in enumerate(dst))])
-        if name in _CRT:
+            cases = [f'case {i}: ' + self.transform('out0+l*N', q, name=='rns.intt') + ' break;'
+                     for i, q in enumerate(dst)]
+            return '\n'.join(['for (size_t l=l0;l<l1;++l) {',
+                              f'if (!copy_canonical(out0+l*N,in0+l*N,N,{qs}[l])) return HEFRA_STATUS_VERIFICATION_FAILED;',
+                              'switch (l) {', *cases, '} }'])
+        if name in CRT:
             return self.crt(op, self.basis(inputs[0]), dst)
         if name == 'rns.key_switch_inner':
             digits = len(inputs)-1
@@ -293,12 +315,15 @@ class _Image:
             rows = self.array('uint32_t', active)
             limbs = self.array('uint32_t', map(full.index, dst))
             return f'''const word *parts[]={{{','.join(f'in{i}' for i in range(digits))}}};
-              for (size_t k=0;k<{len(dst)}*N;++k) {{ word q={qs}[k/N], b=0, a=0;
+              for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) {{
+                size_t k=l*N+j; word q={qs}[l], b=0, a=0;
                 for (size_t d=0;d<{digits};++d) {{
-                  size_t row=(size_t){rows}[d]*{len(full)}+{limbs}[k/N];
-                  const word *key=in{digits}+2*row*N+k%N;
-                  b=addm(b,mulm(parts[d][k],key[0],q),q);
-                  a=addm(a,mulm(parts[d][k],key[N],q),q);
+                  size_t row=(size_t){rows}[d]*{len(full)}+{limbs}[l];
+                  const word *key=in{digits}+2*row*N+j;
+                  word v=parts[d][k];
+                  if (v>=q || key[0]>=q || key[N]>=q) return HEFRA_STATUS_VERIFICATION_FAILED;
+                  b=addm(b,mulm(v,key[0],q),q);
+                  a=addm(a,mulm(v,key[N],q),q);
                 }} out0[k]=b; out1[k]=a;
               }}'''
         if name == 'rns.encode_ckks':
@@ -316,15 +341,16 @@ class _Image:
                               *(self.transform(f'out0+{i}*N', q) for i,q in enumerate(dst))])
         if name == 'rns.mod_reduce':
             require(math.prod(inputs[0].shape) == self.n*len(dst), 'invalid modular accumulator shape')
-            return f'for (size_t k=0;k<N*{len(dst)};++k) out0[k]=in0[k]%{qs}[k/N];'
-        if name == 'rns.pt_unpack':
-            return f'memcpy(out0,in0,N*{len(dst)}*sizeof(word));'
-        if name == 'rns.ct_pack':
-            return '\n'.join(f'memcpy(out0+{i}*N*{len(dst)},in{i},N*{len(dst)}*sizeof(word));'
-                             for i in range(len(inputs)))
-        if name == 'rns.ct_unpack':
-            return '\n'.join(f'memcpy(out{i},in0+{i}*N*{len(dst)},N*{len(dst)}*sizeof(word));'
-                             for i in range(len(outputs)))
+            return (f'for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) '
+                    f'out0[l*N+j]=in0[l*N+j]%{qs}[l];')
+        if name in ('rns.pt_unpack', 'rns.ct_pack', 'rns.ct_unpack'):
+            if name == 'rns.ct_pack':
+                pairs = [(f'out0+{i}*N*{len(dst)}', f'in{i}') for i in range(len(inputs))]
+            else:
+                pairs = [(f'out{i}', f'in0+{i}*N*{len(dst)}') for i in range(len(outputs))]
+            return '\n'.join(['for (size_t l=l0;l<l1;++l) { size_t k=l*N+j0;',
+                              *(f'if (!copy_canonical({out}+k,{src}+k,j1-j0,{qs}[l])) '
+                                'return HEFRA_STATUS_VERIFICATION_FAILED;' for out, src in pairs), '}'])
         raise ValueError(f'unsupported CPU kernel {name}')
 
     @staticmethod
@@ -332,7 +358,7 @@ class _Image:
         for vals, types in ((args, inputs), (results, outputs)):
             require([_unbox(v.type) for v in vals] == [_unbox(t) for t in types], 'CPU entry signature mismatch')
 
-    def entry(self, op_route, inputs, outputs, workspace):
+    def entry(self, op_route, inputs, outputs, workspace, geometry=None):
         from ..mlir import ir
         op, route = _unwrap(op_route)
         require(op.context.is_registered_operation(op.name), 'expected registered MLIR operation')
@@ -342,7 +368,7 @@ class _Image:
         require(0 < num <= 4096 and outputs, 'invalid CPU binding count')
         require(type(workspace) is int and workspace == workspace_size(op_route, self.context),
                 'incorrect workspace span for CPU kernel')
-        lengths, aligns, formats, ptrs, guards = [], [], [], [], []
+        lengths, aligns, formats, ptrs = [], [], [], []
         for i, t in enumerate((*inputs, *outputs)):
             info = _info(t)
             ro = i < n_in
@@ -352,13 +378,10 @@ class _Image:
                 basis = self.basis(t)
                 parts = info.get('ncomp', 1)
                 if info['kind'] == 'rns.evk':
-                    # Check the full mounted key in its on-disk coordinate order.
-                    basis = tuple(q for q in self.catalog.values() for component in range(2))
-                    parts = len(self.context.digit_partition)
+                    # Full on-disk extent; only the projected rows are consumed.
+                    basis = self.catalog.values()
+                    parts = 2 * len(_get(self.context, 'digit_partition'))
                 count, width, form, ctype = self.n*len(basis)*parts, self.width, (_U32 if self.width==4 else _U64), 'word'
-                if ro:
-                    guards.append(f'if (!canonical({var},{self.array("word",basis)},{len(basis)},{parts})) '
-                                  'return HEFRA_STATUS_INVALID_ARGUMENT;')
             elif ro and op.name == 'rns.encode_ckks':
                 require(isinstance(t, ir.RankedTensorType) and t.has_static_shape and t.rank==1 and
                         isinstance(t.element_type, ir.F64Type) and 0<t.shape[0]<=self.n//2, 'invalid raw slot type')
@@ -374,30 +397,52 @@ class _Image:
             lengths.append(count*width); aligns.append(width); formats.append(form)
         if workspace:
             ptrs.append(f'void *scratch=s->binding_ptrs[{num-1}];')
-            lengths.append(workspace); aligns.append(16 if op.name=='rns.encode_ckks' else 8); formats.append(_RAW)
+            lengths.append(workspace); aligns.append(16); formats.append(_RAW)
         require(all(0 < size < 2**63 for size in lengths), 'invalid binding extent')
+        limbs = len(self.basis(outputs[0]))
+        # Also validate direct image builders, which need not come via HAL.
+        tile = self.n if geometry is None else geometry.tile_n
+        single = geometry is None or geometry.grid == (1, 1, 1)
+        expected = geometry_for_tile(op.name, self.n, limbs, tile, scratch_count(op, self.context), single)
+        require(geometry is None or geometry == expected, 'CPU entry/geometry mismatch')
+        geometry = expected
+        grid = ','.join(map(str, geometry.grid))
+        scratch = geometry.local_scratch_bytes
+        align_scratch = geometry.local_scratch_align
+        bounds = []
+        if op.name not in CRT and op.name != 'rns.encode_ckks':
+            # A serial test entry owns every limb; a parallel entry owns one.
+            bounds.append(f'const size_t l0=wg->workgroup_id[1], l1=l0+{limbs // geometry.grid[1]};')
+        if op.name not in ('rns.ntt', 'rns.intt', 'rns.encode_ckks'):
+            tile = geometry.tile_n
+            bounds.append(f'const size_t j0=(size_t)wg->workgroup_id[0]*{tile}, j1=j0+{tile}<N ? j0+{tile} : N;')
         code = self.body(op, route, inputs, outputs)
         name = f'k{len(self.entries)}'
         lens, align = self.array('uint64_t', lengths), self.array('uint32_t', aligns)
         access, fmt = self.array('uint8_t', [0]*n_in+[1]*(num-n_in)), self.array('uint8_t', formats)
         self.entries.append(f'''static int32_t {name}(const HefraCpuDispatchState *s,const HefraCpuWorkgroupState *wg) {{
-          if (!check(s,wg,{num},{n_in},{lens},{align})) return HEFRA_STATUS_INVALID_ARGUMENT;
+          if (!check(s,wg,{num},{n_in},{lens},{align},{grid},{scratch},{align_scratch}))
+            return HEFRA_STATUS_INVALID_ARGUMENT;
           {' '.join(ptrs)}
-          {' '.join(guards)}
+          {' '.join(bounds)}
           {code}
           return 0;
         }}''')
         self.meta.append(f'{{.entry_name="{name}",.fn={name},.binding_count={num},.binding_access={access},'
-                         f'.binding_format={fmt},.binding_min_align={align},.expected_block_dim={{1,1,1}}}}')
+                         f'.binding_format={fmt},.binding_min_align={align},.expected_block_dim={{1,1,1}},'
+                         f'.local_scratch_bytes={scratch},.local_scratch_align={align_scratch}}}')
 
     def source(self, target_hash):
         bits = self.width*8
         decl = [f'static const {ty} {name}[] = {{{",".join(str(i)+"ULL" for i in vals)}}};'
                 for (ty, vals), name in self.arrays.items()]
+        # Normalize the imported raw encoder's unsigned sign bit to its int
+        # predicate type. Keep sign-compare diagnostics enabled for the image.
+        encoder = encoder_source(self.n).replace('neg != (bits>>63)', 'neg != (int)(bits>>63)') if self.raw else ''
         return '\n'.join(['#include <hefra/DispatchABI.h>', '#include <hefra/ExtFunc.h>', '#include <string.h>',
                           f'typedef uint{bits}_t word; typedef {"uint64_t" if bits==32 else "__uint128_t"} dword;',
                           f'#define N ((size_t){self.n})', f'#define LOGN {self.n.bit_length()-1}',
-                          _CORE, encoder_source(self.n) if self.raw else '', *decl, *self.entries,
+                          _CORE, encoder, *decl, *self.entries,
                           'static const HefraCpuKernelMeta kernels[] = {' + ',\n'.join(self.meta) + '};',
                           f'''static const HefraCpuExportTable table={{.abi_version=HEFRA_DISPATCH_ABI_VERSION,
                             .struct_size=sizeof(table),.target_triple_hash=UINT64_C({target_hash}),
@@ -407,7 +452,7 @@ class _Image:
 
 
 def compile_elf(kernels, context, word_bytes, target_hash) -> bytes:
-    """Compile an ordered sequence of (native op, input types, output types, scratch bytes)."""
+    """Compile (native op, input types, output types, workspace bytes, launch geometry) entries."""
     from ..build import ROOT, is_packaged_install
     require(type(target_hash) is int and 0 <= target_hash < 2**64, 'invalid target triple hash')
     image = _Image(context, word_bytes)
@@ -419,7 +464,8 @@ def compile_elf(kernels, context, word_bytes, target_hash) -> bytes:
     march = {'aarch64':'armv8-a', 'x86_64':'x86-64'}[platform.machine()]
     with tempfile.TemporaryDirectory(prefix='hefra-aot-') as tmp:
         out = Path(tmp) / 'kernels.so'
-        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-shared', '-fPIC', '-O2', f'-march={march}',
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-shared', '-fPIC', '-O2', f'-march={march}',
                         '-fvisibility=hidden', '-fno-strict-aliasing', '-Wl,-z,defs', '-I', str(include), '-x', 'c',
                         '-', '-lm', '-o', str(out)], input=image.source(target_hash), text=True, check=True)
         elf = out.read_bytes()

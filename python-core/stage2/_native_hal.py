@@ -1,6 +1,7 @@
 """Lower explicit Stream resources, captures and timepoints into HAL SSA."""
 from ..mlir import ir
 from .._single_track_lower import _block, _constant, _host, _integer, _new_host_stage, _number, _op
+from ._native_geometry import LaunchGeometry
 from ._native_kernels import workspace_size
 from ._native_math import require
 from ._native_stream import _types
@@ -72,7 +73,7 @@ def to_hal(stream):
     return module
 
 
-def kernel(hal, ref, ctx):
+def kernel(hal, ref, ctx, launch):
     """Resolve the actual HAL symbol reference, including the selected encoding cut."""
     symbol, entry = ref.value
     exe = ir.SymbolTable(hal.operation)[symbol].operation
@@ -87,4 +88,7 @@ def kernel(hal, ref, ctx):
             impl = (impl, mode)
         else:
             require(impl.name == mode, 'primitive symbol contract mismatch')
-    return impl, _types(b.arguments), _types(b.operations[-1].operands), workspace_size(impl, ctx)
+    outputs = _types(b.operations[-1].operands)
+    geometry = LaunchGeometry(*launch, *(int(exe.attributes['hefra.' + k]) for k in
+                                         ('tile_n', 'local_scratch_bytes', 'local_scratch_align')))
+    return impl, _types(b.arguments), outputs, workspace_size(impl, ctx), geometry

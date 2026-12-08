@@ -1,5 +1,6 @@
 """Resolve HAL submissions into HDS1 sites and an executable VM SSA function."""
-from .._single_track_lower import _block, _geometry, _host, _integer, _number, _op
+from .._single_track_lower import _block, _host, _integer, _number, _op
+from ._native_geometry import read_launch_geometry
 from ..mlir import ir
 from ._native_host import host_abi
 from ._native_hal import kernel
@@ -40,11 +41,11 @@ def _resolve(hal, ctx, parameters):
             loaded.add(r)
             previous = op.result
         elif op.name == 'hal.command_buffer_dispatch':
-            _geometry(args[2:9])
+            launch = read_launch_geometry(args[2:9])
             ordinal, ref = int(a['entry_ordinal']), a['hefra.entry']
             if ordinal not in kernels:
-                kernels[ordinal] = (ref, kernel(hal, ref, ctx))
-            require(ref == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
+                kernels[ordinal] = ((ref, launch), kernel(hal, ref, ctx, launch))
+            require((ref, launch) == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
                 r, off, n = spans[val]
@@ -53,7 +54,7 @@ def _resolve(hal, ctx, parameters):
                     require(all(rr != r or e+l <= off or off+n <= e for rr, _, e, l in bindings),
                             'overlapping writable binding in HAL command')
                 bindings.append((r, fmt, off, n))
-            pending[args[0]] = ordinal, f'k{ordinal}', bindings
+            pending[args[0]] = (ordinal, f'k{ordinal}', *launch, bindings)
         elif op.name == 'hal.device_queue_execute':
             require(args[1] == previous and int(a['queue']) == 0, 'nonlinear or nonlocal HAL submit')
             order.append(('hal.dispatch', len(sites)))

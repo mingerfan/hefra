@@ -134,11 +134,11 @@ def emit_vm(vm) -> tuple[bytes, bytes]:
 def _dispatch_table(sites, target_hash):
     _require(0 < len(sites) <= 16384, 'expected 1..16384 HDS1 dispatch sites')
     out = bytearray(struct.pack('<4sIIIQ', b'HDS1', 1, 0, len(sites), _uint(target_hash, 64)))
-    for ordinal, name, bindings in sites:
+    for ordinal, name, grid, block, shared, bindings in sites:
         _require(_uint(ordinal, 32) < 16384 and len(bindings) <= 4096, 'invalid HDS1 ordinal or binding count')
         _require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}', name),
                  'invalid CPU entry name')
-        out.extend(struct.pack('<14I', wire.EXEC, ordinal, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, len(bindings), 0))
+        out.extend(struct.pack('<14I', wire.EXEC, ordinal, 0, 0, *grid, *block, shared, 0, len(bindings), 0))
         for resource, fmt, offset, length in bindings:
             out.extend(struct.pack('<IIQQQQII', _uint(resource, 32), _uint(fmt, 32), _uint(offset, 64),
                                    _uint(length, 64), length, 0, 0, 0))
