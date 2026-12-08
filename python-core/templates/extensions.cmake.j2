@@ -2,8 +2,31 @@
 set(hefra_extension_objects)
 set(hefra_extension_link_libs)
 set(hefra_extension_check_targets)
+set(hefra_extension_device_targets)
 set(hefra_extension_python_outputs)
-set(hefra_extension_bundle_key "{{ bundle_key }}")
+set(hefra_extension_bundle_key "{{ bundle_key }}-${HEFRA_PROFILE}")
+{% if extensions | selectattr('has_cuda_kernels') | list %}
+if(HEFRA_PROFILE STREQUAL "aot-cuda")
+  set(HEFRA_CUDA_ARCH "$ENV{HEFRA_CUDA_ARCH}" CACHE STRING "SM for offline CUBINs, e.g. 80")
+  if(NOT HEFRA_CUDA_ARCH MATCHES "^([1-9][0-9][0-9]?|90a)$")
+    message(FATAL_ERROR "Set HEFRA_CUDA_ARCH for the selected CUDA kernels")
+  endif()
+  if(DEFINED ENV{HEFRA_CUDA_ARCH} AND NOT "$ENV{HEFRA_CUDA_ARCH}" STREQUAL "${HEFRA_CUDA_ARCH}")
+    message(FATAL_ERROR "HEFRA_CUDA_ARCH differs from CMake cache. Reconfigure with -DHEFRA_CUDA_ARCH=$ENV{HEFRA_CUDA_ARCH} or use a fresh build directory.")
+  endif()
+  find_program(HEFRA_NVCC nvcc REQUIRED)
+  string(APPEND hefra_extension_bundle_key "-sm_${HEFRA_CUDA_ARCH}")
+endif()
+{% endif %}
+
+# PythonBindings.cmake creates the aggregate target after including this file.
+# Check the finished host tree, not the separate CUDA-enabled execution runtime.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND HEFRA_PROFILE STREQUAL "aot-cuda")
+  cmake_language(DEFER CALL add_custom_command TARGET HefraPythonModules POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/build_wheel.py"
+            --audit-host-tree "${PROJECT_BINARY_DIR}/mlir-python"
+    VERBATIM)
+endif()
 
 set(_hefra_ext_bundle_file "${PROJECT_BINARY_DIR}/generated/extension-bundle.txt")
 set(_hefra_ext_packages_file "${PROJECT_BINARY_DIR}/generated/extension-packages.txt")
@@ -47,26 +70,40 @@ endif()
 {% if ext.has_cuda_kernels %}
 # Device sidecars are offline-only: never enable CUDA as a host language or
 # link cudart into the CAPI. Compile for an explicit SM, not the build GPU.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+{% for cu in ext.cuda_kernels %}
+  "{{ ext.root_dir }}/{{ cu[:-3] }}.meta.json"
+{% endfor %}
+)
 if(HEFRA_PROFILE STREQUAL "aot-cuda")
-  set(HEFRA_CUDA_ARCH "$ENV{HEFRA_CUDA_ARCH}" CACHE STRING "SM for offline CUBINs, e.g. 90")
-  if(NOT HEFRA_CUDA_ARCH MATCHES "^[0-9]+[af]?$")
-    message(FATAL_ERROR "Set HEFRA_CUDA_ARCH for the selected CUDA kernels")
-  endif()
-  find_program(HEFRA_NVCC nvcc REQUIRED)
   set(_device_outputs)
 {% for cu in ext.cuda_kernels %}
   set(_rel "_kernels/sm_${HEFRA_CUDA_ARCH}/{{ cu }}.cubin")
-  set(_out "${PROJECT_BINARY_DIR}/mlir-python/hefra/{{ ext.package }}/{{ ext.name }}/${_rel}")
-  cmake_path(GET _out PARENT_PATH _out_dir)
-  add_custom_command(OUTPUT "${_out}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out_dir}"
-    COMMAND "${HEFRA_NVCC}" --cubin "-arch=sm_${HEFRA_CUDA_ARCH}" -I "{{ ext.root_dir }}"
-            -I "${PROJECT_SOURCE_DIR}/include" -MD -MF "${_out}.d"
+  set(_cubin "${PROJECT_BINARY_DIR}/mlir-python/hefra/{{ ext.package }}/{{ ext.name }}/${_rel}")
+  cmake_path(GET _cubin PARENT_PATH _dest)
+  set(_out "${HEFRA_COMPONENT_OUTPUT_DIR}/device/{{ ext.slug }}/${_rel}")
+  cmake_path(GET _out PARENT_PATH _work)
+  set(_source_meta "{{ ext.root_dir }}/{{ cu[:-3] }}.meta.json")
+  cmake_path(GET _source_meta FILENAME _meta_name)
+  set(_meta "${_work}/${_meta_name}")
+  # Keep depfiles and failed compilations out of the package. Publish the
+  # exact binary/JSON pair audited, including on incremental rebuilds.
+  add_custom_command(OUTPUT "${_cubin}" "${_dest}/${_meta_name}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_work}" "${_dest}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_source_meta}" "${_meta}"
+    COMMAND "${HEFRA_NVCC}" --cubin "-arch=sm_${HEFRA_CUDA_ARCH}" -O3 -I "{{ ext.root_dir }}"
+            -I "${PROJECT_SOURCE_DIR}/include" -MD -MF "${_out}.d" -MT "${_cubin}"
             "{{ ext.root_dir }}/{{ cu }}" -o "${_out}"
-    DEPFILE "${_out}.d" DEPENDS "{{ ext.root_dir }}/{{ cu }}" VERBATIM)
-  list(APPEND _device_outputs "${_out}")
+    COMMAND "${Python3_EXECUTABLE}" -B -m hefra.check_extension --audit-cubin "${_out}"
+            --expected-sm "${HEFRA_CUDA_ARCH}" --sidecar "${_meta}" --expected-source "{{ cu }}"
+    COMMAND "${CMAKE_COMMAND}" -E rename "${_meta}" "${_dest}/${_meta_name}"
+    COMMAND "${CMAKE_COMMAND}" -E rename "${_out}" "${_cubin}"
+    DEPFILE "${_out}.d" DEPENDS "{{ ext.root_dir }}/{{ cu }}" "${_source_meta}"
+            "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
+  list(APPEND _device_outputs "${_cubin}" "${_dest}/${_meta_name}")
   cmake_path(GET _rel PARENT_PATH _subdir)
-  install(FILES "${_out}" DESTINATION "python/hefra/{{ ext.package }}/{{ ext.name }}/${_subdir}"
+  install(FILES "${_cubin}" "${_dest}/${_meta_name}" DESTINATION "python/hefra/{{ ext.package }}/{{ ext.name }}/${_subdir}"
           COMPONENT HefraPythonModules)
 {% endfor %}
   add_custom_target(HefraDeviceKernels_{{ ext.slug }} DEPENDS ${_device_outputs})

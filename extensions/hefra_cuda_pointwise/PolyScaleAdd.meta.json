@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "source": "PolyScaleAdd.cu",
+  "kernels": [
+    {
+      "entry_name": "hefra_ext_poly_scale_add_u64",
+      "binding_count": 3,
+      "constant_count": 3,
+      "binding_access": ["RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    }
+  ]
+}

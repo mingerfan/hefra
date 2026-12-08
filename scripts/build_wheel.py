@@ -42,6 +42,7 @@ if _loaded_pkg_dir != EXPECTED_PACKAGE_DIR:
     )
 
 from hefra import build as hefra_build
+from hefra.check_extension import audit_cuda_cubin
 from hefra.dependencies import build_lock
 from hefra.layers import get_layers
 
@@ -59,6 +60,7 @@ _REQUIRED_LICENSE_FILES = (
     "THIRD_PARTY_NOTICES.txt",
 )
 _DT_NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
+_CUDA_SONAME = re.compile(r"lib(?:cuda|cudart|nvrtc|nccl|cublas[^/]*)\.so.*")
 _RPATH_RE = re.compile(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]*)\]")
 _ELF_MACHINE_RE = re.compile(r"^\s*Machine:\s+(.+?)\s*$", re.M)
 _ELF_MACHINE_TO_ARCH = {
@@ -138,7 +140,8 @@ def _check_platform_tag_matches_elf(plat_tag: str, binary_path: Path) -> str | N
     if not sys.platform.startswith("linux") or not binary_path.is_file():
         return None
     try:
-        magic = binary_path.read_bytes()[:4]
+        with binary_path.open("rb") as stream:
+            magic = stream.read(4)
     except OSError:
         return None
     if magic != b"\x7fELF":
@@ -409,6 +412,31 @@ def _verify_build_dir_belongs_to_checkout(build_dir: Path, repo_root: Path) -> N
         )
 
 
+def _audit_cuda_payloads(site_dir: Path, manifest: dict, cuda_arch: str | None) -> list[str]:
+    """CPU wheels permit no device payload. AOT allows only declared source/SM pairs."""
+    required = set()
+    cubins = {}
+    errors = []
+    if cuda_arch is not None and any(m.get("cuda_kernels") for m in manifest["extensions"].values()):
+        if not re.fullmatch(r"(?:[1-9][0-9]{1,2}|90a)", cuda_arch):
+            return [f"Invalid configured CUDA architecture: {cuda_arch!r}"]
+        for meta in manifest["extensions"].values():
+            for source in meta.get("cuda_kernels", {}):
+                path = Path("hefra", meta["package"], meta["name"], "_kernels", f"sm_{cuda_arch}", source)
+                cubin = path.with_name(path.name + ".cubin")
+                cubins[cubin] = source
+                required.update((cubin, path.with_suffix(".meta.json")))
+    actual = {p.relative_to(site_dir) for p in site_dir.rglob("*") if p.is_file() and
+              (p.name.endswith(".cubin") or "_kernels" in p.relative_to(site_dir).parts)}
+    for path in sorted(required - actual):
+        errors.append(f"Missing CUDA payload: {path}")
+    for path in sorted(actual - required):
+        errors.append(f"Unexpected CUDA payload: {path}")
+    for path in sorted(actual & cubins.keys()):
+        errors.extend(audit_cuda_cubin(site_dir / path, cuda_arch, expected_source=cubins[path]))
+    return errors
+
+
 def assemble_wheel(
     *,
     repo_root: Path,
@@ -417,6 +445,7 @@ def assemble_wheel(
     platform_tag: str | None = None,
     allow_non_packaged: bool = False,
     license_files: dict[str, bytes] | None = None,
+    cuda_arch: str | None = None,
 ) -> Path:
     """Assemble a PEP 427 binary wheel from ``python-core/`` and CMake-installed native outputs."""
     repo_root = Path(repo_root).resolve()
@@ -456,6 +485,10 @@ def assemble_wheel(
         hefra_stage = stage_root / "hefra"
         _stage_tree_files(repo_root / "python-core", hefra_stage, allow_linktime_so_skip=False)
         _stage_tree_files(installed_hefra_dir, hefra_stage, allow_linktime_so_skip=True)
+
+        device_errors = _audit_cuda_payloads(stage_root, manifest, cuda_arch)
+        if device_errors:
+            raise RuntimeError("\n".join(device_errors))
 
         dist_info_dir = stage_root / dist_info
         licenses_dir = dist_info_dir / "licenses"
@@ -674,6 +707,36 @@ def _is_canonical_zip_member(name: str) -> bool:
     return posixpath.normpath(name) == name
 
 
+def _host_elf_files(root: Path):
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            header = stream.read(20)
+        # Only device ELF (little-endian EM_CUDA) is exempt from host auditing.
+        # A host ELF renamed to *.cubin must not bypass the DT_NEEDED gate.
+        if path.suffix == ".cubin" and header.startswith(b"\x7fELF\x02\x01") and header[18:20] == b"\xbe\0":
+            continue
+        if header.startswith(b"\x7fELF") or ".so" in path.suffixes:
+            yield path
+
+
+def _mandatory_gpu_deps(dynamic: str, path) -> list[str]:
+    return [f"Host ELF has a mandatory GPU dependency {dep!r} in {path}"
+            for dep in _DT_NEEDED_RE.findall(dynamic) if _CUDA_SONAME.fullmatch(posixpath.basename(dep))]
+
+
+def _audit_host_tree(root: Path) -> list[str]:
+    """Build-tree check: unlike an installed wheel, its host RPATHs aren't final yet."""
+    if not root.is_dir():
+        return [f"Missing host tree: {root}"]
+    errors = []
+    for path in _host_elf_files(root):
+        dynamic = subprocess.check_output(["readelf", "-d", path], text=True, env=_c_locale_env())
+        errors.extend(_mandatory_gpu_deps(dynamic, path.relative_to(root)))
+    return errors
+
+
 def _audit_linux_elf_binaries(
     site_dir: Path,
     *,
@@ -683,7 +746,7 @@ def _audit_linux_elf_binaries(
     """Verify RPATH/RUNPATH, architecture, and DT_NEEDED hygiene on Linux ELF shared objects."""
     errors: list[str] = []
     warnings: list[str] = []
-    so_files = sorted(p for p in site_dir.rglob("*.so*") if p.is_file())
+    so_files = list(_host_elf_files(site_dir))
     if not so_files:
         return errors, warnings
 
@@ -715,6 +778,7 @@ def _audit_linux_elf_binaries(
             errors.append(f"readelf failed for {rel} (exit {probe.returncode}): {probe.stderr.strip()}")
             continue
 
+        errors.extend(_mandatory_gpu_deps(probe.stdout, rel))
         if so_path.name.startswith("libHefraPythonCAPI.so"):
             if _RUNTIME_NAME not in _DT_NEEDED_RE.findall(probe.stdout):
                 errors.append(f"Missing direct DT_NEEDED on {_RUNTIME_NAME} in {rel}")
@@ -749,8 +813,8 @@ def _audit_linux_elf_binaries(
                     errors.append(
                         f"Non-relocatable pathname DT_NEEDED entry in {rel}: {lib_name!r}"
                     )
-                elif lib_name.startswith(("libcuda.so", "libcudart.so", "libnccl.so")):
-                    errors.append(f"CPU wheel has a mandatory GPU dependency {lib_name!r} in {rel}")
+                elif _CUDA_SONAME.fullmatch(lib_name):
+                    continue  # Already rejected, never downgrade to a manylinux warning.
                 elif lib_name.startswith(_INTERNAL_LIB_PREFIXES):
                     if lib_name not in packaged_lib_names:
                         errors.append(f"Missing internal shared library {lib_name!r} required by {rel}")
@@ -788,6 +852,7 @@ def verify_wheel(
     run_smoke_test: bool = True,
     check_elf: bool = True,
     check_manylinux_deps: bool = False,
+    cuda_arch: str | None = None,
 ) -> list[str]:
     """Audit wheel contents, RECORD hashes, licenses, ELF hygiene, and isolated runtime behavior."""
     wheel_path = Path(wheel_path).resolve()
@@ -952,6 +1017,8 @@ def verify_wheel(
             site_dir = tmp_root / "site"
             site_dir.mkdir()
             zf.extractall(site_dir)
+            if manifest is not None:
+                errors.extend(_audit_cuda_payloads(site_dir, manifest, cuda_arch))
 
             if check_elf and sys.platform.startswith("linux"):
                 elf_errors, elf_warnings = _audit_linux_elf_binaries(
@@ -1049,13 +1116,23 @@ def build_wheel(
                 raise RuntimeError(f"cmake --install failed (exit {result.returncode}).")
         else:
             # Build and install atomically under a single build_lock acquisition.
-            hefra_build.build_native(
+            resolved_build_dir = hefra_build.build_native(
                 dialects=dialects,
                 passes=passes,
                 extensions=extensions,
                 install_prefix=install_prefix,
             )
 
+        # The CMake cache, not the presence of a .cubin (nor the environment
+        # during --skip-build), decides whether device artifacts are legal.
+        cuda_arch = None
+        cache = resolved_build_dir / "CMakeCache.txt"
+        if cache.is_file():
+            settings = cache.read_text(encoding="utf-8")
+            if re.search(r"^HEFRA_PROFILE:[^=]+=aot-cuda$", settings, re.M):
+                arch = re.search(r"^HEFRA_CUDA_ARCH:[^=\n]+=([^\n]*)$", settings, re.M)
+                # No arch is legal only if the selected extensions have no kernels.
+                cuda_arch = arch[1] if arch else ""
         installed_hefra_dir = install_prefix / "python" / "hefra"
         # Assemble into staging_dist first so failed verification never publishes to output_dir.
         staged_wheel = assemble_wheel(
@@ -1064,12 +1141,14 @@ def build_wheel(
             output_dir=staging_dist,
             platform_tag=effective_plat_tag,
             allow_non_packaged=allow_non_packaged,
+            cuda_arch=cuda_arch,
         )
 
         if verify:
             errors = verify_wheel(
                 staged_wheel,
                 repo_root=ROOT,
+                cuda_arch=cuda_arch,
                 allow_non_packaged=allow_non_packaged,
                 run_smoke_test=True,
                 check_elf=True,
@@ -1108,6 +1187,7 @@ def build_wheel(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit-host-tree", type=Path, help="Only check build-tree host ELF files for mandatory GPU dependencies")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist", help="Directory to write the .whl file")
     parser.add_argument("--build-dir", type=Path, help="Existing CMake build directory (used with --skip-build)")
     parser.add_argument("--dialects", help="Comma-separated upstream dialects (default: all)")
@@ -1139,6 +1219,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if args.audit_host_tree:
+            errors = _audit_host_tree(args.audit_host_tree)
+            for error in errors:
+                print(error, file=sys.stderr)
+            return int(bool(errors))
         build_wheel(
             output_dir=args.output_dir,
             build_dir=args.build_dir,

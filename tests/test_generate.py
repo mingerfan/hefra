@@ -144,6 +144,21 @@ class GenerateTest(unittest.TestCase):
         root = self.directory / 'extensions' / 'demo'
         root.mkdir(parents=True)
         (root / 'kernel.cu').write_bytes(b'device')
+        (root / 'kernel.meta.json').write_text(json.dumps({
+            'schema_version': 1,
+            'source': 'kernel.cu',
+            'kernels': [{
+                'entry_name': 'demo_kernel',
+                'binding_count': 1,
+                'constant_count': 0,
+                'binding_access': ['RW'],
+                'binding_format': ['canonical_u64_le'],
+                'binding_min_align': [8],
+                'fixed_block_dim': [0, 0, 0],
+                'max_dynamic_shared_bytes': 0,
+                'in_place_pairs': [],
+            }],
+        }), encoding='utf-8')
         for kinds in [('passes',), ('host_funcs',), ('passes', 'host_funcs')]:
             with self.subTest(kinds=kinds):
                 (root / 'hefra_ext.py').write_text(
