@@ -1,4 +1,4 @@
-"""Emit single-device HFR0 bundles from verified VM SSA and static dispatch sites.
+"""Emit HFR0 bundles from verified VM SSA and static dispatch sites.
 
 HIM1 describes imports, HVM1 describes their invocation, and HDS1 describes
 launch geometry/bindings. None of these grant trust to an import or image.
@@ -14,6 +14,19 @@ from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
 
 _RELEASE = 9  # HEFRA_VM_RELEASE
+
+# Session-level builtins from runtime/src/c_api.cpp::prepare_vm. Counts are
+# (i64 args, ref args, i64 results, ref results); all refs here are HOST_VIEW.
+_INT_BUILTINS = {
+    'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
+    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4, 'param.load_slot_async': 5,
+    'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3,
+    'hal.fill_rank': 7, 'hal.copy_rank': 8,
+    **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)},
+    **{f'hal.dispatch_async_c{k}': k+3 for k in range(1, 5)},
+}
+_SCHEDULED_SIGNATURES = {name: (n, 0, 0, 0) for name, n in _INT_BUILTINS.items()}
+_SCHEDULED_SIGNATURES.update({'hal.upload_rank': (5, 1, 0, 0), 'hal.download_like_rank': (4, 1, 0, 1)})
 
 
 def _emit_imports(mod):
@@ -31,10 +44,11 @@ def _emit_imports(mod):
         sig = _sig(op)
         signature = _signature(sig)
         views = _view_contracts(op, signature[1] + signature[3])
-        arity = {'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
-                 **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)}}
-        if name in arity:
-            _require(signature == bytes([arity[name], 0, 0, 0]), f'incorrect signature for {name}')
+        if name in _SCHEDULED_SIGNATURES:
+            _require(tuple(signature[:4]) == _SCHEDULED_SIGNATURES[name], f'incorrect signature for {name}')
+            if name == 'hal.download_like_rank':
+                src, dst = op.attributes['views']
+                _require(src == dst, 'hal.download_like_rank result contract must match its template')
         else:
             _require(not name.startswith('hal.dispatch'), 'expected scheduled HDS1 dispatch import')
             _check_session_import(name, signature, op)
@@ -221,13 +235,20 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
 _CUDA_IDS = ((wire.EXEC, 8, 11), (12, 13, 14))  # EXEC_META, CUDA_CUBIN, HCK1
 
 
-def _cuda_tables(sm, images, sites):
+_COLLECTIVE_TABLE = 15  # dedicated RODATA id (not a section kind)
+
+
+def _cuda_tables(sm, images, sites, *, v3=False):
     """Encode HCK1 records in first-use order, then resolve HDS1 references."""
     sections, ordinals = [], {}
-    _require(len(images) in (1, 2) and 0 < len(sites) <= 16384, 'invalid scheduled CUDA plan')
+    _require(len(images) in (1, 2) and sites, 'invalid scheduled CUDA plan')
+    columns = len(sites[0])
+    _require(columns in (2, 4) and all(len(row) == columns for row in sites), 'inconsistent CUDA site layout')
+    v3 = v3 or columns == 4
+    _require(len(sites) <= (262144 if v3 else 16384), 'too many HDS1 sites')
     for image_idx, (_, contracts) in enumerate(images):
-        used = dict.fromkeys(site.name for _, site in sites if site.image == image_idx)
-        _require(used, 'unused CUDA executable')
+        used = dict.fromkeys(row[1].name for row in sites if row[1].image == image_idx)
+        _require(0 < len(used) <= 16384, 'empty or oversized CUDA executable contract')
         table = bytearray(struct.pack('<4s5I', b'HCK1', 1, 0, sm, 0, len(used)))
         for i, name in enumerate(used):
             _require(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', name) and name in contracts,
@@ -245,36 +266,76 @@ def _cuda_tables(sm, images, sites):
             table.extend(bytes([len(name)]) + name.encode('ascii'))
             ordinals[image_idx, name] = i
         sections.append((5, _CUDA_IDS[image_idx][2], bytes(table)))
-    table = bytearray(struct.pack('<4sIIIQ', b'HDS1', 2, 0, len(sites), 0))
-    for init, s in sites:
+    table = bytearray(struct.pack('<4sIIIQ', b'HDS1', 3 if v3 else 2, 0, len(sites), 0))
+    limit = (64 if v3 else 16) << 20
+    for row in sites:
+        init, s = row[:2]
+        rank, queue = row[2:] if columns == 4 else (0, 0)
+        _require(type(init) is bool, 'expected boolean init_only flag')
         k = images[s.image][1][s.name]
         _require(tuple(k['binding_access']) == s.access and tuple(k['binding_min_align']) == s.aligns and
                  tuple(k['binding_format']) == tuple(b[1] for b in s.bindings) and
                  k['constant_count'] == len(s.constants) and tuple(k['fixed_block_dim']) == s.block and
                  s.shared <= k['max_dynamic_shared_bytes'], f'CUDA launch disagrees with contract: {s.name}')
-        table.extend(struct.pack('<14I', _CUDA_IDS[s.image][0], ordinals[s.image, s.name], 0, 0,
-                                 *s.grid, *s.block, s.shared, len(s.constants), len(s.bindings), int(init)))
+        flags = int(init) | (2 if v3 else 0)  # INIT_ONLY | STATIC_CONSTANTS
+        table.extend(struct.pack('<14I', _CUDA_IDS[s.image][0], ordinals[s.image, s.name],
+                                 _uint(rank, 32), _uint(queue, 32), *s.grid, *s.block, s.shared,
+                                 len(s.constants), len(s.bindings), flags))
         for resource, fmt, offset, length in s.bindings:
             table.extend(struct.pack('<IIQQQQII', resource, fmt, offset, length, length, 0, 0, 0))
         table.extend(bytes([len(s.name)]) + s.name.encode('ascii'))
+        if v3:
+            table.extend(struct.pack(f'<{len(s.constants)}Q', *s.constants))
+        _require(len(table) <= limit, 'HDS1 table too large')
     sections.append((5, wire.DISPATCH_TABLE, bytes(table)))
     return sections
 
 
+def _collective_table(groups, rank_count):
+    """Encode group IDs in schedule order and operands in channel rank order."""
+    _require(0 < len(groups) <= 16384, 'invalid HCG1 group count')
+    table = bytearray(struct.pack('<4sIII', b'HCG1', 1, 0, len(groups)))
+    for op, root, limbs, coeffs, moduli, bindings in groups:
+        _require(op in (1, 2, 3) and 0 <= root < rank_count and (op == 1 or root == 0), 'invalid HCG1 op/root')
+        _require(limbs > 0 and coeffs > 0 and len(bindings) == rank_count, 'invalid HCG1 shape')
+        _require(len(moduli) == (limbs if op == 3 else 0), 'incorrect HCG1 modulus count')
+        _require(len(table) + 24 + 8*len(moduli) + 24*rank_count <= 16 << 20, 'HCG1 table too large')
+        table.extend(struct.pack('<4IQ', op, root, limbs, 0, coeffs))
+        table.extend(struct.pack(f'<{len(moduli)}Q', *moduli))
+        for binding in bindings:
+            table.extend(struct.pack('<IIQQ', *binding))
+    # The runtime serializer checks spans (including broadcast's unused sends),
+    # alignments, moduli and non-overlap against the actual plan resources.
+    return bytes(table)
+
+
 def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
-                     slot_bytes, parameters, numerical_status):
-    sections = _cuda_tables(sm, images, sites)
+                     slot_bytes, parameters, numerical_status, target=None, collective_groups=()):
+    """Use the target's queue budget and rank order for async HDS1 v3 plans."""
+    sections = _cuda_tables(sm, images, sites, v3=target is not None)
     code, imports = emit_vm(vm)
     common = dict(version=1, feature_bits=str(wire.features(residue_format)), residue_format=residue_format)
     entries = [wire.parameter_entry(p, p['byte_length']) for p in parameters]
-    resources = dict(device_kind='cuda', target_sm=sm, arena_alignment=64, queue_count=1, event_capacity=8,
+    rank_count = len(target.devices) if target is not None else 1
+    _require(1 <= rank_count <= 64 and (target is None or target.sm == sm), 'invalid scheduled CUDA target')
+    chunks = (4 if target is not None else 1) if entries else 0
+    chunk_limit = (4 if target is not None else 1) << 20
+    resources = dict(device_kind='cuda', target_sm=sm, arena_alignment=64,
+                     queue_count=min(3, target.limits.queues) if target is not None else 1,
+                     event_capacity=max(64, 16 * rank_count) if target is not None else 8,
                      arena_bytes=str(arena_bytes), workspace_bytes=str(workspace_bytes),
-                     persistent_bytes=str(persistent_bytes), staging_chunks=int(bool(entries)),
-                     staging_chunk_bytes=str(min(1 << 20, max(slot_bytes, default=0))))
+                     persistent_bytes=str(persistent_bytes), staging_chunks=chunks,
+                     staging_chunk_bytes=str(min(chunk_limit, max(slot_bytes, default=0)) if entries else 0))
+    if rank_count > 1:
+        resources.update(logical_ranks=list(range(rank_count)), transport=target.transport)
     if numerical_status == 'Verified':
         numerical_status = 'Unknown' if wire.features(residue_format) else 'Proven Safe'
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
                 imports_id=wire.IMPORTS, exec_meta_ids=[], dispatch_table_id=wire.DISPATCH_TABLE)
+    if collective_groups:
+        _require(rank_count > 1, 'HCG1 requires a multi-rank target')
+        plan['collective_table_id'] = _COLLECTIVE_TABLE
+        sections.append((5, _COLLECTIVE_TABLE, _collective_table(collective_groups, rank_count)))
     for (image, _), (exe, img, hck) in zip(images, _CUDA_IDS):
         sections.extend([(wire.EXEC, exe, _json(dict(common, cuda_meta_id=hck, image_id=img))), (8, img, image)])
         plan['exec_meta_ids'].append(exe)

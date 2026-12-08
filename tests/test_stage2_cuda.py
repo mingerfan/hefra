@@ -41,8 +41,8 @@ def test_offline_cuda_target(sm, tmp_path, monkeypatch):
     assert (target.device, target.backend, target.sm, target.width) == ('gpu0', 'cuda', sm, 8)
     with pytest.raises(ValueError, match='modulus'):
         select_target(query, ctx, 4)
-    with pytest.raises(ValueError, match='one GPU|multi-device'):
-        select_target(ROOT / 'targets/4x_v100_pcie.toml', ctx, 8, backend='cuda')
+    mesh = select_target(ROOT / 'targets/4x_v100_pcie.toml', ctx, 8, backend='cuda')
+    assert mesh.devices == ('gpu0', 'gpu1', 'gpu2', 'gpu3') and mesh.transport == 'p2p'
     with pytest.raises(ValueError, match='host|GPU|device'):
         select_target(query, ctx, 8, backend='cuda', device='cpu')
     with pytest.raises(ValueError, match='collective'):

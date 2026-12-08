@@ -1,4 +1,4 @@
-"""Hard legality checks for single-rank CPU and CUDA plans (never probe the compiler host)."""
+"""Offline legality checks for single-node CPU and CUDA plans."""
 from dataclasses import dataclass
 import json
 from os import PathLike
@@ -20,6 +20,9 @@ class Target:
     sm: int  # zero on CPU (PLAN_META.target_sm)
     width: int  # residue word size in bytes, not bits
     limits: DeviceLimits
+    devices: tuple[str, ...] = ()  # logical rank order; device is rank zero
+    transport: str | None = None
+    domain_id: str | None = None
 
 
 def _query_and_placement(query):
@@ -29,24 +32,54 @@ def _query_and_placement(query):
         config = query.normalized
         if config['target']['spmd_multi_node']:
             raise ValueError('Stage 2 AOT requires a single-node topology')
-        # A native snapshot does not contain value-specific placement rules.
-        # Keep these across conversion and check them against the selected device.
+        # The native API cannot enumerate domains or query their transports,
+        # and the snapshot does not carry value-specific placement rules.
+        domains = {d['id']: d for d in config['target']['collective_domains']}
         placements = (config['placement'] or {}).get('placements', {})
-        return query.to_native(), placements.values()
+        return query.to_native(), placements.values(), domains
     if query is None:
         query = NativeHwQuery(json.dumps(_DEFAULT))
     if not isinstance(query, NativeHwQuery):
         raise TypeError('expected a target TOML path, HwQuery or NativeHwQuery')
-    return query, ()
+    return query, (), None
+
+
+def _require_link(query, src, dst):
+    link = query.query_link(src, dst)
+    if link is None:
+        raise ValueError(f'missing directed link {src}->{dst}; no implicit forwarding')
+    return link
+
+
+def _cuda_domain(query, domains, gpus, domain_id):
+    if domains is None:
+        raise ValueError('multi-GPU domain selection requires a target TOML or HwQuery with transport metadata')
+    if domain_id is None:
+        matches = [d for d in domains.values() if set(d['ordered_members']) == gpus.keys()]
+        if len(domains) != 1 or len(matches) != 1:
+            raise ValueError('expected a unique collective domain covering all GPUs; select a domain explicitly')
+        domain_id = matches[0]['id']
+    transport = domains[domain_id]['transport']
+    if transport == 'nccl':
+        raise ValueError('NCCL collective transport is deferred in v0 (P01); use p2p or host_staged')
+    if transport not in ('p2p', 'host_staged'):
+        raise ValueError(f'unsupported CUDA collective transport: {transport!r}')
+    members = query.domain_members(domain_id)
+    if not 2 <= len(members) <= 64 or not all(dev in gpus for dev in members):
+        raise ValueError('a CUDA collective domain requires 2..64 CUDA devices')
+    if transport == 'p2p':
+        for src in members:
+            for dst in members:
+                if src != dst and not _require_link(query, src, dst).peer_access:
+                    raise ValueError(f'p2p requires directed peer_access {src}->{dst}; no implicit downgrade')
+    return members, transport, domain_id
 
 
 def select_target(hw_query, context, word_bytes, *, backend=None, device=None, collective_domain=None):
-    """Select one executable target; return its device ID, backend, SM, width and limits.
+    """Select one CPU, one CUDA device, or an ordered homogeneous CUDA domain.
 
-    An unspecified backend selects the sole GPU in a host+GPU topology, or
-    the CPU in a CPU-only topology. CUDA execution requires both directed
-    host links and a single supported SM. Never select an arbitrary rank,
-    ignore a placement, or use profile costs to grant legality.
+    Without an explicit domain, a multi-GPU topology must identify exactly
+    one domain covering every GPU. Never use profile costs to grant legality.
     """
     if backend not in (None, 'cpu', 'cuda'):
         raise ValueError(f'unknown Stage 2 backend: {backend!r}')
@@ -59,48 +92,68 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     if any(len(hi) - len(lo) not in (1, 2) or not set(lo) < set(hi) for lo, hi in zip(levels, levels[1:])):
         raise ValueError('Stage 2 AOT supports only nested single/dual prime drops, not rational rescale')
 
-    query, placements = _query_and_placement(hw_query)
+    query, placements, domains = _query_and_placement(hw_query)
     devices = query.devices()
     if len({d.node_id for d in devices}) != 1:
         raise ValueError('Stage 2 AOT requires a single-node topology')
-    if collective_domain is not None:
-        if not query.has_collective_domain(collective_domain):
-            raise ValueError(f'unknown collective domain {collective_domain!r}')
-        members = query.domain_members(collective_domain)
-        for src in members:
-            for dst in members:
-                if src != dst and query.query_link(src, dst) is None:
-                    raise ValueError(f'missing directed link {src}->{dst}; no implicit forwarding')
-        ranks = len(members)
-    else:
-        ranks = 1 if device is not None else sum(d.backend == 'cuda' for d in devices) or len(devices)
-    if word_bytes == 4 and any(ranks * (q - 1) >= 1 << 32 for q in primes):
-        raise ValueError('u32 collective overflow requires a widened u64 reduction or gather + mod-add')
-    if collective_domain is not None:
-        raise ValueError('single-device HDS1 plans cannot lower collective dispatches')
-
+    if collective_domain is not None and not query.has_collective_domain(collective_domain):
+        raise ValueError(f'unknown collective domain {collective_domain!r}')
     candidates = [d for d in devices if device is None or d.id == device]
+    transport = None
     if backend is None:
-        backend = 'cuda' if any(d.backend == 'cuda' for d in candidates) else 'cpu'
+        backend = 'cuda' if any(d.backend == 'cuda' for d in devices) else 'cpu'
     if backend == 'cuda':
-        gpus = [d for d in devices if d.backend == 'cuda']
-        hosts = [d for d in devices if d.backend == 'cpu']
-        if len(gpus) != 1 or len(hosts) != 1 or gpus[0] not in candidates:
-            raise ValueError('CUDA AOT requires one GPU and one host; no multi-device or CUDA fallback')
-        selected, host = gpus[0], hosts[0]
-        for src, dst in ((host.id, selected.id), (selected.id, host.id)):
-            if query.query_link(src, dst) is None:
-                raise ValueError(f'missing directed link {src}->{dst}; no implicit forwarding')
-        archs = [sm for sm in (70, 80) if query.supports_exec_target(selected.id, f'cuda-sm{sm}')]
-        if len(archs) != 1:
-            raise ValueError(f'{selected.id}: expected one supported CUDA target (cuda-sm70 or cuda-sm80)')
-        sm, = archs
+        gpus = {d.id: d for d in devices if d.backend == 'cuda'}
+        hosts = [d.id for d in devices if d.backend == 'cpu']
+        if not gpus or len(hosts) != 1:
+            raise ValueError('CUDA AOT requires at least one GPU and exactly one host CPU; no multi-device or CUDA fallback')
+        if device is not None:
+            if collective_domain is not None or device not in gpus:
+                raise ValueError('select an individual GPU or a collective domain, not both')
+            members = (device,)
+        elif len(gpus) > 1 or collective_domain is not None:
+            members, transport, collective_domain = _cuda_domain(query, domains, gpus, collective_domain)
+            if any(tuple(b) != tuple(context.working_prime_universe[:len(b)]) for b in levels):
+                raise ValueError('cyclic limb sharding requires prefix working bases')
+            if placements:
+                raise ValueError('explicit value placements are not supported by the CUDA domain planner')
+        else:
+            members = tuple(gpus)
+        selected = gpus[members[0]]
+        sm = None
+        for member in members:
+            _require_link(query, hosts[0], member)
+            _require_link(query, member, hosts[0])
+            archs = [a for a in (70, 80) if query.supports_exec_target(member, f'cuda-sm{a}')]
+            if len(archs) != 1 or sum(t.startswith('cuda-sm') for t in gpus[member].exec_targets) != 1:
+                raise ValueError(f'{member}: expected one supported CUDA target (cuda-sm70 or cuda-sm80)')
+            if sm is not None and archs[0] != sm:
+                raise ValueError('CUDA collective members must target the same SM')
+            if gpus[member].limits != selected.limits:
+                raise ValueError('CUDA collective members must have identical device limits')
+            sm, = archs
         if n > 65536:
             raise ValueError('CUDA AOT supports N <= 65536')
     else:
+        # Preserve the single-CPU diagnostics, including their order. Unlike
+        # legacy integer-sum collectives, P01 CUDA transports use exact mod-add.
+        if collective_domain is not None:
+            members = query.domain_members(collective_domain)
+            for src in members:
+                for dst in members:
+                    if src != dst:
+                        _require_link(query, src, dst)
+            ranks = len(members)
+        else:
+            ranks = 1 if device is not None else sum(d.backend == 'cuda' for d in devices) or len(devices)
+        if word_bytes == 4 and any(ranks * (q - 1) >= 1 << 32 for q in primes):
+            raise ValueError('u32 collective overflow requires a widened u64 reduction or gather + mod-add')
+        if collective_domain is not None:
+            raise ValueError('single-device HDS1 plans cannot lower collective dispatches')
         if len(candidates) != 1 or candidates[0].backend != 'cpu':
             raise ValueError('S1d CPU AOT requires a single CPU target; no multi-device or CUDA fallback')
         selected, = candidates
+        members = (selected.id,)
         if not query.supports_exec_target(selected.id, 'llvm-cpu'):
             raise ValueError(f'{selected.id}: missing llvm-cpu execution target')
         sm = 0
@@ -109,7 +162,7 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     limits = query.device_limits(selected.id)
     if limits.queues < 1:
         raise ValueError(f'selected {backend} device lacks a dispatch queue')
-    return Target(selected.id, backend, sm, word_bytes, limits)
+    return Target(selected.id, backend, sm, word_bytes, limits, members, transport, collective_domain)
 
 
 def select_cuda_limits(hw_query, context, word_bytes, *, device=None, collective_domain=None):

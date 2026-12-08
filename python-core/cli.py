@@ -132,11 +132,11 @@ def _default_store(out, cache):
 
 def _compile_bundle(source, out, cache, args):
     if len(args.plan) != 1:
-        raise ValueError('select one CPU Plan or one single-GPU Plan per bundle')
+        raise ValueError('select one CPU Plan or one CUDA Plan per bundle')
     target, = args.plan
     if target == Path('cpu'):
-        if args.profile or args.placement:
-            raise ValueError('--profile and --placement require a target TOML')
+        if args.profile or args.placement or args.collective_domain is not None:
+            raise ValueError('--profile, --placement and --collective-domain require a target TOML')
         query = None
     else:
         # Pass the complete topology to the native planner. Never pick a host
@@ -161,7 +161,7 @@ def _compile_bundle(source, out, cache, args):
         options = {} if args.residue_format is None else {'residue_format': args.residue_format}
         bundle = compile_stage2(source, Path(tmp) / 'program.hefra', hw_query=query, encode_route=route,
                                 param_store_dir=store, evk_content_ids=ids, num_slots=args.num_slots,
-                                slot_bytes=args.slot_bytes, **options)
+                                slot_bytes=args.slot_bytes, collective_domain=args.collective_domain, **options)
         bundle.replace(out)
     if args.param_store is None:
         print(f'ParamStore: {store}', file=sys.stderr)
@@ -180,15 +180,29 @@ def _run(args):
         raise ValueError(f'unknown Plan: {args.plan}')
     from .stage2._native_runtime import run_cpu_bundle, run_cuda_bundle
 
+    if not isinstance(request['inputs'], list) or not all(isinstance(x, list) for x in request['inputs']):
+        raise ValueError('inputs must be an array of flat word vectors')
+    if not isinstance(request['allowlist'], list) or not all(isinstance(x, str) for x in request['allowlist']):
+        raise ValueError('allowlist must be an array of approved import names')
     uuid = args.cuda_uuid if args.cuda_uuid is not None else request.get('cuda_uuid')
+    uuids = request.get('cuda_uuids') if args.cuda_uuids is None else [
+        value for token in args.cuda_uuids for value in token.split(',')]
+    if uuids is not None and (not isinstance(uuids, list) or not 1 <= len(uuids) <= 64
+                              or not all(isinstance(x, str) for x in uuids)):
+        raise ValueError('cuda_uuids must be a list of 1..64 full CUDA UUID strings in logical rank order')
+    if uuid is not None and uuids is not None:
+        raise ValueError('select either cuda_uuid or cuda_uuids, not both')
     runtime_lib = args.runtime_lib if args.runtime_lib is not None else request.get('runtime_lib')
-    if args.plan == 'cpu' and uuid is not None:
+    if args.plan == 'cpu' and (uuid is not None or uuids is not None):
         raise ValueError('cannot select CUDA UUID with --plan cpu')
     if args.plan == 'cpu' and runtime_lib is not None:
         raise ValueError('runtime_lib requires a CUDA deployment')
-    gpu = args.plan == 'cuda' or uuid is not None or runtime_lib is not None
+    gpu = args.plan == 'cuda' or uuid is not None or uuids is not None or runtime_lib is not None
     runner = run_cuda_bundle if gpu else run_cpu_bundle
-    options = {'cuda_uuid': uuid, 'runtime_lib': runtime_lib} if gpu else {}
+    shape = {k: request[k] for k in ('poly_degree', 'ncomp_in', 'ncomp_out') if k in request}
+    if shape and not gpu:
+        raise ValueError('shard geometry requires a CUDA deployment')
+    options = dict(cuda_uuid=uuid, cuda_uuids=uuids, runtime_lib=runtime_lib, **shape) if gpu else {}
     summary = request.get('summary')
     result = runner(
         args.bundle, *request['inputs'], bundle_sha256=bytes.fromhex(request['bundle_sha256']),
@@ -211,23 +225,27 @@ def _inspect(path, as_json):
         meta = plan["metadata"]
         print(f"Plan {name}: {meta['residue_format']}, {meta['numerical_status']}, {plan['vm_format']}")
         if 'dispatch_format' in plan:
-            print(f"  {plan['dispatch_format']}: {plan['dispatch_sites']} dispatch sites")
+            print(f"  {plan['dispatch_format']} v{plan['dispatch_version']}: {plan['dispatch_sites']} dispatch sites")
+        print(f"  logical_ranks: {plan['logical_ranks']}, transport: {plan['transport'] or 'none'}")
+        if plan['collective_format']:
+            print(f"  {plan['collective_format']}: {plan['collective_groups']} collective groups")
         print(f"  resources: {json.dumps(meta['resources'])}")
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="hefra", description="Offline MLIR compilation and native CPU or single-GPU execution.")
+    parser = argparse.ArgumentParser(prog="hefra", description="Offline MLIR compilation and native CPU or single-/multi-GPU execution.")
     commands = parser.add_subparsers(dest="command", required=True)
     compile_ = commands.add_parser("compile", help="Compile a Python model or a verified Stage 1 artifact")
     compile_.add_argument("input", type=Path)
     mode = compile_.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage1-only", action="store_true", help="Trace trusted Python; raw paths are source-relative")
     mode.add_argument("--plan", "--target", type=Path, action="append", metavar="TARGET",
-                      help="Single CPU or single-GPU target TOML, or 'cpu' for the baseline CPU")
+                      help="Target TOML (CPU, single GPU, or CUDA collective domain), or 'cpu' for the baseline CPU")
     compile_.add_argument("-o", type=Path, dest="output")
     compile_.add_argument("--catalog", choices=("single", "dual"))
     compile_.add_argument("--profile", type=Path)
     compile_.add_argument("--placement", type=Path)
+    compile_.add_argument("--collective-domain", help="Select the ordered CUDA collective domain from the target TOML")
     compile_.add_argument("--encode-route", "--plain-encode",
                           choices=('auto', 'pt', 'coeff', 'raw', 'offline_rns', 'coeff_gpu', 'online_gpu'))
     compile_.add_argument("--residue-format", choices=('canonical_u64_le', 'canonical_u32_le'))
@@ -243,14 +261,19 @@ def main(argv):
     run = commands.add_parser("run", help="Invoke a trusted native CPU or CUDA bundle")
     run.add_argument("bundle", type=Path)
     run.add_argument("--plan", metavar="NAME", help="Select the single Plan ('cpu', 'cuda', or ID 2)")
-    run.add_argument("--cuda-uuid", help="Pin a full NVIDIA GPU UUID (default for CUDA: first visible exact-SM match)")
+    pins = run.add_mutually_exclusive_group()
+    pins.add_argument("--cuda-uuid", help="Pin one full NVIDIA GPU UUID")
+    pins.add_argument("--cuda-uuids", nargs='+', metavar='UUID', help="Full GPU UUIDs in logical rank order, "
+                      "space- or comma-separated (default: visible exact-SM matches in driver order)")
     run.add_argument("--runtime-lib", type=Path, help="Trusted standalone CUDA runtime (default: HEFRA_RUNTIME_LIB)")
     run.add_argument("--params", type=Path, help="Trusted JSON: inputs (flat word vectors), bundle_sha256 (hex), "
-                     "residue_format, allowlist; optionally param_store_dir, output_words, summary, cuda_uuid, runtime_lib")
+                     "residue_format, allowlist; optionally param_store_dir, output_words, summary, runtime_lib, "
+                     "cuda_uuid or cuda_uuids, poly_degree, ncomp_in, ncomp_out")
     args = parser.parse_args(argv)
     try:
         if args.command == "compile":
-            if args.stage1_only and any((args.profile, args.placement, args.encode_route, args.param_store,
+            if args.stage1_only and any((args.profile, args.placement, args.collective_domain is not None,
+                                         args.encode_route, args.param_store,
                                          args.residue_format, args.inspect, args.evk_content_ids,
                                          args.num_slots is not None, args.slot_bytes is not None)):
                 compile_.error("Stage 2 options require --plan/--target")

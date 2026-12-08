@@ -13,12 +13,14 @@ order [original digit][Q||P limb][component=b,a][N]. Each key-switch kernel
 projects its ordered active digit and limb coordinates at compile time.
 """
 from collections.abc import Mapping
+import ctypes as ct
 import errno
 from hashlib import sha256
 from io import BytesIO
 import os
 from pathlib import Path
 import tempfile
+from weakref import finalize
 
 from ..cache import ContentStore, canonical_json
 from ..mlir import inspect_type
@@ -26,10 +28,93 @@ from ..stage1._native_data import scale_bits
 
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
+SLAB_MAX_BYTES = 64 << 20
+
+
+def _align64(n):
+    return (n + 63) & ~63
+
+
+def _rank_layout(record, ranks, row_bytes):
+    """Offsets within one item, and its actual extent (no trailing item padding)."""
+    size = record['byte_length']
+    if record['scope'] != 'pt':
+        return [(0, size)] * ranks, size
+    limbs = len(record['descriptor']['ordered_prime_ids'])
+    if not limbs or limbs * row_bytes != size:
+        raise ValueError('plaintext length does not match its RNS basis')
+    slices, end = [], 0
+    for rank in range(ranks):
+        length = len(range(rank, limbs, ranks)) * row_bytes
+        if length:
+            start = _align64(end)
+            slices.append((start, length))
+            end = start + length
+        else:
+            slices.append((0, 0))
+    return slices, end
+
+
+def _verified_bytes(record, source):
+    size = record['byte_length']
+    if isinstance(source, Path):
+        with source.open('rb') as f:
+            data = f.read(size + 1)
+    else:
+        data = source
+    if not isinstance(data, bytes) or len(data) != size or sha256(data).hexdigest() != record['key']:
+        raise ValueError(f"{record['scope']}: immutable parameter payload length or digest mismatch")
+    return data
+
+
+class _EncodeCall(ct.Structure):
+    # HefraRnsCall, runtime/include/hefra_rt/rns_kernels.h
+    _fields_ = [(k, ct.c_uint32) for k in ('abi', 'size', 'op', 'arg', 'count')] + [
+        (k, ct.c_void_p) for k in ('indices', 'a', 'b', 'c', 'out', 'out1')] + [('scale', ct.c_double)]
+
+
+class _CoeffEncoder:
+    """Use the existing certified CPU encoder for large offline slab catalogs.
+
+    ONLINE_ENCODE optionally returns its exact i64 coefficients before the
+    NTT. A single scratch modulus suffices; coefficients are independent of
+    the requested working level. No GPU context or compiler-host probing.
+    """
+    def __init__(self, n, q, width):
+        from .._single_track_runtime import _runtime
+        lib = _runtime()
+        ptr, u32 = ct.c_void_p, ct.c_uint32
+        if ct.sizeof(_EncodeCall) != 80 or _EncodeCall.indices.offset != 24:
+            raise RuntimeError('unsupported RNS encoder ABI')
+        lib.hefra_rns_create.argtypes = [u32, u32, ct.POINTER(ct.c_uint64), u32, ct.POINTER(ptr)]
+        lib.hefra_rns_create.restype = ct.c_int
+        lib.hefra_rns_cpu.argtypes, lib.hefra_rns_cpu.restype = [ptr, ct.POINTER(_EncodeCall)], ct.c_int
+        lib.hefra_rns_destroy.argtypes, lib.hefra_rns_destroy.restype = [ptr], None
+        self.context = ptr()
+        if lib.hefra_rns_create(n, 1, ct.byref(ct.c_uint64(q)), 1 if width == 4 else 2, ct.byref(self.context)):
+            raise ValueError('cannot initialize the certified coefficient encoder')
+        finalize(self, lib.hefra_rns_destroy, self.context)
+        self.encode = lib.hefra_rns_cpu
+        self.slots = (ct.c_double * (n // 2))()
+        self.ntt = (ct.c_uint64 * n)()
+        self.coeff = (ct.c_int64 * n)()
+
+    def __call__(self, data, scale):
+        length = ct.sizeof(self.slots)
+        if not 0 < len(data) <= length or len(data) % 8:
+            raise ValueError('invalid compact f64 slot length')
+        ct.memmove(self.slots, data, len(data))
+        ct.memset(ct.addressof(self.slots) + len(data), 0, length - len(data))
+        call = _EncodeCall(abi=1, size=80, op=16, a=ct.addressof(self.slots), out=ct.addressof(self.ntt),
+                           out1=ct.addressof(self.coeff), scale=scale)
+        if rc := self.encode(self.context, ct.byref(call)):
+            raise ValueError(f'coefficient encoder failed ({rc}); cannot certify i64 plaintext')
+        return bytes(self.coeff)
 
 
 class ParamPlanner:
-    def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None):
+    def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None,
+                 prefer_coeff=False, merge_plain=False):
         if type(word_bytes) is not int or word_bytes not in (4, 8):
             raise ValueError('word_bytes must be 4 or 8')
         self.artifact = artifact
@@ -37,6 +122,11 @@ class ParamPlanner:
         self.word_bytes = word_bytes
         self._keyset = dict(evk_content_ids or {})
         self._capacity = slot_bytes
+        self._prefer_coeff = prefer_coeff
+        self._merge_plain = merge_plain
+        self.needs_slab = False
+        self._coeff_encoder = None
+        self._finalized = False
         if slot_bytes is not None and (type(slot_bytes) is not int or slot_bytes <= 0):
             raise ValueError('slot byte capacity must be positive')
         self._directory = Path(param_store_dir) if param_store_dir is not None else None
@@ -55,6 +145,8 @@ class ParamPlanner:
         self._encodes = {}
 
     def _add(self, scope, key, size, descriptor, source=None, evk=None):
+        if self._finalized:
+            raise ValueError('parameter planning is already finalized')
         ident = (scope, key)
         # Only `descriptor` enters the PARAM_INDEX typed fields. Full keys
         # additionally carry off-wire information for the mount provider.
@@ -64,8 +156,17 @@ class ParamPlanner:
         if ident in self._indices:
             idx = self._indices[ident]
             # ParamStore permits only one typed descriptor per (scope, ID).
-            if rec != self.parameters[idx]:
-                raise ValueError(f'{scope}/{key}: conflicting parameter mount descriptors')
+            previous = self.parameters[idx]
+            if rec != previous:
+                # A constant (notably all-zero weights) can encode to the
+                # very same bytes at different scales. The slot is untyped
+                # for packed weights; preserve the route and PT basis, not
+                # a spurious dependence on the source's encoding scale.
+                if (not self._merge_plain or scope not in ('coeff', 'pt') or
+                        descriptor.get('ordered_prime_ids') != previous['descriptor'].get('ordered_prime_ids') or
+                        size != previous['byte_length']):
+                    raise ValueError(f'{scope}/{key}: conflicting parameter mount descriptors')
+                self.needs_slab = True
             return idx
         idx = self._indices[ident] = len(self.parameters)
         self.parameters.append(rec)
@@ -143,7 +244,10 @@ class ParamPlanner:
             # Prefer offline cryptographic work. Under a slot budget choose the
             # cheapest legal cut, never materializing all three representations.
             sizes = dict(pt=len(pt['basis'])*self.ctx.N*self.word_bytes, coeff=8*self.ctx.N, raw=length)
-            route = next((r for r, n in sizes.items() if self._capacity is None or n <= self._capacity), None)
+            # Large weight sets may opt into compact coefficient slabs. An
+            # explicit route is never overridden by this heuristic.
+            order = ('coeff', 'pt', 'raw') if self._prefer_coeff else ('pt', 'coeff', 'raw')
+            route = next((r for r in order if self._capacity is None or sizes[r] <= self._capacity), None)
             if route is None:
                 raise ValueError('no encoding route fits slot byte capacity')
         else:
@@ -164,13 +268,105 @@ class ParamPlanner:
             raw_bytes = path.read_bytes()
             if len(raw_bytes) != length or sha256(raw_bytes).hexdigest() != key:
                 raise ValueError('immutable raw payload differs from Stage 1 digest')
-            data = encode_constant(raw_bytes, scale, basis, self.ctx, self.word_bytes, route)
+            if route == 'coeff' and self._prefer_coeff and self.ctx.N >= 1024:
+                if self._coeff_encoder is None:
+                    self._coeff_encoder = _CoeffEncoder(self.ctx.N, basis[0], self.word_bytes)
+                data = self._coeff_encoder(raw_bytes, scale)
+            else:
+                data = encode_constant(raw_bytes, scale, basis, self.ctx, self.word_bytes, route)
             expected = self.ctx.N * (8 if route == 'coeff' else len(basis)*self.word_bytes)
             if type(data) is not bytes or len(data) != expected:
                 raise ValueError('constant encoder produced an invalid parameter blob')
             digest = sha256(data).hexdigest()
             self._encodes[cache_key] = self._add(route, digest, len(data), desc, data)
         return route, self._encodes[cache_key]
+
+    def finalize_cuda(self, first_use, rank_count, pack_slabs):
+        """Replace logical parameters with whole-slot mounts in first-use order.
+
+        Offsets in the returned per-logical-ordinal slice table are relative to
+        the start of the *published mount*. EVKs always retain their full typed
+        descriptor; projection is performed by the key-switch sites.
+        """
+        if self._finalized:
+            raise ValueError('parameter planning is already finalized')
+        if type(rank_count) is not int or not 1 <= rank_count <= 64:
+            raise ValueError('expected 1..64 CUDA ranks')
+        limit = min(SLAB_MAX_BYTES, self._capacity or SLAB_MAX_BYTES)
+        row_bytes = self.ctx.N * self.word_bytes
+        rank_slices = {}
+        groups = []  # first-use ordered mounts, each with its logical items
+        open_slab, slab_end = None, 0
+        for i in first_use:
+            if type(i) is not int or not 0 <= i < len(self.parameters):
+                raise ValueError(f'invalid logical parameter ordinal: {i!r}')
+            if i in rank_slices:
+                continue
+            rec = self.parameters[i]
+            spans, extent = _rank_layout(rec, rank_count, row_bytes)
+            if self._capacity is not None and extent > self._capacity:
+                raise ValueError('parameter does not fit slot byte capacity')
+            if pack_slabs and rec['scope'] != 'evk':
+                if extent > limit:
+                    raise ValueError('plaintext exceeds CUDA slab capacity')
+                start = _align64(slab_end)
+                if open_slab is None or start + extent > limit:
+                    open_slab, start = [], 0
+                    groups.append(open_slab)
+                open_slab.append(i)
+                slab_end = start + extent
+            else:
+                groups.append([i])
+                start = 0
+            rank_slices[i] = [(start + off, length) for off, length in spans]
+
+        parameters, sources, indices, index_map = [], {}, {}, {}
+        for items in groups:
+            first = items[0]
+            rec = self.parameters[first]
+            scope = rec['scope']
+            if scope == 'evk':
+                source = None  # independently provisioned; never read or pack it
+            elif not pack_slabs and (rank_count == 1 or scope != 'pt'):
+                source = _verified_bytes(rec, self._sources[first])
+            else:
+                # Typed PT metadata describes canonical limb order, so even an
+                # unpacked rank-grouped PT must be mounted as untyped bytes.
+                size = max(off + length for off, length in rank_slices[items[-1]])
+                slab = bytearray(size)
+                for i in items:
+                    item = self.parameters[i]
+                    data = memoryview(_verified_bytes(item, self._sources[i]))
+                    spans = rank_slices[i]
+                    if item['scope'] == 'pt' and rank_count > 1:
+                        for rank, (dst, length) in enumerate(spans):
+                            for j in range(length // row_bytes):
+                                src = (rank + j * rank_count) * row_bytes
+                                slab[dst:dst + row_bytes] = data[src:src + row_bytes]
+                                dst += row_bytes
+                    else:
+                        dst, length = spans[0]
+                        slab[dst:dst + length] = data
+                source = bytes(slab)
+                rec = dict(scope='raw', key=sha256(source).hexdigest(), byte_length=size, descriptor={})
+
+            ident = rec['scope'], rec['key']
+            if ident in indices:
+                ordinal = indices[ident]
+                if parameters[ordinal] != rec:
+                    raise ValueError(f'{ident}: conflicting parameter mount descriptors')
+            else:
+                ordinal = indices[ident] = len(parameters)
+                parameters.append(rec)
+                if source is not None:
+                    sources[ordinal] = source
+            for i in items:
+                index_map[i] = ordinal
+
+        self.parameters, self._sources, self._indices = parameters, sources, indices
+        self._encodes.clear()
+        self._finalized = True
+        return index_map, rank_slices
 
     def publish(self):
         """Publish immutable blobs first, then atomically replace the manifest.

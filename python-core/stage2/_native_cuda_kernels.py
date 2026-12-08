@@ -126,7 +126,8 @@ def _flow_body(op, inputs, outputs):
 
 
 class _Planner:
-    def __init__(self, ctx, width):
+    def __init__(self, ctx, width, *, v3=False):
+        self.site_limit = 262144 if v3 else 16384
         self.ctx, self.width, self.n = ctx, width, degree(ctx)
         self.catalog = _catalog(ctx)
         validate_basis(self.n, tuple(self.catalog.values()), width)
@@ -151,7 +152,7 @@ class _Planner:
     def launch(self, name, reads, writes, constants=(), *, gx=None, gy=1, shared=0, init=False, image=0, aligns=None):
         gx = (self.n + _THREADS-1)//_THREADS if gx is None else gx
         require(0 < gx < 2**31 and 0 < gy < 2**16, 'invalid CUDA launch dimensions')
-        require(self.site_count < 16384, 'expanded CUDA plan exceeds the HDS1 site limit')
+        require(self.site_count < self.site_limit, 'expanded CUDA plan exceeds the HDS1 site limit')
         bindings, constants = (*reads, *writes), tuple(constants)
         require(0 < len(bindings) <= 4096 and len(constants) <= 4 and
                 all(type(c) is int and 0 <= c < 2**64 for c in constants), 'invalid CUDA launch parameters')
@@ -290,20 +291,27 @@ class _Planner:
         src_qs = self.basis(op.operands[0].type)
         selection = _crt_indices(op, self.ctx)
         radices = tuple(src_qs[i] for i in selection)
+        keep = None if op.name == 'rns.mod_up' else tuple(map(src_qs.index, qs))
+        self.crt_rows(op.name, src, selection, radices, qs, out, src, keep)
+
+    def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None):
+        """Garner and project; digit and surviving rows need not share storage."""
         d, w = len(radices), self.width
-        require(0 < d <= 64, 'CUDA Garner supports 1..64 digits')
+        require(0 < d <= 64 and len(selection) == d and
+                all(0 <= i < digit_src[3]//self.row for i in selection), 'invalid CUDA Garner rows')
         x = self.indices(selection)
         work = self.scratch.alloc((d+1)*self.row, _RAW, w)
         constants = self.n, d
-        self.static('garner', (src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
+        self.static('garner', (digit_src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
                     aligns=(w, 4, w, w, w))
         reads = (work, self.mods(qs), self.pairs(qs, radices))
-        if op.name == 'rns.mod_up':
+        if name == 'rns.mod_up':
             self.static('mod_up', reads, (out,), constants, gy=len(qs))
         else:
-            keep = self.indices(map(src_qs.index, qs))
-            require(op.name != 'rns.rescale_last' or d == 1, 'rescale_last expects one removed prime')
-            self.static(op.name.removeprefix('rns.'), (src, keep, *reads), (out,), constants,
+            require(len(keep) == len(qs) and all(0 <= i < keep_src[3]//self.row for i in keep),
+                    'invalid surviving CRT rows')
+            require(name != 'rns.rescale_last' or d == 1, 'rescale_last expects one removed prime')
+            self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
     def key_switch(self, op, reads, writes, qs):
@@ -356,6 +364,7 @@ class _Planner:
         elif name == 'rns.key_switch_inner':
             self.key_switch(op, reads, writes, qs)
         elif name == 'rns.encode_ckks':
+            mark = self.scratch.end
             coeff = self.raw(op, reads[0]) if route == 'raw' else reads[0]
             # The two-pass transform can ping-pong out -> tmp -> out. The
             # one-pass transform needs a distinct conversion destination.
@@ -363,12 +372,12 @@ class _Planner:
             poly = out if two_pass else self.scratch.alloc(out[3], self.fmt)
             self.static('coeff_to_ntt', (coeff, self.mods(qs)), (poly,), (self.n,), gy=len(qs))
             if two_pass:
-                self.scratch.end = 0  # any online i64 coeff buffer is dead
+                self.scratch.end = mark  # any online i64 coeff buffer is dead
             self.ntt(poly, out, qs, False)
         elif name == 'rns.mod_reduce':
             ty = op.operands[0].type
             bits = ty.element_type.width
-            require(bits in (32, 64) and prod(ty.shape) == len(qs)*self.n, 'invalid modular accumulator')
+            require(bits in (32, 64) and reads[0][3] == len(qs)*self.n*(bits//8), 'invalid modular accumulator')
             self.static(f'mod_reduce{bits}', (reads[0], self.mods(qs)), (out,), (self.n,),
                         aligns=(bits//8, self.width, self.width), gy=len(qs))
         elif name == 'rns.ct_pack' and len(reads) in (2, 3):
@@ -454,13 +463,12 @@ class _Planner:
         self.group.extend(rest)
         groups[-1] = groups[-1][:-1]
 
-    def site(self, entry, bindings, fused):
+    def logical_ports(self, entry, bindings):
+        """Validate original whole-SSA bindings, before any physical projection."""
         impl, inputs, outputs, logical_workspace, _ = entry
         op, route = _unwrap(impl)
         count = len(inputs) + len(outputs)
         require(len(bindings) == count + bool(logical_workspace), 'CUDA logical binding count mismatch')
-        self.group = []
-        self.scratch.end = 0  # single queue: previous site and its scratch are dead
         reads = tuple(tuple(b) for b in bindings[:len(inputs)])
         writes = tuple(tuple(b) for b in bindings[len(inputs):count])
         require(writes, 'CUDA logical kernel has no outputs')
@@ -481,12 +489,19 @@ class _Planner:
                 # output may never clobber an input to a later subdispatch.
                 require(all(rr != r or o+n <= off or off+size <= o for rr, _, o, n in ports[:i]),
                         'overlapping logical CUDA output binding')
-        if op.name == 'flow.executable':
-            self.flow(op, inputs, outputs, reads, writes, fused)
-        else:
-            require(fused is None, 'NVPTX selection must reference a flow.executable')
+        if op.name != 'flow.executable':
             _signature(op.operands, inputs)
             _signature(op.results, outputs)
+        return op, route, reads, writes
+
+    def site(self, entry, bindings, fused):
+        op, route, reads, writes = self.logical_ports(entry, bindings)
+        self.group = []
+        self.scratch.end = 0  # single queue: previous site and its scratch are dead
+        if op.name == 'flow.executable':
+            self.flow(op, entry[1], entry[2], reads, writes, fused)
+        else:
+            require(fused is None, 'NVPTX selection must reference a flow.executable')
             self.primitive(op, route, reads, writes)
         require(self.group, 'empty CUDA site expansion')
 
@@ -519,9 +534,9 @@ def slot_schedule(readers, parameters, limit):
     return schedule, mappings, caps
 
 
-def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None):
+def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False):
     """See the module docstring for the logical input and physical launch ABI."""
-    planner = _Planner(context, word_bytes)
+    planner = _Planner(context, word_bytes, v3=v3)
     fused = {} if fused_names is None else dict(fused_names)
     require(all(type(i) is int and 0 <= i < len(kernels) and isinstance(s, str) and
                 re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', s) for i, s in fused.items()),

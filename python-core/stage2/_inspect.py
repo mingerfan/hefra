@@ -10,6 +10,7 @@ from struct import Struct, iter_unpack
 
 HEADER = Struct('<4sHHQQII32s')
 TOC_ENTRY = Struct('<IIQQII32s')
+TABLE_HEADER = Struct('<4sIII')  # common HDS1/HCG1 prefix
 _KINDS = ('', 'PLAN_INDEX', 'PLAN_META', 'VM_CODE', 'IMPORTS', 'RODATA', 'EXEC_META',
           'CPU_ELF', 'CUDA_CUBIN', 'PARAM_INDEX')
 
@@ -78,12 +79,29 @@ def inspect_bundle(path):
                 raise ValueError('expected HVM1 bytecode')
             executions = {str(i): metadata(i, 'EXEC_META') for i in plan['exec_meta_ids']}
             params = metadata(plan['param_index_id'], 'PARAM_INDEX') if 'param_index_id' in plan else None
-            report = dict(metadata=plan, vm_format='HVM1', executables=executions, param_index=params)
+            resources = plan.get('resources', {})
+            if not isinstance(resources, dict):
+                raise ValueError('invalid plan resources')
+            report = dict(metadata=plan, vm_format='HVM1', executables=executions, param_index=params,
+                          logical_ranks=resources.get('logical_ranks', [0]), transport=resources.get('transport'),
+                          dispatch_version=None, collective_format=None, collective_groups=0)
             if 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], 'RODATA')
-                if len(table) < 24 or table[:4] != b'HDS1':
-                    raise ValueError('expected HDS1 dispatch table')
-                report.update(dispatch_format='HDS1', dispatch_sites=int.from_bytes(table[12:16], 'little'))
+                if len(table) < 24:
+                    raise ValueError('truncated HDS1 dispatch table')
+                magic, version, flags, sites = TABLE_HEADER.unpack_from(table)
+                site_limit = 262144 if version == 3 else 16384
+                if magic != b'HDS1' or version not in (1, 2, 3) or flags or not 0 < sites <= site_limit:
+                    raise ValueError('invalid HDS1 dispatch header')
+                report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites)
+            if 'collective_table_id' in plan:
+                table = section(plan['collective_table_id'], 'RODATA')
+                if len(table) < TABLE_HEADER.size:
+                    raise ValueError('truncated HCG1 collective table')
+                magic, version, flags, groups = TABLE_HEADER.unpack_from(table)
+                if (magic, version, flags) != (b'HCG1', 1, 0) or not 0 < groups <= 16384:
+                    raise ValueError('invalid HCG1 collective header')
+                report.update(collective_format='HCG1', collective_groups=groups)
             plans[str(ident)] = report
         except (KeyError, TypeError) as exc:
             raise ValueError('invalid plan metadata') from exc
