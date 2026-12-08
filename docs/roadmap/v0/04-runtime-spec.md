@@ -45,7 +45,10 @@ typedef struct HefraTocEntry {
   - `HDS1` v2 头 `<4sIIIQ>` = `HDS1,2,0,site_count,cpu_target_hash`（1..16384 点；CPU 为宿主基线，CUDA 为 0）。每点 `<14I>` = `exec_meta_id,kernel_ordinal,rank=0,queue,grid[3],block[3],shared_bytes,constant_count,binding_count,site_flags`，后接与 v1 相同的绑定和入口名。仅定义 `site_flags & 1` (`init_only`)，拒绝未知位；v1 仍仅支持 CPU 且该字段必须为零。
   - `resources.persistent_bytes` 为可选十进制 u64 字符串，默认 `"0"`。正值预留独立清零的根，资源号 `HEFRA_RESOURCE_PERSISTENT=0xFFFFFFFF`。打开时按实际核契约拒绝非 `init_only` 点的 RW 绑定；运行时只允许在 `vm.initializer` 中提交 `init_only` 点。推理只能通过 RO 调度绑定读取常驻表；传输类 builtin 不可寻址该根。
   - `resources.slot_bytes` 可选（1..4096 个正 u64 十进制字符串）；声明时，`2+s` 是容量固定、可按子跨度定型的物理参数槽。受 allowlist 控制的 `param.load_slot(i64 ordinal,i64 slot_idx) -> ()` 检查挂载描述符、槽容量及目标跨度后按序装载。`param.load(i)` 等价于选槽 `i`；未声明数组时保留每个参数一个定型槽。
-- `hal.dispatch(site_id)`、`hal.dispatch_c1` 至 `hal.dispatch_c4(site_id, 常量...)` 与 `hal.dispatch_range(start_site, count)` 均受 allowlist 约束；区间只接受零常量点，按序提交、逐点计数，遇错即停。
+- S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（v1/v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
+- 多卡 Plan 可通过 `PLAN_META.collective_table_id`（规范 JSON 中在 `dispatch_table_id` 之前）独占一个 `HCG1` RODATA；不可复用为 VM 常量或其他 launch 元数据。仅限有 `logical_ranks` 和 `transport` 的显式域。部署方提供 `(logical_rank, uuid)` 映射，`collective_count=0, collectives=NULL`；不允许覆盖内嵌组。`p2p` 不会静默回退为 `host_staged`，`nccl` 拒载。
+  - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,1,0,group_count`（1..16384）。按 group ID 顺序，每组 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)，仅广播可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^30/2^60）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
+- 同步 `hal.dispatch(site_id)`、`hal.dispatch_range(start,count)` 接受零常量或内嵌静态常量点；区间最多 16384 点，逐点提交并等待，遇错即停。`hal.dispatch_c1..c4(site_id,常量...)` 只用于动态常量。
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
 - 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
 
@@ -57,6 +60,16 @@ typedef struct HefraTocEntry {
 4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena（含在线编码 workspace 与 PT 输出缓冲）、预取槽、库 workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 FFT/NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。
 
 ### 1.3 Session 调用并发、输出所有权与正常关闭生命周期
+
+**S3a 显式依赖**：以下 builtin 均须按名授权。`State::fences[64]` 以 i64 下标寻址，0 始终为空（写 0 即丢弃信号），1..63 可复用，`wait_f == sig_f` 时先读取旧值。`hal.fence_join(dst_f,a_f,b_f)` 合并向量时钟，`hal.fence_await(f)` 只等该槽。与旧 builtin 的隐式 `last` 链相互独立；编译器必须显式表达跨队列数据依赖。初始化与每次调用结束均 drain 全部队列后清空两套状态。
+
+| builtin（`r` 为 rank 下标；`w/s` 为等待/信号槽） | 队列与完成语义 |
+|---|---|
+| `hal.dispatch_async(site,w,s)` / `hal.dispatch_async_c1..c4(site,常量...,w,s)` | 按站点队列提交；前者使用内嵌常量或无常量，后者不得覆盖内嵌值。 |
+| `hal.dispatch_range_async(start,count,w,s)` | 先检查整个区间（1..262144 个点，阶段正确，无需动态常量），按 `(rank,queue)` 各录制一个命令缓冲区，组内保留站点顺序。各组仅依赖 `w`，中途不 await，合并各组完成信号到 `s`。需要跨组顺序时必须拆分区间。 |
+| `param.load_slot_async(r,ordinal,slot,w,s)` / `hal.copy_rank(r,src,src_off,dst,dst_off,bytes,w,s)` | 在 Queue 1 预取/复制（仅有一条队列时用 0），可与 Queue 0 计算重叠。`hal.fill_rank(r,res,off,bytes,pattern,w,s)` 在 Queue 0。 |
+| `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
+| `hal.collective_async(group,w,s)` | 只等 `w` 后调用域的通信后端（独立 comm stream 对应第三队列角色），不 drain 无关预取；本版通道在所有 rank 完成后返回，因此 `s` 置空。仅旧 sidecar 域继续提供隐式全局屏障 `hal.collective.<i>`。 |
 
 1. **单 Session 严格单在途调用（Single In-Flight Invocation）**：
    - 每个 `Session` 独占一套可写根 Arena、预取槽、库 workspace 与 pinned staging 池；v0 规定同 `Session` 同一时刻**只允许 1 个在途调用**（由内部互斥门闩强制串行化，不采用“仅串接 `end_fence` 允许宿主提前提交下次调用”的松弛做法，防止提前覆写 staging）；

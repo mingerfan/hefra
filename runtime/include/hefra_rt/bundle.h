@@ -197,7 +197,8 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * PLAN_INDEX, if present, is a single packed array of distinct little-endian
  * u32 PLAN_META ids in candidate order (count = length/4, at least one).
  * PLAN_META adds required "numerical_status":"Unknown"|"Proven Safe" and
- * optional "dispatch_table_id":u32 (dedicated HDS1 RODATA, see below),
+ * optional "collective_table_id":u32 (dedicated HCG1 RODATA; requires explicit
+ * logical_ranks), "dispatch_table_id":u32 (dedicated HDS1 RODATA, see below),
  * "exec_meta_ids":[u32,...], "imports_id", "param_index_id", "rodata_id",
  * "vm_code_id" (u32, reference of the named kind). Example:
  * {"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","version":1}
@@ -223,12 +224,12 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * the same EXEC_META. image_id must refer to CPU_ELF. Example (keys sorted):
  * {"cpu_launch_id":10,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1}
  * A CUDA EXEC_META can instead name a dedicated HCK1 RODATA via cuda_meta_id;
- * a CUDA HDS1 v2 plan requires one for each referenced CUDA_CUBIN. CPU HDS1
+ * a CUDA HDS1 v2+ plan requires one for each referenced CUDA_CUBIN. CPU HDS1
  * uses only CPU_ELF executables, none with cpu_launch_id. In
  * the absence of either embedded contract, deployment supplies sidecars. Linked
  * metadata must agree with the plan's residue_format; a plan must declare
  * every required feature of its referenced metadata. Binary image, VM_CODE,
- * IMPORTS and RODATA other than HCL1/HDS1/HCK1 are integrity-checked but opaque here.
+ * IMPORTS and RODATA other than HCL1/HDS1/HCK1/HCG1 are integrity-checked but opaque here.
  * PARAM_INDEX adds required "entries":array (can be empty). Each entry's
  * schema, in wire order (? = optional unless required by the scope below):
  *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
@@ -267,14 +268,18 @@ namespace hefra::rt {
 std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);
 
 /* HDS1: packed little-endian RODATA dedicated to exactly one PLAN_META;
- * cannot also be VM constants, HCL1 or HCK1. At most 16 MiB, no trailing bytes.
- *   header (<4sIIIQ): "HDS1", version=1|2, flags=0, site_count, cpu_target_hash
- *   repeat site_count times in site_id order (1..16384 sites):
- *     site (<14I): exec_meta_id, kernel_ordinal, rank=0, queue, grid[3],
+ * cannot also be VM constants, HCL1, HCK1 or HCG1. No trailing bytes.
+ *   header (<4sIIIQ): "HDS1", version=1|2|3, flags=0, site_count, cpu_target_hash
+ *   repeat site_count times in site_id order:
+ *     site (<14I): exec_meta_id, kernel_ordinal, rank, queue, grid[3],
  *                  block[3], shared_bytes, constant_count, binding_count, site_flags
  *     bindings and length-prefixed entry_name exactly as in HCL1.
- * Single device, no collective domain. v1: CPU only, site_flags=0. v2: CPU
- * or exact-SM CUDA (cpu_target_hash=0); only flag INIT_ONLY is defined.
+ * v1/v2: single device (rank=0), no explicit domain, 1..16384 sites, <=16 MiB.
+ * v1: CPU only, site_flags=0. v2+: CPU or exact-SM CUDA (cpu_target_hash=0),
+ * flag INIT_ONLY permitted. v3: 1..262144 sites, <=64 MiB, rank is the ordinal
+ * in logical_ranks (0 without explicit ranks). If STATIC_CONSTANTS is set,
+ * entry_name is followed by constant_count little-endian u64 words. These must
+ * satisfy every binding length rule. Without the flag no words follow.
  * Persistent-root writes need INIT_ONLY. CPU profile/launch obey HCL1 rules.
  * An HDS1 native export table has 1..16384 kernels. exec_meta_id must occur
  * in the plan's exec_meta_ids; distinct sites may call the same export. Every
@@ -285,14 +290,35 @@ struct DispatchSite {
   HefraSessionKernel launch;
   std::string_view entry_name;
   bool init_only;
+  uint32_t rank = 0;
+  bool has_static_constants = false;
+  std::vector<uint64_t> static_constants;
 };
 struct DispatchTable {
   uint64_t cpu_target_hash;
   std::vector<DispatchSite> sites;
+  uint32_t version = 1;
 };
 // Null if plan_id has no table. The table, bindings and names are borrowed
 // views valid until the verified bundle is destroyed.
 const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_id);
+
+/* HCG1: dedicated RODATA of one explicit-rank plan; <=16 MiB, no padding
+ * or trailing bytes. Header (<4sIII>): "HCG1", 1, 0, group_count (1..16384).
+ * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod), root
+ * ordinal (zero unless broadcast), limbs, reserved=0, coeffs. Reduce adds one
+ * LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
+ * Then one operand (<IIQQ>) per logical rank in order: send_resource,
+ * recv_resource, send_offset, recv_offset. One payload is limbs*coeffs residue
+ * elements (both dimensions nonzero); gather outputs contain one payload per
+ * rank. Used spans are element-aligned, bounded and disjoint within the rank.
+ * Resources are arena/workspace, a plan-format parameter slot, or a reusable
+ * raw slot, never persistent. Non-root broadcast sends are encoded as (0,0).
+ * The table and all its host-order arrays are borrowed until bundle destroy.
+ */
+struct CollectiveTable { std::vector<HefraSessionCollective> groups; };
+// Null if plan_id has no HCG1 table.
+const CollectiveTable *collective_table(const HefraVerifiedBundle &, uint32_t plan_id);
 
 // Borrowed host-order HCK1 view. Header <4sIIIII>: magic,1,0,SM,features,count.
 // Each kernel: <8I> bindings,constants,block[3],max_shared,pairs,0; access

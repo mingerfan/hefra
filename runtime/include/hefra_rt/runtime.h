@@ -110,9 +110,10 @@ HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
 #define HEFRA_RUNTIME_ABI_VERSION 1u
 #define HEFRA_RESOURCE_PERSISTENT UINT32_C(0xFFFFFFFF)
 #define HEFRA_SITE_FLAG_INIT_ONLY (UINT32_C(1) << 0)
+#define HEFRA_SITE_FLAG_STATIC_CONSTANTS (UINT32_C(1) << 1)
 typedef struct HefraSession HefraSession;
 typedef struct HefraSessionBinding {
-  uint32_t resource, format; /* 0 arena, 1 workspace, 2+i parameter slot i; HDS1 v2 also permits PERSISTENT */
+  uint32_t resource, format; /* 0 arena, 1 workspace, 2+i parameter slot i; HDS1 v2+ also permits PERSISTENT */
   /* Checked span must cover min_bytes + bytes_per_constant * constants[index]. */
   uint64_t offset, length, min_bytes, bytes_per_constant;
   uint32_t constant_index, reserved;
@@ -167,6 +168,7 @@ typedef struct HefraSessionCollective {
 typedef struct HefraDomainDeployment {
   uint32_t plan_id, rank_count;
   const HefraSessionRank *ranks;
+  /* With embedded PLAN_META.collective_table_id these MUST be 0 and NULL. */
   uint32_t collective_count, reserved;
   const HefraSessionCollective *collectives;
 } HefraDomainDeployment;
@@ -186,8 +188,9 @@ typedef struct HefraSessionOptions {
    * Use deployment_count=0 and deployments=NULL if no mounts are needed. The trusted
    * digest, import allowlist and enabled_features still come from the caller.
    * A mounts-only deployment may bind parameters but must not override an
-   * embedded schedule. A scheduled CUDA plan also requires its exact cuda_uuid
-   * in that deployment. Legacy EXEC_META still needs its original sidecars. */
+   * embedded schedule. A single-device CUDA schedule requires its cuda_uuid
+   * here; explicit domains use only ranks[].uuid. Legacy EXEC_META still
+   * needs its original sidecars. */
   const HefraPlanDeployment *deployments;
   /* Optional tail. The original 56-byte options record is also accepted.
    * Domains, like ALL deployments (even without executables/mounts), must
@@ -249,14 +252,17 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * hal.copy(src,src_off,dst,dst_off,bytes) copies between same-rank roots.
  * With explicit logical_ranks, EACH of the above names (including dispatch
  * and param.load) instead carries the suffix .rank.<logical_rank_id>.
- * hal.collective.<sidecar ordinal>() invokes a prelinked full-domain group
+ * Without HCG1, hal.collective.<sidecar ordinal>() invokes a full-domain group
  * with the next session channel sequence. No partial-rank or in-place calls.
  * HDS1 instead uses hal.dispatch(site_id), hal.dispatch_c1..c4(site_id,c...),
  * and hal.dispatch_range(start_site,count) for a contiguous run of sites with
- * no constants. HDS1 v2 init_only sites are callable only in the initializer.
+ * no dynamic constants. HDS1 v2+ init_only sites are callable only in the initializer.
  * param.load_slot(entry,slot) selects the physical parameter slot explicitly.
  * These imports require explicit allowlist grants.
- * All operations are ordered across queues and ranks.
+ * The above share a legacy implicit ordering chain. Session-level async
+ * dispatch, ranked transfers, param.load_slot_async and hal.collective_async
+ * instead take explicit fence indices (0=empty/discard, 1..63 reusable).
+ * See the runtime spec for signatures and range grouping semantics.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);
 /* Remains inspectable after close (until destroy): cumulative counters and

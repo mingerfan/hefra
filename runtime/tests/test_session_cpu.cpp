@@ -417,7 +417,7 @@ void test_bad_schedules(const Bytes &elf) {
   };
   constexpr size_t site = 24, span = site + 56;
   corrupt(0, 'X', "accepted wrong HDS1 magic");
-  corrupt(4, 3, "accepted unknown HDS1 version");
+  corrupt(4, 4, "accepted unknown HDS1 version");
   corrupt(8, 1, "accepted HDS1 flags");
   corrupt(12, 0, "accepted empty HDS1");
   corrupt(16, wire[16] ^ 1, "accepted unknown HDS1 CPU profile");

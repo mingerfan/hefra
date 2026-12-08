@@ -1,0 +1,885 @@
+// Build this fixture as a CPU ELF, offline exact-SM CUBINs, and a standalone
+// test driver. Only the images (inside the bundle) are needed at session open.
+#include <stdint.h>
+
+#if defined(__CUDACC__)
+#define KERNELS(T, bits)                                                                                           \
+  extern "C" __global__ void init##bits(T *p, uint64_t n, uint64_t seed) {                                         \
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;                                                            \
+    if (i < n) p[i] = seed + i;                                                                                    \
+  }                                                                                                                \
+  extern "C" __global__ void add##bits(const T *in, const T *p, const T *weight, T *out, uint64_t n) {             \
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;                                                            \
+    if (i < n) out[i] = in[i] + p[i] + weight[i];                                                                  \
+  }
+KERNELS(uint32_t, 32)
+KERNELS(uint64_t, 64)
+
+#elif defined(HEFRA_TEST_CPU_IMAGE)
+#include "hefra_rt/bundle.h"
+namespace {
+template <class T, bool init> int32_t kernel(const HefraCpuDispatchState *d, const HefraCpuWorkgroupState *wg) {
+  const unsigned i = wg->workgroup_id[0];
+  if (i >= d->constants[0]) return 0;
+  auto ptr = [&](unsigned j) { return static_cast<T *>(d->binding_ptrs[j]); };
+  if constexpr (init)
+    ptr(0)[i] = T(d->constants[1] + i);
+  else
+    ptr(3)[i] = ptr(0)[i] + ptr(1)[i] + ptr(2)[i];
+  return 0;
+}
+const uint8_t access[]{HEFRA_BINDING_RO, HEFRA_BINDING_RO, HEFRA_BINDING_RO, HEFRA_BINDING_RW};
+template <class T> HefraCpuKernelMeta meta(const char *name, bool init) {
+  constexpr uint8_t fmt = sizeof(T) == 4 ? HEFRA_FORMAT_CANONICAL_U32_LE : HEFRA_FORMAT_CANONICAL_U64_LE;
+  static const uint8_t formats[]{fmt, fmt, fmt, fmt};
+  static const uint32_t align[]{sizeof(T), sizeof(T), sizeof(T), sizeof(T)};
+  return {name,
+          init ? kernel<T, true> : kernel<T, false>,
+          init ? 1u : 4u,
+          init ? 2u : 1u,
+          init ? access + 3 : access,
+          formats,
+          align,
+          {1, 1, 1},
+          0,
+          0,
+          0,
+          nullptr};
+}
+const HefraCpuKernelMeta kernels[]{meta<uint32_t>("init32", true), meta<uint32_t>("add32", false),
+                                   meta<uint64_t>("init64", true), meta<uint64_t>("add64", false)};
+#if defined(__aarch64__)
+constexpr auto profile = HEFRA_CPU_BASELINE_AARCH64;
+#else
+constexpr auto profile = HEFRA_CPU_BASELINE_X86_64;
+#endif
+const HefraCpuExportTable exports{1, sizeof(exports), profile, 4, 0, kernels};
+} // namespace
+extern "C" __attribute__((visibility("default"))) const HefraCpuExportTable *hefra_cpu_executable_query_v1() {
+  return &exports;
+}
+
+#else // test driver
+#include "hefra_rt/bundle.h"
+#include "hefra_rt/channel.h"
+#include "hefra_rt/vm.h"
+#if HEFRA_ENABLE_CUDA
+#include <cuda.h>
+#endif
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Bytes = std::vector<uint8_t>;
+using Digest = std::array<uint8_t, 32>;
+using std::to_string;
+constexpr unsigned limbs = 2, coeffs = 16, elements = limbs * coeffs;
+constexpr uint32_t logical[]{0, 1, 2};
+#if defined(__aarch64__)
+constexpr auto profile = HEFRA_CPU_BASELINE_AARCH64;
+#else
+constexpr auto profile = HEFRA_CPU_BASELINE_X86_64;
+#endif
+void check(bool ok, const std::string &message) {
+  if (!ok) throw std::runtime_error(message);
+}
+void must(HefraStatus s) { check(!s.code, s.message); }
+Bytes text(const std::string &s) { return {s.begin(), s.end()}; }
+Bytes image(const char *path) {
+  std::ifstream f(path, std::ios::binary);
+  check(f.good(), std::string("cannot read test image ") + path);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+void le(Bytes &b, uint64_t x, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) b.push_back(uint8_t(x >> (8 * i)));
+}
+void fields(Bytes &b, std::initializer_list<uint32_t> xs) {
+  for (auto x : xs) le(b, x, 4);
+}
+void name(Bytes &b, const std::string &s) {
+  b.push_back(uint8_t(s.size()));
+  b.insert(b.end(), s.begin(), s.end());
+}
+Digest sha(const Bytes &b) {
+  Digest d;
+  must(hefra_bundle_sha256(b.data(), b.size(), d.data()));
+  return d;
+}
+std::string hex(const Digest &d) {
+  std::string s;
+  for (uint8_t x : d) {
+    char buf[3];
+    std::snprintf(buf, sizeof(buf), "%02x", unsigned(x));
+    s += buf;
+  }
+  return s;
+}
+std::string quoted(uint64_t x) { return '"' + to_string(x) + '"'; }
+HefraBundleSection section(uint32_t kind, uint32_t id, const Bytes &b) { return {kind, id, 8, b.data(), b.size()}; }
+HefraStatus encode(const std::vector<HefraBundleSection> &sections, Bytes &file) {
+  uint8_t *p;
+  size_t n;
+  auto s = hefra_bundle_serialize(sections.data(), uint32_t(sections.size()), &p, &n);
+  std::unique_ptr<uint8_t, decltype(&hefra_bundle_free)> owner(p, hefra_bundle_free);
+  if (!s.code) file.assign(p, p + n);
+  return s;
+}
+
+// The public serializer refuses to produce malformed metadata. Build a correctly
+// hashed HFR0 envelope independently so the negative tests reach bundle_verify
+// (rather than accidentally passing on a serializer or checksum error).
+HefraStatus verify_wire(const std::vector<HefraBundleSection> &sections) {
+  Bytes toc, body;
+  const size_t start = 64 * (1 + sections.size());
+  for (const auto &s : sections) {
+    body.resize((body.size() + 7) & ~size_t(7));
+    fields(toc, {s.kind, s.id});
+    le(toc, start + body.size(), 8);
+    le(toc, s.length, 8);
+    fields(toc, {8, 0});
+    Digest d;
+    must(hefra_bundle_sha256(s.data, s.length, d.data()));
+    toc.insert(toc.end(), d.begin(), d.end());
+    body.insert(body.end(), s.data, s.data + s.length);
+  }
+  Bytes file = text("HFR0");
+  le(file, 1, 4);
+  le(file, start + body.size(), 8);
+  le(file, 64, 8);
+  fields(file, {uint32_t(sections.size()), 0});
+  auto d = sha(toc);
+  file.insert(file.end(), d.begin(), d.end());
+  file.insert(file.end(), toc.begin(), toc.end());
+  file.insert(file.end(), body.begin(), body.end());
+  HefraVerifiedBundle *v = nullptr;
+  auto st = hefra_bundle_verify(file.data(), file.size(), 0, &v);
+  hefra_bundle_destroy(v);
+  return st;
+}
+
+struct Layout {
+  unsigned ranks, width, sm;
+  uint32_t transport; // NONE for implicit single rank
+  bool domain() const { return transport != HEFRA_PLAN_TRANSPORT_NONE; }
+  unsigned bytes() const { return elements * width; }
+  unsigned arena() const { return (1 + ranks) * bytes(); }
+  unsigned workspace() const { return (2 * ranks + 1) * bytes(); }
+  unsigned send(unsigned rank) const { return (rank + 1) * bytes(); }
+  unsigned recv(unsigned op, unsigned rank) const {
+    // Per-rank workspace: a broadcast, N gathered payloads, then a reduction.
+    unsigned start = op == HEFRA_COLLECTIVE_BROADCAST ? 0 : op == HEFRA_COLLECTIVE_ALL_GATHER ? 1 : 1 + ranks;
+    return (rank + start) * bytes();
+  }
+  uint64_t prime(unsigned limb) const {
+    if (width == 4) return limb ? 1004535809 : 998244353;
+    return limb ? (UINT64_C(1) << 58) - 57 : (UINT64_C(1) << 59) - 55;
+  }
+  uint64_t seed(unsigned rank) const { return (width == 8 ? UINT64_C(1) << 34 : 0) + 13 * rank + 7; }
+  std::string residue() const { return width == 4 ? "canonical_u32_le" : "canonical_u64_le"; }
+  uint8_t fmt() const { return width == 4 ? HEFRA_FORMAT_CANONICAL_U32_LE : HEFRA_FORMAT_CANONICAL_U64_LE; }
+  uint8_t dtype() const { return width == 4 ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64; }
+  std::string entry(bool init) const { return std::string(init ? "init" : "add") + to_string(8 * width); }
+};
+constexpr unsigned nparams = 4;
+unsigned ordinal(unsigned rank, unsigned pass) { return (rank + pass) % nparams; }
+uint64_t weight(unsigned param, unsigned i) { return (param + 1) * 23 + i * (param + 2); }
+struct CloseFile {
+  void operator()(FILE *f) const { std::fclose(f); }
+};
+struct Parameters {
+  std::unique_ptr<FILE, CloseFile> files[nparams];
+  std::string paths[nparams];
+  HefraSessionMount mounts[nparams];
+  Bytes index, manifest;
+  explicit Parameters(const Layout &l) {
+    const std::string n = quoted(l.bytes());
+    std::string entries;
+    for (unsigned j = 0; j < nparams; ++j) {
+      Bytes b;
+      for (unsigned i = 0; i < elements; ++i) le(b, weight(j, i), l.width);
+      files[j].reset(std::tmpfile());
+      auto *f = files[j].get();
+      check(f && std::fwrite(b.data(), b.size(), 1, f) == 1 && !std::fflush(f), "parameter temp file");
+      paths[j] = "/proc/self/fd/" + to_string(fileno(f));
+      mounts[j] = {paths[j].c_str(), j, HEFRA_FORMAT_RAW_BYTES};
+      if (j) entries += ',';
+      entries += "{\"byte_length\":" + n + ",\"content_id\":\"" + hex(sha(b)) +
+                 "\",\"scope\":\"raw\",\"slot_bytes\":" + n + ",\"spans\":[{\"byte_length\":" + n +
+                 ",\"dst_byte_offset\":\"0\",\"src_byte_offset\":\"0\"}]}";
+    }
+    index = text("{\"entries\":[" + entries + "],\"feature_bits\":\"0\",\"residue_format\":\"" + l.residue() +
+                 "\",\"version\":1}");
+    must(encode({section(9, 9, index)}, manifest));
+  }
+};
+
+// No native structs/padding on the wire. Each site's count controls all its
+// binding minima. The second u64 initializer word does not fit in 32 bits.
+Bytes hds_header(const Layout &l, unsigned version, unsigned sites) {
+  auto b = text("HDS1");
+  fields(b, {version, 0, sites});
+  le(b, l.sm ? 0 : profile, 8);
+  return b;
+}
+struct Span {
+  unsigned resource, offset;
+};
+void site(Bytes &b, const Layout &l, bool init, unsigned rank, unsigned flags, std::initializer_list<Span> spans,
+          std::initializer_list<uint64_t> constants) {
+  unsigned base = !l.sm && l.width == 8 ? 2 : 0;
+  fields(b, {6, base + !init, rank, 0, elements, 1, 1, 1, 1, 1, 0, init ? 2u : 1u, unsigned(spans.size()), flags});
+  for (auto s : spans) {
+    fields(b, {s.resource, l.fmt()});
+    le(b, s.offset, 8);
+    le(b, l.bytes(), 8);
+    le(b, 0, 8);
+    le(b, l.width, 8);
+    fields(b, {0, 0});
+  }
+  name(b, l.entry(init));
+  for (auto c : constants) le(b, c, 8);
+}
+constexpr unsigned embedded = HEFRA_SITE_FLAG_STATIC_CONSTANTS, init_only = HEFRA_SITE_FLAG_INIT_ONLY;
+Bytes schedule(const Layout &l) {
+  auto b = hds_header(l, 3, 4 * l.ranks);
+  for (unsigned pass = 0; pass < 3; ++pass)
+    for (unsigned r = 0; r < l.ranks; ++r) {
+      const unsigned dst = l.send(r);
+      site(b, l, false, r, embedded,
+           {{0, pass % 2 ? dst : 0}, {HEFRA_RESOURCE_PERSISTENT, 0}, {2 + pass % 2, 0}, {0, pass % 2 ? 0 : dst}},
+           {elements});
+    }
+  for (unsigned r = 0; r < l.ranks; ++r)
+    site(b, l, true, r, embedded | init_only, {{HEFRA_RESOURCE_PERSISTENT, 0}}, {elements, l.seed(r)});
+  return b;
+}
+Bytes hck(const Layout &l) {
+  auto b = text("HCK1");
+  fields(b, {1, 0, l.sm, 0, 2});
+  for (bool init : {true, false}) {
+    unsigned n = init ? 1 : 4;
+    fields(b, {n, init ? 2u : 1u, 1, 1, 1, 0, 0, 0});
+    b.insert(b.end(), n - 1, HEFRA_BINDING_RO);
+    b.push_back(HEFRA_BINDING_RW);
+    b.insert(b.end(), n, l.fmt());
+    for (unsigned j = 0; j < n; ++j) le(b, l.width, 4);
+    name(b, l.entry(init));
+  }
+  return b;
+}
+Bytes groups(const Layout &l) {
+  auto b = text("HCG1");
+  fields(b, {1, 0, 3});
+  for (unsigned op : {HEFRA_COLLECTIVE_BROADCAST, HEFRA_COLLECTIVE_ALL_GATHER, HEFRA_COLLECTIVE_ALL_REDUCE_MOD}) {
+    const unsigned root = op == HEFRA_COLLECTIVE_BROADCAST ? l.ranks - 1 : 0;
+    fields(b, {op, root, limbs, 0});
+    le(b, coeffs, 8);
+    if (op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD)
+      for (unsigned i = 0; i < limbs; ++i) le(b, l.prime(i), 8);
+    for (unsigned r = 0; r < l.ranks; ++r) {
+      fields(b, {0, 1});
+      le(b, op == HEFRA_COLLECTIVE_BROADCAST && r != root ? 0 : l.send(r), 8);
+      le(b, l.recv(op, r), 8);
+    }
+  }
+  return b;
+}
+
+// Tiny assembler for straight-line calls with immediate i64 arguments. Keep
+// the whole async graph in one VM invoke (no implicit drains between edges).
+enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, Collective };
+const char *const grants[]{"hal.dispatch_range_async", "param.load_slot_async",  "hal.fence_join",
+                           "hal.upload_rank",          "hal.download_like_rank", "hal.dispatch_c1",
+                           "hal.collective_async"};
+Bytes imports(const Layout &l) {
+  auto b = text("HIM1");
+  unsigned count = l.domain() ? 7 : 6;
+  b.push_back(count);
+  const uint8_t nargs[]{4, 5, 3, 5, 4, 2, 3};
+  for (unsigned j = 0; j < count; ++j) {
+    name(b, grants[j]);
+    uint8_t in = j == Upload || j == Download, out = j == Download;
+    b.insert(b.end(), {nargs[j], in, 0, out});
+    b.insert(b.end(), in + out, HEFRA_REF_HOST_VIEW);
+    for (unsigned i = 0; i < unsigned(in + out); ++i) {
+      b.insert(b.end(), {l.dtype(), 1});
+      le(b, elements, 8);
+    }
+  }
+  return b;
+}
+struct Body : Bytes {
+  void call(uint8_t fn, std::initializer_list<unsigned> args, std::initializer_list<unsigned> refs = {}) {
+    uint8_t j = 0;
+    for (unsigned x : args) {
+      insert(end(), {HEFRA_VM_CONST, j++});
+      le(*this, x, 8);
+    }
+    insert(end(), {HEFRA_VM_CALL_IMPORT, fn});
+    for (uint8_t i = 0; i < args.size(); ++i) push_back(i);
+    for (unsigned r : refs) push_back(r);
+  }
+};
+Bytes program(const Layout &l) {
+  const unsigned n = l.ranks;
+  Body init, run, dynamic, wrong_phase;
+  init.call(Range, {3 * n, n, 0, 1});
+  // Fan independent per-rank submissions into a fresh join slot. Slot zero
+  // is the empty dependency; all other slots can be overwritten after use.
+  auto fan = [&](unsigned acc, auto submit) {
+    unsigned prev = 0;
+    for (unsigned r = 0; r < n; ++r) {
+      submit(r, 16 + r);
+      unsigned dst = r + 1 == n ? acc : 24 + r;
+      run.call(Join, {dst, prev, 16 + r});
+      prev = dst;
+    }
+  };
+  fan(1, [&](unsigned r, unsigned sig) { run.call(Upload, {r, 0, 0, 0, sig}, {r}); });
+  for (unsigned pass = 0; pass < 3; ++pass) {
+    // Queue 1 prefetches the other slot independently of Queue 0. Reuse
+    // slot 0 only once its first consumer (fence 4) no longer needs it.
+    fan(2, [&](unsigned r, unsigned sig) {
+      run.call(Load, {r, ordinal(r, pass), pass % 2, pass == 2 ? 4u : 0u, sig});
+    });
+    run.call(Join, {3, pass ? 3 + pass : 1, 2});
+    run.call(Range, {pass * n, n, 3, 4 + pass});
+  }
+  unsigned next_ref = n;
+  if (l.domain()) {
+    for (unsigned group = 0; group < 3; ++group) run.call(Collective, {group, 6, 7 + group});
+    for (unsigned r = 0; r < n; ++r)
+      for (unsigned g = 0; g < 3; ++g) {
+        const unsigned parts = g == 1 ? n : 1;
+        for (unsigned src = 0; src < parts; ++src)
+          run.call(Download, {r, 1, l.recv(g + 1, r) + src * l.bytes(), 7 + g}, {r, next_ref++});
+      }
+  } else
+    run.call(Download, {0, 0, l.send(0), 6}, {0, next_ref++});
+  dynamic.call(C1, {0, elements});
+  // Valid prefix followed by an init_only site. Neither may be submitted.
+  wrong_phase.call(Range, {3 * n - 1, 2, 0, 1});
+
+  auto b = text("HVM1");
+  b.insert(b.end(), {4, 0, 0, 0});
+  Bytes bodies;
+  auto func = [&](Body body, bool pub, uint8_t args, uint8_t outs) {
+    body.push_back(HEFRA_VM_RETURN);
+    for (unsigned i = 0; i < outs; ++i) body.push_back(args + i);
+    const uint8_t refs = args + outs;
+    b.insert(b.end(), {uint8_t(pub), 5, refs, 0, args, 0, outs});
+    b.insert(b.end(), args + outs, HEFRA_REF_HOST_VIEW); // signature
+    b.insert(b.end(), refs, HEFRA_REF_HOST_VIEW);        // register types
+    le(b, body.size(), 4);
+    bodies.insert(bodies.end(), body.begin(), body.end());
+  };
+  func(init, false, 0, 0);
+  func(run, true, n, next_ref - n);
+  func(dynamic, true, 0, 0);
+  func(wrong_phase, true, 0, 0);
+  b.insert(b.end(), bodies.begin(), bodies.end());
+  return b;
+}
+std::string plan(const Layout &l) {
+  std::string domain;
+  if (l.domain()) {
+    domain = "\"logical_ranks\":[";
+    for (unsigned i = 0; i < l.ranks; ++i) domain += (i ? "," : "") + to_string(logical[i]);
+    domain += "],";
+  }
+  const std::string span = quoted(l.bytes());
+  return std::string("{") + (l.domain() ? "\"collective_table_id\":12," : "") +
+         R"("dispatch_table_id":10,"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","param_index_id":9,"residue_format":")" +
+         l.residue() + R"(","resources":{"arena_alignment":64,"arena_bytes":)" + quoted(l.arena()) +
+         ",\"device_kind\":\"" + (l.sm ? "cuda" : "cpu") + "\",\"event_capacity\":64," + domain +
+         "\"persistent_bytes\":" + span + ",\"queue_count\":3,\"slot_bytes\":[" + span + "," + span +
+         "],\"staging_chunk_bytes\":" + span + ",\"staging_chunks\":2,\"target_sm\":" + to_string(l.sm) +
+         (!l.domain()                     ? ""
+          : l.transport == HEFRA_PLAN_P2P ? ",\"transport\":\"p2p\""
+                                          : ",\"transport\":\"host_staged\"") +
+         ",\"workspace_bytes\":" + quoted(l.workspace()) + "},\"version\":1,\"vm_code_id\":3}";
+}
+struct Bundle {
+  Layout l;
+  const Bytes &native;
+  Parameters params;
+  Bytes hds, hcg;
+  std::string json;
+  Bundle(Layout l, const Bytes &elf)
+      : l(l), native(elf), params(l), hds(schedule(l)), hcg(groups(l)), json(plan(l)) {}
+  HefraStatus verify() const { return bundle(nullptr); }
+  HefraStatus serialize(Bytes &out) const { return bundle(&out); }
+private:
+  HefraStatus bundle(Bytes *out) const {
+    Bytes index{2, 0, 0, 0}, p = text(json), vm = program(l), im = imports(l), meta = hck(l);
+    auto x =
+        text(std::string("{") + (l.sm ? "\"cuda_meta_id\":11," : "") +
+             "\"feature_bits\":\"0\",\"image_id\":7,\"residue_format\":\"" + l.residue() + "\",\"version\":1}");
+    std::vector<HefraBundleSection> sections{section(1, 1, index),
+                                             section(2, 2, p),
+                                             section(3, 3, vm),
+                                             section(4, 4, im),
+                                             section(5, 10, hds),
+                                             section(6, 6, x),
+                                             section(l.sm ? 8 : 7, 7, native),
+                                             section(9, 9, params.index)};
+    if (l.domain()) sections.push_back(section(5, 12, hcg));
+    if (l.sm) sections.push_back(section(5, 11, meta));
+    return out ? encode(sections, *out) : verify_wire(sections);
+  }
+};
+
+void set_word(Bytes &b, size_t offset, uint64_t x, unsigned width) {
+  for (unsigned i = 0; i < width; ++i) b.at(offset + i) = uint8_t(x >> (8 * i));
+}
+void replace(std::string &s, const std::string &from, const std::string &to) {
+  s.replace(s.find(from), from.size(), to);
+}
+void wire_tests(const Bytes &elf) {
+  Bundle one({1, 4, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf);
+  auto simple = [&](unsigned version, unsigned rank, unsigned flags, std::initializer_list<uint64_t> constants) {
+    one.hds = hds_header(one.l, version, 1);
+    site(one.hds, one.l, false, rank, flags, {{0, 0}, {1, 0}, {2, 0}, {0, one.l.bytes()}}, constants);
+  };
+  auto bad = [&](Bundle &b, const char *why) { check(b.verify().code, why); };
+  for (unsigned v : {1, 2}) {
+    simple(v, 0, 0, {});
+    must(one.verify());
+    simple(v, 1, 0, {});
+    bad(one, "legacy HDS1 accepted rank");
+    simple(v, 0, embedded, {});
+    bad(one, "legacy HDS1 ignored static flag");
+    simple(v, 0, embedded, {elements});
+    bad(one, "legacy HDS1 interpreted v3 constants");
+  }
+  simple(3, 0, embedded, {elements});
+  must(one.verify());
+  for (unsigned k = 0; k < 8; ++k) {
+    one.hds.pop_back();
+    bad(one, "accepted truncated static constant");
+  }
+  simple(3, 0, embedded, {elements + 1});
+  bad(one, "ignored static constant length minimum");
+  simple(3, 0, embedded, {UINT64_MAX});
+  bad(one, "overflow in static constant length minimum");
+  simple(3, 1, embedded, {elements});
+  bad(one, "single-device v3 accepted nonzero rank");
+  simple(4, 0, 0, {});
+  bad(one, "accepted unknown HDS1 version");
+
+  // A valid schedule at the v3 site limit, also above the old 16 MiB cap.
+  // Verification is independent of native export linking and submits no work.
+  constexpr unsigned max_sites = 262144;
+  Bytes record;
+  fields(record, {6, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0});
+  name(record, "long_schedule");
+  one.hds = hds_header(one.l, 3, max_sites);
+  one.hds.reserve(24 + max_sites * record.size());
+  for (unsigned i = 0; i < max_sites; ++i) one.hds.insert(one.hds.end(), record.begin(), record.end());
+  must(one.verify());
+  set_word(one.hds, 12, max_sites + 1, 4);
+  one.hds.insert(one.hds.end(), record.begin(), record.end());
+  bad(one, "v3 site count above 262144");
+  Bytes{}.swap(one.hds);
+
+  Bundle multi({3, 4, 0, HEFRA_PLAN_HOST_STAGED}, elf);
+  replace(multi.json, "[0,1,2]", "[17,5,29]"); // valid non-contiguous logical IDs
+  must(multi.verify());
+  set_word(multi.hds, 24 + 8, 5, 4);
+  bad(multi, "v3 site used logical ID, not ordinal");
+  for (unsigned v : {1, 2}) {
+    multi.hds = hds_header(multi.l, v, 1);
+    site(multi.hds, multi.l, false, 0, 0, {{0, 0}, {1, 0}, {2, 0}, {0, multi.l.bytes()}}, {});
+    bad(multi, "legacy HDS1 admitted a rank domain");
+  }
+  multi.hds = schedule(multi.l);
+  const auto good = multi.hcg;
+  constexpr size_t header = 16, group = 24, operand = 24, group_bytes = group + 3 * operand;
+  auto corrupt = [&](size_t pos, uint64_t x, unsigned width, const char *why) {
+    multi.hcg = good;
+    set_word(multi.hcg, pos, x, width);
+    bad(multi, why);
+  };
+  const size_t q = header + 2 * group_bytes + group;
+  for (uint64_t x : {UINT64_C(1) << 30, (UINT64_C(1) << 30) + 1, UINT64_C(22), UINT64_C(2), UINT64_C(1)})
+    corrupt(q + 8, x, 8, "accepted invalid u32 modulus"); // second limb, not just q[0]
+  corrupt(header + group + 8, 4, 8, "accepted noncanonical non-root broadcast send offset");
+  corrupt(header + group, 1, 4, "accepted noncanonical non-root broadcast send resource");
+  // Gather on rank 0: move its output into the arena. Both ends fit the
+  // reservation but the gathered range partially overlaps the send span.
+  const size_t gather_rank0 = header + group_bytes + group;
+  multi.hcg = good;
+  set_word(multi.hcg, gather_rank0 + 8, 2 * multi.l.bytes(), 8);
+  set_word(multi.hcg, gather_rank0 + 4, 0, 4);
+  bad(multi, "accepted overlapping gather");
+  multi.hcg = good;
+  multi.hcg.pop_back();
+  bad(multi, "accepted partial last HCG1 operand");
+  multi.hcg = good;
+  multi.hcg.push_back(0);
+  bad(multi, "accepted trailing HCG1 bytes");
+  multi.hcg = good;
+  replace(multi.json, "\"collective_table_id\":12", "\"collective_table_id\":10");
+  bad(multi, "HCG1 aliased as HDS1");
+  replace(multi.json, "\"collective_table_id\":10", "\"collective_table_id\":12");
+  replace(multi.json, "},\"version\"", "},\"rodata_id\":12,\"version\"");
+  bad(multi, "HCG1 aliased as VM constants");
+
+  // A one-ordinal table is correctly sized even for an implicit single
+  // rank. Only the absence of an explicit domain should reject this case.
+  Bundle single_domain({1, 4, 0, HEFRA_PLAN_HOST_STAGED}, elf);
+  must(single_domain.verify());
+  replace(single_domain.json, "\"logical_ranks\":[0],", "");
+  replace(single_domain.json, ",\"transport\":\"host_staged\"", "");
+  bad(single_domain, "accepted HCG1 without domain");
+
+  // The wire verifier does not execute the image. Test CUDA nccl rejection
+  // even on CPU-only hosts, with the equivalent staged CUDA plan as control.
+  Bytes opaque_cubin{1};
+  Bundle cuda({3, 4, 80, HEFRA_PLAN_HOST_STAGED}, opaque_cubin);
+  must(cuda.verify());
+  replace(cuda.json, "host_staged", "nccl");
+  bad(cuda, "accepted nccl transport");
+}
+
+using Session = std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)>;
+using Ref = std::unique_ptr<HefraVmRef, decltype(&hefra_vm_ref_release)>;
+HefraSessionInspection inspect(const Session &s) {
+  HefraSessionInspection i{};
+  must(hefra_session_inspect_full(s.get(), &i));
+  return i;
+}
+void close(const Session &s) {
+  must(hefra_session_close(s.get()));
+  auto i = inspect(s);
+  check(!i.stats.live_allocations && !i.current_vram_bytes, "leaked rank allocation at close");
+}
+// Near-modulus inputs make both limbs wrap on reduce. Width=8 uses residues
+// beyond 2^53; neither folding to 32 bits nor floating point is exact here.
+uint64_t input(const Layout &l, unsigned rank, unsigned i, unsigned iteration) {
+  return l.prime(i / coeffs) - 3 * l.seed(0) - 10000 + 37 * rank + 2 * i + iteration;
+}
+uint64_t local_result(const Layout &l, unsigned rank, unsigned i, unsigned iteration) {
+  uint64_t x = input(l, rank, i, iteration) + 3 * (l.seed(rank) + i);
+  for (unsigned p = 0; p < 3; ++p) x += weight(ordinal(rank, p), i);
+  return x;
+}
+void run_vm(const Session &s, const Layout &l, unsigned iteration) {
+  std::vector<HefraVmRef *> in, out(l.domain() ? l.ranks * (l.ranks + 2) : 1, nullptr);
+  std::vector<Ref> refs;
+  int64_t shape = elements;
+  for (unsigned r = 0; r < l.ranks; ++r) {
+    HefraHostBufferView v{};
+    auto *ref = hefra_vm_alloc_host_view(l.dtype(), 1, &shape, &v);
+    check(ref, "input allocation");
+    refs.emplace_back(ref, hefra_vm_ref_release);
+    in.push_back(ref);
+    for (unsigned i = 0; i < elements; ++i) {
+      auto x = input(l, r, i, iteration);
+      std::memcpy(static_cast<uint8_t *>(v.data) + i * l.width, &x, l.width);
+    }
+  }
+  HefraHostCallArgs args{nullptr, 0, in.data(), l.ranks, nullptr, 0, out.data(), uint32_t(out.size())};
+  must(hefra_session_invoke(s.get(), 1, &args));
+  for (auto *ref : out) refs.emplace_back(ref, hefra_vm_ref_release);
+  unsigned idx = 0;
+  auto compare = [&](unsigned source, bool reduce) {
+    HefraHostBufferView v{};
+    check(hefra_vm_inspect_host_view(out.at(idx++), &v) && v.dtype == l.dtype() && v.rank == 1 &&
+              v.shape[0] == elements,
+          "download result shape/type mismatch");
+    for (unsigned i = 0; i < elements; ++i) {
+      uint64_t x = 0, expected = local_result(l, source, i, iteration);
+      std::memcpy(&x, static_cast<uint8_t *>(v.data) + i * l.width, l.width);
+      if (reduce) {
+        expected = 0;
+        for (unsigned r = 0; r < l.ranks; ++r)
+          expected = (expected + local_result(l, r, i, iteration)) % l.prime(i / coeffs);
+      }
+      check(x == expected, "view " + to_string(idx - 1) + " element " + to_string(i) + ": got " + to_string(x) +
+                               ", expected " + to_string(expected));
+    }
+  };
+  if (!l.domain())
+    compare(0, false);
+  else
+    for (unsigned r = 0; r < l.ranks; ++r) {
+      compare(l.ranks - 1, false); // broadcast from last ordinal
+      for (unsigned src = 0; src < l.ranks; ++src) compare(src, false);
+      compare(0, true);
+    }
+}
+void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank> &ranks,
+                  bool missing_link = false) {
+  const unsigned n = l.ranks, b = l.bytes();
+  std::fprintf(stderr, "%s sm%u, %u ranks, u%u, transport %u\n", l.sm ? "CUDA" : "CPU", l.sm, n, l.width * 8,
+               l.transport);
+  Bundle bundle(l, elf);
+  Bytes file;
+  must(bundle.serialize(file));
+  auto digest = sha(file);
+  HefraDomainDeployment domain{2, n, ranks.data(), 0, 0, nullptr};
+  auto &p = bundle.params;
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, p.manifest.data(), p.manifest.size(), 9, nparams, p.mounts};
+  if (l.sm && !l.domain()) std::memcpy(d.cuda_uuid, ranks.front().uuid, 16);
+  HefraSessionOptions options{};
+  options.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+  options.struct_size = sizeof(options);
+  options.allow_count = l.domain() ? 7 : 6;
+  options.allowlist = grants;
+  options.bundle_sha256 = digest.data();
+  options.deployment_count = 1;
+  options.deployments = &d;
+  if (l.domain()) {
+    options.domain_count = 1;
+    options.domains = &domain;
+  }
+  auto open = [&]() {
+    HefraSession *s = nullptr;
+    must(hefra_session_open(file.data(), file.size(), &options, &s));
+    return Session(s, hefra_session_destroy);
+  };
+  auto reject = [&](const char *why) {
+    HefraSession *s = nullptr;
+    auto st = hefra_session_open(file.data(), file.size(), &options, &s);
+    Session cleanup(s, hefra_session_destroy);
+    check(st.code && !s, why);
+  };
+  if (missing_link) {
+    reject("p2p silently fell back to staging");
+    return;
+  }
+  HefraSessionExecutable external{};
+  d.executables = &external;
+  reject("accepted external HDS1 launch override");
+  d.executables = nullptr;
+  if (l.domain()) {
+    // Even a *valid* group is not a schedule override, and a pointer is not
+    // equivalent to NULL when collective_count is zero.
+    std::vector<HefraCollectiveOperand> ops(n, {0, 1, 0, 0});
+    HefraSessionCollective group{HEFRA_COLLECTIVE_ALL_GATHER, 0, limbs, n, coeffs, nullptr, ops.data()};
+    domain.collective_count = 1;
+    domain.collectives = &group;
+    reject("accepted collective sidecar override");
+    domain.collective_count = 0;
+    reject("accepted non-null collective override with zero count");
+    domain.collectives = nullptr;
+  }
+  // Each failed invoke quarantines its own session. Both invalid exports
+  // must fail before the first (otherwise valid) range prefix is submitted.
+  for (unsigned fn : {2, 3}) {
+    auto s = open();
+    HefraHostCallArgs a{};
+    check(hefra_session_invoke(s.get(), fn, &a).code,
+          "accepted static override or init_only dispatch during invoke");
+    auto i = inspect(s);
+    check(i.stats.quarantined && i.stats.dispatch_submissions == n, "invalid invoke submitted work");
+    close(s);
+  }
+  auto s = open();
+  Bytes{}.swap(file);
+  auto i = inspect(s);
+  auto reserved = n * (l.arena() + l.workspace() + 3 * b);
+  check(i.rank_count == n && i.transport == l.transport && i.stats.dispatch_submissions == n &&
+            !i.validation_bytes_read && !i.stats.file_bytes_read && i.stats.slot_bytes == 2 * n * b &&
+            i.stats.live_allocations == 5 * n && i.reserved_vram_bytes == (l.sm ? reserved : 0),
+        "incorrect initial reservation/init");
+  constexpr unsigned repeats = 2;
+  for (unsigned j = 0; j < repeats; ++j) run_vm(s, l, j);
+  i = inspect(s);
+  const uint64_t unit = repeats * b;
+  check(i.stats.invocations_completed == repeats && i.stats.parameter_loads == repeats * 3 * n &&
+            i.stats.file_bytes_read == unit * 3 * n && !i.validation_bytes_read &&
+            i.stats.dispatch_submissions == (1 + 3 * repeats) * n,
+        "incorrect dispatch/load counters");
+  // One broadcast, one all-gather, one all-reduce; check the selected
+  // transport, not merely that *some* bytes moved.
+  bool cpu = l.domain() && !l.sm, staged = l.sm && l.transport == HEFRA_PLAN_HOST_STAGED,
+       peer = l.transport == HEFRA_PLAN_P2P;
+  check(i.collective_cpu_copy_bytes == (cpu ? unit * n * (n + 2) : 0) &&
+            i.collective_p2p_bytes == (peer ? unit * (n - 1) * (2 * n + 1) : 0) &&
+            i.collective_local_d2d_bytes == (peer ? unit * (2 * n + 1) : 0) &&
+            i.collective_d2h_bytes == (staged ? unit * (2 * n + 1) : 0) &&
+            i.collective_h2d_bytes == (staged ? unit * n * (n + 2) : 0),
+        "incorrect collective byte accounting/transport");
+  check(i.h2d_bytes == (l.sm ? unit * 4 * n + i.collective_h2d_bytes : 0) &&
+            i.d2h_bytes == (l.sm ? unit * (l.domain() ? n * (n + 2) : 1) + i.collective_d2h_bytes : 0),
+        "incorrect host transfer counters");
+  close(s);
+  const auto final = inspect(s);
+  check(final.stats.dispatch_submissions == i.stats.dispatch_submissions &&
+            final.stats.file_bytes_read == i.stats.file_bytes_read && final.h2d_bytes == i.h2d_bytes &&
+            final.d2h_bytes == i.d2h_bytes && final.reserved_vram_bytes == i.reserved_vram_bytes,
+        "lost reservation or cumulative counters at close");
+}
+// Reuse the S1 write_id export unchanged. This short program mixes static and
+// dynamic sites, uses slot 63 in-place, and checks first-use grouping Q2,Q1,Q2.
+void legacy_image_test(const Bytes &elf) {
+  Layout l{1, 8, 0, HEFRA_PLAN_TRANSPORT_NONE};
+  auto hds = hds_header(l, 3, 4);
+  auto writer = [&](unsigned q, unsigned off, bool fixed, unsigned value) {
+    fields(hds, {6, 0, 0, q, 2, 1, 1, 1, 1, 1, 0, 1, 1, fixed ? embedded : 0});
+    fields(hds, {0, l.fmt()});
+    for (unsigned x : {off, 16u, 16u, 0u}) le(hds, x, 8);
+    fields(hds, {0, 0});
+    name(hds, "write_id");
+    if (fixed) le(hds, value, 8);
+  };
+  writer(0, 0, false, 0);
+  writer(2, 16, true, 9);
+  writer(1, 32, true, 12);
+  writer(2, 16, true, 15);
+  const char *allowed[]{"hal.dispatch", "hal.dispatch_range", "hal.fill_rank", "hal.dispatch_async_c1",
+                        "hal.dispatch_async", "hal.dispatch_range_async", "hal.copy_rank", "hal.fence_await",
+                        "hal.read_i64"};
+  enum { SyncSite, SyncRange, Fill, Dynamic, AsyncSite, Batch, Copy, Await, Read };
+  auto im = text("HIM1");
+  im.push_back(std::size(allowed));
+  const uint8_t nargs[]{1, 2, 7, 4, 3, 4, 8, 1, 2};
+  for (unsigned i = 0; i < std::size(allowed); ++i) {
+    name(im, allowed[i]);
+    im.insert(im.end(), {nargs[i], 0, uint8_t(i == Read), 0});
+  }
+  Body body;
+  body.call(SyncSite, {1});
+  body.call(SyncRange, {2, 1}); // await the implicit chain before switching to explicit fences
+  body.call(Fill, {0, 1, 0, 32, 42, 0, 63});
+  body.call(Dynamic, {0, 5, 63, 63});
+  body.call(AsyncSite, {1, 63, 63});
+  body.call(Batch, {1, 3, 63, 63});
+  body.call(Copy, {0, 0, 8, 1, 8, 8, 63, 63});
+  body.call(Await, {63});
+  body.call(Read, {1, 0}, {8});
+  body.call(Read, {1, 8}, {9});
+  body.call(Read, {0, 24}, {10});
+  body.call(Read, {0, 40}, {11});
+  body.insert(body.end(), {HEFRA_VM_RETURN, 8, 9, 10, 11});
+  auto vm = text("HVM1");
+  vm.insert(vm.end(), {1, 255, 0, 0, 1, 12, 0, 0, 0, 4, 0});
+  le(vm, body.size(), 4);
+  vm.insert(vm.end(), body.begin(), body.end());
+  auto json = plan(l);
+  replace(json, "\"param_index_id\":9,", "");
+  replace(json, "\"slot_bytes\":[\"256\",\"256\"],", "");
+  Bytes p = text(json), index{2, 0, 0, 0}, file;
+  auto x = text(R"({"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})");
+  must(encode({section(1, 1, index), section(2, 2, p), section(3, 3, vm), section(4, 4, im),
+               section(5, 10, hds), section(6, 6, x), section(7, 7, elf)}, file));
+  auto digest = sha(file);
+  HefraSessionOptions o{};
+  o.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+  o.struct_size = sizeof(o);
+  o.bundle_sha256 = digest.data();
+  o.allowlist = allowed;
+  o.allow_count = std::size(allowed);
+  HefraSession *raw;
+  must(hefra_session_open(file.data(), file.size(), &o, &raw));
+  Session s(raw, hefra_session_destroy);
+  std::array<int64_t, 4> result{};
+  HefraHostCallArgs a{nullptr, 0, nullptr, 0, result.data(), 4, nullptr, 0};
+  must(hefra_session_invoke(raw, 0, &a));
+  check(result == std::array<int64_t, 4>{42, 6, 16, 13}, "incorrect ranked fill/copy or scheduled dispatch");
+  close(s);
+}
+#if HEFRA_ENABLE_CUDA
+void cu_ok(CUresult rc) {
+  if (rc == CUDA_SUCCESS) return;
+  const char *s = nullptr;
+  cuGetErrorName(rc, &s);
+  throw std::runtime_error(s ? s : "CUDA probe failed");
+}
+void cuda_cases(int argc, char **argv) {
+  auto rc = cuInit(0);
+  if (rc == CUDA_ERROR_NO_DEVICE) {
+    std::fprintf(stderr, "no visible CUDA device\n");
+    return;
+  }
+  cu_ok(rc);
+  int count;
+  cu_ok(cuDeviceGetCount(&count));
+  bool matched = false;
+  for (int a = 3; a < argc; a += 2) {
+    unsigned sm = std::stoul(argv[a]);
+    std::vector<CUdevice> devices;
+    for (int i = 0; i < count; ++i) {
+      CUdevice dev;
+      int major, minor;
+      cu_ok(cuDeviceGet(&dev, i));
+      cu_ok(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev));
+      cu_ok(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev));
+      if (sm == unsigned(major * 10 + minor)) devices.push_back(dev);
+    }
+    if (devices.empty()) continue;
+    matched = true;
+    auto cubin = image(argv[a + 1]);
+    for (unsigned n = 1; n <= 3 && n <= devices.size(); ++n) {
+      // Search the matching-SM devices rather than assuming 0,1,2 form a
+      // clique. Exercise staging even if none of the directed links work.
+      std::vector<unsigned> selected(n);
+      bool clique = false;
+      for (unsigned j = 0; j < n; ++j) selected[j] = j;
+      for (;;) {
+        clique = true;
+        for (auto i : selected)
+          for (auto j : selected)
+            if (i != j) {
+              int ok;
+              cu_ok(cuDeviceCanAccessPeer(&ok, devices[i], devices[j]));
+              clique &= ok != 0;
+            }
+        if (clique) break;
+        int k = int(n) - 1;
+        while (k >= 0 && selected[k] == devices.size() - n + k) --k;
+        if (k < 0) break;
+        ++selected[k];
+        for (unsigned j = k + 1; j < n; ++j) selected[j] = selected[j - 1] + 1;
+      }
+      std::vector<HefraSessionRank> ranks(n);
+      for (unsigned r = 0; r < n; ++r) {
+        CUuuid id;
+        cu_ok(cuDeviceGetUuid_v2(&id, devices[selected[r]]));
+        ranks[r].logical_rank = logical[r];
+        std::memcpy(ranks[r].uuid, id.bytes, 16);
+      }
+      for (unsigned w : {4, 8}) {
+        session_test({n, w, sm, n == 1 ? HEFRA_PLAN_TRANSPORT_NONE : HEFRA_PLAN_HOST_STAGED}, cubin, ranks);
+        if (n > 1) session_test({n, w, sm, HEFRA_PLAN_P2P}, cubin, ranks, !clique);
+      }
+    }
+  }
+  check(!count || matched, "no CUBIN matches visible SM; configure CMAKE_CUDA_ARCHITECTURES");
+}
+#endif
+} // namespace
+int main(int argc, char **argv) try {
+  check(argc >= 3 && (argc % 2), "expected CPU ELF fixtures and optional (SM CUBIN) pairs");
+  auto elf = image(argv[1]);
+  wire_tests(elf);
+  if (std::string(argv[2]) != "-") legacy_image_test(image(argv[2]));
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  std::vector<HefraSessionRank> ranks(3);
+  for (unsigned r = 0; r < 3; ++r) {
+    ranks[r].logical_rank = logical[r];
+    ranks[r].uuid[0] = r + 1;
+  }
+  for (unsigned width : {4, 8}) {
+    session_test({1, width, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf, ranks);
+    session_test({3, width, 0, HEFRA_PLAN_HOST_STAGED}, elf, ranks);
+  }
+#endif
+#if HEFRA_ENABLE_CUDA
+  cuda_cases(argc, argv);
+#endif
+  return 0;
+} catch (const std::exception &e) {
+  std::fprintf(stderr, "%s\n", e.what());
+  return 1;
+}
+#endif

@@ -134,6 +134,8 @@ struct Dispatch {
   std::vector<HefraBindingSpan> spans;
   std::vector<LengthRule> site_rules; // HDS1 only; never shared by kernel ordinal
   bool init_only = false;
+  bool has_static_constants = false;
+  std::vector<uint64_t> static_constants;
   void check_phase() const;
 
   void record(CommandBuffer cb, const std::vector<uint64_t> &constants) const {
@@ -160,6 +162,12 @@ struct Rank {
     auto cb = std::make_shared<HefraCommandBuffer>(device);
     must(cb->begin());
     return cb;
+  }
+  HefraFence execute(uint32_t q, const HefraFence &wait, CommandBuffer cb) {
+    must(cb->finalize());
+    HefraFence next;
+    must(device->queue_execute(q, wait, std::move(cb), next));
+    return next;
   }
   void submit(CommandBuffer cb, uint32_t q = 0);
   Buffer root(uint64_t i) const {
@@ -189,9 +197,25 @@ struct State {
   std::vector<Rank> ranks;
   std::unique_ptr<Domain> domain;
   std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
-  HefraFence last; // one submission chain, including cross-device queue waits
+  std::vector<Dispatch> sites; // HDS1 global site IDs, independent of logical rank names
+  uint32_t queue_count = 1;
+  std::array<HefraFence, 64> fences{};
+  HefraFence last; // implicit chain used by legacy builtins only
   HefraSessionInspection info{};
   HefraSessionStats &stats = info.stats;
+  uint32_t copy_queue() const { return queue_count > 1 ? 1 : 0; }
+  Rank &rank_at(uint64_t i) {
+    require(i < ranks.size(), "rank ordinal out of range");
+    return ranks[i];
+  }
+  const HefraFence &wait_at(uint64_t i) const {
+    require(i < fences.size(), "wait fence out of range");
+    return fences[i];
+  }
+  HefraFence *signal_at(uint64_t i) {
+    require(i < fences.size(), "signal fence out of range");
+    return i ? &fences[i] : nullptr;
+  }
   ~State() {
     if (hal) hal->drain();
     if (domain && domain->channel) {
@@ -203,10 +227,7 @@ struct State {
   }
 };
 void Rank::submit(CommandBuffer cb, uint32_t q) {
-  must(cb->finalize());
-  HefraFence next;
-  must(device->queue_execute(q, session->last, std::move(cb), next));
-  session->last = std::move(next);
+  session->last = execute(q, session->last, std::move(cb));
 }
 void Dispatch::check_phase() const {
   require(!init_only || rank->session->initializing, "init_only site outside initializer");
@@ -225,66 +246,138 @@ void dispatch(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
     submit_dispatch(*static_cast<Dispatch *>(data), constants);
   });
 }
+// Check both indices before submitting anything. Publish only after producing a
+// distinct result: slot zero discards it; an in-place wait/signal is safe.
+struct FenceEdge {
+  const HefraFence &wait;
+  HefraFence *signal;
+  explicit FenceEdge(State &s) : wait(s.last), signal(&s.last) {} // legacy chain
+  FenceEdge(State &s, uint64_t w, uint64_t f) : wait(s.wait_at(w)), signal(s.signal_at(f)) {}
+  void publish(HefraFence next) const {
+    if (signal) *signal = std::move(next);
+  }
+};
+void join_slots(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<State *>(data);
+    const auto *i = a->i64_args;
+    FenceEdge edge(s, i[1], i[0]);
+    HefraFence merged;
+    must(fence_join(edge.wait, s.wait_at(i[2]), merged));
+    edge.publish(std::move(merged));
+  });
+}
+void await_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<State *>(data);
+    must(s.hal->await(s.wait_at(a->i64_args[0])));
+  });
+}
+template <bool async>
 void dispatch_site(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &rank = *static_cast<Rank *>(data);
-    const uint64_t site = a->i64_args[0]; // negative i64s are out of range as u64
-    require(site < rank.ops.size(), "dispatch site out of range");
-    submit_dispatch(rank.ops[site], {a->i64_args + 1, a->i64_args + a->num_i64_args});
+    auto &s = *static_cast<State *>(data);
+    const auto *i = a->i64_args;
+    require(uint64_t(i[0]) < s.sites.size(), "dispatch site out of range");
+    const auto &op = s.sites[i[0]];
+    const auto end = a->num_i64_args - (async ? 2 : 0);
+    require(end == 1 || !op.has_static_constants, "cannot override static site constants");
+    std::vector<uint64_t> dynamic(i + 1, i + end);
+    const auto &constants = op.has_static_constants ? op.static_constants : dynamic;
+    if constexpr (async) {
+      FenceEdge edge(s, i[end], i[end + 1]);
+      op.check_phase();
+      auto cb = op.rank->begin();
+      op.record(cb, constants);
+      edge.publish(op.rank->execute(op.queue, edge.wait, std::move(cb)));
+      ++s.stats.dispatch_submissions;
+    } else {
+      submit_dispatch(op, constants);
+    }
   });
 }
+template <bool async>
 void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &rank = *static_cast<Rank *>(data);
+    auto &s = *static_cast<State *>(data);
     const uint64_t start = a->i64_args[0], count = a->i64_args[1];
-    require(start < rank.ops.size() && count && count <= 16384 && count <= rank.ops.size() - start,
+    require(start < s.sites.size() && count && count <= (async ? 262144 : 16384) && count <= s.sites.size() - start,
             "invalid dispatch site range");
     for (uint64_t i = start; i < start + count; ++i) {
-      rank.ops[i].check_phase(); // reject the entire range before submitting its prefix
-      require(!rank.ops[i].constant_count, "dispatch_range site requires constants");
+      const auto &op = s.sites[i];
+      op.check_phase(); // reject the entire range before submitting its prefix
+      require(!op.constant_count || op.has_static_constants, "dispatch_range site requires constants");
     }
-    for (uint64_t i = start; i < start + count; ++i) {
-      submit_dispatch(rank.ops[i], {});
-      // Surface even a workgroup failure before admitting the next site.
-      must(rank.session->hal->await(rank.session->last));
+    if constexpr (async) {
+      FenceEdge edge(s, a->i64_args[2], a->i64_args[3]);
+      const HefraFence wait = edge.wait;
+      struct Batch { Rank *rank; uint32_t queue; CommandBuffer cb; };
+      std::vector<Batch> batches; // submit in first-use order, NOT key order
+      std::map<std::pair<Rank *, uint32_t>, size_t> indices;
+      for (uint64_t i = start; i < start + count; ++i) {
+        const auto &op = s.sites[i];
+        auto [it, fresh] = indices.try_emplace({op.rank, op.queue}, batches.size());
+        if (fresh) batches.push_back({op.rank, op.queue, op.rank->begin()});
+        op.record(batches[it->second].cb, op.static_constants);
+      }
+      HefraFence merged;
+      for (auto &batch : batches) {
+        auto part = batch.rank->execute(batch.queue, wait, std::move(batch.cb));
+        must(fence_join(merged, part, merged));
+      }
+      edge.publish(std::move(merged));
+      s.stats.dispatch_submissions += count;
+    } else {
+      for (uint64_t i = start; i < start + count; ++i) {
+        const auto &op = s.sites[i];
+        submit_dispatch(op, op.static_constants);
+        // Surface even a workgroup failure before admitting the next legacy site.
+        must(s.hal->await(s.last));
+      }
     }
   });
 }
-void copy(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+// Ranked variants take a leading ordinal. Legacy imports carry their Rank in
+// the linker's user_data and use the session-wide implicit dependency chain.
+template <bool ranked>
+Rank &call_rank(void *data, const int64_t *&args) {
+  if constexpr (ranked) return static_cast<State *>(data)->rank_at(*args++);
+  else return *static_cast<Rank *>(data);
+}
+template <bool copying, bool ranked>
+void buffer_op(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &rank = *static_cast<Rank *>(data);
+    const auto *i = a->i64_args;
+    auto &rank = call_rank<ranked>(data, i);
+    auto &s = *rank.session;
+    constexpr unsigned nargs = copying ? 5 : 4;
+    auto edge = ranked ? FenceEdge(s, i[nargs], i[nargs + 1]) : FenceEdge(s);
     auto cb = rank.begin();
-    const auto *i = a->i64_args;
-    must(cb->copy_buffer(rank.root(i[0]), i[1], rank.root(i[2]), i[3], i[4]));
-    rank.submit(std::move(cb));
+    if constexpr (copying)
+      must(cb->copy_buffer(rank.root(i[0]), i[1], rank.root(i[2]), i[3], i[4]));
+    else
+      must(cb->fill_buffer(rank.root(i[0]), i[1], i[2], i[3]));
+    edge.publish(rank.execute(ranked && copying ? s.copy_queue() : 0, edge.wait, std::move(cb)));
   });
 }
-void fill(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
-  *out = guard([&] {
-    auto &s = *static_cast<Rank *>(data);
-    auto cb = s.begin();
-    const auto *i = a->i64_args;
-    must(cb->fill_buffer(s.root(i[0]), i[1], i[2], i[3]));
-    s.submit(std::move(cb));
-  });
-}
-// Synchronous to the caller; the DMA and its retained storage belong to the
-// actual HAL stream, never the legacy default stream. Host views are pageable
-// (the driver may stage synchronously); large parameter loads use the ring.
-void host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host, size_t n, bool upload) {
+// Capture both owners until HAL confirms DMA completion. Host views may be
+// pageable (driver staging); large parameter loads use the pinned ring.
+HefraFence host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host, size_t n, bool upload,
+                     uint32_t q, const HefraFence &wait) {
   require(off <= b->byte_length && n <= b->byte_length - off, "host transfer outside buffer");
   auto &session = *s.session;
-  must(session.hal->await(session.last));
-  if (!n) return;
   auto p = static_cast<uint8_t *>(b->device_ptr) + off;
   if (!s.device->is_cuda()) {
+    must(session.hal->await(wait));
+    if (!n) return {};
     if (upload)
       std::memcpy(p, host.get(), n);
     else
       std::memcpy(host.get(), p, n);
-    return;
+    return {};
   }
 #if HEFRA_ENABLE_CUDA
+  if (!n) return wait;
   auto cb = s.begin();
   must(cb->callback([host, b, p, n, upload](void *stream) {
     const auto dev = reinterpret_cast<CUdeviceptr>(p);
@@ -292,9 +385,9 @@ void host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host, size
     auto rc = upload ? cuMemcpyHtoDAsync(dev, host.get(), n, st) : cuMemcpyDtoHAsync(host.get(), dev, n, st);
     return rc == CUDA_SUCCESS ? status() : status(HEFRA_STATUS_DEVICE_ERROR, "CUDA host transfer failed");
   }));
-  s.submit(std::move(cb));
-  must(session.hal->await(session.last));
+  auto next = s.execute(q, wait, std::move(cb));
   (upload ? session.info.h2d_bytes : session.info.d2h_bytes) += n;
+  return next;
 #else
   throw status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend disabled");
 #endif
@@ -303,17 +396,26 @@ void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
   *out = guard([&] {
     auto &s = *static_cast<Rank *>(data);
     auto word = std::make_shared<int64_t>();
-    host_copy(s, s.root(a->i64_args[0]), a->i64_args[1], word, sizeof(*word), false);
+    auto &st = *s.session;
+    st.last = host_copy(s, s.root(a->i64_args[0]), a->i64_args[1], word, sizeof(*word), false, 0, st.last);
+    must(st.hal->await(st.last));
     a->i64_rets[0] = *word;
   });
 }
-template <bool upload>
+template <bool upload, bool ranked = false>
 void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &s = *static_cast<Rank *>(data);
+    auto *i = a->i64_args;
+    auto &rank = call_rank<ranked>(data, i);
+    auto &s = *rank.session;
+    auto edge = ranked ? FenceEdge(s, i[2], upload ? i[3] : 0) : FenceEdge(s);
+    auto root = rank.root(i[0]);
     HefraHostBufferView view{};
     auto *ref = a->ref_args[0];
     require(ctx->inspect_host_view(ref, &view), "invalid host view");
+    const uint64_t offset = i[1];
+    require(offset <= root->byte_length && view.byte_length <= root->byte_length - offset,
+            "host view exceeds resource");
     if (!upload) {
       const auto shape = view;
       ref = ctx->alloc_host_view(ctx->runtime, shape.dtype, shape.rank, shape.shape, &view);
@@ -322,17 +424,21 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     }
     hefra_vm_ref_retain(ref);
     std::shared_ptr<HefraVmRef> lease(ref, hefra_vm_ref_release);
-    host_copy(s, s.root(a->i64_args[0]), a->i64_args[1], std::shared_ptr<void>(lease, view.data),
-              view.byte_length, upload);
+    auto next = host_copy(rank, root, offset, std::shared_ptr<void>(lease, view.data), view.byte_length,
+                          upload, ranked ? s.copy_queue() : 0, edge.wait);
+    if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
+    edge.publish(std::move(next));
   });
 }
-template <bool explicit_slot>
+template <bool explicit_slot, bool async = false>
 void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
-    auto &rank = *static_cast<Rank *>(data);
+    const auto *args = a->i64_args;
+    auto &rank = call_rank<async>(data, args);
     auto &s = *rank.session;
-    uint64_t i = a->i64_args[0];
-    uint64_t slot = explicit_slot ? uint64_t(a->i64_args[1]) : i;
+    auto edge = async ? FenceEdge(s, args[2], args[3]) : FenceEdge(s);
+    uint64_t i = args[0];
+    uint64_t slot = explicit_slot ? uint64_t(args[1]) : i;
     require(i < s.params.size() && slot < rank.slot_count(), "parameter ordinal or slot out of range");
     const auto &param = s.params[i];
     auto dst = rank.root(2 + slot);
@@ -348,8 +454,8 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
       dst = std::move(typed);
     }
     HefraFence next;
-    must(s.store.async_load_spans(rank.device, 0, param, s.last, dst, next));
-    s.last = std::move(next);
+    must(s.store.async_load_spans(rank.device, async ? s.copy_queue() : 0, param, edge.wait, dst, next));
+    edge.publish(std::move(next));
     ++s.stats.parameter_loads;
   });
 }
@@ -375,53 +481,82 @@ void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDepl
     }
   }
 }
+void run_collective(Group &g) {
+  auto &s = *g.session;
+  g.call.seq_id = s.domain->next_sequence;
+  HefraChannelBytes b{};
+  must(hefra_channel_collective(s.domain->channel, &g.call, &b)); // synchronous completion
+  ++s.domain->next_sequence;
+  s.info.collective_cpu_copy_bytes += b.cpu_copy;
+  s.info.collective_local_d2d_bytes += b.local_d2d;
+  s.info.collective_p2p_bytes += b.p2p;
+  s.info.collective_d2h_bytes += b.d2h;
+  s.info.collective_h2d_bytes += b.h2d;
+  s.info.d2h_bytes += b.d2h;
+  s.info.h2d_bytes += b.h2d;
+}
 void collective(const HefraHostCallContext *, const HefraHostCallArgs *, void *data, HefraStatus *out) {
   *out = guard([&] {
     auto &g = *static_cast<Group *>(data);
-    auto &s = *g.session;
-    must(s.hal->drain()); // ready_event=null is now valid on every rank
-    g.call.seq_id = s.domain->next_sequence;
-    HefraChannelBytes b{};
-    must(hefra_channel_collective(s.domain->channel, &g.call, &b)); // synchronous completion
-    ++s.domain->next_sequence;
-    s.info.collective_cpu_copy_bytes += b.cpu_copy;
-    s.info.collective_local_d2d_bytes += b.local_d2d;
-    s.info.collective_p2p_bytes += b.p2p;
-    s.info.collective_d2h_bytes += b.d2h;
-    s.info.collective_h2d_bytes += b.h2d;
-    s.info.d2h_bytes += b.d2h;
-    s.info.h2d_bytes += b.h2d;
+    must(g.session->hal->drain()); // legacy collective is a global barrier
+    run_collective(g);
+  });
+}
+void collective_async(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<State *>(data);
+    const auto *i = a->i64_args;
+    require(uint64_t(i[0]) < s.domain->groups.size(), "collective group out of range");
+    FenceEdge edge(s, i[1], i[2]);
+    must(s.hal->await(edge.wait)); // channel owns its comm streams; no barrier on unrelated work
+    run_collective(s.domain->groups[i[0]]);
+    edge.publish({});
   });
 }
 void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
-                const HefraSessionOptions &o, bool scheduled) {
+                const HefraSessionOptions &o, bool scheduled, bool embedded_hcg) {
   std::vector<VmBuiltin> local;
   std::deque<std::string> names; // stable until vm_prepare copies the linked signatures
   for (auto &rank : s.ranks) {
     auto name = [&](const char *base) { return names.emplace_back(base + rank.suffix).c_str(); };
-    local.push_back({name("hal.fill"), 4, 0, fill, &rank});
-    local.push_back({name("hal.copy"), 5, 0, copy, &rank});
+    local.push_back({name("hal.fill"), 4, 0, buffer_op<false, false>, &rank});
+    local.push_back({name("hal.copy"), 5, 0, buffer_op<true, false>, &rank});
     local.push_back({name("hal.read_i64"), 2, 1, read_i64, &rank});
     local.push_back({name("param.load"), 1, 0, load_param_slot<false>, &rank});
     local.push_back({name("param.load_slot"), 2, 0, load_param_slot<true>, &rank});
     local.push_back({name("hal.upload"), 2, 0, view_io<true>, &rank, 1, 0});
     local.push_back({name("hal.download_like"), 2, 0, view_io<false>, &rank, 1, 1});
-    if (scheduled) {
-      local.push_back({"hal.dispatch", 1, 0, dispatch_site, &rank});
-      for (uint32_t k = 1; k <= 4; ++k) {
-        names.emplace_back("hal.dispatch_c" + std::to_string(k));
-        local.push_back({names.back().c_str(), 1 + k, 0, dispatch_site, &rank});
-      }
-      local.push_back({"hal.dispatch_range", 2, 0, dispatch_range, &rank});
-    } else {
+    if (!scheduled) {
       prepare_dispatch(rank, p, d);
       for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
     }
   }
+  local.push_back({"hal.fence_join", 3, 0, join_slots, &s});
+  local.push_back({"hal.fence_await", 1, 0, await_slot, &s});
+  local.push_back({"param.load_slot_async", 5, 0, load_param_slot<true, true>, &s});
+  local.push_back({"hal.upload_rank", 5, 0, view_io<true, true>, &s, 1, 0});
+  local.push_back({"hal.download_like_rank", 4, 0, view_io<false, true>, &s, 1, 1});
+  local.push_back({"hal.copy_rank", 8, 0, buffer_op<true, true>, &s});
+  local.push_back({"hal.fill_rank", 7, 0, buffer_op<false, true>, &s});
+  if (scheduled) {
+    local.push_back({"hal.dispatch", 1, 0, dispatch_site<false>, &s});
+    local.push_back({"hal.dispatch_async", 3, 0, dispatch_site<true>, &s});
+    local.push_back({"hal.dispatch_range", 2, 0, dispatch_range<false>, &s});
+    local.push_back({"hal.dispatch_range_async", 4, 0, dispatch_range<true>, &s});
+    for (uint32_t k = 1; k <= 4; ++k) {
+      names.emplace_back("hal.dispatch_c" + std::to_string(k));
+      local.push_back({names.back().c_str(), 1 + k, 0, dispatch_site<false>, &s});
+      names.emplace_back("hal.dispatch_async_c" + std::to_string(k));
+      local.push_back({names.back().c_str(), 3 + k, 0, dispatch_site<true>, &s});
+    }
+  }
   if (s.domain) {
-    for (size_t i = 0; i < s.domain->groups.size(); ++i) {
-      names.emplace_back("hal.collective." + std::to_string(i));
-      local.push_back({names.back().c_str(), 0, 0, collective, &s.domain->groups[i]});
+    local.push_back({"hal.collective_async", 3, 0, collective_async, &s});
+    if (!embedded_hcg) {
+      for (size_t i = 0; i < s.domain->groups.size(); ++i) {
+        names.emplace_back("hal.collective." + std::to_string(i));
+        local.push_back({names.back().c_str(), 0, 0, collective, &s.domain->groups[i]});
+      }
     }
   }
   auto code = section(v, p.vm_code_id), imports = section(v, p.imports_id), ro = section(v, p.rodata_id);
@@ -487,7 +622,7 @@ void bind_spans(Dispatch &op, const HefraSessionKernel &c, uint32_t residue, std
     bool persistent = b.resource == HEFRA_RESOURCE_PERSISTENT;
     Buffer root;
     if (persistent) {
-      require(op.exe && op.rank->persistent && b.length, "persistent binding requires HDS1 v2 and reserved storage");
+      require(op.exe && op.rank->persistent && b.length, "persistent binding requires HDS1 v2+ and reserved storage");
       const auto &access = op.exe->kernels[op.ordinal].access;
       require(j < access.size() && (access[j] == HEFRA_BINDING_RO || op.init_only),
               "persistent write requires an init_only site");
@@ -510,33 +645,39 @@ std::string materialize(State &s, HefraBundleSection image) {
   s.files.push_back(std::make_unique<ImageFile>());
   return s.files.back()->materialize(image);
 }
-void load_schedule(Rank &s, const Verified &v, const HefraBundleMetadata &p, const DispatchTable &table) {
-  std::map<uint32_t, Executable> images;
+void load_schedule(State &s, const Verified &v, const HefraBundleMetadata &p, const DispatchTable &table) {
+  std::vector<std::map<uint32_t, Executable>> images(s.ranks.size());
   for (uint32_t i = 0; i < p.exec_meta_count; ++i) {
     const auto id = p.exec_meta_ids[i];
     auto image = section(v, metadata(v, id).image_id);
-    if (s.device->is_cuda()) {
+    if (p.resources.device_kind == HEFRA_PLAN_CUDA) {
       const auto *meta = cuda_meta_table(*v, id);
       require(meta && image.kind == HEFRA_SECTION_CUDA_CUBIN, "scheduled CUDA image/metadata missing");
-      must(load_scheduled_cuda_cubin(s.device, image.data, image.length, meta->kernels.data(),
-                                     uint32_t(meta->kernels.size()), images[id]));
+      for (size_t r = 0; r < s.ranks.size(); ++r)
+        must(load_scheduled_cuda_cubin(s.ranks[r].device, image.data, image.length, meta->kernels.data(),
+                                       uint32_t(meta->kernels.size()), images[r][id]));
     } else {
-      auto path = materialize(*s.session, image);
-      must(load_scheduled_cpu_dso(s.device, path.c_str(), table.cpu_target_hash, images[id]));
+      auto path = materialize(s, image);
+      for (size_t r = 0; r < s.ranks.size(); ++r)
+        must(load_scheduled_cpu_dso(s.ranks[r].device, path.c_str(), table.cpu_target_hash, images[r][id]));
     }
   }
-  s.ops.reserve(table.sites.size());
+  s.sites.reserve(table.sites.size());
   for (const auto &site : table.sites) {
-    auto op = make_dispatch(s, site.launch, site.kernel_ordinal);
+    auto &rank = s.rank_at(site.rank);
+    auto op = make_dispatch(rank, site.launch, site.kernel_ordinal);
     op.init_only = site.init_only;
-    op.exe = images.at(site.exec_meta_id);
+    op.has_static_constants = site.has_static_constants;
+    op.static_constants = site.static_constants;
+    op.exe = images[site.rank].at(site.exec_meta_id);
     require(op.ordinal < op.exe->kernels.size() && site.entry_name == op.exe->kernels[op.ordinal].name,
             "scheduled export ordinal/entry_name mismatch");
     bind_spans(op, site.launch, p.residue_format, op.site_rules);
-    // Record (never submit) exactly the same command as the builtin, with
-    // zero-valued constants. No probe or borrowed bundle views survive open.
-    op.record(s.begin(), std::vector<uint64_t>(op.constant_count));
-    s.ops.push_back(std::move(op));
+    // Dry-run the actual constants if known. Only dynamic minima must be
+    // deferred to invoke. No probe or borrowed bundle view survives open.
+    if (op.has_static_constants) op.record(rank.begin(), op.static_constants);
+    else op.record(rank.begin(), std::vector<uint64_t>(op.constant_count));
+    s.sites.push_back(std::move(op));
   }
 }
 void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
@@ -595,7 +736,8 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
     const auto &o = c.operands[i];
     auto span = [&](uint32_t id, uint64_t off, size_t bytes) {
       Buffer root = s.ranks[i].root(id), sub;
-      require(id < 2 || root->format == fmt, "collective parameter slot has wrong format");
+      require(id < 2 || root->format == fmt || s.ranks[i].reusable_slots,
+              "collective parameter slot has wrong format");
       must(root->subspan(off, bytes, fmt, sub));
       g.pins.push_back(sub);
       return sub;
@@ -663,12 +805,16 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   auto p = metadata(v, id);
   std::vector<HefraSessionExecutable> embedded;
   const auto *schedule = dispatch_table(*v, id);
+  const auto *cg = collective_table(*v, id);
+  if (cg) require(mapping && !mapping->collective_count && !mapping->collectives,
+                  "embedded collective table requires rank mapping without collective overrides");
   if (schedule) {
-    require(!mapping, "HDS1 requires a single device");
+    require(!mapping || schedule->version == 3, "HDS1 v1/v2 require a single device");
     if (p.resources.device_kind == HEFRA_PLAN_CUDA) {
       require(o.bundle_sha256 && !d.exec_count && !d.executables, "CUDA schedule requires trusted digest and no overrides");
-      require(d.plan_id == id && std::any_of(std::begin(d.cuda_uuid), std::end(d.cuda_uuid), [](uint8_t b) { return b; }),
-              "CUDA schedule requires a trusted nonzero UUID");
+      if (!mapping)
+        require(d.plan_id == id && std::any_of(std::begin(d.cuda_uuid), std::end(d.cuda_uuid), [](uint8_t b) { return b; }),
+                "CUDA schedule requires a trusted nonzero UUID");
     } else {
       check_embedded_cpu(o, d, schedule->cpu_target_hash);
     }
@@ -679,6 +825,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   const auto &r = p.resources;
   auto s = std::make_unique<State>();
+  s->queue_count = r.queue_count;
   s->stats.plan_id = id;
   s->stats.device_kind = r.device_kind;
   HefraPlanDomain topology{};
@@ -694,7 +841,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
                 mapping->collective_count <= 4096 && (!mapping->collective_count || mapping->collectives),
             "invalid domain sidecar");
     s->domain = std::make_unique<Domain>();
-    s->domain->groups.resize(mapping->collective_count);
+    s->domain->groups.resize(cg ? cg->groups.size() : mapping->collective_count);
   }
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
     s->ranks[i].session = s.get();
@@ -705,7 +852,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
       require(std::memcmp(rank.uuid, mapping->ranks[j].uuid, 16) != 0, "duplicate rank UUID");
     s->ranks[i].suffix = ".rank." + std::to_string(rank.logical_rank);
   }
-  prepare_vm(*s, v, p, d, o, schedule != nullptr); // allowlist, link and verify; no callbacks or VM execution
+  prepare_vm(*s, v, p, d, o, schedule != nullptr, cg != nullptr); // allowlist, link and verify; no callbacks or VM execution
   s->hal = std::make_unique<HalRuntime>(r.event_capacity);
   std::vector<int32_t> ordinals;
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
@@ -735,14 +882,14 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   for (auto &rank : s->ranks) {
     reserve(rank, r, persistent_bytes(*v, id), physical_slot_bytes(*v, id));
-    if (schedule)
-      load_schedule(rank, v, p, *schedule);
-    else
-      load_code(rank, v, p, d);
+    if (!schedule) load_code(rank, v, p, d);
   }
-  if (mapping)
-    for (uint32_t i = 0; i < mapping->collective_count; ++i)
-      link_group(*s, s->domain->groups[i], mapping->collectives[i], HefraBindingFormat(p.residue_format));
+  if (schedule) load_schedule(*s, v, p, *schedule);
+  if (mapping) {
+    const auto *groups = cg ? cg->groups.data() : mapping->collectives;
+    for (size_t i = 0; i < s->domain->groups.size(); ++i)
+      link_group(*s, s->domain->groups[i], groups[i], HefraBindingFormat(p.residue_format));
+  }
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
   {
     struct InitializeScope {
@@ -753,6 +900,8 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     must(vm_initialize(s->vm.get()));
   }
   must(s->hal->drain());
+  s->fences.fill({});
+  s->last = {};
   return s;
 }
 } // namespace
@@ -856,6 +1005,8 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
     });
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
+    st.fences.fill({});
+    st.last = {};
     auto elapsed = std::chrono::steady_clock::now() - start;
     st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
     if (vm_status.code || hw_status.code) {
