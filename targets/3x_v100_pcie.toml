@@ -1,0 +1,125 @@
+# Tesla V100-SXM2-32GB: NVLink inactive; every GPU pair is PIX (same PCIe switch).
+schema_version = 1
+name = "3x_v100_pcie"
+spmd_multi_node = false
+
+[[devices]]
+id = "cpu"
+backend = "cpu"
+exec_targets = ["llvm-cpu"]
+node_id = 0
+profile = "xeon_8480"
+limits = { memory_bytes = 274_877_906_944, compute_units = 64, queues = 2 }
+
+[[devices]]
+id = "gpu0"
+backend = "cuda"
+exec_targets = ["cuda-sm70"]
+node_id = 0
+profile = "v100_sxm2"
+limits = { memory_bytes = 34_359_738_368, compute_units = 80, shared_mem_per_block = 98_304, queues = 3 }
+
+[[devices]]
+id = "gpu1"
+backend = "cuda"
+exec_targets = ["cuda-sm70"]
+node_id = 0
+profile = "v100_sxm2"
+limits = { memory_bytes = 34_359_738_368, compute_units = 80, shared_mem_per_block = 98_304, queues = 3 }
+
+[[devices]]
+id = "gpu2"
+backend = "cuda"
+exec_targets = ["cuda-sm70"]
+node_id = 0
+profile = "v100_sxm2"
+limits = { memory_bytes = 34_359_738_368, compute_units = 80, shared_mem_per_block = 98_304, queues = 3 }
+
+[[collective_domains]]
+id = "gpu_mesh"
+ordered_members = ["gpu0", "gpu1", "gpu2"]
+transport = "p2p"
+
+[[links]]
+src = "gpu0"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie3_pix_x16"
+
+[[links]]
+src = "gpu0"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu0"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"
+
+[[links]]
+src = "gpu1"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu1"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"
+
+[[links]]
+src = "gpu2"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu2"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie3_x16"

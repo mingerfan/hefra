@@ -575,6 +575,25 @@ class _Plan:
         *ops, ret = _ops(b)
         require(ret.name == 'func.return', 'expected func.return')
         rescales = {o.operands[0] for o in ops if o.name == 'fhe.rescale_next'}
+        if rescales:
+            # A linear reduction of products can share one trailing rescale. Do
+            # not pull steady-scale values (in particular residuals) into it.
+            linear = {'fhe.add', 'fhe.sub', 'fhe.neg', 'fhe.rotate', 'fhe.conjugate'}
+            pre_rescale, uses = set(), {}
+            for op in (*ops, ret):
+                for v in op.operands:
+                    uses.setdefault(v, []).append(op)
+                if (op.name in ('fhe.mul_plain', 'fhe.relin') or
+                        op.name in linear and all(v in pre_rescale for v in op.operands)):
+                    pre_rescale.add(op.result)
+
+            # Only defer if every consumer agrees. func.return is a use too,
+            # so an independently observed product keeps its ordinary scale.
+            for op in reversed(ops):
+                if op.name in linear and op.result in rescales and op.result in pre_rescale:
+                    if all(u.name == 'fhe.rescale_next' or (len(u.results) == 1 and u.result in rescales)
+                           for v in op.operands for u in uses[v]):
+                        rescales.update(op.operands)
         explicit = rescales | {o.operands[0] for o in ops if o.name == 'fhe.relin'}
         with ir.InsertionPoint(entry):
             for op in ops:
