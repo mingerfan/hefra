@@ -133,6 +133,8 @@ struct Dispatch {
   Executable exe;
   std::vector<HefraBindingSpan> spans;
   std::vector<LengthRule> site_rules; // HDS1 only; never shared by kernel ordinal
+  bool init_only = false;
+  void check_phase() const;
 
   void record(CommandBuffer cb, const std::vector<uint64_t> &constants) const {
     require(constants.size() == constant_count, "dispatch site constant count mismatch");
@@ -149,7 +151,10 @@ struct Rank {
   State *session = nullptr;
   Device device;
   std::string suffix;
-  std::vector<Buffer> roots;
+  std::vector<Buffer> roots; // arena, workspace, physical parameter slots
+  Buffer persistent; // deliberately unreachable through root() / VM transfer builtins
+  bool reusable_slots = false;
+  size_t slot_count() const { return roots.size() - 2; }
   std::vector<Dispatch> ops;
   CommandBuffer begin() {
     auto cb = std::make_shared<HefraCommandBuffer>(device);
@@ -179,6 +184,8 @@ struct State {
   std::vector<std::unique_ptr<ImageFile>> files;
   HefraParamStore store;
   std::vector<HefraParamRequirement> params;
+  std::vector<HefraBindingFormat> param_formats; // validated against the trusted mounts
+  bool initializing = false;
   std::vector<Rank> ranks;
   std::unique_ptr<Domain> domain;
   std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
@@ -201,7 +208,11 @@ void Rank::submit(CommandBuffer cb, uint32_t q) {
   must(device->queue_execute(q, session->last, std::move(cb), next));
   session->last = std::move(next);
 }
+void Dispatch::check_phase() const {
+  require(!init_only || rank->session->initializing, "init_only site outside initializer");
+}
 void submit_dispatch(const Dispatch &op, const std::vector<uint64_t> &constants) {
+  op.check_phase();
   auto cb = op.rank->begin();
   op.record(cb, constants);
   op.rank->submit(std::move(cb), op.queue);
@@ -228,8 +239,10 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
     const uint64_t start = a->i64_args[0], count = a->i64_args[1];
     require(start < rank.ops.size() && count && count <= 16384 && count <= rank.ops.size() - start,
             "invalid dispatch site range");
-    for (uint64_t i = start; i < start + count; ++i)
+    for (uint64_t i = start; i < start + count; ++i) {
+      rank.ops[i].check_phase(); // reject the entire range before submitting its prefix
       require(!rank.ops[i].constant_count, "dispatch_range site requires constants");
+    }
     for (uint64_t i = start; i < start + count; ++i) {
       submit_dispatch(rank.ops[i], {});
       // Surface even a workgroup failure before admitting the next site.
@@ -313,14 +326,29 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
               view.byte_length, upload);
   });
 }
-void load_param(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+template <bool explicit_slot>
+void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
     auto &rank = *static_cast<Rank *>(data);
     auto &s = *rank.session;
     uint64_t i = a->i64_args[0];
-    require(i < s.params.size(), "parameter ordinal out of range");
+    uint64_t slot = explicit_slot ? uint64_t(a->i64_args[1]) : i;
+    require(i < s.params.size() && slot < rank.slot_count(), "parameter ordinal or slot out of range");
+    const auto &param = s.params[i];
+    auto dst = rank.root(2 + slot);
+    require(param.slot_bytes <= dst->byte_length, "parameter exceeds slot capacity");
+    for (const auto &span : param.spans)
+      require(span.dst_byte_offset <= dst->byte_length && span.byte_length <= dst->byte_length - span.dst_byte_offset,
+              "parameter span exceeds slot capacity");
+    // ParamStore validates the destination format too. Type only the required
+    // prefix: a reusable raw slot can be larger than a whole number of elements.
+    if (rank.reusable_slots && dst->format != s.param_formats[i]) {
+      Buffer typed;
+      must(dst->subspan(0, param.slot_bytes, s.param_formats[i], typed));
+      dst = std::move(typed);
+    }
     HefraFence next;
-    must(s.store.async_load_spans(rank.device, 0, s.params[i], s.last, rank.root(i + 2), next));
+    must(s.store.async_load_spans(rank.device, 0, param, s.last, dst, next));
     s.last = std::move(next);
     ++s.stats.parameter_loads;
   });
@@ -374,7 +402,8 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     local.push_back({name("hal.fill"), 4, 0, fill, &rank});
     local.push_back({name("hal.copy"), 5, 0, copy, &rank});
     local.push_back({name("hal.read_i64"), 2, 1, read_i64, &rank});
-    local.push_back({name("param.load"), 1, 0, load_param, &rank});
+    local.push_back({name("param.load"), 1, 0, load_param_slot<false>, &rank});
+    local.push_back({name("param.load_slot"), 2, 0, load_param_slot<true>, &rank});
     local.push_back({name("hal.upload"), 2, 0, view_io<true>, &rank, 1, 0});
     local.push_back({name("hal.download_like"), 2, 0, view_io<false>, &rank, 1, 1});
     if (scheduled) {
@@ -418,43 +447,57 @@ void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, con
     require(m.manifest_entry < catalog.size() && m.binding_format <= HEFRA_FORMAT_F32_LE,
             "bad trusted mount");
     must(s.store.mount_file(catalog[m.manifest_entry].descriptor, m.immutable_path));
-    must(s.store.validate(s.params[i], HefraBindingFormat(m.binding_format)));
+    auto format = HefraBindingFormat(m.binding_format);
+    must(s.store.validate(s.params[i], format));
+    s.param_formats.push_back(format);
   }
 }
 void add_bytes(uint64_t &total, uint64_t n) {
   require(n <= UINT64_MAX - total, "aggregate resource size overflow");
   total += n;
 }
-void reserve(Rank &s, const HefraPlanResources &r, const HefraPlanDeployment &d) {
+void reserve(Rank &s, const HefraPlanResources &r, uint64_t persistent_size, const std::vector<uint64_t> *slots) {
   auto &session = *s.session;
-  s.roots.resize(2 + session.params.size());
-  auto allocate = [&](size_t i, uint64_t bytes, HefraBindingFormat fmt, uint64_t &counter) {
-    if (!bytes) return;
-    must(s.device->allocate(bytes, r.arena_alignment,
-                            HEFRA_BUFFER_USAGE_TRANSFER | HEFRA_BUFFER_USAGE_DISPATCH_RO |
-                                HEFRA_BUFFER_USAGE_DISPATCH_RW |
-                                (session.domain ? HEFRA_BUFFER_USAGE_COLLECTIVE : 0u),
-                            fmt, s.roots[i]));
-    add_bytes(counter, s.roots[i]->byte_length);
-    if (s.device->is_cuda()) add_bytes(session.info.reserved_vram_bytes, s.roots[i]->byte_length);
-  };
-  allocate(0, r.arena_bytes, HEFRA_FORMAT_RAW_BYTES, session.stats.arena_bytes);
-  allocate(1, r.workspace_bytes, HEFRA_FORMAT_RAW_BYTES, session.stats.workspace_bytes);
-  for (size_t i = 0; i < session.params.size(); ++i)
-    allocate(2 + i, session.params[i].slot_bytes, HefraBindingFormat(d.mounts[i].binding_format),
-             session.stats.slot_bytes);
+  s.reusable_slots = slots != nullptr;
+  s.roots.resize(2 + (slots ? slots->size() : session.params.size()));
   auto cb = s.begin();
-  for (auto &b : s.roots)
-    if (b) must(cb->fill_buffer(b, 0, b->byte_length, 0));
+  auto allocate = [&](Buffer &dst, uint64_t bytes, HefraBindingFormat fmt, uint32_t extra_usage = 0) {
+    if (!bytes) return;
+    must(s.device->allocate(bytes, r.arena_alignment, HEFRA_BUFFER_USAGE_TRANSFER | HEFRA_BUFFER_USAGE_DISPATCH_RO |
+                                HEFRA_BUFFER_USAGE_DISPATCH_RW | extra_usage, fmt, dst));
+    if (s.device->is_cuda()) add_bytes(session.info.reserved_vram_bytes, bytes);
+    must(cb->fill_buffer(dst, 0, bytes, 0));
+  };
+  auto usage = session.domain ? HEFRA_BUFFER_USAGE_COLLECTIVE : 0u;
+  allocate(s.persistent, persistent_size, HEFRA_FORMAT_RAW_BYTES);
+  allocate(s.roots[0], r.arena_bytes, HEFRA_FORMAT_RAW_BYTES, usage);
+  add_bytes(session.stats.arena_bytes, r.arena_bytes);
+  allocate(s.roots[1], r.workspace_bytes, HEFRA_FORMAT_RAW_BYTES, usage);
+  add_bytes(session.stats.workspace_bytes, r.workspace_bytes);
+  for (size_t i = 0; i < s.slot_count(); ++i) {
+    auto bytes = slots ? (*slots)[i] : session.params[i].slot_bytes;
+    allocate(s.roots[2 + i], bytes, slots ? HEFRA_FORMAT_RAW_BYTES : session.param_formats[i], usage);
+    add_bytes(session.stats.slot_bytes, bytes);
+  }
   s.submit(std::move(cb));
 }
 void bind_spans(Dispatch &op, const HefraSessionKernel &c, uint32_t residue, std::vector<LengthRule> &rules) {
   for (uint32_t j = 0; j < c.binding_count; ++j) {
     const auto &b = c.bindings[j];
-    auto root = op.rank->root(b.resource);
+    bool persistent = b.resource == HEFRA_RESOURCE_PERSISTENT;
+    Buffer root;
+    if (persistent) {
+      require(op.exe && op.rank->persistent && b.length, "persistent binding requires HDS1 v2 and reserved storage");
+      const auto &access = op.exe->kernels[op.ordinal].access;
+      require(j < access.size() && (access[j] == HEFRA_BINDING_RO || op.init_only),
+              "persistent write requires an init_only site");
+      root = op.rank->persistent;
+    } else {
+      root = op.rank->root(b.resource);
+    }
     require(!b.reserved && b.format <= HEFRA_FORMAT_F32_LE &&
                 (!(b.format == HEFRA_FORMAT_CANONICAL_U32_LE || b.format == HEFRA_FORMAT_CANONICAL_U64_LE) ||
-                 b.format == residue) && (b.resource < 2 || b.format == uint32_t(root->format)),
+                 b.format == residue) && (b.resource < 2 || persistent || op.rank->reusable_slots || b.format == uint32_t(root->format)),
             "invalid plan binding format");
     auto fmt = HefraBindingFormat(b.format);
     rules.push_back({b.min_bytes, b.bytes_per_constant, b.constant_index, fmt});
@@ -471,15 +514,24 @@ void load_schedule(Rank &s, const Verified &v, const HefraBundleMetadata &p, con
   std::map<uint32_t, Executable> images;
   for (uint32_t i = 0; i < p.exec_meta_count; ++i) {
     const auto id = p.exec_meta_ids[i];
-    auto path = materialize(*s.session, section(v, metadata(v, id).image_id));
-    must(load_scheduled_cpu_dso(s.device, path.c_str(), table.cpu_target_hash, images[id]));
+    auto image = section(v, metadata(v, id).image_id);
+    if (s.device->is_cuda()) {
+      const auto *meta = cuda_meta_table(*v, id);
+      require(meta && image.kind == HEFRA_SECTION_CUDA_CUBIN, "scheduled CUDA image/metadata missing");
+      must(load_scheduled_cuda_cubin(s.device, image.data, image.length, meta->kernels.data(),
+                                     uint32_t(meta->kernels.size()), images[id]));
+    } else {
+      auto path = materialize(*s.session, image);
+      must(load_scheduled_cpu_dso(s.device, path.c_str(), table.cpu_target_hash, images[id]));
+    }
   }
   s.ops.reserve(table.sites.size());
   for (const auto &site : table.sites) {
     auto op = make_dispatch(s, site.launch, site.kernel_ordinal);
+    op.init_only = site.init_only;
     op.exe = images.at(site.exec_meta_id);
     require(op.ordinal < op.exe->kernels.size() && site.entry_name == op.exe->kernels[op.ordinal].name,
-            "CPU export ordinal/entry_name mismatch");
+            "scheduled export ordinal/entry_name mismatch");
     bind_spans(op, site.launch, p.residue_format, op.site_rules);
     // Record (never submit) exactly the same command as the builtin, with
     // zero-valued constants. No probe or borrowed bundle views survive open.
@@ -612,9 +664,17 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   std::vector<HefraSessionExecutable> embedded;
   const auto *schedule = dispatch_table(*v, id);
   if (schedule) {
-    require(!mapping, "HDS1 requires a single CPU device");
-    check_embedded_cpu(o, d, schedule->cpu_target_hash);
+    require(!mapping, "HDS1 requires a single device");
+    if (p.resources.device_kind == HEFRA_PLAN_CUDA) {
+      require(o.bundle_sha256 && !d.exec_count && !d.executables, "CUDA schedule requires trusted digest and no overrides");
+      require(d.plan_id == id && std::any_of(std::begin(d.cuda_uuid), std::end(d.cuda_uuid), [](uint8_t b) { return b; }),
+              "CUDA schedule requires a trusted nonzero UUID");
+    } else {
+      check_embedded_cpu(o, d, schedule->cpu_target_hash);
+    }
   } else {
+    for (uint32_t i = 0; i < p.exec_meta_count; ++i)
+      require(!cuda_meta_table(*v, p.exec_meta_ids[i]), "embedded HCK1 requires an HDS1 schedule");
     link_cpu_launches(v, p, o, mapping, d, embedded);
   }
   const auto &r = p.resources;
@@ -674,7 +734,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     s->stats.staging_bytes = r.staging_chunks * r.staging_chunk_bytes;
   }
   for (auto &rank : s->ranks) {
-    reserve(rank, r, d);
+    reserve(rank, r, persistent_bytes(*v, id), physical_slot_bytes(*v, id));
     if (schedule)
       load_schedule(rank, v, p, *schedule);
     else
@@ -684,7 +744,14 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     for (uint32_t i = 0; i < mapping->collective_count; ++i)
       link_group(*s, s->domain->groups[i], mapping->collectives[i], HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
-  must(vm_initialize(s->vm.get()));
+  {
+    struct InitializeScope {
+      State &s;
+      explicit InitializeScope(State &state) : s(state) { s.initializing = true; }
+      ~InitializeScope() { s.initializing = false; }
+    } phase(*s);
+    must(vm_initialize(s->vm.get()));
+  }
   must(s->hal->drain());
   return s;
 }
@@ -805,9 +872,11 @@ static HefraSessionInspection snapshot(State &st) {
   auto info = st.info;
   for (auto &rank : st.ranks) {
     info.stats.live_allocations += rank.device->live_allocs();
-    if (rank.device->is_cuda())
+    if (rank.device->is_cuda()) {
+      if (rank.persistent) info.current_vram_bytes += rank.persistent->byte_length;
       for (auto &b : rank.roots)
         if (b) info.current_vram_bytes += b->byte_length;
+    }
   }
   info.stats.free_events = st.hal->pool_free();
   info.stats.file_bytes_read = st.store.file_bytes_read();

@@ -118,7 +118,7 @@ struct Backend {
 };
 class Scheduler;
 HefraStatus make_cuda_backend(int ordinal, std::shared_ptr<Backend> &out);
-HefraStatus read_contract(const HefraCudaKernelMeta &, const std::vector<LengthRule> &, KernelContract &);
+HefraStatus read_contract(const HefraCudaKernelMeta &, const std::vector<LengthRule> *, KernelContract &);
 } // namespace detail
 class HefraBuffer final : public HefraVmRefBase {
 public:

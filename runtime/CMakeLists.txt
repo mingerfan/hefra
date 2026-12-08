@@ -71,6 +71,42 @@ if(BUILD_TESTING)
     target_link_libraries(test_fence_pool PRIVATE CUDA::cuda_driver)
     target_compile_definitions(test_channel PRIVATE HEFRA_ENABLE_CUDA=1)
     target_link_libraries(test_channel PRIVATE CUDA::cudart)
+    # Offline ELF fixtures only: no PTX fallback or compiler in test_session_cuda.
+    list(GET CMAKE_CUDA_ARCHITECTURES 0 _first_sm)
+    string(REPLACE "-real" "" _first_sm "${_first_sm}")
+    set(HEFRA_TEST_CUDA_ARCH "${_first_sm}" CACHE STRING "Native SM for the scheduled CUDA session fixture")
+    if(NOT HEFRA_TEST_CUDA_ARCH MATCHES "^(sm_)?([0-9]+)(-real)?$")
+      message(FATAL_ERROR "Expected numeric HEFRA_TEST_CUDA_ARCH, got '${HEFRA_TEST_CUDA_ARCH}'")
+    endif()
+    set(_test_sm "${CMAKE_MATCH_2}")
+    if(NOT _test_sm STREQUAL "80")
+      set(_other_sm 80)
+    elseif(CUDAToolkit_VERSION VERSION_LESS 13)
+      set(_other_sm 70)
+    else()
+      set(_other_sm 86) # Volta code generation was removed in CUDA 13
+    endif()
+    function(hefra_session_test_cubin name sm)
+      set(_host_compiler)
+      if(CMAKE_CUDA_HOST_COMPILER)
+        list(APPEND _host_compiler -ccbin "${CMAKE_CUDA_HOST_COMPILER}")
+      endif()
+      add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.cubin"
+        COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" ${_host_compiler} --cubin -arch=sm_${sm} -O2
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_cuda_kernels.cu"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/${name}.cubin"
+        DEPENDS tests/test_session_cuda_kernels.cu VERBATIM)
+    endfunction()
+    hefra_session_test_cubin(test_session_cuda_kernels ${_test_sm})
+    hefra_session_test_cubin(test_session_cuda_wrong_sm ${_other_sm})
+    add_custom_target(test_session_cubins DEPENDS test_session_cuda_kernels.cubin test_session_cuda_wrong_sm.cubin)
+    add_executable(test_session_cuda tests/test_session_cuda.cpp)
+    target_link_libraries(test_session_cuda PRIVATE hefra_runtime CUDA::cuda_driver)
+    add_dependencies(test_session_cuda test_session_cubins)
+    add_test(NAME test_session_cuda COMMAND test_session_cuda
+      "${CMAKE_CURRENT_BINARY_DIR}/test_session_cuda_kernels.cubin" ${_test_sm}
+      "${CMAKE_CURRENT_BINARY_DIR}/test_session_cuda_wrong_sm.cubin" ${_other_sm})
+    set_tests_properties(test_session_cuda PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     hefra_test(test_rns_cuda tests/test_rns_cuda.cu)
     target_link_libraries(test_rns_cuda PRIVATE CUDA::cudart)
     set_target_properties(test_rns_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Shared)

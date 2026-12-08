@@ -108,9 +108,11 @@ HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.
  * Options may be NULL: CPU interpreter, no imports, features or sidecars. */
 #define HEFRA_RUNTIME_ABI_VERSION 1u
+#define HEFRA_RESOURCE_PERSISTENT UINT32_C(0xFFFFFFFF)
+#define HEFRA_SITE_FLAG_INIT_ONLY (UINT32_C(1) << 0)
 typedef struct HefraSession HefraSession;
 typedef struct HefraSessionBinding {
-  uint32_t resource, format; /* 0 arena, 1 workspace, 2+i parameter slot i */
+  uint32_t resource, format; /* 0 arena, 1 workspace, 2+i parameter slot i; HDS1 v2 also permits PERSISTENT */
   /* Checked span must cover min_bytes + bytes_per_constant * constants[index]. */
   uint64_t offset, length, min_bytes, bytes_per_constant;
   uint32_t constant_index, reserved;
@@ -174,7 +176,7 @@ typedef struct HefraSessionOptions {
   uint32_t force_plan_id, allow_count; /* 0 = try candidates in index order */
   const char *const *allowlist;        /* includes builtins; empty grants nothing */
   /* Independently trusted digest of the ENTIRE approved bundle (32 raw
-   * bytes), mandatory with sidecars OR when loading an embedded HCL1/HDS1 CPU
+   * bytes), mandatory with sidecars OR when loading an embedded HCL1/HDS1
    * executable. dlopen may run native code during open, even if no dispatch
    * is invoked. Do not derive this approval from untrusted input. */
   const uint8_t *bundle_sha256;
@@ -184,7 +186,8 @@ typedef struct HefraSessionOptions {
    * Use deployment_count=0 and deployments=NULL if no mounts are needed. The trusted
    * digest, import allowlist and enabled_features still come from the caller.
    * A mounts-only deployment may bind parameters but must not override an
-   * embedded schedule. Legacy EXEC_META still needs its original sidecars. */
+   * embedded schedule. A scheduled CUDA plan also requires its exact cuda_uuid
+   * in that deployment. Legacy EXEC_META still needs its original sidecars. */
   const HefraPlanDeployment *deployments;
   /* Optional tail. The original 56-byte options record is also accepted.
    * Domains, like ALL deployments (even without executables/mounts), must
@@ -207,7 +210,7 @@ typedef struct HefraSessionStats {
  * CUDA bytes only: host I/O, submitted parameter copies, and successful P01
  * groups. Collective counters are the channel's actual copy counts, not
  * logical message sizes. CPU simulation never reports PCIe or VRAM usage.
- * VRAM is requested CUDA HAL root bytes (arena + workspace + typed slots),
+ * VRAM is requested CUDA HAL root bytes (arena + workspace + persistent + parameter slots),
  * not driver free-memory deltas, allocator padding, images, channel-private
  * scratch, pinned host staging or context overhead. Fixed reservations stay
  * live until close. File load and startup validation reads are separate. */
@@ -250,7 +253,9 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * with the next session channel sequence. No partial-rank or in-place calls.
  * HDS1 instead uses hal.dispatch(site_id), hal.dispatch_c1..c4(site_id,c...),
  * and hal.dispatch_range(start_site,count) for a contiguous run of sites with
- * no constants. These single-CPU imports require explicit allowlist grants.
+ * no constants. HDS1 v2 init_only sites are callable only in the initializer.
+ * param.load_slot(entry,slot) selects the physical parameter slot explicitly.
+ * These imports require explicit allowlist grants.
  * All operations are ordered across queues and ranks.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);

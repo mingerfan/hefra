@@ -197,6 +197,7 @@ struct Site {
   uint32_t ordinal, queue, grid_x, constants;
   std::vector<HefraSessionBinding> bindings;
   const char *name;
+  uint32_t flags = 0;
 };
 Site writer(uint64_t offset, uint64_t base) {
   return {0, 1, 2, 1, {{0, HEFRA_FORMAT_CANONICAL_U64_LE, offset, 16, base, 8, 0, 0}}, "write_id"};
@@ -205,15 +206,15 @@ Site advance(uint64_t dst, uint64_t length, uint32_t src_resource, uint64_t src_
   return {1, 0, 1, 0, {{0, HEFRA_FORMAT_CANONICAL_U64_LE, dst, length, 8, 0, 0, 0},
                        {src_resource, HEFRA_FORMAT_RAW_BYTES, src_offset, 8, 8, 0, 0, 0}}, "advance"};
 }
-Bytes schedule(const std::vector<Site> &sites, uint64_t hash = baseline) {
+Bytes schedule(const std::vector<Site> &sites, uint64_t hash = baseline, uint32_t version = 1) {
   auto b = text("HDS1");
-  le(b, 1, 4);
+  le(b, version, 4);
   le(b, 0, 4);
   le(b, sites.size(), 4);
   le(b, hash, 8);
   for (const auto &s : sites) {
     for (uint32_t field : {6u, s.ordinal, 0u, s.queue, s.grid_x, 1u, 1u, 1u, 1u, 1u,
-                           0u, s.constants, uint32_t(s.bindings.size()), 0u}) le(b, field, 4);
+                           0u, s.constants, uint32_t(s.bindings.size()), s.flags}) le(b, field, 4);
     for (const auto &span : s.bindings) binding(b, span);
     entry(b, s.name);
   }
@@ -228,9 +229,9 @@ constexpr Builtin single{"hal.dispatch", 1, 0}, range{"hal.dispatch_range", 2, 0
 struct Program {
   Bytes code = text("HVM1"), im = text("HIM1");
   std::vector<const char *> allow;
-  Program(std::initializer_list<Builtin> imports) {
+  Program(std::initializer_list<Builtin> imports, Bytes initializer = {}, uint8_t init_regs = 0) {
     const auto count = uint8_t(imports.size());
-    code.insert(code.end(), {count, 255, 0, 0});
+    code.insert(code.end(), {uint8_t(count + !initializer.empty()), initializer.empty() ? uint8_t(255) : count, 0, 0});
     im.push_back(count);
     Bytes bodies;
     for (auto fn : imports) {
@@ -245,6 +246,11 @@ struct Program {
       code.insert(code.end(), {1, regs, 0, fn.args, 0, fn.results, 0});
       le(code, body.size(), 4);
       bodies.insert(bodies.end(), body.begin(), body.end());
+    }
+    if (!initializer.empty()) {
+      code.insert(code.end(), {0, init_regs, 0, 0, 0, 0, 0});
+      le(code, initializer.size(), 4);
+      bodies.insert(bodies.end(), initializer.begin(), initializer.end());
     }
     code.insert(code.end(), bodies.begin(), bodies.end());
   }
@@ -411,7 +417,7 @@ void test_bad_schedules(const Bytes &elf) {
   };
   constexpr size_t site = 24, span = site + 56;
   corrupt(0, 'X', "accepted wrong HDS1 magic");
-  corrupt(4, 2, "accepted unknown HDS1 version");
+  corrupt(4, 3, "accepted unknown HDS1 version");
   corrupt(8, 1, "accepted HDS1 flags");
   corrupt(12, 0, "accepted empty HDS1");
   corrupt(16, wire[16] ^ 1, "accepted unknown HDS1 CPU profile");
@@ -534,6 +540,156 @@ void test_mounts_only(const Bytes &elf) {
   check(result == 4 && st.file_bytes_read == 8 && st.parameter_loads == 1 && st.dispatch_submissions == 1,
         "HDS1 dispatch did not consume mounted parameter");
 }
+// No GPU, driver or native code needed to check the packed HCK1 reader.
+void test_hck1() {
+  Bytes wire = text("HCK1");
+  for (unsigned field : {1, 0, 80, 0, 1, 2, 1, 32, 1, 1, 16, 1, 0}) le(wire, field, 4);
+  wire.insert(wire.end(), {0, 1, HEFRA_FORMAT_CANONICAL_U64_LE, HEFRA_FORMAT_CANONICAL_U64_LE});
+  le(wire, 8, 4); le(wire, 8, 4); le(wire, 0, 2); le(wire, 1, 2);
+  entry(wire, "add");
+  auto x = text(R"({"cuda_meta_id":11,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})");
+  Bytes cubin{1}, file;
+  auto encode = [&](const Bytes &w, Sections extra = {}) {
+    extra.insert(extra.end(), {section(6, 6, x), section(5, 11, w), section(8, 7, cubin)});
+    return serialize(extra, file);
+  };
+  must(encode(wire));
+  HefraVerifiedBundle *verified;
+  must(hefra_bundle_verify(file.data(), file.size(), 0, &verified));
+  auto table = hefra::rt::cuda_meta_table(*verified, 6);
+  check(table && table->kernels.size() == 1, "missing decoded HCK1");
+  const auto &k = table->kernels[0];
+  check(!std::strcmp(k.entry_name, "add") && k.struct_size == sizeof(k) && k.target_sm == 80 &&
+        k.max_dynamic_shared_bytes == 16 && k.binding_min_align[1] == 8 && k.in_place_pairs[0][1] == 1,
+        "incorrect HCK1 record");
+  hefra_bundle_destroy(verified);
+  for (size_t n = 0; n < wire.size(); ++n)
+    check(encode(Bytes(wire.begin(), wire.begin() + n)).code, "accepted truncated HCK1");
+  auto corrupt = [&](size_t offset, uint8_t value) {
+    auto bad = wire;
+    bad.at(offset) = value;
+    check(encode(bad).code, "accepted malformed HCK1 field");
+  };
+  corrupt(4, 2);   // version
+  corrupt(8, 1);   // flags
+  corrupt(12, 0);  // target_sm
+  corrupt(20, 0);  // kernel_count
+  corrupt(28, 65); // constant_count
+  corrupt(32, 0);  // partially fixed block
+  corrupt(52, 1);  // reserved
+  corrupt(56, 2);  // access
+  corrupt(58, HEFRA_FORMAT_CANONICAL_U32_LE); // incompatible residue
+  corrupt(60, 3);  // min_align
+  corrupt(68, 1);  // pair starts at RW operand
+  corrupt(70, 2);  // pair out of range
+  corrupt(73, '.'); // name
+  auto bad = wire;
+  bad[48] = 2;
+  bad.insert(bad.begin() + 72, {0, 0, 1, 0});
+  check(encode(bad).code, "accepted duplicate HCK1 pair");
+  bad = wire;
+  bad.push_back(0);
+  check(encode(bad).code, "accepted HCK1 trailing bytes");
+  check(encode(wire, {section(6, 12, x)}).code, "HCK1 shared between two EXEC_META records");
+  auto plan = text(R"({"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","rodata_id":11,"version":1})");
+  check(encode(wire, {section(2, 12, plan)}).code, "HCK1 shared with VM constants");
+}
+void test_persistent(const Bytes &elf) {
+  auto write = writer(0, 0);
+  write.flags = HEFRA_SITE_FLAG_INIT_ONLY;
+  write.bindings[0].resource = HEFRA_RESOURCE_PERSISTENT;
+  auto consume = advance(0, 32, HEFRA_RESOURCE_PERSISTENT, 8); // add 1 + (2 + workgroup id 1)
+  auto init_step = advance(0, 32, 0, 64);
+  init_step.flags = HEFRA_SITE_FLAG_INIT_ONLY;
+  Bytes init{HEFRA_VM_CONST, 0};
+  le(init, 0, 8);
+  init.insert(init.end(), {HEFRA_VM_CONST, 1});
+  le(init, 2, 8);
+  init.insert(init.end(), {HEFRA_VM_CALL_IMPORT, 0, 0, 1, HEFRA_VM_RETURN});
+  ScheduledBundle b{elf, Program({c1, range, read, {"hal.fill", 4, 0}}, init, 2),
+                    schedule({write, consume, init_step}, baseline, 2)};
+  replace_field(b.plan, "\"queue_count\"", "\"persistent_bytes\":\"16\",\"queue_count\"");
+  Approved a(b);
+  auto s = a.open();
+  check(stats(s).dispatch_submissions == 1 && stats(s).live_allocations == 2, "initializer/reservation missing");
+  must(invoke(s, 1, {1, 1}));
+  int64_t value = -1;
+  must(invoke(s, 2, {0, 0}, &value));
+  check(value == 4, "inference failed to consume persistent data");
+  check(invoke(s, 0, {0, 2}).code && stats(s).dispatch_submissions == 2, "invoked init_only site");
+  must(hefra_session_close(s.get()));
+  check(!stats(s).live_allocations, "persistent root leaked");
+  s = a.open();
+  check(invoke(s, 1, {1, 2}).code && stats(s).dispatch_submissions == 1, "submitted range with init_only tail");
+  s = a.open();
+  check(invoke(s, 3, {HEFRA_RESOURCE_PERSISTENT, 0, 8, 0}).code, "hal.fill wrote persistent root");
+  write.flags = 0;
+  b.wire = schedule({write}, baseline, 2);
+  Approved(b).reject("opened site writing persistent without init_only");
+  write.flags = 2;
+  b.wire = schedule({write}, baseline, 2);
+  Bytes unused;
+  check(b.encode(unused).code, "accepted unknown v2 site flags");
+}
+
+void test_physical_slots(const Bytes &elf) {
+  constexpr Builtin load_slot{"param.load_slot", 2, 0};
+  ScheduledBundle b{elf, {load, single, read, load_slot},
+                    schedule({advance(0, 32, 2, 0), advance(0, 80, 2, 0)}, baseline, 2)};
+  replace_field(b.plan, "\"residue_format\"", "\"param_index_id\":9,\"residue_format\"");
+  replace_field(b.plan, "\"staging_chunk_bytes\":\"0\",\"staging_chunks\":0",
+                "\"slot_bytes\":[\"9\"],\"staging_chunk_bytes\":\"8\",\"staging_chunks\":1");
+  // A 9-byte physical slot can hold either 8-byte typed prefix. The host
+  // mount remains typed; the scheduled consumer takes a raw subspan.
+  const uint64_t values[]{3, 5};
+  auto close_file = [](FILE *f) { std::fclose(f); };
+  using Temp = std::unique_ptr<FILE, decltype(close_file)>;
+  Temp f[]{Temp(std::tmpfile(), close_file), Temp(std::tmpfile(), close_file)};
+  std::string paths[2], entries;
+  HefraSessionMount mounts[2];
+  for (unsigned i = 0; i < 2; ++i) {
+    check(f[i] && std::fwrite(values + i, 8, 1, f[i].get()) == 1 && !std::fflush(f[i].get()), "slot fixture I/O");
+    paths[i] = "/proc/self/fd/" + std::to_string(fileno(f[i].get()));
+    mounts[i] = {paths[i].c_str(), i, HEFRA_FORMAT_F64_LE};
+    uint8_t digest[32];
+    must(hefra_bundle_sha256(reinterpret_cast<const uint8_t *>(values + i), 8, digest));
+    std::string hex;
+    for (auto x : digest) { char byte[3]; std::snprintf(byte, sizeof(byte), "%02x", x); hex += byte; }
+    if (i) entries += ',';
+    entries += R"({"byte_length":"8","content_id":")" + hex +
+        R"(","dtype":"f64_le","scope":"raw","shape":["1"],"slot_bytes":"8","spans":[{"byte_length":"8","dst_byte_offset":"0","src_byte_offset":"0"}]})";
+  }
+  auto param = text("{\"entries\":[" + entries + R"(],"feature_bits":"0","residue_format":"canonical_u64_le","version":1})");
+  Bytes manifest;
+  must(serialize({section(9, 25, param)}, manifest));
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, manifest.data(), manifest.size(), 25, 2, mounts};
+  Approved a(b, {section(9, 9, param)});
+  a.opts.deployments = &d;
+  a.opts.deployment_count = 1;
+  --a.opts.allow_count;
+  a.reject("param.load_slot linked without grant");
+  ++a.opts.allow_count;
+  auto s = a.open();
+  must(invoke(s, 0, {0})); // legacy alias selects physical slot 0
+  must(invoke(s, 1, {0}));
+  must(invoke(s, 3, {1, 0}));
+  must(invoke(s, 1, {1}));
+  int64_t result = -1;
+  must(invoke(s, 2, {0, 0}, &result));
+  check(result == 10 && stats(s).slot_bytes == 9 && stats(s).parameter_loads == 2, "incorrect physical slot reuse");
+  check(invoke(s, 0, {1}).code, "param.load(1) used non-existent slot 1");
+  s = a.open();
+  check(invoke(s, 3, {0, -1}).code, "accepted negative physical slot");
+  replace_field(b.plan, "[\"9\"]", "[\"9\",\"7\"]");
+  Approved two_slots(b, {section(9, 9, param)});
+  two_slots.opts.deployments = &d;
+  two_slots.opts.deployment_count = 1;
+  s = two_slots.open();
+  check(invoke(s, 3, {0, 1}).code && !stats(s).file_bytes_read, "loaded into undersized selected slot");
+  replace_field(b.plan, "[\"9\",\"7\"]", "[\"7\"]");
+  Bytes file;
+  check(b.encode(file, {section(9, 9, param)}).code, "parameter exceeds all physical slots");
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -542,11 +698,14 @@ int main(int argc, char **argv) {
     check(f.good(), "cannot read CPU ELF fixture");
     Bytes elf{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
     test_hcl1(elf);
+    test_hck1();
     test_many_sites(elf);
     test_site_contracts(elf);
     test_bad_schedules(elf);
     test_native_link(elf);
     test_mounts_only(elf);
+    test_persistent(elf);
+    test_physical_slots(elf);
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

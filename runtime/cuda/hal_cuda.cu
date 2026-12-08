@@ -1,6 +1,7 @@
 // Driver-only HAL. In particular there is no runtime compiler, PTX fallback,
 // default-stream submission or implicit change to the caller's current device.
 #include "hefra_rt/hal.h"
+#include "hefra_rt/bundle.h"
 
 #include <cuda.h>
 #include <elf.h>
@@ -330,6 +331,8 @@ HefraStatus compat_features(Bytes b, bool old_layout, uint32_t &features) {
   return status();
 }
 
+// cuFuncGetParamInfo first appeared in the 12.4 driver headers. 11.8 and
+// 12.2 both need the per-ordinal .nv.info checks (not just total area size).
 #if CUDA_VERSION < 12040
 HefraStatus check_params(const Cubin &cubin, const KernelContract &k) {
   auto it = cubin.info.find(k.name);
@@ -558,10 +561,11 @@ HefraStatus detail::make_cuda_backend(int ordinal, std::shared_ptr<Backend> &out
   });
 }
 
-HefraStatus load_cuda_cubin(Device d, const void *image, size_t bytes, const HefraCudaKernelMeta *entries,
-                            uint32_t entry_count, const LengthRules &rules, Executable &out) {
+static HefraStatus link_cuda_cubin(Device d, const void *image, size_t bytes, const HefraCudaKernelMeta *entries,
+                                   uint32_t entry_count, const LengthRules *rules, Executable &out) {
   auto *backend = d ? dynamic_cast<CudaBackend *>(d->backend().get()) : nullptr;
-  if (!backend || !entries || !entry_count || rules.size() != entry_count) return invalid("invalid CUDA loader arguments");
+  if (!backend || !entries || !entry_count || (rules ? rules->size() != entry_count : entry_count > 16384))
+    return invalid("invalid CUDA loader arguments");
   const auto &c = backend->c;
   return checked([&] {
     Cubin cubin;
@@ -577,8 +581,9 @@ HefraStatus load_cuda_cubin(Device d, const void *image, size_t bytes, const Hef
       // Volta+ expands the argument area to 32764 bytes with CUDA >= 12.1.
       unsigned limit = c->sm >= 70 ? 32764 : 4096;
       if (uint64_t(m.binding_count) + m.constant_count > limit / 8) return malformed("CUDA parameter area too large");
-      if (rules[i].size() != m.binding_count) return malformed("expected one length rule per CUDA binding");
-      HAL_TRY(detail::read_contract(m, rules[i], ks[i]));
+      if (!rules && (m.binding_count > 4096 || m.constant_count > 64 || m.in_place_pair_count > 4096))
+        return malformed("CUDA export exceeds HCK1 arity bounds");
+      HAL_TRY(detail::read_contract(m, rules ? &(*rules)[i] : nullptr, ks[i]));
 #if CUDA_VERSION < 12040
       HAL_TRY(check_params(cubin, ks[i]));
 #endif
@@ -596,6 +601,14 @@ HefraStatus load_cuda_cubin(Device d, const void *image, size_t bytes, const Hef
     out = std::make_shared<CudaExecutable>(std::move(d), std::move(ks), std::move(m), std::move(fs));
     return status();
   });
+}
+HefraStatus load_cuda_cubin(Device d, const void *image, size_t bytes, const HefraCudaKernelMeta *entries,
+                            uint32_t count, const LengthRules &rules, Executable &out) {
+  return link_cuda_cubin(std::move(d), image, bytes, entries, count, &rules, out);
+}
+HefraStatus load_scheduled_cuda_cubin(Device d, const void *image, size_t bytes, const HefraCudaKernelMeta *entries,
+                                      uint32_t count, Executable &out) {
+  return link_cuda_cubin(std::move(d), image, bytes, entries, count, nullptr, out);
 }
 #undef CU_TRY
 #undef HAL_TRY

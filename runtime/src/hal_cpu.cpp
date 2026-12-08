@@ -238,9 +238,9 @@ public:
 } // namespace
 
 std::shared_ptr<detail::Backend> detail::make_cpu_backend() { return std::make_shared<CpuBackend>(); }
-HefraStatus detail::read_contract(const HefraCudaKernelMeta &m, const std::vector<LengthRule> &lengths, KernelContract &out) {
+HefraStatus detail::read_contract(const HefraCudaKernelMeta &m, const std::vector<LengthRule> *lengths, KernelContract &out) {
   KernelContract k;
-  if (auto s = contract(m, m.fixed_block_dim, &lengths, k); s.code) return s;
+  if (auto s = contract(m, m.fixed_block_dim, lengths, k); s.code) return s;
   k.max_shared = m.max_dynamic_shared_bytes;
   out = std::move(k);
   return status();
@@ -302,6 +302,9 @@ HefraStatus load_scheduled_cpu_dso(Device dev, const char *path, uint64_t hash, 
   return link_cpu_dso(std::move(dev), path, hash, nullptr, out);
 }
 #if !defined(HEFRA_ENABLE_CUDA) || !HEFRA_ENABLE_CUDA
+HefraStatus load_scheduled_cuda_cubin(Device, const void *, size_t, const HefraCudaKernelMeta *, uint32_t, Executable &) {
+  return status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend not enabled");
+}
 HefraStatus load_cuda_cubin(Device, const void *, size_t, const HefraCudaKernelMeta *, uint32_t, const LengthRules &, Executable &) {
   return status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend not enabled");
 }
