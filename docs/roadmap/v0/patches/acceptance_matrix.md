@@ -26,8 +26,8 @@
 ## 三、M1 / M2：单卡与单机多卡 GPU 闭环
 | ID | 条目 | 组件 | 硬件基线（P03） | 单轨发布路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| M1-01 | 独立 CUDA RNS 核（`u64` & 路线 B `u32` 至 $N=65536$）+ 独占事件池 Fence 压测 + 严格 SM/格式/别名校验 | **PASS** | **PASS** (A800 & 3×V100 7/7) | PENDING（待重算子拆成 `.cubin` + `vm.initializer`） |
-| M1-02 | 真实 `.cu` 扩展走通 `extensions.cmake.j2` `--cubin` 编译与 sidecar 审计 | PENDING | PENDING | PENDING |
+| M1-01 | 独立 CUDA RNS 核（`u64` & 路线 B `u32` 至 $N=65536$）+ 独占事件池 Fence 压测 + 严格 SM/格式/别名校验 + 统一 3D Workgroup 网格与单卡 GPU 单轨 HVM1 闭环 | **PASS**（S2-0 统一 3D 网格 + CPU 多核 24/24；S2a `HCK1`/`HDS1` v2/`persistent_bytes`/`param.load_slot`；S2c 69 核静态受审 `.cu` + `aot-cuda` 真 C++ MLIR→NVVM→LLVM23 NVPTX→`ptxas` 零字符串拼接） | **PASS**（A800 `sm_80` CUDA 11.8 & 3×V100 `sm_70` CUDA 12.2 独立 Runtime CTest **8/8**，含 `test_session_cuda`） | **PASS**（S2d `test_m1_gpu_golden`：`qdai` A800 `aot-cuda` 12/12 + `default` 12/12；`188Server` V100 `sm_70` 纯标准库 `--verify-exported` 双模式全绿，含 `x^4+x` `u64/u32`、`pt/coeff/raw` + 1 槽复用、`fhe.nonlinear` + L2/L1 同 VM 混跑、$N=32768$ 196,608 词逐位一致 Oracle & CPU、零推理期 `cudaMalloc` 与 `sm_80`↔`sm_70` 跨架构拒载） |
+| M1-02 | 真实 `.cu` 扩展走通 `extensions.cmake.j2` `--cubin` 编译与 sidecar 审计 | **PASS**（S2b `extensions/hefra_cuda_pointwise/`、`check_extension.py` ELF64/SM/8 字节参数槽/sidecar 审计与 `build_wheel.py` 零 host CUDA `DT_NEEDED` 守卫） | **PASS**（`qdai` `HEFRA_PROFILE=aot-cuda HEFRA_CUDA_ARCH=80` 离线 `--cubin` 编译 + A800 4096 点逐位对拍） | **PASS**（`test_cuda_extension` **45/45 0 skip**；默认 CPU Wheel `build_wheel.py --verify` 零 `.cubin`、零 `libcuda`/`libcudart` 依赖通过） |
 | M2-01 | 3×V100 同密文非对角 EVK 非零 Limb+Digit KeySwitch（`u64` & `u32` 跨卡双素数，`p2p` + `host_staged` 与 M0 逐位一致） | **PASS** | **PASS** (31/31 on 3×V100) | PENDING（待异步三队列重叠时间线 + 编译态 HVM1） |
 | M2-02 | NCCL 后端（`ncclGroupStart/End` + `ncclCommAbort`） | **DEFERRED (P01)** | 无 `libnccl` 机 | **DEFERRED (P01)** |
 | PKG-01 | `manylinux_2_28` `auditwheel repair` 与干净安装验收 | 本地 `build_wheel --verify` PASS | — | PENDING（待进容器） |

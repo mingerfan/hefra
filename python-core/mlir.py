@@ -7,6 +7,8 @@ the profile's dialects available. ``ir`` and ``passmanager`` are the vendored
 upstream modules, not Hefra wrappers.
 """
 
+from __future__ import annotations
+
 from importlib import import_module
 
 from .build import load_native, selected_components

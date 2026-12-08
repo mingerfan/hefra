@@ -13,8 +13,6 @@ import subprocess
 
 import pytest
 
-from hefra import mlir
-
 # Distinct 29/60-bit primes congruent to 1 mod 8192. Use stable prime IDs,
 # not positions or moduli, and a reordered, non-prefix projection.
 PRIMES = {4: (536813569, 536690689, 536641537, 536616961),
@@ -22,6 +20,7 @@ PRIMES = {4: (536813569, 536690689, 536641537, 536616961),
 
 
 def _module(n=256, width=8):
+    from hefra import mlir
     qs = PRIMES[width]
     maps = []
     for domain in ('ntt', 'coeff'):
@@ -59,7 +58,19 @@ def _entries(module):
     return [op.attributes['sym_name'].value for op in module.body.operations if op.operation.name == 'flow.executable']
 
 
+native = pytest.mark.skipif(
+    os.environ.get('HEFRA_TEST_NATIVE') != '1' and os.environ.get('HEFRA_PROFILE') != 'aot-cuda',
+    reason='requires native MLIR bindings',
+)
+cuda_codegen = pytest.mark.skipif(
+    os.environ.get('HEFRA_PROFILE') != 'aot-cuda',
+    reason='requires aot-cuda compiler',
+)
+
+
+@native
 def test_profile_gate():
+    from hefra import mlir
     assert isinstance(mlir.has_nvptx_codegen(), bool)
     with mlir.create_context():
         module = _module()
@@ -69,15 +80,14 @@ def test_profile_gate():
                 mlir.compile_flow_pointwise_ptx(module, 80, 8)
 
 
-cuda_codegen = pytest.mark.skipif(not mlir.has_nvptx_codegen(), reason='requires aot-cuda compiler')
-
-
 @cuda_codegen
 @pytest.mark.parametrize('width', [4, 8])
 @pytest.mark.parametrize('n', [256, 4096])
 @pytest.mark.parametrize('sm', [70, 80])
 def test_ptx_and_cubin(tmp_path, n, width, sm):
+    from hefra import mlir
     from hefra.check_extension import audit_cuda_cubin
+    assert mlir.has_nvptx_codegen()
 
     with mlir.create_context():
         module = _module(n, width)
@@ -108,6 +118,7 @@ def test_ptx_and_cubin(tmp_path, n, width, sm):
 @cuda_codegen
 @pytest.mark.parametrize(('sm', 'version'), [(89, '7.8'), (90, '7.8'), (120, '8.7')])
 def test_architecture_isa_floor(sm, version):
+    from hefra import mlir
     # PTX 7.5 alone is fatal in the LLVM backend for these SMs. Do not
     # require an assembler that supports Blackwell on older build hosts.
     with mlir.create_context():
@@ -117,6 +128,7 @@ def test_architecture_isa_floor(sm, version):
 
 @cuda_codegen
 def test_fail_closed():
+    from hefra import mlir
     with mlir.create_context():
         m = _module()
         for kwargs, match in ((dict(entry_names=['absent']), 'missing'), (dict(entry_names=['pointwise']*2), 'duplicate'),
@@ -250,7 +262,7 @@ def _oracle(name, xs, ys, qs, n):
 @pytest.mark.parametrize('width', [4, 8])
 @pytest.mark.parametrize('n', [256, 4096])
 def test_session_bit_exact(gpu_runtime, width, n):
-    from hefra import _single_track_runtime as rt
+    from hefra import _single_track_runtime as rt, mlir
     from test_cuda_extension import PlanDeployment
 
     lib, sm, uuid = gpu_runtime
