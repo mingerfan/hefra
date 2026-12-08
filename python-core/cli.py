@@ -132,7 +132,7 @@ def _default_store(out, cache):
 
 def _compile_bundle(source, out, cache, args):
     if len(args.plan) != 1:
-        raise ValueError('M0 supports one CPU Plan per bundle')
+        raise ValueError('select one CPU Plan or one single-GPU Plan per bundle')
     target, = args.plan
     if target == Path('cpu'):
         if args.profile or args.placement:
@@ -150,17 +150,18 @@ def _compile_bundle(source, out, cache, args):
     if ids is not None and not isinstance(ids, dict):
         raise ValueError('--evk-content-ids requires a JSON object')
     route = args.encode_route or 'auto'
-    if route in ('coeff_gpu', 'online_gpu'):
+    if route in ('coeff_gpu', 'online_gpu') and (query is None or not any(d.backend == 'cuda' for d in query.devices())):
         raise ValueError(f'{route} requires a GPU backend')
-    from .stage2 import compile_stage2_cpu
+    route = {'offline_rns': 'pt', 'coeff_gpu': 'coeff', 'online_gpu': 'raw'}.get(route, route)
+    from .stage2 import compile_stage2
 
     out.parent.mkdir(parents=True, exist_ok=True)
     store = args.param_store or _default_store(out, cache)
     with TemporaryDirectory(dir=out.parent, prefix='.stage2-') as tmp:
-        bundle = compile_stage2_cpu(source, Path(tmp) / 'program.hefra', hw_query=query,
-                                    residue_format=args.residue_format or 'canonical_u64_le',
-                                    encode_route='pt' if route == 'offline_rns' else route,
-                                    param_store_dir=store, evk_content_ids=ids)
+        options = {} if args.residue_format is None else {'residue_format': args.residue_format}
+        bundle = compile_stage2(source, Path(tmp) / 'program.hefra', hw_query=query, encode_route=route,
+                                param_store_dir=store, evk_content_ids=ids, num_slots=args.num_slots,
+                                slot_bytes=args.slot_bytes, **options)
         bundle.replace(out)
     if args.param_store is None:
         print(f'ParamStore: {store}', file=sys.stderr)
@@ -175,16 +176,27 @@ def _run(args):
     required = {'inputs', 'allowlist', 'bundle_sha256', 'residue_format'}
     if not isinstance(request, dict) or not required <= request.keys():
         raise ValueError('--params requires inputs, allowlist, bundle_sha256 and residue_format')
-    if args.plan not in (None, 'cpu', '2'):
+    if args.plan not in (None, 'cpu', 'cuda', '2'):
         raise ValueError(f'unknown Plan: {args.plan}')
-    from .stage2 import run_cpu_bundle
+    from .stage2._native_runtime import run_cpu_bundle, run_cuda_bundle
 
-    output, summary, _ = run_cpu_bundle(
+    uuid = args.cuda_uuid if args.cuda_uuid is not None else request.get('cuda_uuid')
+    runtime_lib = args.runtime_lib if args.runtime_lib is not None else request.get('runtime_lib')
+    if args.plan == 'cpu' and uuid is not None:
+        raise ValueError('cannot select CUDA UUID with --plan cpu')
+    if args.plan == 'cpu' and runtime_lib is not None:
+        raise ValueError('runtime_lib requires a CUDA deployment')
+    gpu = args.plan == 'cuda' or uuid is not None or runtime_lib is not None
+    runner = run_cuda_bundle if gpu else run_cpu_bundle
+    options = {'cuda_uuid': uuid, 'runtime_lib': runtime_lib} if gpu else {}
+    summary = request.get('summary')
+    result = runner(
         args.bundle, *request['inputs'], bundle_sha256=bytes.fromhex(request['bundle_sha256']),
         residue_format=request['residue_format'], allowlist=tuple(request['allowlist']),
         param_store_dir=request.get('param_store_dir'), output_words=request.get('output_words'),
-        summary=request.get('summary'))
-    print(json.dumps([output] if summary is None else [output, summary], allow_nan=False))
+        summary=summary, **options)
+    # CPU retains a None summary slot; CUDA returns just (words, stats) without summary.
+    print(json.dumps(result[:1] if summary is None else result[:2], allow_nan=False))
 
 
 def _inspect(path, as_json):
@@ -204,14 +216,14 @@ def _inspect(path, as_json):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="hefra", description="Offline MLIR compilation and native CPU execution.")
+    parser = argparse.ArgumentParser(prog="hefra", description="Offline MLIR compilation and native CPU or single-GPU execution.")
     commands = parser.add_subparsers(dest="command", required=True)
     compile_ = commands.add_parser("compile", help="Compile a Python model or a verified Stage 1 artifact")
     compile_.add_argument("input", type=Path)
     mode = compile_.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage1-only", action="store_true", help="Trace trusted Python; raw paths are source-relative")
     mode.add_argument("--plan", "--target", type=Path, action="append", metavar="TARGET",
-                      help="Single CPU target TOML or 'cpu' for the baseline CPU")
+                      help="Single CPU or single-GPU target TOML, or 'cpu' for the baseline CPU")
     compile_.add_argument("-o", type=Path, dest="output")
     compile_.add_argument("--catalog", choices=("single", "dual"))
     compile_.add_argument("--profile", type=Path)
@@ -219,6 +231,8 @@ def main(argv):
     compile_.add_argument("--encode-route", "--plain-encode",
                           choices=('auto', 'pt', 'coeff', 'raw', 'offline_rns', 'coeff_gpu', 'online_gpu'))
     compile_.add_argument("--residue-format", choices=('canonical_u64_le', 'canonical_u32_le'))
+    compile_.add_argument("--num-slots", type=int, help="Maximum number of physical parameter slots")
+    compile_.add_argument("--slot-bytes", type=int, help="Maximum byte capacity per physical slot")
     compile_.add_argument("--param-store", type=Path, help="Directory for this bundle's immutable parameter mounts")
     compile_.add_argument("--evk-content-ids", type=Path, help="JSON mapping logical EVK names to provisioned SHA-256s")
     compile_.add_argument("--inspect", action="store_true", help="Inspect the emitted Stage 2 bundle")
@@ -226,16 +240,19 @@ def main(argv):
     inspect = commands.add_parser("inspect", help="Check and display a bundle's TOC and Plans")
     inspect.add_argument("bundle", type=Path)
     inspect.add_argument("--json", action="store_true")
-    run = commands.add_parser("run", help="Invoke a trusted native CPU bundle")
+    run = commands.add_parser("run", help="Invoke a trusted native CPU or CUDA bundle")
     run.add_argument("bundle", type=Path)
-    run.add_argument("--plan", metavar="NAME", help="Select the M0 CPU Plan")
+    run.add_argument("--plan", metavar="NAME", help="Select the single Plan ('cpu', 'cuda', or ID 2)")
+    run.add_argument("--cuda-uuid", help="Pin a full NVIDIA GPU UUID (default for CUDA: first visible exact-SM match)")
+    run.add_argument("--runtime-lib", type=Path, help="Trusted standalone CUDA runtime (default: HEFRA_RUNTIME_LIB)")
     run.add_argument("--params", type=Path, help="Trusted JSON: inputs (flat word vectors), bundle_sha256 (hex), "
-                     "residue_format, allowlist; optionally param_store_dir, output_words, summary")
+                     "residue_format, allowlist; optionally param_store_dir, output_words, summary, cuda_uuid, runtime_lib")
     args = parser.parse_args(argv)
     try:
         if args.command == "compile":
             if args.stage1_only and any((args.profile, args.placement, args.encode_route, args.param_store,
-                                         args.residue_format, args.inspect, args.evk_content_ids)):
+                                         args.residue_format, args.inspect, args.evk_content_ids,
+                                         args.num_slots is not None, args.slot_bytes is not None)):
                 compile_.error("Stage 2 options require --plan/--target")
             if args.plan and args.catalog is not None:
                 compile_.error("--catalog requires --stage1-only")

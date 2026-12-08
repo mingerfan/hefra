@@ -32,6 +32,28 @@ def test_single_track_compiler_sources():
             assert not re.search(rb'\bdef\s+(parse_mlir|print_mlir)\s*\(', data), path
 
 
+def test_python_does_not_emit_cuda_kernel_source():
+    # Audit code may name toolchains, static .cu inputs, and ELF/PTX formats.
+    # What must not come back is a kernel *body* in Python (including via
+    # f-strings/templates), or either entry point of the retired compiler.
+    kernel_syntax = re.compile(r'\b(?:__global__|__device__)\b|\b(?:threadIdx|blockIdx)\s*\.'
+                               r'|\.visible\s+\.entry\b|\.reg\s+\.(?:[usbf]\d+|pred)\b')
+    for path in (ROOT / 'python-core').rglob('*'):
+        if path.suffix not in ('.py', '.j2'):
+            continue
+        text = path.read_text(encoding='utf-8')
+        if path.suffix == '.j2':
+            assert not kernel_syntax.search(text), path.relative_to(ROOT)
+            continue
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                assert node.name not in {'generate_cuda_source', 'compile_cuda'}, (path, node.lineno)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                value = node.value.decode('ascii', 'ignore') if isinstance(node.value, bytes) else node.value
+                assert not kernel_syntax.search(value), (path.relative_to(ROOT), node.lineno)
+
+
 def test_rns_poly_has_only_logical_fields():
     td = ROOT / "include/hefra/Dialect/RNS/RNSDialect.td"
     text = strip_cpp_comments(td.read_text(encoding="utf-8"))

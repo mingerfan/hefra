@@ -1,60 +1,41 @@
-"""Offline Dispatch ABI tests. A CUDA compiler is optional; no GPU is required."""
+"""Read-only external CUBIN/sidecar audits. No toolkit or driver required."""
 
 from hashlib import sha256
 import json
-import shutil
 from struct import Struct, pack, pack_into
-import subprocess
 
 import pytest
 
-from hefra.codegen import PointwiseKernel
-from hefra.codegen.cuda_codegen import compile_cuda, generate_cuda_source, validate_extern_kernel
+from hefra.codegen.cuda_codegen import validate_extern_kernel, validate_extern_kernel_sidecar
 
 
 U32, U64 = "canonical_u32_le", "canonical_u64_le"
-N = 16
 
 
-def fused(fmt):
-    # CUDA dispatch contract fixture only; no second compiler IR.
-    return PointwiseKernel('entry', 'ntt', ('p2', 'p0', 'p1'), fmt, 4,
-                           (('poly_sub', (2, 3), 4), ('poly_madd', (0, 1, 4), 5)),
-                           (5,), N, 2 * 3 * N, (2, 2, 2), (4, 2, 2), ((0, 4),))
-
-
-@pytest.mark.parametrize("fmt", [U32, U64])
-def test_cuda_source(fmt):
-    kernel = fused(fmt)
-    source = generate_cuda_source(kernel)
-    pointers = [f"uint8_t* binding_{i}" for i in range(5)]
-    scalars = [f"uint64_t const_{i}" for i in range(3)]
-    assert f'extern "C" __global__ void entry({", ".join(pointers + scalars)})' in source
-    assert "__restrict__" not in source
-    type_name = "uint32_t" if fmt == U32 else "uint64_t"
-    assert f"((const {type_name}*)binding_0)[i]" in source
-    if fmt == U64:
-        assert "__umul64hi(a, b)" in source and "if (carry || r >= m) r -= m;" in source
-    else:
-        assert "(uint64_t)a * b % m" in source and "__umul64hi" not in source
-
-
-def cubin_fixture(sm, elf_abi):
-    """Minimal structural CUDA ELF fixture, not runnable SASS. No toolkit needed."""
+def cubin_fixture(sm, elf_abi, entries=(("entry", 3),)):
+    """Structural CUDA ELF with named packed parameter slots, never runnable SASS."""
     elf = Struct("<16sHHIQQQIHHHHHH")
     sh = Struct("<IIQQQQIIQQ")
     ph = pack("<II6Q", 1, 0, 0, 0, 0, 0, 0, 0)
-    names = b"\0.shstrtab\0.strtab\0.symtab\0.text.entry\0.nv.info.entry\0"
-    syms = bytes(24) + pack("<IBBHQQ", 1, 0x12, 0x10, 4, 0, 16)
-    args = b"".join(pack("<BBHIHHI", 4, 0x17, 12, 0, i, i * 8, 8 << 18) for i in range(3))
+    names = bytearray(b"\0.shstrtab\0.strtab\0.symtab\0")
+    symnames, syms, exports = bytearray(b"\0"), bytearray(24), []
+    for name, argc in entries:
+        name = name.encode('ascii')
+        text, info = b'.text.' + name, b'.nv.info.' + name
+        names.extend(text + b'\0' + info + b'\0')
+        idx = 4 + len(exports)
+        syms.extend(pack('<IBBHQQ', len(symnames), 0x12, 0x10, idx, 0, 16))
+        symnames.extend(name + b'\0')
+        params = pack('<BBH', 3, 0x19, 8 * argc) + pack('<BBHIHH', 4, 0x0a, 8, 0, 0, 8 * argc)
+        params += b''.join(pack('<BBHIHHI', 4, 0x17, 12, 0, i, i * 8, 8 << 18) for i in range(argc))
+        exports.extend([(text, 1, 6, 3, 1, 0, bytes(16)), (info, 0x70000000, 0x40, 3, idx, 0, params)])
     code = bytearray(elf.size) + ph
     headers = [bytes(sh.size)]
     for name, kind, flags, link, info, entsize, payload in [
         (b".shstrtab", 3, 0, 0, 0, 0, names),
-        (b".strtab", 3, 0, 0, 0, 0, b"\0entry\0"),
+        (b".strtab", 3, 0, 0, 0, 0, symnames),
         (b".symtab", 2, 0, 2, 1, 24, syms),
-        (b".text.entry", 1, 6, 3, 1, 0, bytes(16)),
-        (b".nv.info.entry", 0x70000000, 0x40, 3, 4, 0, args),
+        *exports,
     ]:
         headers.append(sh.pack(names.index(name), kind, flags, 0, len(code), len(payload), link, info, 1, entsize))
         code.extend(payload)
@@ -62,7 +43,7 @@ def cubin_fixture(sm, elf_abi):
     flags = (sm << 16) | 0x500 | sm if elf_abi == 7 else 0x6000004 | (sm << 8)
     elf.pack_into(code, 0, ident, 2, 190, 1, 0, elf.size, len(code), flags, elf.size, len(ph), 1,
                   sh.size, len(headers), 1)
-    return code + b"".join(headers)
+    return bytes(code) + b"".join(headers)
 
 
 @pytest.mark.parametrize("elf_abi", [7, 8])
@@ -112,54 +93,9 @@ def test_external_cubin_contract(tmp_path, elf_abi):
         validate(entry_name="missing")
 
 
-@pytest.mark.parametrize("sm", [70, 80])
-@pytest.mark.parametrize("fmt", [U32, U64])
-def test_real_cuda_cubin_when_supported(tmp_path, fmt, sm):
-    nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        pytest.skip("nvcc not installed")
-    arches = subprocess.check_output([nvcc, "--list-gpu-code"], text=True).split()
-    if f"sm_{sm}" not in arches:
-        pytest.skip(f"installed nvcc does not support sm_{sm}")
-    kernel = fused(fmt)
-    cubin, sidecar = compile_cuda(kernel, tmp_path, target_sm=sm, nvcc=nvcc)
-    assert cubin.suffix == ".cubin" and cubin.read_bytes().startswith(b"\x7fELF")
-    meta = validate_extern_kernel(cubin, sidecar, sm, fmt)
-    assert meta["abi_version"] == 1 and meta["code_sha256"] == sha256(cubin.read_bytes()).hexdigest()
-    assert meta["target_sm"] == sm and meta["binding_min_align"] == (256,) * 5
-    assert meta["fixed_block_dim"] == kernel.block and meta["in_place_pairs"] == kernel.in_place_pairs
-    assert not sidecar.stat().st_mode & 0o222
-    assert compile_cuda(kernel, tmp_path, target_sm=sm, nvcc=nvcc) == (cubin, sidecar)
-
-
-def test_standalone_ptxas_uses_locked_offline_tool(tmp_path):
-    ptxas = shutil.which("ptxas")
-    if ptxas is None:
-        pytest.skip("ptxas not installed")
-    kernel = PointwiseKernel("entry", "coeff", ("q0",), U64, 1, (("mod_reduce", (0,), 1),),
-                             (1,), 2, 2, (1, 1, 1), (2, 1, 1))
-    ptx = """.version 7.0
-.target sm_80
-.address_size 64
-.visible .entry entry(.param .u64 src, .param .u64 dst, .param .u64 modulus) {
-    .reg .u64 a, b, m, off, v;
-    .reg .u32 tid;
-    ld.param.u64 a, [src];
-    ld.param.u64 b, [dst];
-    ld.param.u64 m, [modulus];
-    mov.u32 tid, %tid.x;
-    mul.wide.u32 off, tid, 8;
-    add.u64 a, a, off;
-    add.u64 b, b, off;
-    ld.global.u64 v, [a];
-    rem.u64 v, v, m;
-    st.global.u64 [b], v;
-    ret;
-}
-"""
-    options = dict(target_sm=80, ptx=ptx, ptxas=ptxas)
-    with pytest.raises(ValueError, match="toolchain lock mismatch"):
-        compile_cuda(kernel, tmp_path, toolchain_lock="wrong version", **options)
-    lock = subprocess.check_output([ptxas, "--version"], text=True).strip()
-    paths = compile_cuda(kernel, tmp_path, toolchain_lock=lock, **options)
-    assert validate_extern_kernel(*paths, 80, U64)["constant_count"] == 1
+def test_sidecar_rejects_ambiguous_or_mutable_inputs():
+    code = bytes(cubin_fixture(70, 7))
+    with pytest.raises(ValueError, match='duplicate key'):
+        validate_extern_kernel_sidecar(code, b'{"target_sm":70,"target_sm":80}', 80, U32)
+    with pytest.raises(ValueError, match='immutable'):
+        validate_extern_kernel_sidecar(bytearray(code), b'{}', 70, U32)

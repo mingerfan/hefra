@@ -1,85 +1,212 @@
-"""Single-track M0 AOT compiler. Only verified RNS bytecode crosses Gate 1B.
-
-``compile_stage2_cpu`` returns a standalone bundle path. Deploy that file
-with an independent digest, an import allowlist and, for parameterized
-circuits, the projected immutable mounts described in the parameter catalog.
-"""
+"""AOT compilation of verified Stage 1 RNS bytecode for a single device."""
+from hashlib import sha256
 from math import prod
+import os
 from pathlib import Path
 import platform
+import shutil
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from ..mlir import ir, passmanager
 from ..stage1.native import VerifiedNativeArtifact, verify_rns_artifact
-from ._native_emit import emit_bundle
+from . import _native_wire as wire
+from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
-from ._native_hw import select_cpu_limits
+from ._native_hw import select_target
 from ._native_kernels import compile_elf
 from ._native_params import ParamPlanner
-from ._native_runtime import run_cpu_bundle
+from ._native_runtime import run_cpu_bundle, run_cuda_bundle
 from ._native_stream import to_stream
-from ._native_vm import to_vm
+from ._native_vm import _resolve, build_vm, to_vm
 
-__all__ = ['compile_stage2_cpu', 'run_cpu_bundle']
+__all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle']
+_FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
-def compile_stage2_cpu(s1_dir, out_hefra_path, *, hw_query=None, residue_format='canonical_u64_le',
-                       encode_route='auto', num_slots=None, slot_bytes=None, param_store_dir=None,
-                       include_host_summary=None, host_pipeline=None, allow_research=False,
-                       evk_content_ids=None, device=None, collective_domain=None, host_view_contracts=None,
-                       force_single_workgroup=False):
-    """Emit one baseline CPU ELF and its HDS1 schedule inside a native bundle.
+def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
+    """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
+    from ..cache import ContentStore
+    from ..check_extension import audit_cuda_cubin, validate_cuda_sidecar
+    root = Path(kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR') or
+                Path(__file__).resolve().parents[2] / 'runtime/cuda')
+    source = root / 'rns_dispatch_kernels.cu'
+    if not source.is_file():
+        raise FileNotFoundError('provide kernel_dir or HEFRA_CUDA_KERNEL_DIR pointing to the static runtime/cuda SDK')
+    sidecar = source.with_suffix('.meta.json')
+    kernels = validate_cuda_sidecar(sidecar, expected_source=source.name)['kernels']
+    if any(k['constant_count'] > 4 for k in kernels):
+        raise ValueError('static CUDA entry exceeds the dispatch_c4 constant budget')
+    compiler = shutil.which(nvcc or os.getenv('HEFRA_NVCC', 'nvcc'))
+    if compiler is None:
+        raise FileNotFoundError('offline CUDA compilation requires nvcc (or HEFRA_NVCC)')
+    args = ['--cubin', f'-arch=sm_{sm}', '-O3']
+    tools = [compiler]
+    # Same explicit assembler override as S2c-1. This also permits a 12.2
+    # front-end with a ptxas which emits correct ELF section links. Never
+    # patch tool output or weaken the audit to accommodate a toolkit bug.
+    assembler = os.environ.get('HEFRA_PTXAS')
+    if assembler:
+        assembler = shutil.which(assembler)
+        if not assembler:
+            raise FileNotFoundError('HEFRA_PTXAS assembler not found')
+        tools.append(assembler)
+        args = ['--ptx', f'-arch=compute_{sm}', '-O3']
+    versions = [(str(Path(t).resolve()), subprocess.check_output([t, '--version']).decode()) for t in tools]
+    includes = root.parent / 'include/hefra_rt'
+    inputs = [source, sidecar, includes/'rns_kernels.h', includes/'runtime.h']
+    key = sha256(wire.canonical_json([versions, args,
+                                      *(sha256(p.read_bytes()).hexdigest() for p in inputs)])).hexdigest()
+    cache = Path(cache_dir or Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'hefra') / 'cuda-kernels'
+    cache.mkdir(parents=True, exist_ok=True)
+    ref = cache / (key + '.sha256')
+    store = ContentStore(cache / 'blobs')
+    with TemporaryDirectory(dir=cache) as tmp:
+        output = Path(tmp)/'kernels.cubin'
+        hit = ref.is_file()
+        if hit:
+            # Audit the exact snapshot that will enter the bundle.
+            digest = ref.read_text('ascii').strip()
+            image = store.path(digest).read_bytes()
+            if sha256(image).hexdigest() != digest:
+                raise ValueError('cached CUDA image digest mismatch')
+            output.write_bytes(image)
+        else:
+            intermediate = Path(tmp)/'kernels.ptx' if assembler else output
+            subprocess.run([compiler, *args, source, '-o', intermediate], check=True)
+            if assembler:
+                subprocess.run([assembler, f'-arch=sm_{sm}', '-O3', intermediate, '-o', output], check=True)
+        errors = audit_cuda_cubin(output, sm, sidecar, expected_source=source.name)
+        if errors:
+            raise ValueError('; '.join(errors))
+        image = output.read_bytes()
+        if not hit:
+            with output.open('rb') as f:
+                digest = store.put(f)
+            pointer = Path(tmp)/'ref'
+            pointer.write_text(digest, encoding='ascii')
+            pointer.replace(ref)
+    contracts = {k['entry_name']: dict(k, binding_access=[('RO', 'RW').index(a) for a in k['binding_access']],
+                                       binding_format=[_FORMATS.index(f) for f in k['binding_format']]) for k in kernels}
+    return image, contracts
 
-    ``hw_query`` is a validated snapshot, a target TOML path or None (baseline
-    CPU); ``device`` can explicitly select one CPU from a larger topology.
-    For a key switch, supply ``evk_content_ids`` mapping each Stage 1 logical
-    ``key_name`` to the SHA-256 of its full immutable physical key. No key
-    payload or secret key is needed at compile time. For unary f64 host
-    extensions other than the standard summary, ``host_view_contracts`` maps
-    each symbol to (input words, result words). ``num_slots`` bounds reserved typed parameter roots (default: exactly
-    those required); ``slot_bytes`` bounds each root's capacity. ABI v1 loads
-    entry i into resource 2+i, not into an arbitrary caller-selected slot.
-    ``force_single_workgroup`` selects serial entries for differential testing.
+
+def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir, nvcc):
+    from ._native_cuda_kernels import plan_cuda_sites
+    ctx, width, sm = params.ctx, target.width, target.sm
+    order, result, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True)
+    try:
+        from .. import mlir as mlir_mod
+        fused = fuse and getattr(mlir_mod, 'has_nvptx_codegen', lambda: False)()
+    except (ImportError, AttributeError):
+        fused = False
+    names = {i: op.attributes['hefra.flow_symbol'].value for i, (op, *_) in enumerate(kernels)
+             if fused and not isinstance(op, tuple) and op.name == 'flow.executable'}
+    plan = plan_cuda_sites(kernels, sites, ctx, width, names)
+    launches, init, infer = [], [], []
+
+    def append(site, is_init):
+        k = len(site.constants)
+        if site.shared > target.limits.shared_mem_per_block:
+            raise ValueError('CUDA launch exceeds target shared memory capacity')
+        (init if is_init else infer).append((f'hal.dispatch_c{k}' if k else 'hal.dispatch',
+                                              len(launches), *site.constants))
+        launches.append((is_init, site))
+    for site in plan.init:
+        append(site, True)
+    for command in order:
+        if command[0] == 'hal.dispatch':
+            for site in plan.groups[command[1]]:
+                append(site, False)
+        else:
+            infer.append(command)
+    caps = [roots[i] for i in sorted(roots) if i >= 2]
+    if roots[0] + plan.workspace_bytes + plan.persistent_bytes + sum(caps) > target.limits.memory_bytes:
+        raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
+    vm = build_vm(hal, width, result, infer, pipeline, summary, host_views, init_order=init)
+    images = [_static_cuda(sm, kernel_dir, cache_dir, nvcc)]
+    if names:
+        entry_names = list(dict.fromkeys(names.values()))
+        image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
+        contracts = {k['entry_name']: k for k in meta}
+        if len(contracts) != len(meta) or set(contracts) != set(entry_names):
+            raise ValueError('NVPTX codegen returned unexpected CUDA entry names')
+        images.append((image, contracts))
+    return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
+                            persistent_bytes=plan.persistent_bytes, workspace_bytes=plan.workspace_bytes,
+                            slot_bytes=caps, parameters=params.parameters, numerical_status=status)
+
+
+def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='canonical_u64_le',
+                   encode_route='auto', num_slots=None, slot_bytes=None, param_store_dir=None,
+                   include_host_summary=None, host_pipeline=None, allow_research=False,
+                   evk_content_ids=None, device=None, collective_domain=None, host_view_contracts=None,
+                   force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
+                   kernel_dir=None, cache_dir=None, nvcc=None):
+    """Select the single-device target offline; return a standalone HFR0 bundle path.
+
+    Supply the full immutable EVK digest(s) by logical name. No key payloads,
+    GPU driver or mounted device are needed to compile. CUDA uses reusable
+    physical slots, an open-time table initializer and, when available, the
+    native profile's fused pointwise compiler. ``kernel_dir`` designates the
+    static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
     artifact = verify_rns_artifact(directory, allow_research=allow_research)
-    targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
-    if sys.platform != 'linux' or platform.machine() not in targets:
-        raise ValueError('M0 ELF requires a baseline Linux x86_64/aarch64 compiler')
-    target_hash = targets[platform.machine()]
     widths = {'canonical_u64_le': 8, 'canonical_u32_le': 4}
     if residue_format not in widths:
-        raise ValueError('unsupported M0 residue format')
+        raise ValueError('unsupported Stage 2 residue format')
     width, ctx = widths[residue_format], artifact.context
-    selected, limits = select_cpu_limits(hw_query, ctx, width, device=device, collective_domain=collective_domain)
+    target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain)
+    cuda = target.backend == 'cuda'
+    if cuda and force_single_workgroup:
+        raise ValueError('force_single_workgroup is a CPU-only geometry')
     params = ParamPlanner(artifact, width, encode_route, param_store_dir,
                           evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
     flow = artifact.module
     with flow.context, ir.Location.unknown():
-        owner = ir.FlatSymbolRefAttr.get(selected)
+        owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
-        stream = to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw=limits,
-                           force_single_workgroup=force_single_workgroup)
+        stream = to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw=target.limits,
+                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda)
         hal = to_hal(stream)
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        vm, kernels, sites, roots, loads = to_vm(hal, ctx, width, params.parameters, pipeline,
-                                                 include_host_summary, host_view_contracts)
-        caps = [roots[i+2] for i in range(len(params.parameters))]
-        # Workers allocates one scratch span per participating lane. Dispatches
-        # are ordered on one queue, so budget the peak, not the sum over sites.
-        scratch_peak = max(g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in kernels)
-        if sum(roots.values()) + min(max(caps, default=0), 1 << 20) + scratch_peak > limits.memory_bytes:
-            raise ValueError('arena, workspace, slots, staging and worker scratch exceed CPU memory capacity')
-        image = compile_elf(kernels, ctx, width, target_hash)
-        bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
-                             arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
-                             parameters=params.parameters, loads=loads, numerical_status=artifact.manifest['numerical_status'])
+        status = artifact.manifest['numerical_status']
+        if cuda:
+            bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
+                                  status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc)
+        else:
+            targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
+            if sys.platform != 'linux' or platform.machine() not in targets:
+                raise ValueError('M0 ELF requires a baseline Linux x86_64/aarch64 compiler')
+            target_hash = targets[platform.machine()]
+            vm, kernels, sites, roots, loads = to_vm(hal, ctx, width, params.parameters, pipeline,
+                                                     include_host_summary, host_view_contracts)
+            caps = [roots[i+2] for i in range(len(params.parameters))]
+            scratch_peak = max(g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in kernels)
+            if sum(roots.values()) + min(max(caps, default=0), 1 << 20) + scratch_peak > target.limits.memory_bytes:
+                raise ValueError('arena, workspace, slots, staging and worker scratch exceed CPU memory capacity')
+            image = compile_elf(kernels, ctx, width, target_hash)
+            bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
+                                 arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
+                                 parameters=params.parameters, loads=loads, numerical_status=status)
     params.publish()
     out = Path(out_hefra_path)
     out.write_bytes(bundle)
     return out
+
+
+def compile_stage2_cpu(s1_dir, out_hefra_path, **options):
+    """Compile a CPU-only HDS1 v1 plan. Never fall back from an unsupported topology."""
+    return compile_stage2(s1_dir, out_hefra_path, backend='cpu', **options)
+
+
+def compile_stage2_cuda(s1_dir, out_hefra_path, **options):
+    """Compile one single-GPU HDS1 v2 plan selected by ``hw_query`` (sm70 or sm80)."""
+    return compile_stage2(s1_dir, out_hefra_path, backend='cuda', **options)

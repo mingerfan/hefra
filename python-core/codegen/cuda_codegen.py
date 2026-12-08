@@ -1,4 +1,4 @@
-"""Branches B/C: strict offline CUBIN generation and contract verification.
+"""Read-only structural audit of externally supplied CUBINs and contracts.
 
 The packer checks the binary structure and argument slots; access, residue
 formats, lengths, and alias safety are declarations about the implementation,
@@ -8,19 +8,14 @@ not properties recoverable from SASS. Validate resolved spans before launch.
 from hashlib import sha256
 import json
 from math import prod
-import os
 from pathlib import Path
-import re
 from struct import Struct, unpack_from
 from types import MappingProxyType
 
-from ..cache import canonical_json
-from . import (ABI_VERSION, FORMAT_BITS, _arithmetic, _cache_key, _cached_build, _compiler,
-               _dims, _entry_name, _pairs, _require, _run, _uint, _validate_spans)
+from . import ABI_VERSION, FORMAT_BITS, _dims, _entry_name, _pairs, _require, _uint, _validate_spans
 
 _ALIGNMENT = 256
 _BLOCK_LIMITS = (1024, 1024, 64)
-_GRID_LIMITS = (2**31 - 1, 65535, 65535)
 _PARAM_LIMIT = 4096  # Portable kernel parameter budget, including pre-CUDA 12.1 drivers.
 _FIELDS = {"entry_name", "abi_version", "code_sha256", "target_sm", "target_feature_flags",
            "binding_count", "constant_count", "binding_access", "binding_format", "binding_min_align",
@@ -32,54 +27,6 @@ def _sm(value):
         value = int(value[3:])
     _require(type(value) is int and value in (70, 80), "expected exact CUDA SM sm_70 or sm_80")
     return value
-
-
-_MUL64 = """  uint64_t lo = a * b;
-  uint64_t r = __umul64hi(a, b);
-  if (!r) return lo % m;
-  // Canonical operands ensure hi < m. Divide the exact 128-bit product,
-  // shifting in the low word one bit at a time with a carry-aware subtraction.
-  #pragma unroll 1
-  for (int bit = 63; bit >= 0; --bit) {
-    uint64_t carry = r >> 63;
-    r = (r << 1) | ((lo >> bit) & 1);
-    if (carry || r >= m) r -= m;
-  }
-  return r;"""
-
-
-def generate_cuda_source(kernel):
-    """Emit pointer slots followed by one uint64_t slot per ordered modulus."""
-    threads = prod(kernel.block)
-    _require(_dims(kernel.grid, _GRID_LIMITS) and _dims(kernel.block, _BLOCK_LIMITS) and threads <= 1024,
-             "invalid CUDA launch dimensions")
-    b, c = len(kernel.access), len(kernel.basis)
-    _require((b + c) * 8 <= _PARAM_LIMIT, "CUDA parameter area exceeds the portable ABI limit")
-    args = ", ".join([*(f"uint8_t* binding_{i}" for i in range(b)),
-                      *(f"uint64_t const_{i}" for i in range(c))])
-    # Select a scalar directly. Don't materialize a per-thread table of moduli.
-    m = ["  uint64_t m = const_0;"]
-    if c > 1:
-        m += [f"  switch (i / {kernel.degree}ULL % {c}u) {{"]
-        m += [f"    case {j}: m = const_{j}; break;" for j in range(1, c)]
-        m += ["  }"]
-    select_modulus = "\n".join(m)
-    modulus_check = "m < 2" + (" || m > UINT32_MAX" if kernel.bits == 32 else "")
-    helpers = _arithmetic("static __device__ __forceinline__",
-                          _MUL64 if kernel.bits == 64 else "  return (uint64_t)a * b % m;")
-    return f"""#include <stdint.h>
-
-{helpers}
-extern "C" __global__ void {kernel.entry_name}({args}) {{
-  uint64_t group = ((uint64_t)blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
-  uint64_t lane = ((uint64_t)threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
-  uint64_t i = group * {threads}ULL + lane;
-  if (i >= {kernel.elements}ULL) return;
-{select_modulus}
-  if ({modulus_check}) return;
-{kernel.lane_code('  ')}
-}}
-"""
 
 
 def _per_binding(value, count):
@@ -226,55 +173,3 @@ def validate_extern_kernel_sidecar(code, sidecar, expected_sm, expected_formats,
         _validate_spans(binding_spans, contract["binding_access"], contract["binding_min_align"],
                         contract["binding_min_byte_length"], contract["in_place_pairs"])
     return MappingProxyType(contract)
-
-
-def compile_cuda(kernel, cache_dir, *, target_sm, nvcc="nvcc", ptx=None, ptxas=None, toolchain_lock=None):
-    """Return cached (cubin_path, sidecar_path) from the selected offline toolkit.
-
-    By default nvcc compiles generated CUDA C with its colocated ptxas. If an
-    upstream lowering supplies trusted ``ptx`` text for this same kernel, use
-    the selected standalone ptxas instead. The lock, if set, pins the exact
-    tool version output(s), joined with a newline for nvcc + ptxas.
-    """
-    sm = _sm(target_sm)
-    source = generate_cuda_source(kernel)
-    arch = f"-arch=sm_{sm}"
-    if ptx is None:
-        _require(ptxas is None, "select a standalone ptxas only with PTX input")
-        compiler = _compiler(nvcc).resolve()
-        tools = (compiler, _compiler(compiler.with_name("ptxas")))
-        suffix, flags = ".cu", ("-cubin", arch)
-    else:
-        _require(type(ptx) is str and ptx.strip(), "expected nonempty PTX text")
-        compiler = _compiler(ptxas if ptxas is not None else "ptxas").resolve()
-        tools = (compiler,)
-        source, suffix, flags = ptx, ".ptx", (arch,)
-    env = {k: v for k, v in os.environ.items() if k not in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")}
-    fingerprint = "\n".join(_run([tool, "--version"], env=env) for tool in tools)
-    _require(toolchain_lock is None or fingerprint == toolchain_lock, "CUDA toolchain lock mismatch")
-    key = _cache_key(kernel, source=source, alignment=_ALIGNMENT, triple="nvptx64-nvidia-cuda", isa=f"sm_{sm}",
-                     sm=sm, options={"flags": flags}, toolchain=fingerprint, profile="cuda-aot")
-    formats = (kernel.binding_format,) * len(kernel.access)
-    cubin, sidecar = "kernel.cubin", "kernel.json"
-
-    def build(work, output):
-        input_path = work / ("kernel" + suffix)
-        input_path.write_text(source, encoding="utf-8")
-        _run([compiler, *flags, input_path, "-o", output / cubin], env=env)
-        meta = dict(entry_name=kernel.entry_name, abi_version=ABI_VERSION,
-                    code_sha256=sha256((output / cubin).read_bytes()).hexdigest(), target_sm=sm,
-                    target_feature_flags=0, binding_count=len(formats), constant_count=len(kernel.basis),
-                    binding_access=kernel.access, binding_format=formats, binding_min_align=(_ALIGNMENT,) * len(formats),
-                    binding_min_byte_length=(kernel.byte_length,) * len(formats), fixed_block_dim=kernel.block,
-                    max_dynamic_shared_bytes=0, in_place_pairs=kernel.in_place_pairs)
-        (output / sidecar).write_bytes(canonical_json(meta))
-        validate_extern_kernel(output / cubin, output / sidecar, sm, formats)
-
-    paths = _cached_build(cache_dir, key, (cubin, sidecar), build)
-    contract = validate_extern_kernel(*paths, sm, formats)
-    _require(contract["entry_name"] == kernel.entry_name and contract["binding_access"] == kernel.access
-             and contract["constant_count"] == len(kernel.basis) and contract["in_place_pairs"] == kernel.in_place_pairs
-             and contract["fixed_block_dim"] == kernel.block and contract["max_dynamic_shared_bytes"] == 0
-             and contract["binding_min_align"] == (_ALIGNMENT,) * len(formats)
-             and contract["binding_min_byte_length"] == (kernel.byte_length,) * len(formats), "CUDA cache contract mismatch")
-    return paths

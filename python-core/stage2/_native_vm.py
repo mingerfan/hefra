@@ -7,12 +7,13 @@ from ._native_hal import kernel
 from ._native_math import require
 
 
-def _resolve(hal, ctx, parameters):
+def _resolve(hal, ctx, parameters, *, reusable_slots=False):
     host = _host(hal)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
     previous = None
-    loaded = set()
+    loaded = {}
+    identities = {(p['scope'], p['key']): i for i, p in enumerate(parameters)}
     for v in _block(host).operations:
         op = v.operation
         a, args = op.attributes, list(op.operands)
@@ -32,13 +33,14 @@ def _resolve(hal, ctx, parameters):
         elif op.name == 'hal.device_queue_param_load':
             r, off, n = spans[args[1]]
             require(args[2] == previous and 2 <= r < 2+len(parameters), 'invalid HAL parameter load')
-            p = parameters[r-2]
-            require((a['scope'].value, a['key'].value) == (p['scope'], p['key']) and off == 0 and
+            ordinal = identities[a['scope'].value, a['key'].value]
+            p = parameters[ordinal]
+            require((reusable_slots or r-2 == ordinal) and off == 0 and
                     [[int(x) for x in s] for s in a['spans']] == [[0, p['byte_length'], 0]] and n >= p['byte_length'],
                     'HAL load must select the full immutable parameter')
-            loads.append((r-2, r-2))
-            order.append(('param.load', r-2))
-            loaded.add(r)
+            loads.append((ordinal, r-2))
+            order.append(('param.load_slot', ordinal, r-2) if reusable_slots else ('param.load', ordinal))
+            loaded[r] = ordinal
             previous = op.result
         elif op.name == 'hal.command_buffer_dispatch':
             launch = read_launch_geometry(args[2:9])
@@ -49,7 +51,8 @@ def _resolve(hal, ctx, parameters):
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
                 r, off, n = spans[val]
-                require(r < 2 or r in loaded and not rw, 'dispatch uses unloaded or writable parameter')
+                require(r < 2 or r in loaded and not rw and off+n <= parameters[loaded[r]]['byte_length'],
+                        'dispatch uses unloaded, undersized or writable parameter')
                 if rw:
                     require(all(rr != r or e+l <= off or off+n <= e for rr, _, e, l in bindings),
                             'overlapping writable binding in HAL command')
@@ -72,7 +75,13 @@ def _resolve(hal, ctx, parameters):
 
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts):
-    order, (r, off, length), kernels, sites, roots, loads = _resolve(hal, ctx, params)
+    order, result, kernels, sites, roots, loads = _resolve(hal, ctx, params)
+    vm = build_vm(hal, width, result, order, pipeline, summary, host_view_contracts)
+    return vm, kernels, sites, roots, loads
+
+
+def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, *, init_order=()):
+    r, off, length = result
     fn = _host(hal)
     name = fn.attributes['sym_name'].value
     lengths, offsets = (list(fn.attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
@@ -87,6 +96,7 @@ def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts):
         mod = _op('vm.module', regions=1, sym_name=ir.StringAttr.get('m0'))
     with ir.InsertionPoint(ir.Block.create_at_start(mod.regions[0])):
         ty = ir.FunctionType.get([view]*nargs, [view]*(1+has_summary))
+        init = _op('vm.initializer', regions=1) if init_order else None
         func = _op('vm.func', regions=1, sym_name=ir.StringAttr.get(name), function_type=ir.TypeAttr.get(ty))
         _op('vm.export', entry=ir.FlatSymbolRefAttr.get(name))
     block = ir.Block.create_at_start(func.regions[0], ty.inputs)
@@ -105,9 +115,29 @@ def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts):
         require(imports[symbol] == (typ, desc), f'inconsistent HIM1 signature for {symbol}')
         return _op('vm.call_import', args, rets, callee=ir.FlatSymbolRefAttr.get(symbol))
 
+    def imm(x):
+        return _op('vm.const_i64', results=[i64], value=_integer(x if x < 1 << 63 else x-(1 << 64))).result
+
+    def submit(commands):
+        # Only zero-constant consecutive dispatches can use the range builtin.
+        i = 0
+        while i < len(commands):
+            symbol, index, *args = commands[i]
+            end = i+1
+            if symbol == 'hal.dispatch':
+                while end < len(commands) and commands[end] == (symbol, index+end-i):
+                    end += 1
+            if end-i > 1:
+                call('hal.dispatch_range', [imm(index), imm(end-i)])
+            else:
+                call(symbol, [imm(index), *map(imm, args)])
+            i = end
+
+    if init is not None:
+        with ir.InsertionPoint(ir.Block.create_at_start(init.regions[0])):
+            submit(init_order)
+            _op('vm.return')
     with ir.InsertionPoint(block):
-        def imm(x):
-            return _op('vm.const_i64', results=[i64], value=_integer(x)).result
 
         values = dict(enumerate(list(block.arguments)[:len(lengths)]))
         if has_summary:
@@ -122,20 +152,9 @@ def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts):
                 continue
             for arg, n, start in zip(args, lengths, offsets, strict=True):
                 call('hal.upload', [imm(0), imm(start), arg], views=[contract(n)])
-            i = 0
-            while i < len(order):
-                symbol, index = order[i]
-                end = i+1
-                if symbol == 'hal.dispatch':
-                    while end < len(order) and order[end] == (symbol, index+end-i):
-                        end += 1
-                if end-i > 1:
-                    call('hal.dispatch_range', [imm(index), imm(end-i)])
-                else:
-                    call(symbol, [imm(index)])
-                i = end
+            submit(order)
             values[dest] = call('hal.download_like', [imm(r), imm(off), block.arguments[template]], [view],
                                 [contract(length)]*2).result
         _op('vm.return', [values[x['value']] for x in pipeline['returns']])
     module.operation.verify()
-    return module, kernels, sites, roots, loads
+    return module

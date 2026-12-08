@@ -1,4 +1,6 @@
 """Resolve the verified Flow host and pack its MLIR SSA values into Stream resources."""
+from math import prod
+
 from ..mlir import inspect_attr, inspect_type, ir
 from .._single_track_lower import _block, _constant, _host, _integer, _op
 from ._native_geometry import plan_geometry, read_launch_geometry
@@ -22,6 +24,10 @@ def _info(t):
 
 
 def _size(v, ctx, width):
+    if isinstance(v.type, ir.RankedTensorType) and v.type.rank and isinstance(v.type.element_type, ir.IntegerType):
+        bits = v.type.element_type.width
+        require(v.type.has_static_shape and bits in (32, 64), 'invalid integral accumulator')
+        return prod(v.type.shape)*(bits//8)
     t = _info(v.type)
     require(t and t['kind'] in ('rns.poly', 'rns.ct', 'rns.pt'), 'expected a static RNS data port')
     return width * ctx.N * len(t['basis']) * t.get('ncomp', 1)
@@ -38,6 +44,7 @@ def _entry(module, ordinal, impl, ins, outs, route, geometry):
     with ir.InsertionPoint(module.body):
         if impl.name == 'flow.executable':
             exe = impl.clone()
+            exe.attributes['hefra.flow_symbol'] = impl.attributes['sym_name']
             exe.attributes['sym_name'] = ir.StringAttr.get(symbol)
         else:
             exe = _op('flow.executable', regions=1, sym_name=ir.StringAttr.get(symbol),
@@ -56,7 +63,8 @@ def _entry(module, ordinal, impl, ins, outs, route, geometry):
     return ir.SymbolRefAttr.get([symbol, 'entry'])
 
 
-def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False):
+def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
+              reusable_slots=False):
     fn = _host(flow)
     src = _block(fn)
     module = ir.Module.create()
@@ -106,7 +114,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         elif op.name not in ('rns.poly_neg', 'rns.poly_add', 'rns.poly_sub', 'rns.poly_mul', 'rns.poly_madd',
                              'rns.drop_limbs', 'rns.automorphism', 'rns.ntt', 'rns.intt', 'rns.mod_up',
                              'rns.key_switch_inner', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis',
-                             'rns.ct_pack', 'rns.ct_unpack', 'rns.pt_unpack'):
+                             'rns.ct_pack', 'rns.ct_unpack', 'rns.pt_unpack', 'rns.mod_reduce'):
             raise ValueError(f'unsupported CPU instruction {op.name}')
         ins, outs = _types(args), _types(outputs)
         key = (impl.name, ins, outs, tuple(sorted(_attrs(impl).items())), route)
@@ -129,7 +137,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 reads.append((p+2, form, rec['byte_length']))
             else:
                 ends[v] = len(sites)
-                reads.append((0, fmt, v))
+                reads.append((0, 0 if impl.name == 'rns.mod_reduce' else fmt, v))
         writes = [(0, fmt, v) for v in outputs]
         if work:
             writes.append((1, 0, work))
@@ -143,9 +151,13 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     # Never silently allocate more physical slots than a caller's hard cap.
     nparams = len(params.parameters)
     num_slots = max(nparams, 1) if num_slots is None else num_slots
-    schedule = prefetch(readers, num_slots)
-    require(nparams <= num_slots, 'HDS1 v1 needs one physical slot per parameter; slot count exceeds budget')
-    caps = [p['byte_length'] for p in params.parameters]
+    if reusable_slots:
+        from ._native_cuda_kernels import slot_schedule
+        schedule, mappings, caps = slot_schedule(readers, params.parameters, num_slots)
+    else:
+        schedule = [(event, i, i) for event, i in prefetch(readers, num_slots)]
+        require(nparams <= num_slots, 'HDS1 v1 needs one physical slot per parameter; slot count exceeds budget')
+        caps = [p['byte_length'] for p in params.parameters]
     if slot_bytes is not None:
         require(type(slot_bytes) is int and slot_bytes > 0 and all(n <= slot_bytes for n in caps),
                 'parameter does not fit slot byte capacity')
@@ -185,16 +197,18 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             return constants[n]
 
         done = _op('stream.timepoint_immediate', results=[tp]).result
-        for event, i in schedule:
+        for event, i, physical_slot in schedule:
             if event == 'load':
                 p = params.parameters[i]
                 span = ir.ArrayAttr.get([_integer(n) for n in (0, p['byte_length'], 0)])
-                done = _op('stream.param_load', [roots[2+i], done], [tp], scope=ir.StringAttr.get(p['scope']),
+                done = _op('stream.param_load', [roots[2+physical_slot], done], [tp], scope=ir.StringAttr.get(p['scope']),
                            key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity).result
                 continue
             ordinal, ref, geometry, reads, writes = sites[i]
             ports, formats, spans = [], [], []
             for j, (r, form, value) in enumerate((*reads, *writes)):
+                if reusable_slots and r >= 2:
+                    r = 2 + mappings[i][r-2]
                 off, n = (offsets[value], sizes[value]) if r == 0 else (0, value)
                 if j >= len(reads):
                     require(all(r != rr or end <= off or off+n <= start for rr, start, end in spans),

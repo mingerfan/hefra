@@ -1,4 +1,4 @@
-"""Emit the single-CPU HFR0 profile from verified VM SSA and static CPU sites.
+"""Emit single-device HFR0 bundles from verified VM SSA and static dispatch sites.
 
 HIM1 describes imports, HVM1 describes their invocation, and HDS1 describes
 launch geometry/bindings. None of these grant trust to an import or image.
@@ -8,11 +8,7 @@ import heapq
 import re
 import struct
 
-from ..mlir import ir
-from .._single_track_emit import (
-    _block, _check_session_import, _entry, _is_ref, _require, _sig, _signature,
-    _verified, _view_contracts, _HOST_VIEW, _CALL_IMPORT, _CONST, _RETURN,
-)
+from ._native_math import require as _require
 from .._single_track_runtime import serialize_sections
 from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
@@ -21,6 +17,8 @@ _RELEASE = 9  # HEFRA_VM_RELEASE
 
 
 def _emit_imports(mod):
+    from ..mlir import ir
+    from .._single_track_emit import _block, _check_session_import, _sig, _signature, _view_contracts
     imports = {}
     table = bytearray(b'HIM1\0')
     for view in _block(mod).operations:
@@ -33,11 +31,12 @@ def _emit_imports(mod):
         sig = _sig(op)
         signature = _signature(sig)
         views = _view_contracts(op, signature[1] + signature[3])
-        if name in ('hal.dispatch', 'hal.dispatch_range'):
-            n = 1 if name == 'hal.dispatch' else 2
-            _require(signature == bytes([n, 0, 0, 0]), f'incorrect signature for {name}')
+        arity = {'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
+                 **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)}}
+        if name in arity:
+            _require(signature == bytes([arity[name], 0, 0, 0]), f'incorrect signature for {name}')
         else:
-            _require(not name.startswith('hal.dispatch'), 'expected single-CPU HDS1 dispatch imports')
+            _require(not name.startswith('hal.dispatch'), 'expected scheduled HDS1 dispatch import')
             _check_session_import(name, signature, op)
         imports[name] = len(imports), sig
         table.extend(bytes([len(name)]) + name.encode('ascii') + signature)
@@ -47,16 +46,35 @@ def _emit_imports(mod):
 
 
 def emit_vm(vm) -> tuple[bytes, bytes]:
-    """Encode one straight-line exported function. Return (HVM1, HIM1)."""
+    """Encode an optional private initializer and one export. Return (HVM1, HIM1)."""
+    from ..mlir import ir
+    from .._single_track_emit import _block, _verified
     op = vm
     if isinstance(vm, ir.Module):
         vm.operation.verify()
         _require(len(vm.body.operations) == 1, 'expected exactly one vm.module')
         op = vm.body.operations[0]
     mod = _verified(op, 'vm.module')
-    func, _ = _entry(mod, 'vm.func', 'vm.export')
+    decls = [v.operation for v in _block(mod).operations]
+    _require(all(v.name in ('vm.func', 'vm.import', 'vm.export', 'vm.initializer') for v in decls),
+             'unexpected HVM1 declaration')
+    func, = (v for v in decls if v.name == 'vm.func')
+    export, = (v for v in decls if v.name == 'vm.export')
+    _require(export.attributes['entry'].value == func.attributes['sym_name'].value, 'wrong HVM1 export')
+    initializers = [v for v in decls if v.name == 'vm.initializer']
     imports, table = _emit_imports(mod)
-    sig = _sig(func)
+    functions = [_emit_function(f, imports, f == func) for f in (*initializers, func)]
+    _require(sum(n for _, _, n in functions) <= 8192, 'HVM1 module instruction budget exceeded')
+    code = (b'HVM1' + bytes((len(functions), 0 if initializers else 255, 0, 0))
+            + b''.join(h for h, _, _ in functions) + b''.join(body for _, body, _ in functions))
+    _require(max(len(code), len(table)) <= 1 << 20, 'VM section exceeds 1 MiB')
+    return code, table
+
+
+def _emit_function(func, imports, exported):
+    from ..mlir import ir
+    from .._single_track_emit import _block, _is_ref, _sig, _signature, _HOST_VIEW, _CALL_IMPORT, _CONST, _RETURN
+    sig = _sig(func) if exported else ir.FunctionType.get([], [])
     signature = _signature(sig)
     block = _block(func)
     ops = [v.operation for v in block.operations]
@@ -125,10 +143,8 @@ def emit_vm(vm) -> tuple[bytes, bytes]:
         for v in dict.fromkeys((*op.operands, *op.results)):
             if last_use.get(v, pc) == pc:
                 expire(v)
-    code = (b'HVM1' + bytes([1, 255, 0, 0, 1, *counts]) + signature + bytes([_HOST_VIEW]) * counts[1]
-            + struct.pack('<I', len(body)) + body)
-    _require(max(len(code), len(table)) <= 1 << 20, 'VM section exceeds 1 MiB')
-    return bytes(code), table
+    header = bytes([int(exported), *counts]) + signature + bytes([_HOST_VIEW])*counts[1] + struct.pack('<I', len(body))
+    return header, body, insns
 
 
 def _dispatch_table(sites, target_hash):
@@ -197,4 +213,76 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
         plan['param_index_id'] = wire.PARAM_INDEX
         sections.append((wire.PARAM_INDEX, wire.PARAM_INDEX, _json(dict(common, entries=entries))))
     sections.append((wire.PLAN, wire.PLAN, _json(plan)))
+    return serialize_sections(sorted(sections))
+
+
+# Section *ids* are global, not per-kind. The second executable (when
+# present) is independent: no ordinal from the static library leaks into it.
+_CUDA_IDS = ((wire.EXEC, 8, 11), (12, 13, 14))  # EXEC_META, CUDA_CUBIN, HCK1
+
+
+def _cuda_tables(sm, images, sites):
+    """Encode HCK1 records in first-use order, then resolve HDS1 references."""
+    sections, ordinals = [], {}
+    _require(len(images) in (1, 2) and 0 < len(sites) <= 16384, 'invalid scheduled CUDA plan')
+    for image_idx, (_, contracts) in enumerate(images):
+        used = dict.fromkeys(site.name for _, site in sites if site.image == image_idx)
+        _require(used, 'unused CUDA executable')
+        table = bytearray(struct.pack('<4s5I', b'HCK1', 1, 0, sm, 0, len(used)))
+        for i, name in enumerate(used):
+            _require(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', name) and name in contracts,
+                     f'unknown CUDA export: {name}')
+            k = contracts[name]
+            b, c = k['binding_count'], k['constant_count']
+            access, formats, aligns = k['binding_access'], k['binding_format'], k['binding_min_align']
+            pairs = k['in_place_pairs']
+            _require(0 < b == len(access) == len(formats) == len(aligns) and 0 <= c <= 4,
+                     'invalid packed CUDA kernel signature')
+            table.extend(struct.pack('<8I', b, c, *k['fixed_block_dim'], k['max_dynamic_shared_bytes'], len(pairs), 0))
+            table.extend(bytes(access) + bytes(formats) + struct.pack(f'<{b}I', *aligns))
+            for pair in pairs:
+                table.extend(struct.pack('<2H', *pair))
+            table.extend(bytes([len(name)]) + name.encode('ascii'))
+            ordinals[image_idx, name] = i
+        sections.append((5, _CUDA_IDS[image_idx][2], bytes(table)))
+    table = bytearray(struct.pack('<4sIIIQ', b'HDS1', 2, 0, len(sites), 0))
+    for init, s in sites:
+        k = images[s.image][1][s.name]
+        _require(tuple(k['binding_access']) == s.access and tuple(k['binding_min_align']) == s.aligns and
+                 tuple(k['binding_format']) == tuple(b[1] for b in s.bindings) and
+                 k['constant_count'] == len(s.constants) and tuple(k['fixed_block_dim']) == s.block and
+                 s.shared <= k['max_dynamic_shared_bytes'], f'CUDA launch disagrees with contract: {s.name}')
+        table.extend(struct.pack('<14I', _CUDA_IDS[s.image][0], ordinals[s.image, s.name], 0, 0,
+                                 *s.grid, *s.block, s.shared, len(s.constants), len(s.bindings), int(init)))
+        for resource, fmt, offset, length in s.bindings:
+            table.extend(struct.pack('<IIQQQQII', resource, fmt, offset, length, length, 0, 0, 0))
+        table.extend(bytes([len(s.name)]) + s.name.encode('ascii'))
+    sections.append((5, wire.DISPATCH_TABLE, bytes(table)))
+    return sections
+
+
+def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
+                     slot_bytes, parameters, numerical_status):
+    sections = _cuda_tables(sm, images, sites)
+    code, imports = emit_vm(vm)
+    common = dict(version=1, feature_bits=str(wire.features(residue_format)), residue_format=residue_format)
+    entries = [wire.parameter_entry(p, p['byte_length']) for p in parameters]
+    resources = dict(device_kind='cuda', target_sm=sm, arena_alignment=64, queue_count=1, event_capacity=8,
+                     arena_bytes=str(arena_bytes), workspace_bytes=str(workspace_bytes),
+                     persistent_bytes=str(persistent_bytes), staging_chunks=int(bool(entries)),
+                     staging_chunk_bytes=str(min(1 << 20, max(slot_bytes, default=0))))
+    if numerical_status == 'Verified':
+        numerical_status = 'Unknown' if wire.features(residue_format) else 'Proven Safe'
+    plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
+                imports_id=wire.IMPORTS, exec_meta_ids=[], dispatch_table_id=wire.DISPATCH_TABLE)
+    for (image, _), (exe, img, hck) in zip(images, _CUDA_IDS):
+        sections.extend([(wire.EXEC, exe, _json(dict(common, cuda_meta_id=hck, image_id=img))), (8, img, image)])
+        plan['exec_meta_ids'].append(exe)
+    if entries:
+        resources['slot_bytes'] = list(map(str, slot_bytes))
+        plan['param_index_id'] = wire.PARAM_INDEX
+        sections.append((wire.PARAM_INDEX, wire.PARAM_INDEX, _json(dict(common, entries=entries))))
+    sections.extend([(wire.PLAN_INDEX, wire.PLAN_INDEX, struct.pack('<I', wire.PLAN)),
+                     (wire.CODE, wire.CODE, code), (wire.IMPORTS, wire.IMPORTS, imports),
+                     (wire.PLAN, wire.PLAN, _json(plan))])
     return serialize_sections(sorted(sections))
