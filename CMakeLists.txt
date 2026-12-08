@@ -94,6 +94,16 @@ include(cmake/PythonBindings.cmake)
 list(APPEND HEFRA_MLIR_TARGETS mlir-tblgen)
 hefra_add_python_bindings()
 
+if(HEFRA_PROFILE STREQUAL "aot-cuda")
+  target_sources(hefraCompiler PRIVATE src/Transforms/LowerFlowPointwiseToNVVM.cpp
+    src/Codegen/NvptxEmit.cpp)
+  target_link_libraries(hefraCompiler PRIVATE LLVMNVPTXCodeGen LLVMNVPTXDesc LLVMNVPTXInfo
+    MLIRNVVMDialect MLIRLLVMDialect MLIRNVVMToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation
+    MLIRBuiltinToLLVMIRTranslation MLIRTargetLLVMIRExport)
+  target_compile_definitions(hefraCompiler PRIVATE HEFRA_ENABLE_NVPTX_CODEGEN=1)
+  target_compile_definitions(HefraPythonCAPI PRIVATE HEFRA_ENABLE_NVPTX_CODEGEN=1)
+endif()
+
 include(cmake/AddHefraDialect.cmake)
 hefra_add_dialect(fhe    include/hefra/Dialect/FHE/FHEDialect.td)
 hefra_add_dialect(rns    include/hefra/Dialect/RNS/RNSDialect.td)

@@ -4,6 +4,9 @@
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 #include <stdexcept>
 
 namespace nb = nanobind;
@@ -54,6 +57,29 @@ NB_MODULE(_hefraRegistration, module) {
       [](MlirAttribute a) { return inspectValue(hefraInspectAttr(a)); },
       "Return the typed basis, crypto-context spec, or device affinity fields, "
       "or None.");
+  module.def("has_nvptx_codegen", [] { return hefraHasNvptxCodegen() != 0; });
+  module.def(
+      "compile_flow_pointwise_ptx",
+      [](MlirModule m, int sm, int width,
+         std::optional<std::vector<std::string>> entries) {
+        std::vector<MlirStringRef> names;
+        if (entries)
+          for (auto &s : *entries)
+            names.push_back(mlirStringRefCreate(s.data(), s.size()));
+        std::string text;
+        auto kernels = hefraCompileFlowPointwisePtx(
+            m, sm, width, entries ? static_cast<intptr_t>(names.size()) : -1,
+            names.data(),
+            [](MlirStringRef s, void *p) {
+              static_cast<std::string *>(p)->assign(s.data, s.length);
+            },
+            &text);
+        if (mlirAttributeIsNull(kernels))
+          throw std::runtime_error(text);
+        return nb::make_tuple(text, inspectValue(kernels));
+      },
+      nb::arg("module"), nb::arg("sm"), nb::arg("word_bytes"),
+      nb::arg("entry_names") = nb::none());
   module.def("register_dialects", &hefraRegisterDialects);
   module.def("register_passes", [] {
     if (const char *error = hefraRegisterPasses())

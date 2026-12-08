@@ -18,7 +18,52 @@ from ._mlir import ir, passmanager, rewrite
 inspect_type = _registration.inspect_type
 inspect_attr = _registration.inspect_attr
 
-__all__ = ["ir", "passmanager", "rewrite", "create_context", "dialect_module", "inspect_type", "inspect_attr"]
+has_nvptx_codegen = _registration.has_nvptx_codegen
+
+__all__ = ["ir", "passmanager", "rewrite", "create_context", "dialect_module", "inspect_type", "inspect_attr",
+           "has_nvptx_codegen", "compile_flow_pointwise_ptx", "compile_flow_pointwise_cubin"]
+
+
+def compile_flow_pointwise_ptx(module: ir.Module, sm: int, word_bytes: int,
+                               entry_names: list[str] | None = None) -> tuple[str, list[dict]]:
+    """Lower selected Flow executables to PTX. Each kernel takes only pointer slots."""
+    ptx, signatures = _registration.compile_flow_pointwise_ptx(module, sm, word_bytes, entry_names)
+    fmt = 1 if word_bytes == 4 else 2
+    kernels = [dict(entry_name=name, binding_count=count, constant_count=0,
+                    binding_access=[0] * (count - 1) + [1], binding_format=[fmt] * count,
+                    binding_min_align=[word_bytes] * count, fixed_block_dim=[256, 1, 1],
+                    max_dynamic_shared_bytes=0, in_place_pairs=[]) for name, count in signatures]
+    return ptx, kernels
+
+
+def compile_flow_pointwise_cubin(module: ir.Module, sm: int, word_bytes: int, *,
+                                 entry_names=None, ptxas=None) -> tuple[bytes, list[dict]]:
+    """Assemble PTX offline and audit the image against the exact generated signatures."""
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import tempfile
+
+    from .check_extension import _audit_cuda_image
+
+    ptx, kernels = compile_flow_pointwise_ptx(module, sm, word_bytes, entry_names)
+    assembler = ptxas or os.environ.get("HEFRA_PTXAS") or shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
+    with tempfile.TemporaryDirectory(prefix="hefra-nvptx-") as tmp:
+        src, out = Path(tmp) / "device.ptx", Path(tmp) / "device.cubin"
+        src.write_text(ptx, encoding="utf-8")
+        try:
+            run = subprocess.run([assembler, f"-arch=sm_{sm}", "-O3", "-o", out, src],
+                                 capture_output=True, text=True)
+        except OSError as exc:
+            raise RuntimeError(f"cannot execute ptxas ({assembler}): {exc}") from exc
+        if run.returncode:
+            raise RuntimeError(f"ptxas failed for sm_{sm}: {run.stderr.strip()}")
+        image = out.read_bytes()
+    # Same ELF/SM/symbol/KPARAM_INFO audit as audit_cuda_cubin, without
+    # manufacturing an extension source path or round-tripping JSON metadata.
+    _audit_cuda_image(image, sm, kernels)
+    return image, kernels
 
 
 def create_context() -> ir.Context:

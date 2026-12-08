@@ -1,5 +1,9 @@
 #include "RegistrationCAPI.h"
 
+#ifdef HEFRA_ENABLE_NVPTX_CODEGEN
+#include "hefra/Codegen/NvptxEmit.h"
+#endif
+
 #include "hefra/Dialect/FHE/FHEDialect.h"
 #include "hefra/Dialect/Flow/FlowDialect.h"
 #include "hefra/Dialect/RNS/RNSDialect.h"
@@ -8,6 +12,7 @@
 #include "hefra/Dialect/VM/VMDialect.h"
 #include "hefra/Transforms/Passes.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/CAPI/Support.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/Config/llvm-config.h"
 
@@ -26,6 +31,46 @@ const char *hefraMLIRVersion() { return LLVM_VERSION_STRING; }
 
 using namespace mlir;
 using namespace hefra;
+
+int hefraHasNvptxCodegen() {
+#ifdef HEFRA_ENABLE_NVPTX_CODEGEN
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+MlirAttribute hefraCompileFlowPointwisePtx(MlirModule module, int sm,
+                                           int wordBytes, intptr_t count,
+                                           const MlirStringRef *entries,
+                                           MlirStringCallback emit,
+                                           void *data) {
+  auto fail = [&](StringRef message) -> MlirAttribute {
+    emit(wrap(message), data);
+    return {};
+  };
+#ifdef HEFRA_ENABLE_NVPTX_CODEGEN
+  if (count < -1 || (count > 0 && !entries))
+    return fail("invalid NVPTX entry list");
+  SmallVector<StringRef> names;
+  for (intptr_t i = 0; i < count; ++i)
+    names.push_back(unwrap(entries[i]));
+  auto image =
+      compileFlowPointwisePtx(unwrap(module), sm, wordBytes,
+                              count < 0 ? NvptxEntries{} : NvptxEntries(names));
+  if (!image)
+    return fail(llvm::toString(image.takeError()));
+  Builder b(unwrap(module).getContext());
+  SmallVector<Attribute> kernels;
+  for (auto &k : image->kernels)
+    kernels.push_back(b.getArrayAttr(
+        {b.getStringAttr(k.entryName), b.getI32IntegerAttr(k.bindingCount)}));
+  emit(wrap(StringRef(image->ptx)), data);
+  return wrap(b.getArrayAttr(kernels));
+#else
+  return fail("NVPTX codegen requires HEFRA_PROFILE=aot-cuda");
+#endif
+}
 
 MlirAttribute hefraInspectType(MlirType type) {
   Type t = unwrap(type);
