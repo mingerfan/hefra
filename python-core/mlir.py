@@ -10,12 +10,22 @@ upstream modules, not Hefra wrappers.
 from __future__ import annotations
 
 from importlib import import_module
+from importlib.util import find_spec
+import sys
+from types import ModuleType
 
 from .build import load_native, selected_components
 from .components import require
 
 _registration = load_native()
 from ._mlir import ir, passmanager, rewrite
+
+_builtin_dialect = f"{__package__}._mlir.dialects.builtin"
+if _builtin_dialect not in sys.modules and find_spec(_builtin_dialect) is None:
+    # Upstream MLIR's PyGlobals::loadDialectModule does not cache negative
+    # misses; registering an empty stub avoids rescanning sys.path on every
+    # builtin type/attribute lookup.
+    sys.modules[_builtin_dialect] = ModuleType(_builtin_dialect)
 
 inspect_type = _registration.inspect_type
 inspect_attr = _registration.inspect_attr
