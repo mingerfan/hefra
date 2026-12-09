@@ -12,6 +12,7 @@ import unittest
 
 GATE_A = "hefra-verify-fhe-crypto-contract"
 LOWER = "convert-fhe-to-rns"
+LOWER_PIPELINE = "hefra-convert-fhe-to-rns"
 GATE_B = "hefra-verify-rns-artifact"
 FUSE = "hefra-flow-fuse-pointwise"
 CT = "!fhe.ct<ctx=@ctx, keyset=@ks, level=1, ncomp=2, scale=1.0:f64>"
@@ -108,6 +109,32 @@ class MlirPassesTest(unittest.TestCase):
             self.assertEqual(text.count('rns.' + name), 2)
         self.assertIn('!rns.ct<', text)
 
+    def test_sum_with_a_wider_rhs(self):
+        for name in ('add', 'sub'):
+            with self.subTest(op=name):
+                module = self.parse(f'''!narrow = {CT}
+                  !wide = {CT.replace('ncomp=2', 'ncomp=3')}
+                  module attributes {{fhe.crypto_context={CONTEXT}}} {{
+                    func.func @sum(%x: !narrow, %y: !wide) -> !wide {{
+                      %z = fhe.{name} %x, %y : (!narrow,!wide) -> !wide
+                      return %z : !wide
+                    }} }}''')
+                loaded = self.lower_and_reload(module)
+                lhs, rhs, low, mid, *tail, pack, ret = self.body_ops(loaded)
+                self.assertEqual([op.operation.name for op in (low, mid)], ['rns.poly_' + name] * 2)
+                for i, part in enumerate((low, mid)):
+                    self.assertEqual(list(part.operands), [lhs.results[i], rhs.results[i]])
+                if name == 'sub':
+                    neg, = tail
+                    self.assertEqual(neg.operation.name, 'rns.poly_neg')
+                    self.assertEqual(list(neg.operands), [rhs.results[2]])
+                    high = neg.results[0]
+                else:
+                    self.assertEqual(tail, [])
+                    high = rhs.results[2]
+                self.assertEqual(list(pack.operands), [low.results[0], mid.results[0], high])
+                self.assertEqual(list(ret.operands), list(pack.results))
+
     def test_plain_lowering_preserves_scale_bits(self):
         scale = '0x3FF0000000000001'
         ct = CT.replace('1.0', scale)
@@ -137,8 +164,8 @@ class MlirPassesTest(unittest.TestCase):
             %y = fhe.{op} : (!a) -> !b
             return %y : !b }} }}''')
 
-    def lower_and_reload(self, module):
-        self.pipeline(module, GATE_A, LOWER, GATE_B)
+    def lower_and_reload(self, module, lower=LOWER):
+        self.pipeline(module, GATE_A, lower, GATE_B)
         with io.BytesIO() as stream:
             module.operation.write_bytecode(stream)
             data = stream.getvalue()
@@ -250,6 +277,32 @@ class MlirPassesTest(unittest.TestCase):
                 with self.assertRaisesRegex(self.mlir.ir.MLIRError, 'scale bits'):
                     scale = self.mlir.inspect_type(pack.results[0].type)['scale']
                     self.unary_module('rescale_next %x', CT, dest.replace(repr(scale), repr(math.nextafter(scale, math.inf))), ctx)
+
+    def test_mod_drop_then_reinterpret_scale(self):
+        module = self.parse(f'''!src = {CT.replace('level=1', 'level=2')}
+          !drop = {CT}
+          !out = {CT.replace('1.0', '2.0')}
+          module attributes {{fhe.crypto_context={CONTEXT}}} {{
+            func.func @scale(%x: !src) -> !out {{
+              %d = fhe.mod_drop %x {{target_level=1:i32}} : (!src) -> !drop
+              %s = fhe.reinterpret_scale %d {{target_scale=2.0:f64}} : (!drop) -> !out
+              return %s : !out
+            }} }}''')
+        loaded = self.lower_and_reload(module, LOWER_PIPELINE)
+        ops = self.body_ops(loaded)
+        self.assertEqual([op.operation.name for op in ops], [
+            'rns.ct_unpack', 'rns.drop_limbs', 'rns.drop_limbs',
+            'rns.ct_pack', 'rns.ct_pack', 'func.return',
+        ])
+        unpack, lo, hi, dropped, scaled, ret = ops
+        self.assertEqual([lo.operands[0], hi.operands[0]], list(unpack.results))
+        self.assertEqual(list(dropped.operands), [lo.results[0], hi.results[0]])
+        self.assertEqual(list(scaled.operands), list(dropped.operands))
+        self.assertEqual(list(ret.operands), list(scaled.results))
+        self.assertEqual(self.mlir.inspect_type(dropped.results[0].type)['scale'], 1.0)
+        scaled_type = self.mlir.inspect_type(scaled.results[0].type)
+        self.assertEqual(scaled_type['scale'], 2.0)
+        self.assertEqual(scaled_type['basis'], [97, 17])
 
     def custom_call_module(self):
         return self.parse(f'''!c = {CT}
