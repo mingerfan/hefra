@@ -30,7 +30,7 @@
      - 在 `default` profile 下支持合法拆解为静态受审 `.cubin` 库核（保证无 `aot-cuda` 也能离线产出可用 GPU `.hefra`）；
      - 在 `HEFRA_PROFILE=aot-cuda` 下落地**真正的 C++ MLIR → `gpu`/`nvvm`/`llvm` Dialect → LLVM 23 `NVPTX` → `ptxas` → `.cubin` 后端**（直接利用 `qdai` 上已编好的 `llvm-aot-cuda-*` `Native;NVPTX` 目标，零 CUDA C 源码拼接，100% 兑现 `03-spec §3.5`！）；
    - 通过 **`vm.initializer`** 在 GPU 上并行初始化 `persistent_bytes` 常驻表（`.hefra` 保持百 KB 级体积，推理阶段 **0 次 `cudaMalloc`、0 次额外 H2D 拷贝**）；
-   - `hefra compile model.s1 --plan targets/1x_a800_pcie.toml`（与单卡 V100 `1x_v100_pcie.toml`）直出单卡 GPU `.hefra`；退休旧 `python-core/codegen/cuda_codegen.py` 中的字符串拼接逻辑，仅保留 `.cubin` 校验器。
+   - `hefra compile model.s1 --plan targets/1x_a800_pcie.toml`（与单卡 V100 `1x_v100_pcie.toml`）直出单卡 GPU `.hefra`；S2 退休旧 `python-core/codegen/cuda_codegen.py` 中的字符串拼接逻辑；S3 后收口进一步删除整个旧 `python-core/codegen/` 包，正式 `.cubin` 审计统一使用 `python-core/check_extension.py`。
 5. **M1 单卡真机黄金闭环验收（`S2d`）**：
    - 在 **`qdai`（A800 `sm_80`）** 与 **`188Server`（单卡 V100 `sm_70`，`CUDA_VISIBLE_DEVICES=1`）** 通过三进程隔离测试 `tests/test_m1_gpu_golden.py`（离线编译 → 删除 `model.s1/` → 仅凭 `.hefra` + `cuda_uuid` + `ParamStore` 挂载在真机跑原生 HVM1）：
      - `x^4 + x`（`canonical_u64_le` 单素数 & `canonical_u32_le` 路线 B 双素数）、旋转/共轭/权重（`pt`/`coeff`/`raw`）、`fhe.nonlinear` + L2 C++ Pass + L1 宿主扩展、以及 **$N=32768$ 大尺度单卡电路**（验证两阶段分块 NTT + 显存常驻表）；
@@ -163,7 +163,7 @@ flowchart LR
     - 生成 `vm.initializer` 派生 `persistent_bytes` 表、多阶段 NTT（至 $N=65536$）与 Garner `workspace` 编排、双 `EXEC_META`（静态重算子 `.cubin` + MLIR/NVPTX 融合逐元素 `.cubin`）或 `default` profile 下单 `EXEC_META`；
     - `run_cuda_bundle(..., cuda_uuid=..., runtime_lib=...)` 经独立 CUDA 版 `libhefra_runtime.so` 执行；
   - `python-core/cli.py` 支持 `--plan targets/1x_a800_pcie.toml` 与 `--plan targets/1x_v100_pcie.toml`（新增 `targets/1x_v100_pcie.toml`）；
-  - 清理 `python-core/codegen/cuda_codegen.py` 中的源码拼接函数，保留/收敛 `.cubin` 结构审计器并更新 `tests/test_codegen.py` 与 `tests/test_v0_invariants.py`（新增守卫确认无 Python 字符串拼 CUDA 核后端回流！）。
+  - S2 清理旧 CUDA 源码拼接函数；S3 后收口删除 `python-core/codegen/` 及其专属 `tests/test_codegen.py`。结构审计回归归入 `tests/test_cuda_extension.py`；共享模拟 CUBIN 移至 `tests/_cuda_fixtures.py`，继续服务正式 Stage 2 离线测试。`tests/test_v0_invariants.py` 同时禁止旧包与 Python 字符串拼 CUDA 核后端回流；打包验证确认 Wheel 不再包含旧包。
 - **验收门禁**：`qdai` 上在 `default` profile（合法拆解路径）和 `aot-cuda` profile（真 MLIR→NVVM→NVPTX→`ptxas` 融合路径）均编出合法自描述 `.hefra`，零源码字符串拼接。
 
 ### 切片 S2d：M1 单卡真机黄金闭环验收（A800 `sm_80` + V100 `sm_70`）与矩阵更新

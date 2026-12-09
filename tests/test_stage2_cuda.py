@@ -299,7 +299,7 @@ def test_offline_hck_hds_and_slot_reuse(tmp_path, monkeypatch, fused):
     the structural ELF returned by this fixture must never reach a device.
     """
     from hefra.stage2 import compile_stage2
-    from test_codegen import cubin_fixture
+    from _cuda_fixtures import cubin_fixture
     fields = _catalog(U64)
     s1 = _stage1(tmp_path, 'weighted', U64, fields)
     cubin = tmp_path / 'tool-output.fixture'

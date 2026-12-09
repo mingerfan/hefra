@@ -182,7 +182,7 @@ flowchart LR
 ### 切片 S1e：CLI/DSL 正式切换 + 删除平行影子 IR & `HVM0` + 矩阵更新
 - **改动文件**：
   - [python-core/cli.py](../../../../python-core/cli.py) 与 [python-core/dsl/__init__.py](../../../../python-core/dsl/__init__.py) 切到原生单轨实现；
-  - **删除**：`python-core/stage1/ir.py`、`python-core/stage2/ir.py`、`python-core/dsl/_reference.py`、`python-core/stage2/fusion.py`、旧 `HVM0` 代码路径与 `python-core/codegen/cpu_codegen.py`（保留 `cuda_codegen.py` 与 `runtime_bridge.py` 仅作 S2/S3 迁移对照并在文件头注明 deprecated）；
+  - **删除**：`python-core/stage1/ir.py`、`python-core/stage2/ir.py`、`python-core/dsl/_reference.py`、`python-core/stage2/fusion.py`、旧 `HVM0` 代码路径与 `python-core/codegen/cpu_codegen.py`（S1 时暂留 `cuda_codegen.py` 与 `runtime_bridge.py` 作 S2/S3 迁移对照；现已全部退休，旧 `python-core/codegen/` 包不再打包，CUBIN 审计使用 `check_extension.py`）；
   - 收敛 `python-core/single_track.py` / `_single_track_*.py` 至正式 `stage1`/`stage2` 模块，保留 `tests/test_single_track_demo.py` 通过；
   - 更新 [acceptance_matrix.md](./acceptance_matrix.md)（`S0-04`、`M0-01`、`M0-02`、`M0-03` 单轨发布路径全部转 **PASS**）与 `README.md` 测试分层说明。
 - **验收门禁**：

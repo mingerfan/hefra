@@ -4,6 +4,7 @@ import ast
 from importlib.util import resolve_name
 from pathlib import Path
 import re
+import tomllib
 
 import pytest
 
@@ -20,12 +21,14 @@ BENCHMARKS = ("bsgs_conv_block", "resnet20_stage", "resnet20_staged")
 
 def test_single_track_compiler_sources():
     core = ROOT / 'python-core'
-    retired = ['dsl/_reference.py', 'codegen/cpu_codegen.py', 'runtime_bridge.py',
+    retired = ['dsl/_reference.py', 'codegen', 'runtime_bridge.py',
                *(f'stage1/{name}.py' for name in ('ir', 'passes', 'evaluator', 'custom_call')),
                *(f'stage2/{name}.py' for name in ('ir', 'bundle_emit', 'pipeline', 'sharding',
                                                   'encode_plan', 'scheduler', 'fusion'))]
     assert not [name for name in retired if (core / name).exists()]
     assert not (ROOT / 'tests' / 'test_m1_m2_gpu_runtime.py').exists()
+    packages = tomllib.loads((ROOT / 'pyproject.toml').read_text())['tool']['setuptools']['packages']
+    assert not any(name == 'hefra.codegen' or name.startswith('hefra.codegen.') for name in packages)
     for path in core.rglob('*'):
         if path.is_file() and '__pycache__' not in path.parts:
             data = path.read_bytes()
@@ -33,7 +36,7 @@ def test_single_track_compiler_sources():
             assert not re.search(rb'\bdef\s+(parse_mlir|print_mlir)\s*\(', data), path
 
 
-def test_no_runtime_bridge_imports():
+def test_no_retired_compiler_imports():
     for root, prefix in ((ROOT / 'python-core', 'hefra'), (ROOT / 'benchmarks', 'benchmarks')):
         for path in sorted(root.rglob('*.py')):
             if '__pycache__' in path.parts:
@@ -41,9 +44,9 @@ def test_no_runtime_bridge_imports():
             tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
             package = '.'.join((prefix, *path.parent.relative_to(root).parts))
             for line, module in _imported_modules(tree, package):
-                assert 'runtime_bridge' not in module.split('.'), (
-                    f"{path.relative_to(ROOT)}:{line}: imports retired runtime_bridge ({module})"
-                )
+                assert 'runtime_bridge' not in module.split('.') and not (
+                    module == 'hefra.codegen' or module.startswith('hefra.codegen.')
+                ), f"{path.relative_to(ROOT)}:{line}: imports retired compiler module ({module})"
 
 
 def test_python_does_not_emit_cuda_kernel_source():

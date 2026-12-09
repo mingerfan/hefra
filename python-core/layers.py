@@ -30,7 +30,6 @@ _RESERVED_HEFRA_PACKAGES = frozenset({
     "cache",
     "check_extension",
     "cli",
-    "codegen",
     "component_spec",
     "components",
     "dependencies",

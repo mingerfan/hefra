@@ -409,6 +409,7 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
         self.assertIn(f"hefra/_mlir/_mlir_libs/{build_wheel._RUNTIME_NAME}", names)
         self.assertIn("hefra/include/hefra/DispatchABI.h", names)
         self.assertIn("hefra/include/hefra/ExtFunc.h", names)
+        self.assertFalse(any(n.startswith("hefra/codegen/") for n in names))
         for lic in build_wheel._REQUIRED_LICENSE_FILES:
             self.assertTrue(any(n.endswith(f".dist-info/licenses/{lic}") for n in names), lic)
 

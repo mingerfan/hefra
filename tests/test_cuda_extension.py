@@ -19,6 +19,8 @@ from hefra.check_extension import audit_cuda_cubin, check_extension_sources, val
 from hefra.dependencies import DependencyError, require_ready
 from hefra.extensions import discover_extensions, load_extension
 
+from _cuda_fixtures import cubin_fixture
+
 ROOT = Path(__file__).resolve().parents[1]
 EXT = "extensions/hefra_cuda_pointwise"
 SOURCE = "PolyScaleAdd.cu"
@@ -137,6 +139,36 @@ def test_cubin_exact_sm_and_packed_slots(tmp_path, abi):
     assert audit_cuda_cubin(path, 80)  # no silent partial audit without a sidecar
     shutil.copyfile(META, tmp_path / META.name)
     assert not audit_cuda_cubin(path, 80)
+
+
+@pytest.mark.parametrize("abi", [7, 8])
+@pytest.mark.parametrize("sm", [70, 80])
+def test_multi_entry_cubin_contract(tmp_path, abi, sm):
+    """Keep the shared Stage 2 fixture covered by the shipping-path auditor."""
+    doc = json.loads(META.read_bytes())
+    doc["kernels"].append(dict(doc["kernels"][0], entry_name="second", binding_count=1, constant_count=1,
+                               binding_access=["RW"], binding_format=["canonical_u32_le"], binding_min_align=[4]))
+    path, sidecar = tmp_path / (SOURCE + ".cubin"), tmp_path / META.name
+    path.write_bytes(cubin_fixture(sm, abi, [(k["entry_name"], k["binding_count"] + k["constant_count"])
+                                            for k in doc["kernels"]]))
+    sidecar.write_text(json.dumps(doc))
+    assert not audit_cuda_cubin(path, sm, sidecar)
+    assert audit_cuda_cubin(path, 70 if sm == 80 else 80, sidecar)
+
+    # Check every declared entry, not only the first kernel in the image.
+    second = doc["kernels"][1]
+    second["entry_name"] = "missing"
+    sidecar.write_text(json.dumps(doc))
+    assert any("missing" in error for error in audit_cuda_cubin(path, sm, sidecar))
+    second.update(entry_name="second", constant_count=2)
+    sidecar.write_text(json.dumps(doc))
+    assert any("parameter" in error for error in audit_cuda_cubin(path, sm, sidecar))
+
+
+def test_cubin_rejects_ptx_instead_of_aot_image(tmp_path):
+    path = tmp_path / (SOURCE + ".cubin")
+    path.write_bytes(b".version 7.0\n.target sm_80\n" + b" " * 128)
+    assert audit_cuda_cubin(path, 80, META)
 
 
 @pytest.mark.parametrize("changes", [dict(size=4), dict(offset=4), dict(slots=5), dict(ordinal=1),
