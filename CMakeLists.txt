@@ -47,6 +47,7 @@ endforeach()
 add_library(hefraCompiler STATIC
   src/Hardware/HwQuerySnapshot.cpp
   src/Dialect/Registration.cpp
+  src/Dialect/FHE/FHEAttrs.cpp
   src/Dialect/FHE/FHEDialect.cpp
   src/Dialect/RNS/RNSDialect.cpp
   src/Dialect/Flow/FlowDialect.cpp
