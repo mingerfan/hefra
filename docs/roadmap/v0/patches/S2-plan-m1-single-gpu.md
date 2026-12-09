@@ -89,7 +89,7 @@
    - 离线用 `nvcc --cubin -arch=sm_<70|80> -O3` 编译为单一静态受审 `.cubin`（支持 `u64` & `u32`、全部重算子 + 单步逐元素基元 + `init_*` 显存建表核，并顺手提供 `mod_down_add` 等高频固定特化核）；
    - Stage 2 编译器**不拼接任何 CUDA 源码**，只从真 MLIR 规划调用序列、多阶段 NTT / Garner `workspace` 偏移与 `HDS1` v2 调度表。
 2. **融合逐元素核（真 C++ MLIR → `nvvm`/`llvm` → LLVM 23 `NVPTX` → `ptxas` → `.cubin`）**：
-   - 新增轻量 C++ MLIR Pass（`src/Transforms/LowerFlowPointwiseToNVVM.cpp` + `src/Codegen/NvptxEmit.cpp`，仅在 `HEFRA_PROFILE=aot-cuda` 时启用，约 350–450 行，只覆盖 `flow.executable` 内 `rns.poly_{add,sub,neg,mul,madd}` 这 5 个纯算术 op）：
+   - 新增轻量 C++ MLIR 下降入口（`src/Codegen/NVPTX/` + `src/Codegen/NvptxEmit.cpp`，仅在 `HEFRA_PROFILE=aot-cuda` 时启用，约 350–450 行，只覆盖 `flow.executable` 内 `rns.poly_{add,sub,neg,mul,madd}` 这 5 个纯算术 op）：
      - 直接将 `flow.executable` 降为 `nvvm`/`llvm` Dialect（`nvvm.read.ptx.sreg.tid.x` / `ctaid.x` / `ctaid.y` + 128-bit 精确宽乘取模或 Montgomery 乘，严格 8 字节参数槽签名）；
      - 调用已预编译在 `qdai` 上的 **LLVM 23 `NVPTX` TargetMachine** 发射 PTX，再经 `ptxas -arch=sm_<70|80>` 生成二进制 `.cubin`（作为第二个 `EXEC_META` 与重算子库 `.cubin` 共存于同一个 `.hefra` 中！）；
    - 在 `default` profile（未编 `NVPTX` 后端）下编译 GPU `.hefra` 时，遇到融合逐元素 `flow.executable` 自动合法拆解为静态受审库核调用（不静默拼字符串，也不阻塞无 LLVM-NVPTX 机器离线编译！）。
@@ -157,7 +157,7 @@ flowchart LR
 ### 切片 S2c：原生 MLIR Stage 2 单卡 CUDA 后端（静态重算子 `.cubin` + `vm.initializer` + 真 MLIR→NVVM→NVPTX 融合）
 - **改动文件**：
   - 新增静态受审设备核库 `runtime/cuda/rns_dispatch_kernels.cu`（含全套 `u64`/`u32` 重算子、`init_*` 常驻表派生核与基础逐元素核，全部严格 8 字节参数槽 ABI）+ 元数据清单；
-  - 新增 C++ MLIR → NVVM → LLVM `NVPTX` → `ptxas` 融合逐元素后端（`src/Transforms/LowerFlowPointwiseToNVVM.cpp`、`src/Codegen/NvptxEmit.cpp`、`CMakeLists.txt` 条件编入 `HEFRA_PROFILE=aot-cuda`、`src/Bindings/` 暴露窄入口 `compile_flow_pointwise_cubin(module, sm, word_bytes)`）；
+  - 新增 C++ MLIR → NVVM → LLVM `NVPTX` → `ptxas` 融合逐元素后端（`src/Codegen/NVPTX/`、`src/Codegen/NvptxEmit.cpp`、`CMakeLists.txt` 条件编入 `HEFRA_PROFILE=aot-cuda`、`src/Bindings/` 暴露窄入口 `compile_flow_pointwise_cubin(module, sm, word_bytes)`）；
   - 新增 `python-core/stage2/_native_cuda_kernels.py`、扩展 `python-core/stage2/{native.py,_native_hw.py,_native_stream.py,_native_hal.py,_native_vm.py,_native_emit.py,_native_runtime.py}`：
     - `compile_stage2_cuda(...)` 与统一 `compile_stage2(...)`；
     - 生成 `vm.initializer` 派生 `persistent_bytes` 表、多阶段 NTT（至 $N=65536$）与 Garner `workspace` 编排、双 `EXEC_META`（静态重算子 `.cubin` + MLIR/NVPTX 融合逐元素 `.cubin`）或 `default` profile 下单 `EXEC_META`；

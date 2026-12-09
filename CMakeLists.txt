@@ -101,7 +101,10 @@ list(APPEND HEFRA_MLIR_TARGETS mlir-tblgen)
 hefra_add_python_bindings()
 
 if(HEFRA_PROFILE STREQUAL "aot-cuda")
-  target_sources(hefraCompiler PRIVATE src/Transforms/LowerFlowPointwiseToNVVM.cpp
+  target_sources(hefraCompiler PRIVATE
+    src/Codegen/NVPTX/LowerFlowPointwiseToNVVM.cpp
+    src/Codegen/NVPTX/PointwiseInput.cpp
+    src/Codegen/NVPTX/KernelBuilder.cpp
     src/Codegen/NvptxEmit.cpp)
   target_link_libraries(hefraCompiler PRIVATE LLVMNVPTXCodeGen LLVMNVPTXDesc LLVMNVPTXInfo
     MLIRNVVMDialect MLIRLLVMDialect MLIRNVVMToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation

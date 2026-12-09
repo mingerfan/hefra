@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import struct
 import subprocess
 
@@ -84,9 +85,8 @@ def test_profile_gate():
 @pytest.mark.parametrize('width', [4, 8])
 @pytest.mark.parametrize('n', [256, 4096])
 @pytest.mark.parametrize('sm', [70, 80])
-def test_ptx_and_cubin(tmp_path, n, width, sm):
+def test_ptx(n, width, sm):
     from hefra import mlir
-    from hefra.check_extension import audit_cuda_cubin
     assert mlir.has_nvptx_codegen()
 
     with mlir.create_context():
@@ -105,7 +105,61 @@ def test_ptx_and_cubin(tmp_path, n, width, sm):
         assert kernels == [dict(entry_name=name, binding_count=3, constant_count=0, binding_access=[0, 0, 1],
                                 binding_format=[fmt]*3, binding_min_align=[width]*3, fixed_block_dim=[256, 1, 1],
                                 max_dynamic_shared_bytes=0, in_place_pairs=[]) for name in names]
-        image, selected = mlir.compile_flow_pointwise_cubin(module, sm, width, entry_names=names[::-1])
+
+
+@cuda_codegen
+def test_ptx_selected_entries_preserve_host_module():
+    from hefra import mlir
+    with mlir.create_context():
+        module = _module()
+        # Reserve all selected symbols before emitting pointwise's tables.
+        reserved = '__hefra_table_0'
+        exe = next(op for op in module.body.operations if op.operation.name == 'flow.executable'
+                   and op.attributes['sym_name'].value == 'map_ntt')
+        exe.attributes['sym_name'] = mlir.ir.StringAttr.get(reserved)
+        original = str(module)
+        names = ['pointwise', reserved]
+        ptx, kernels = mlir.compile_flow_pointwise_ptx(module, 80, 8, names)
+        assert [k['entry_name'] for k in kernels] == names
+        assert set(re.findall(r'(?m)^\s*\.visible\s+\.entry\s+(\w+)', ptx)) == set(names)
+        assert str(module) == original
+        assert module.operation.verify()
+
+
+@pytest.fixture(scope='module')
+def ptxas():
+    assembler = os.environ.get('HEFRA_PTXAS') or shutil.which('ptxas')
+    if assembler is None:
+        fallback = Path('/usr/local/cuda/bin/ptxas')
+        if not fallback.is_file():
+            pytest.skip('no ptxas for CUBIN assembly')
+        assembler = str(fallback)
+    return assembler
+
+
+@pytest.fixture(scope='module')
+def ptxas_arches(ptxas):
+    # Older ptxas versions may not have --list-arch. In that case let assembly
+    # report any error; only skip known unsupported targets (e.g. SM70 on CUDA 13).
+    result = subprocess.run([ptxas, '--list-arch'], capture_output=True, text=True)
+    return set(re.findall(r'(?m)^\s*(?:sm_)?(\d+)\s*$', result.stdout)) if result.returncode == 0 else set()
+
+
+@cuda_codegen
+@pytest.mark.parametrize('width', [4, 8])
+@pytest.mark.parametrize('n', [256, 4096])
+@pytest.mark.parametrize('sm', [70, 80])
+def test_cubin(tmp_path, ptxas, ptxas_arches, n, width, sm):
+    if ptxas_arches and str(sm) not in ptxas_arches:
+        pytest.skip(f'ptxas does not support sm_{sm}')
+    from hefra import mlir
+    from hefra.check_extension import audit_cuda_cubin
+
+    with mlir.create_context():
+        module = _module(n, width)
+        _, kernels = mlir.compile_flow_pointwise_ptx(module, sm, width)
+        image, selected = mlir.compile_flow_pointwise_cubin(
+            module, sm, width, entry_names=_entries(module)[::-1], ptxas=ptxas)
         assert selected == kernels[::-1]
         file = tmp_path / 'fused.cubin'
         file.write_bytes(image)
@@ -261,7 +315,7 @@ def _oracle(name, xs, ys, qs, n):
 @cuda_codegen
 @pytest.mark.parametrize('width', [4, 8])
 @pytest.mark.parametrize('n', [256, 4096])
-def test_session_bit_exact(gpu_runtime, width, n):
+def test_session_bit_exact(gpu_runtime, ptxas, width, n):
     from hefra import _single_track_runtime as rt, mlir
     from test_cuda_extension import PlanDeployment
 
@@ -273,7 +327,7 @@ def test_session_bit_exact(gpu_runtime, width, n):
               for corners in (lambda q: (0, 1, q-1), lambda q: (q-1, 1, q-1)))
     with mlir.create_context():
         m = _module(n, width)
-        image, kernels = mlir.compile_flow_pointwise_cubin(m, sm, width)
+        image, kernels = mlir.compile_flow_pointwise_cubin(m, sm, width, ptxas=ptxas)
     for k in kernels:
         expected = _oracle(k['entry_name'], xs, ys, qs, n)
         bundle, allow = _bundle(image, k, sm, width, n, len(expected)//n)
