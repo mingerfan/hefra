@@ -54,6 +54,7 @@ add_library(hefraCompiler STATIC
   src/Dialect/HAL/HALDialect.cpp
   src/Dialect/VM/VMDialect.cpp
   src/Transforms/Passes.cpp
+  src/Transforms/FheToRns/ConvertFheToRns.cpp
   src/Transforms/VerifyFheCryptoContract.cpp
   src/Transforms/VerifyRnsArtifact.cpp
   src/Transforms/FlowFusePointwise.cpp)
