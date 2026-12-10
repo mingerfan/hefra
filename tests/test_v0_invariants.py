@@ -17,7 +17,7 @@ from hefra.stage2._inspect import HEADER, TOC_ENTRY
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ROOT / "targets"
 BENCHMARKS = ("bsgs_conv_block", "resnet20_stage", "resnet20_staged")
-RETIRED_S0 = ('single_track', '_single_track_lower', '_single_track_emit')
+RETIRED_S0 = ('single_track', '_single_track_lower', '_single_track_emit', '_single_track_runtime')
 
 
 def test_single_track_compiler_sources():

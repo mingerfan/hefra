@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from hefra import _single_track_runtime as rt
+from hefra import _runtime_ffi as rt
 from hefra.check_extension import audit_cuda_cubin, check_extension_sources, validate_cuda_sidecar
 from hefra.dependencies import DependencyError, require_ready
 from hefra.extensions import discover_extensions, load_extension

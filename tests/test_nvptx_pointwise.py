@@ -247,7 +247,7 @@ def gpu_runtime(tmp_path_factory):
 def _bundle(image, k, sm, width, n, rows):
     """One HDS1 v2 site, no native deployment pointers. Upload two source
     views; use a third host argument ONLY as the correctly shaped download template."""
-    from hefra._single_track_runtime import serialize_sections
+    from hefra._runtime_ffi import serialize_sections
 
     name = k['entry_name'].encode('ascii')
     name = bytes([len(name)]) + name
@@ -316,7 +316,7 @@ def _oracle(name, xs, ys, qs, n):
 @pytest.mark.parametrize('width', [4, 8])
 @pytest.mark.parametrize('n', [256, 4096])
 def test_session_bit_exact(gpu_runtime, ptxas, width, n):
-    from hefra import _single_track_runtime as rt, mlir
+    from hefra import _runtime_ffi as rt, mlir
     from test_cuda_extension import PlanDeployment
 
     lib, sm, uuid = gpu_runtime

@@ -81,7 +81,7 @@ class _CoeffEncoder:
     the requested working level. No GPU context or compiler-host probing.
     """
     def __init__(self, n, q, width):
-        from .._single_track_runtime import _runtime
+        from .._runtime_ffi import _runtime
         lib = _runtime()
         ptr, u32 = ct.c_void_p, ct.c_uint32
         if ct.sizeof(_EncodeCall) != 80 or _EncodeCall.indices.offset != 24:
