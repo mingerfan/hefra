@@ -49,12 +49,12 @@ def plan_geometry(name, n, limbs, width, digits=0, hw: DeviceLimits | None = Non
     return geometry_for_tile(name, n, limbs, tile, digits, force_single_workgroup)
 
 
-def read_launch_geometry(values):
+def read_launch_geometry(values, *, allow_shared=False):
     """Read HDS1 u32 dimensions from verified arith.constant SSA definitions."""
     from ._native_mlir import _number
     dims = tuple(map(_number, values))
     require(len(dims) == 7 and all(0 < d < 2**32 for d in dims[:6]), 'invalid static launch dimensions')
     grid, block, shared = dims[:3], dims[3:6], dims[6]
     require(prod(grid) < 2**64 and prod(block) < 2**64, 'CPU launch dimension product overflows u64')
-    require(shared == 0, 'CPU dispatch does not support shared memory')
+    require(0 <= shared < 2**32 if allow_shared else shared == 0, 'invalid dynamic shared memory')
     return grid, block, shared

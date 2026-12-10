@@ -225,7 +225,11 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * {"cpu_launch_id":10,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1}
  * A CUDA EXEC_META can instead name a dedicated HCK1 RODATA via cuda_meta_id;
  * a CUDA HDS1 v2+ plan requires one for each referenced CUDA_CUBIN. CPU HDS1
- * uses only CPU_ELF executables, none with cpu_launch_id. In
+ * uses only CPU_ELF executables, none with cpu_launch_id. For the unary
+ * research CPU linker, bit 2 marks the author's EXEC_META (not ordinary
+ * generated executables in the same Plan). Its used exports take a RO and a
+ * distinct RW ciphertext of equal size, with no constants or local scratch.
+ * In
  * the absence of either embedded contract, deployment supplies sidecars. Linked
  * metadata must agree with the plan's residue_format; a plan must declare
  * every required feature of its referenced metadata. Binary image, VM_CODE,

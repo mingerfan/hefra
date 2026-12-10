@@ -40,6 +40,10 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 - 从旧的 `llvm-project/` 流程迁移，或切换到另一个 LLVM 源码版本时，先把旧的 `build/llvm/`
   移开：CMake 缓存含原有绝对路径。初始化不会覆盖旧源码或原有构建树。
 
+### 将手写核链接进 `.hefra`
+
+研究态 `fhe.custom_call` 可以在 Stage 2 通过 Python `kernel_bindings` 选择作者预编译的 CPU `.so` 或单卡 CUDA `.cubin`。不需要改 CMake；部署时加载包内的核，不读取作者目录。支持范围、ABI 和示例见[外部核链接指南](docs/external-kernels.md)。
+
 ## 选择 MLIR 组件
 
 在 [`python-core/_build/components/`](python-core/_build/components/) 中维护上游方言、Pass 的声明，内容只包括

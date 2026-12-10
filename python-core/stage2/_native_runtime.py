@@ -97,7 +97,7 @@ def _library(runtime_lib=None):
     return lib
 
 
-def _read_plan(lib, bundle, residue_format, backend):
+def _read_plan(lib, bundle, residue_format, backend, enabled_features):
     """Let bundle.h verify the directory, schema and references before decoding JSON."""
     handle = _Handle()
 
@@ -113,7 +113,7 @@ def _read_plan(lib, bundle, residue_format, backend):
         return json.loads(ct.string_at(view.data, view.length))
 
     try:
-        _check(lib.hefra_bundle_verify(_byte_ptr(bundle), len(bundle), wire.features(residue_format),
+        _check(lib.hefra_bundle_verify(_byte_ptr(bundle), len(bundle), enabled_features,
                                       ct.byref(handle)), 'hefra_bundle_verify')
         plan = record(wire.PLAN, wire.PLAN)
         if plan['residue_format'] != residue_format:
@@ -219,7 +219,7 @@ def _attach_mounts(options, lib, bundle, digest, residue_format, mounts, directo
     # mode. (session_open independently checks the same digest before dlopen.)
     if sha256(bundle).digest() != digest:
         raise RuntimeError('bundle SHA-256 does not match trusted bundle_sha256')
-    plan, entries, ordinal, nargs, degree = _read_plan(lib, bundle, residue_format, backend)
+    plan, entries, ordinal, nargs, degree = _read_plan(lib, bundle, residue_format, backend, options.enabled_features)
     deployment = _Deployment(plan_id=wire.PLAN)  # no executable contracts or target hash overrides
     roots, rank_count, transport = (), 1, 0
     if backend == 'cuda':
@@ -288,7 +288,7 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
 
 
 def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_format, allowlist,
-                   mounts=None, output_words=None, param_store_dir=None):
+                   mounts=None, output_words=None, param_store_dir=None, allow_research=False):
     """Invoke export zero with flat residue vectors and optional f64 summary input.
 
     If output_words is supplied, append a fresh residue shape template of
@@ -296,7 +296,8 @@ def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_form
     Otherwise read the result using the first ciphertext's length. Return
     (residue words, optional f64 host result, HefraSessionInspection).
 
-    The digest and allowlist are independent deployment approvals. Mounts
+    Research plans additionally require allow_research=True; this does not
+    replace digest, import or parameter approvals. Mounts
     maps (scope, key) to immutable paths; param_store_dir optionally resolves
     remaining identities as <scope>/<key>.bin. If present its manifest.json
     supplies independently trusted descriptors. Callers attest these mounts,
@@ -304,7 +305,8 @@ def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_form
     payload hash). Native executable images and host extensions are trusted.
     """
     return _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allowlist,
-                       mounts, output_words, param_store_dir, cuda_uuids=None, runtime_lib=None)
+                       mounts, output_words, param_store_dir, cuda_uuids=None, runtime_lib=None,
+                       allow_research=allow_research)
 
 
 def _uuid_bytes(value):
@@ -370,7 +372,7 @@ def _discover_cuda_uuid(target_sm):
 
 def run_cuda_bundle(path, *ciphertexts, cuda_uuid=None, cuda_uuids=None, runtime_lib=None, summary=None, bundle_sha256,
                     residue_format, allowlist, mounts=None, output_words=None, param_store_dir=None,
-                    ncomp_in=2, ncomp_out=2, poly_degree=None):
+                    ncomp_in=2, ncomp_out=2, poly_degree=None, allow_research=False):
     """Invoke a CUDA plan (including explicit domains); inputs and mounts match run_cpu_bundle.
 
     Return (output_words, stats), or (output_words, host_result, stats) when
@@ -389,12 +391,13 @@ def run_cuda_bundle(path, *ciphertexts, cuda_uuid=None, cuda_uuids=None, runtime
     return run_multigpu_bundle(path, *ciphertexts, cuda_uuids=cuda_uuids, runtime_lib=runtime_lib,
                                bundle_sha256=bundle_sha256, residue_format=residue_format, allowlist=allowlist,
                                mounts=mounts, output_words=output_words, param_store_dir=param_store_dir,
-                               ncomp_in=ncomp_in, ncomp_out=ncomp_out, poly_degree=poly_degree, summary=summary)
+                               ncomp_in=ncomp_in, ncomp_out=ncomp_out, poly_degree=poly_degree, summary=summary,
+                               allow_research=allow_research)
 
 
 def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, bundle_sha256, residue_format,
                         allowlist, mounts=None, output_words=None, param_store_dir=None, ncomp_in=2, ncomp_out=2,
-                        poly_degree=None, summary=None):
+                        poly_degree=None, summary=None, allow_research=False):
     """Invoke a 1..64-rank CUDA plan and return (flat residue words, post-close inspection).
 
     Inputs and output are logical [component][limb][coefficient] vectors;
@@ -420,7 +423,7 @@ def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, b
     words, host_result, stats = _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allowlist,
                                             mounts, output_words, param_store_dir, cuda_uuids=cuda_uuids,
                                             runtime_lib=lib_path, ncomp_in=ncomp_in, ncomp_out=ncomp_out,
-                                            poly_degree=poly_degree)
+                                            poly_degree=poly_degree, allow_research=allow_research)
     return (words, stats) if summary is None else (words, host_result, stats)
 
 
@@ -489,9 +492,9 @@ class _ShardLayout:
 
 def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allowlist,
                 mounts, output_words, param_store_dir, *, cuda_uuids, runtime_lib, ncomp_in=2, ncomp_out=2,
-                poly_degree=None):
+                poly_degree=None, allow_research=False):
     opts = _options(bundle_sha256, allowlist)
-    opts.enabled_features = wire.features(residue_format)
+    opts.enabled_features = wire.features(residue_format, research=allow_research)
     opts.force_plan_id = wire.PLAN  # same single-plan ID used to prepare mounts
     dtype, code = _RESIDUES[residue_format]
     if any(type(c) is not int or c < 1 for c in (ncomp_in, ncomp_out)):
