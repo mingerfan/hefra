@@ -12,13 +12,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # MLIRConfig resolves the matching LLVM package from the local build.
 find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
 set(HEFRA_PROFILE default CACHE STRING "Hefra build profile")
-set(ENV{HEFRA_PROFILE} "${HEFRA_PROFILE}") # also used by hefra.generate
+set(ENV{HEFRA_PROFILE} "${HEFRA_PROFILE}") # also used by hefra._build.generate
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${PROJECT_SOURCE_DIR}/python-core/profiles.py")
+  "${PROJECT_SOURCE_DIR}/python-core/_build/profiles.py"
+  "${PROJECT_SOURCE_DIR}/python-core/_build/dependencies.py")
 if(NOT HEFRA_PROFILE STREQUAL "default")
   # Direct preset invocations and build.py must consume the same ready tree.
   execute_process(COMMAND "${Python3_EXECUTABLE}" -c
-    "from pathlib import Path; from hefra.dependencies import require_ready; print(require_ready(Path.cwd()).llvm_build)"
+    "from pathlib import Path; from hefra._build.dependencies import require_ready; print(require_ready(Path.cwd()).llvm_build)"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" OUTPUT_VARIABLE llvm_build
     OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
   if(DEFINED HEFRA_PROFILE_TREE AND NOT HEFRA_PROFILE_TREE STREQUAL llvm_build)

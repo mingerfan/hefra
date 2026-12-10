@@ -1,6 +1,6 @@
 """Lower explicit Stream resources, captures and timepoints into HAL SSA."""
 from ..mlir import ir
-from .._single_track_lower import _block, _constant, _host, _integer, _new_host_stage, _number, _op
+from ._native_mlir import _block, _constant, _host, _integer, _new_host_stage, _number, _op
 from ._native_geometry import LaunchGeometry
 from ._native_kernels import workspace_size
 from ._native_math import require

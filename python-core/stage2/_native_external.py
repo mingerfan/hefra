@@ -12,7 +12,7 @@ from pathlib import Path
 import platform
 import re
 
-from .._single_track_lower import _block, _constant, _host, _op
+from ._native_mlir import _block, _constant, _host, _op
 from ..mlir import inspect_type, ir
 from ..stage1._native_mlir import unpack
 from ._native_geometry import LaunchGeometry

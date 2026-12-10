@@ -6,9 +6,9 @@ import sys
 from threading import RLock
 from types import ModuleType
 
-from .extension_spec import ExtensionSpec
-from .layers import (
-    LAYERS as _DEFAULT_LAYERS,
+from hefra._native.errors import UnsupportedExtensionError
+from hefra.extension_spec import ExtensionSpec
+from hefra.layers import (
     LayerSpec,
     default_enabled_layers,
     get_layers,
@@ -20,30 +20,10 @@ from .layers import (
     packaged_layers,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-
-# Backwards-compatible snapshots derived from the single registry in hefra.layers.
-LAYERS: tuple[tuple[str, str, bool], ...] = tuple(
-    (layer.directory, layer.package, layer.default_enabled) for layer in _DEFAULT_LAYERS
-)
-LAYER_ORDER = layer_order()
-LAYER_INFO = {
-    layer.directory: {
-        "package": layer.package,
-        "default_enabled": layer.default_enabled,
-        "packaged": layer.packaged,
-        "auto_expose_py": layer.auto_expose_py,
-    }
-    for layer in _DEFAULT_LAYERS
-}
-PACKAGE_TO_LAYER = {layer.package: layer.directory for layer in _DEFAULT_LAYERS}
+ROOT = Path(__file__).resolve().parents[2]
 
 _extension_lock = RLock()
 _missing = object()
-
-
-class UnsupportedExtensionError(ValueError):
-    pass
 
 
 def _is_hidden_relative(relative: Path) -> bool:

@@ -5,17 +5,18 @@ set(HEFRA_EXTENSIONS "" CACHE STRING "Comma-separated extension IDs; empty/hoist
 
 set(_hefra_package "${PROJECT_SOURCE_DIR}/python-core")
 file(GLOB_RECURSE _hefra_component_inputs CONFIGURE_DEPENDS
-  "${_hefra_package}/components/*.py"
-  "${_hefra_package}/templates/*.j2")
+  "${_hefra_package}/_build/components/*.py"
+  "${_hefra_package}/_build/templates/*.j2")
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${_hefra_component_inputs}
   "${_hefra_package}/component_spec.py"
   "${_hefra_package}/extension_spec.py"
   "${_hefra_package}/layers.py"
-  "${_hefra_package}/extensions.py"
-  "${_hefra_package}/check_extension.py"
-  "${_hefra_package}/generate.py")
+  "${_hefra_package}/_build/extensions.py"
+  "${_hefra_package}/_build/check_extension.py"
+  "${_hefra_package}/_build/generate.py"
+  "${_hefra_package}/_native/cuda_image.py")
 
 set(HEFRA_COMPONENT_OUTPUT_DIR "${PROJECT_BINARY_DIR}/generated")
 set(_hefra_selection
@@ -30,7 +31,7 @@ if(NOT "${HEFRA_EXTENSIONS}" STREQUAL "")
   list(APPEND _hefra_selection "--extensions=${HEFRA_EXTENSIONS}")
 endif()
 execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -B -m hefra.generate
+  COMMAND "${Python3_EXECUTABLE}" -B -m hefra._build.generate
           --output-dir "${HEFRA_COMPONENT_OUTPUT_DIR}" ${_hefra_selection}
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)

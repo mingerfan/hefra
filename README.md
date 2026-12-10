@@ -46,7 +46,7 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 
 ## 选择 MLIR 组件
 
-在 [`python-core/components/`](python-core/components/) 中维护上游方言、Pass 的声明，内容只包括
+在 [`python-core/_build/components/`](python-core/_build/components/) 中维护上游方言、Pass 的声明，内容只包括
 名称、上游 CMake target、头文件以及 C++ 类型或工厂函数。新增符合规范的描述模块会被自动发现；
 不需要在 C++ 中再维护一份上游注册名单。默认启用全部已声明项，也可以按次选择：
 
@@ -91,11 +91,11 @@ with create_context() as ctx:
 ### 公共库 API 稳定性边界
 
 - **Public API（作为库对外稳定）**：`hefra.__version__`、`hefra.mlir`（`ir`、`passmanager`、`rewrite`、`create_context`、`dialect_module`）、`hefra.ext.<name>`（含 C++ 源码的扩展提供 `register_passes()`，纯 Python 扩展直接导出其 Python 子模块）、`UnsupportedComponentError`、`UnsupportedExtensionError`。
-- **Internal API（仅开发态/内部使用）**：`hefra.build`、`hefra.generate`、`hefra.check_extension`、`hefra._mlir` 内部布局，以及未标记 `packaged=True` 的层（如 `benchmarks/`、`examples/`）。
+- **Internal API（不保证兼容）**：`hefra._build` 是源码构建工具，`hefra._native` 和 `hefra._mlir` 是原生绑定与运行时的内部实现。未标记 `packaged=True` 的层（如 `benchmarks/`、`examples/`）同样不是公共库接口。
 
 ### 生成代码的边界
 
-[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra.generate`。
+[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra._build.generate`。
 Jinja2 根据当前组件、扩展层注册表与扩展选择生成文件到构建目录的 `generated/`，内容不变不重写：
 
 - `components.cmake`：上游 target 与选中方言列表，用于增量构建 LLVM/MLIR 和链接 Hefra。
@@ -150,6 +150,7 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 `hefra compile model.s1 --target cpu --param-store params -o model.hefra` 生成内嵌 CPU ELF 的 HDS1/HVM1 包；
 传入 `--plan targets/<1x_a800_pcie|1x_v100_pcie|2x_v100_pcie|3x_v100_pcie>.toml` 可离线编译单卡或多卡自描述 CUDA `.hefra`（内嵌 `HCK1` + `HDS1` v3 + `HCG1` 集合通信表与异步三队列调度；不会把 CUDA 或多设备请求静默回退到 CPU，也不将 `p2p` 降级为 `host_staged`）。含 KeySwitch 的模型须用 `--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
 `hefra inspect model.hefra --json` 可在不加载 ELF / cubin 的情况下查看包目录与元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
+旧的 `hefra.single_track` S0 Python demo 已退役；新编译请走 `hefra.stage1` / `hefra.stage2` 或上述 CLI。本次清理不改变 C++ runtime 的旧包读取支持。
 
 B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`）全部走单轨原生 MLIR → `.hefra` → C++ HVM1（`--backend plain|cpu|cuda --target targets/... --cache-dir ...`），并支持经由 `tests/test_m2_multigpu_golden.py --export-multigpu / --verify-exported` 在离线无编译器、无 `numpy` 的多卡主机上以纯系统 `python3 -IS` + 独立 CUDA `libhefra_runtime.so` 验证。
 
@@ -161,7 +162,7 @@ B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`�
 uv run --locked --with pytest python -m pytest tests/ -q
 HEFRA_JOBS=4 uv run --locked hefra --build-only
 HEFRA_TEST_NATIVE=1 HEFRA_JOBS=4 uv run --locked --with pytest python -m pytest \
-  tests/test_{dialects,mlir_passes,native,hw_cpp,single_track_demo,stage1_native,m0_golden,cli_e2e,benchmarks_stage1_native,stage2_cuda,stage2_multigpu,m2_multigpu_golden}.py
+  tests/test_{dialects,mlir_passes,native,hw_cpp,stage1_native,m0_golden,cli_e2e,benchmarks_stage1_native,stage2_cuda,stage2_multigpu,m2_multigpu_golden}.py
 ```
 
 ## 手动构建与测试
@@ -197,8 +198,8 @@ HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=example uv run --locked hefra --extensi
 
 面向 PyPI 分发时，Hefra 区分两种运行态：
 
-- **开发态（Editable Checkout）**：自动检查 `.deps/ready.lock` 并按需触发 CMake/Ninja 增量编译。
-- **安装态（Prebuilt Wheel）**：检测到包内已自带 `_mlir/_mlir_libs/_hefraRegistration*.so` 与 `_mlir/_bundle_manifest.json` 时，直接加载预编译运行时，不依赖源码树、CMake 或 Ninja（禁用 C++ 重编参数，用户可通过 `hefra.mlir.{ir, passmanager, rewrite}` 编写纯 Python 下降与 Pass 编排）。
+- **开发态（Editable Checkout）**：`hefra._build` 自动检查 `.deps/ready.lock` 并按需触发 CMake/Ninja 增量编译。
+- **安装态（Prebuilt Wheel）**：包内的 `hefra._native` 根据 `_mlir/_bundle_manifest.json` 加载预编译运行时与扩展，不依赖源码树、CMake 或 Ninja。Wheel 按清单带上运行所需的 Python 模块，不包含 `hefra._build` 或其模板。C++ 重编参数禁用，但仍可通过 `hefra.mlir.{ir, passmanager, rewrite}` 编写纯 Python 下降与 Pass 编排。
 
 使用 [`scripts/build_wheel.py`](scripts/build_wheel.py) 可在本地构建仅包含 `packaged=True` 层与第三方许可证声明（LLVM/MLIR、nanobind）的 PEP 427 二进制 Wheel，并在发布到 `dist/` 前完成 `RECORD`、符号链接、ELF `RPATH/DT_NEEDED` 与隔离环境（无源码树、空 `PATH`）纯 Python Lowering 冒烟校验；同时 [`_build_backend.py`](_build_backend.py) 保留极速 editable 安装，并阻止通用 `pip wheel .` / `python -m build` 误产出不含原生运行时的空壳纯 Python Wheel：
 

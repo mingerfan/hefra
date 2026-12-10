@@ -42,7 +42,6 @@ _RESERVED_HEFRA_PACKAGES = frozenset({
     "mlir",
     "mlir_version",
     "profiles",
-    "single_track",
     "stage1",
     "stage2",
     "templates",

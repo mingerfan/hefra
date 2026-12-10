@@ -10,7 +10,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import build, layers
+from . import layers
+from ._native.loader import is_packaged_install
 from .hw import load_query
 from .stage2 import inspect_bundle
 
@@ -25,9 +26,12 @@ _PRIMES = {
 }
 
 
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
+
 def _repo_root():
-    if not build.is_packaged_install() and (build.ROOT / "pyproject.toml").is_file():
-        return build.ROOT.resolve()
+    if not is_packaged_install() and (SOURCE_ROOT / "pyproject.toml").is_file():
+        return SOURCE_ROOT
     return None
 
 

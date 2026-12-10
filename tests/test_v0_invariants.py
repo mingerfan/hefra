@@ -8,8 +8,8 @@ import tomllib
 
 import pytest
 
-from hefra.check_extension import check_extension_sources, strip_cpp_comments
-from hefra.extensions import resolve_and_load_extensions
+from hefra._build.check_extension import check_extension_sources, strip_cpp_comments
+from hefra._build.extensions import resolve_and_load_extensions
 from hefra.hw import load_query
 from hefra.layers import _RESERVED_HEFRA_PACKAGES
 from hefra.stage2._inspect import HEADER, TOC_ENTRY
@@ -17,11 +17,13 @@ from hefra.stage2._inspect import HEADER, TOC_ENTRY
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ROOT / "targets"
 BENCHMARKS = ("bsgs_conv_block", "resnet20_stage", "resnet20_staged")
+RETIRED_S0 = ('single_track', '_single_track_lower', '_single_track_emit', '_single_track_runtime')
 
 
 def test_single_track_compiler_sources():
     core = ROOT / 'python-core'
     retired = ['dsl/_reference.py', 'codegen', 'runtime_bridge.py',
+               *(f'{name}.py' for name in RETIRED_S0),
                *(f'stage1/{name}.py' for name in ('ir', 'passes', 'evaluator', 'custom_call')),
                *(f'stage2/{name}.py' for name in ('ir', 'bundle_emit', 'pipeline', 'sharding',
                                                   'encode_plan', 'scheduler', 'fusion'))]
@@ -37,6 +39,7 @@ def test_single_track_compiler_sources():
 
 
 def test_no_retired_compiler_imports():
+    retired = ('hefra.runtime_bridge', 'hefra.codegen', *(f'hefra.{name}' for name in RETIRED_S0))
     for root, prefix in ((ROOT / 'python-core', 'hefra'), (ROOT / 'benchmarks', 'benchmarks')):
         for path in sorted(root.rglob('*.py')):
             if '__pycache__' in path.parts:
@@ -44,9 +47,9 @@ def test_no_retired_compiler_imports():
             tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
             package = '.'.join((prefix, *path.parent.relative_to(root).parts))
             for line, module in _imported_modules(tree, package):
-                assert 'runtime_bridge' not in module.split('.') and not (
-                    module == 'hefra.codegen' or module.startswith('hefra.codegen.')
-                ), f"{path.relative_to(ROOT)}:{line}: imports retired compiler module ({module})"
+                assert not any(module == name or module.startswith(name + '.') for name in retired), (
+                    f"{path.relative_to(ROOT)}:{line}: imports retired compiler module ({module})"
+                )
 
 
 def test_python_does_not_emit_cuda_kernel_source():
@@ -107,6 +110,14 @@ def test_public_core_names_are_reserved():
     }
     public = {name for name in names if not name.startswith("_") and name.isidentifier()}
     assert not (missing := public - _RESERVED_HEFRA_PACKAGES), sorted(missing)
+
+
+def test_negation_fold_is_opt_in_l2():
+    ext = 'benchmarks/single_track_neg_opt'
+    entry = resolve_and_load_extensions(ROOT, selection=ext)[ext]
+    assert entry['pass_prefix'] == 'bench-single-track-neg-opt-'
+    assert entry['has_passes'] and not entry['packaged']
+    assert not (errors := check_extension_sources(entry)), '\n'.join(errors)
 
 
 def test_packaged_host_summary_is_host_function_only():

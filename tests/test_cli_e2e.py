@@ -11,7 +11,9 @@ import sys
 
 import pytest
 
-from hefra import __main__ as launcher, build, cli, layers
+from hefra import __main__ as launcher, cli, layers
+from hefra._build import build
+from hefra._native import loader
 
 
 def invoke(cwd, *args, ok=True):
@@ -26,7 +28,7 @@ def invoke(cwd, *args, ok=True):
 
 def test_public_imports_do_not_load_mlir(tmp_path):
     script = '''import sys
-sys.modules['hefra.mlir'] = sys.modules['hefra._mlir'] = None
+sys.modules['hefra.mlir'] = sys.modules['hefra._mlir'] = sys.modules['hefra._build'] = None
 from hefra import cli, dsl, stage1, stage2
 from hefra.stage2 import inspect_bundle
 assert callable(inspect_bundle)
@@ -38,8 +40,8 @@ def test_artifact_paths_and_installed_cache(tmp_path, monkeypatch):
     repo = tmp_path / 'repo'
     repo.mkdir()
     (repo / 'pyproject.toml').touch()
-    monkeypatch.setattr(build, 'ROOT', repo)
-    monkeypatch.setattr(build, 'is_packaged_install', lambda: False)
+    monkeypatch.setattr(cli, 'SOURCE_ROOT', repo)
+    monkeypatch.setattr(cli, 'is_packaged_install', lambda: False)
     assert cli._repo_root() == repo
     assert cli._cache_path(repo) == repo / 'build/cache'
     root = repo / 'build/artifacts'
@@ -50,7 +52,7 @@ def test_artifact_paths_and_installed_cache(tmp_path, monkeypatch):
     assert cli._output_path(tmp_path / 'tool.py', stage1=True, root=repo) == root / 'adhoc/tool/tool.s1'
     monkeypatch.setattr(layers, 'layer_directories', lambda: ('newlayer',))
     assert cli._output_path(repo / 'newlayer/demo/a.py', stage1=True, root=repo) == root / 'newlayer/demo/a.s1'
-    monkeypatch.setattr(build, 'is_packaged_install', lambda: True)
+    monkeypatch.setattr(cli, 'is_packaged_install', lambda: True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'xdg'))
     assert cli._repo_root() is None
@@ -73,7 +75,7 @@ def test_cli_rejects_invalid_flags(flags):
 
 
 def test_cli_errors_without_build(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(build, 'load_native', lambda: pytest.fail('unexpected native import'))
+    monkeypatch.setattr(loader, 'load_native', lambda: pytest.fail('unexpected native import'))
     assert cli.main(['compile', 'missing.py', '--stage1-only']) == 1
     assert 'requires a Python source file' in capsys.readouterr().err
     assert cli.main(['compile', 'missing.s1', '--target', 'cpu']) == 1
@@ -96,7 +98,7 @@ def test_legacy_dispatch_flags_and_reserved_names(tmp_path, monkeypatch, capsys)
         built.append(kwargs)
         return tmp_path
 
-    monkeypatch.setattr(launcher, 'build_native', native)
+    monkeypatch.setattr(build, 'build_native', native)
     with pytest.raises(SystemExit) as help_exit:
         launcher.main(['--help'])
     assert help_exit.value.code == 0 and '--extra-ext' in capsys.readouterr().out

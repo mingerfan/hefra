@@ -94,12 +94,13 @@ if(HEFRA_PROFILE STREQUAL "aot-cuda")
     COMMAND "${HEFRA_NVCC}" --cubin "-arch=sm_${HEFRA_CUDA_ARCH}" -O3 -I "{{ ext.root_dir }}"
             -I "${PROJECT_SOURCE_DIR}/include" -MD -MF "${_out}.d" -MT "${_cubin}"
             "{{ ext.root_dir }}/{{ cu }}" -o "${_out}"
-    COMMAND "${Python3_EXECUTABLE}" -B -m hefra.check_extension --audit-cubin "${_out}"
+    COMMAND "${Python3_EXECUTABLE}" -B -m hefra._build.check_extension --audit-cubin "${_out}"
             --expected-sm "${HEFRA_CUDA_ARCH}" --sidecar "${_meta}" --expected-source "{{ cu }}"
     COMMAND "${CMAKE_COMMAND}" -E rename "${_meta}" "${_dest}/${_meta_name}"
     COMMAND "${CMAKE_COMMAND}" -E rename "${_out}" "${_cubin}"
     DEPFILE "${_out}.d" DEPENDS "{{ ext.root_dir }}/{{ cu }}" "${_source_meta}"
-            "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
+            "${PROJECT_SOURCE_DIR}/python-core/_build/check_extension.py"
+            "${PROJECT_SOURCE_DIR}/python-core/_native/cuda_image.py"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
   list(APPEND _device_outputs "${_cubin}" "${_dest}/${_meta_name}")
   cmake_path(GET _rel PARENT_PATH _subdir)
@@ -182,7 +183,7 @@ endif()
 
 add_custom_command(
   OUTPUT "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked"
-  COMMAND "${Python3_EXECUTABLE}" -B -m hefra.check_extension
+  COMMAND "${Python3_EXECUTABLE}" -B -m hefra._build.check_extension
           --extension-id "{{ ext.id }}"
 {% if ext.has_passes %}
           --register-passes-symbol "{{ ext.register_symbol }}"
@@ -203,7 +204,7 @@ add_custom_command(
           --stamp "${HEFRA_COMPONENT_OUTPUT_DIR}/ext/{{ ext.slug }}/symbols.checked"
           $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
   DEPENDS HefraExtObj_{{ ext.slug }} $<TARGET_OBJECTS:HefraExtObj_{{ ext.slug }}>
-          "${PROJECT_SOURCE_DIR}/python-core/check_extension.py"
+          "${PROJECT_SOURCE_DIR}/python-core/_build/check_extension.py"
           "${PROJECT_SOURCE_DIR}/python-core/layers.py"
 {% if ext.has_passes %}
           "${PROJECT_SOURCE_DIR}/include/hefra/Extension.h"

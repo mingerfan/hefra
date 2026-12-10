@@ -682,9 +682,11 @@ def test_stat_index_cache_and_zero_payload_io(tmp_path, monkeypatch):
 
 
 def _check_l2(root):
-    from hefra.build import is_packaged_install, build_native
+    from hefra._native.loader import is_packaged_install
     if not is_packaged_install():
         # Select the non-shipping extension before anything imports hefra.mlir.
+        from hefra._build.build import build_native
+
         build_native(dialects='func,arith', passes='none', extensions='benchmarks/single_track_neg_opt')
     from hefra.bench.single_track_neg_opt import register_passes
     from hefra.dsl.native import fhe, fhe_func

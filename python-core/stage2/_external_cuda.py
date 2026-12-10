@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..check_extension import _audit_cuda_image, validate_cuda_sidecar
+from .._native.cuda_image import _audit_cuda_image, validate_cuda_sidecar
 from ._native_geometry import LaunchGeometry
 from ._native_math import require
 from ._native_wire import RESIDUES, canonical_json

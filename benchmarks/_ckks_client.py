@@ -38,7 +38,7 @@ _FORMATS = {'canonical_u32_le': (1, 'I'), 'canonical_u64_le': (2, 'Q')}
 class _Runtime:
     def __init__(self, path):
         if path is None:
-            from hefra._single_track_runtime import _runtime
+            from hefra._native.ffi import _runtime
             lib = _runtime()
         else:
             lib = ct.CDLL(str(path))

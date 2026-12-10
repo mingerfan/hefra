@@ -36,7 +36,7 @@ def test_tile_policy():
 @native
 def test_static_launch_reader():
     from hefra.mlir import create_context, ir
-    from hefra._single_track_lower import _constant
+    from hefra.stage2._native_mlir import _constant
     from hefra.stage2._native_geometry import read_launch_geometry
     with create_context(), ir.Location.unknown():
         module = ir.Module.create()

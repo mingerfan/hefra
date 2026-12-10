@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                     repo_root,
                 )
             else:
-                from hefra.extensions import list_extension_candidates
+                from hefra._build.extensions import list_extension_candidates
 
                 candidates = list_extension_candidates(repo_root, layers=("benchmarks",))
                 if f"benchmarks/{bench}" in candidates:
