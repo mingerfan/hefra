@@ -114,8 +114,11 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         elif op.name == 'flow.extern_kernel':
             key = op.attributes['manifest_ref'].value
             entry = (externals or {}).get(key)
-            require(entry is not None and entry.entry == op.attributes['callee'].value and
-                    op.attributes['affinity'] == affinity, 'unresolved or nonlocal external kernel')
+            require(entry is not None and entry.entry == op.attributes['callee'].value, 'unresolved external kernel')
+            placed = getattr(entry, 'placement', None)
+            loc = inspect_attr(op.attributes['affinity'])
+            require((loc['device'] == placed.device and loc['queues'] == [0]) if placed is not None else
+                    op.attributes['affinity'] == affinity, 'external dispatch affinity mismatch')
             g = entry.geometry
             require(read_launch_geometry(args[:7], allow_shared=True) == (g.grid, g.block, g.shared_bytes),
                     'external kernel geometry mismatch')

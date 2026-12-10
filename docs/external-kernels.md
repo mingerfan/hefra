@@ -53,13 +53,36 @@ compile_stage2_cuda('model.s1', 'model.cuda.hefra', hw_query='targets/1x_a800_pc
   The real table is checked when the
   trusted bundle is opened (including the entry name at the declared ordinal).
   See [the ABI](../include/hefra/DispatchABI.h) and [CPU test image](../tests/fixtures/external_cpu_affine.c).
-- CUDA: single GPU/queue, exact supported SM, precompiled CUBIN, fixed block
+- CUDA: one execution device per call, exact supported SM, precompiled CUBIN, fixed block
   and binding contract in a [schema-v1 sidecar](../extensions/hefra_cuda_pointwise/PolyScaleAdd.meta.json).
   Supply the grid, up to four u64 constants and any dynamic shared-memory size
   for each call. The link step audits the CUBIN and sidecar against the target;
   it does not invoke nvcc on the provider. Other built-in kernels in the same
-  Plan still use their usual offline compilation path. Multi-rank, async and
-  packed-slab provider scheduling are not supported.
+  Plan still use their usual offline compilation path. Single-device imports
+  currently use the single-queue path.
+
+## Multi-GPU Plans: check placement, do not change it
+
+The selector receives the whole Plan target. `CudaKernel(..., device='gpu1')`
+requires that logical device; omit `device` to require `target.devices[0]`.
+This is a precondition, **not a request to transfer data**. The ranked planner
+checks that the ordered input basis is already local and that the declared
+output can be written on that device alone. It emits one launch per call, not
+one per rank. A mismatch is a compile error naming the site, port, device and
+actual layout; it does not insert a gather or fall back to a host function.
+
+For example, with cyclic limb sharding and domain order `['gpu1', 'gpu0']`, a
+one-limb ciphertext resides entirely on `gpu1` (logical rank 0). Either the
+default or `device='gpu1'` works; `device='gpu0'` does not. A ciphertext
+striped across both GPUs does not satisfy either device. Placement is checked
+**at the call**, not at model input: `x + x` may compute on both GPUs and an
+explicit `fhe.mod_drop(..., 0)` can leave just one limb before a local call
+(if that is what the algorithm requires). A level drop changes the value's
+basis; it is not a substitute for collecting limbs. Empty-rank I/O padding
+is not a copy of the logical value. This does not add arbitrary value
+placements or new port types. For an external-only multi-rank bundle with no
+modulus initializer, pass the compiled `poly_degree` to `run_multigpu_bundle`
+when passing flat ciphertext vectors.
 
 ## What is retained
 

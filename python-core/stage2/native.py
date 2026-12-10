@@ -131,7 +131,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     use_async = (ranks > 1 or async_queues is True or pack_slabs is True or params.needs_slab
                  or (async_queues is None and plain > 8))
     plan = None
-    if use_async and externals:
+    if use_async and externals and ranks == 1:
         raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
@@ -154,7 +154,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
-            result, names, tile_mappings=mappings if packed and plain > 32 else None)
+            result, names, tile_mappings=mappings if packed and plain > 32 else None,
+            external_images=external_indices)
         launches, init, infer = schedule_async(groups, initial, mappings, target)
 
         def shard_size(ty):
@@ -266,7 +267,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if artifact.manifest['imports']:
             externals = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings,
                                             allow_research=allow_research, single_workgroup=force_single_workgroup)
-            if externals and cuda:
+            if externals and cuda and len(target.devices) == 1:
                 if async_queues or pack_slabs:
                     raise ValueError('external CUDA kernels currently require a single queue without slab packing')
                 async_queues = pack_slabs = False

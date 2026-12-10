@@ -136,7 +136,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
   - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；
   - **`rns.opaque_call` 链接、审批核验与多卡逐返回值布局边界**：
     - **链接与数值审批核验**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失/不兼容 provider 或未启研究授权直接报硬错误）；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
-    - **多卡默认整密文执行与逐返回值合法布局**：按各自冻结基与顺序将所需操作数 gather 到执行卡，供给所需 EVK 视图并单卡执行一次；随后**对每个返回值独立按其自身冻结输出基与下游放置策略**保留在执行卡或 `flow.dist.split / reshard` 到合法布局（**严禁把已降层输出硬拆回失效的输入 `rank_map`**！对子集基可按稳定 prime ID 交集保留归属如 `[[q0,q1], []]`，或重均衡为 `[[q0],[q1]]`；空分片卡跳过本地 limb 计算但仍保序保留通信域/collective 成员，绝不丢 rank；尊重合法 `placement.toml` 覆盖，但过期显式配置直接拒编而非静默截断；高级布局感知 provider 须将跨卡通信全部暴露为 `flow` IR，严禁黑盒内私藏 NCCL/CUDA stream）；
+    - **多卡调用点的单设备前置条件**：根据每个输入端口的实际放置，检查其完整、有序的逻辑视图能否在指定执行卡上读取；每个返回值按自身类型及布局校验能否仅在该卡写入。满足则仅在该卡 dispatch 一次；否则在此调用点报错。不据 Plan 卡数拒编，也不默认 gather、拆回原布局、逐卡复制调用或退化为宿主外调。需要搬运时由调用方在黑盒之外显式安排，空分片不等于副本；不得在核内私藏跨卡通信。当前 native 导入 ABI 仅实现同类型一入一出密文。
     - **显存全账与解耦**：全部 gather 缓冲、输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界均入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
 
 ### 3.2 Pass 2.3：`flow-fuse-pointwise`

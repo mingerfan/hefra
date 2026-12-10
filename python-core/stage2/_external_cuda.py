@@ -23,6 +23,17 @@ class CudaKernel:
     grid: tuple[int, int, int]
     constants: tuple[int, ...] = ()
     shared_bytes: int = 0
+    device: str | None = None  # required logical device; default is the first domain member
+
+
+@dataclass(frozen=True, slots=True)
+class LocalCudaCall:
+    """Compile-time port identity for the current equal-type unary import ABI."""
+    name = 'flow.extern_kernel'
+    semantic_id: str
+    rank: int
+    device: str
+    port_type: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +44,7 @@ class LinkedCudaEntry:
     geometry: LaunchGeometry
     constants: tuple[int, ...]
     byte_length: int
+    placement: LocalCudaCall | None = None
 
 
 def _snapshot(path):

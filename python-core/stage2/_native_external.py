@@ -5,7 +5,7 @@ Stage 1. Only byte snapshots and export references survive selection; no path or
 Python callback is needed when the bundle is opened.
 """
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import prod
 from pathlib import Path
@@ -97,7 +97,6 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
         name = op.attributes['callee'].value
         contract = op.attributes['contract_sha256'].value
         require(allow_research is True, f'{name}: external kernels require research opt-in')
-        require(len(target.devices) == 1, f'{name}: external kernels require a single-device target')
         inputs, outputs = tuple(op.operands), tuple(op.results)
         require(len(inputs) == len(outputs) == 1 and inputs[0].type == outputs[0].type
                 and inspect_type(inputs[0].type)['kind'] == 'rns.ct',
@@ -108,11 +107,25 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
                           context.N, context.context_id, tuple(inspect_type(v.type) for v in inputs),
                           tuple(inspect_type(v.type) for v in outputs))
         kernel = select(call, target)
+        launch_affinity = affinity
         if target.backend == 'cuda':
-            from ._external_cuda import resolve_cuda
+            from ._external_cuda import CudaKernel, LocalCudaCall, resolve_cuda
+            require(type(kernel) is CudaKernel, f'{name}: binding did not select a CudaKernel')
+            device = target.device if kernel.device is None else kernel.device
+            require(device in target.devices, f'{name}: dispatch device {device!r} is not in {target.devices}')
+            local = replace(target, device=device, devices=(device,), domain_id=None, transport=None)
             port = inspect_type(inputs[0].type)
             size = context.N * len(port['basis']) * port['ncomp'] * target.width
-            key, entry = resolve_cuda(kernel, target, fmt, size, cuda_cache)
+            key, entry = resolve_cuda(kernel, local, fmt, size, cuda_cache)
+            if len(target.devices) > 1:
+                # Equal-sized ports need not have the same ordered basis or placement.
+                # Specialize the logical ref, NOT the CUBIN's content identity.
+                ty = inputs[0].type
+                place = LocalCudaCall(name, target.devices.index(device), device, ty)
+                key = 'cuda_' + sha256(canonical_json([key, name, device, str(ty)])).hexdigest()
+                entry = replace(entry, placement=place)
+                owner = ir.FlatSymbolRefAttr.get(device)
+                launch_affinity = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
         else:
             key, entry = _resolve_cpu(name, kernel, fmt, single_workgroup, paths, images, names, ordinals)
         geometry = entry.geometry
@@ -122,7 +135,7 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
             arg = _op('builtin.unrealized_conversion_cast', inputs, [box]).result
             dims = [_constant(n, ir.IndexType.get()) for n in (*geometry.grid, *geometry.block, geometry.shared_bytes)]
             launch = _op('flow.extern_kernel', [*dims, arg], [box], callee=ir.FlatSymbolRefAttr.get(kernel.entry),
-                         manifest_ref=ir.StringAttr.get(key), affinity=affinity)
+                         manifest_ref=ir.StringAttr.get(key), affinity=launch_affinity)
             value = _op('builtin.unrealized_conversion_cast', launch.results, [outputs[0].type]).result
             outputs[0].replace_all_uses_with(value)
         op.erase()
