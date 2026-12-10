@@ -146,6 +146,7 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 `hefra compile model.s1 --target cpu --param-store params -o model.hefra` 生成内嵌 CPU ELF 的 HDS1/HVM1 包；
 传入 `--plan targets/<1x_a800_pcie|1x_v100_pcie|2x_v100_pcie|3x_v100_pcie>.toml` 可离线编译单卡或多卡自描述 CUDA `.hefra`（内嵌 `HCK1` + `HDS1` v3 + `HCG1` 集合通信表与异步三队列调度；不会把 CUDA 或多设备请求静默回退到 CPU，也不将 `p2p` 降级为 `host_staged`）。含 KeySwitch 的模型须用 `--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
 `hefra inspect model.hefra --json` 可在不加载 ELF / cubin 的情况下查看包目录与元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
+旧的 `hefra.single_track` S0 Python demo 已退役；新编译请走 `hefra.stage1` / `hefra.stage2` 或上述 CLI。本次清理不改变 C++ runtime 的旧包读取支持。
 
 B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`）全部走单轨原生 MLIR → `.hefra` → C++ HVM1（`--backend plain|cpu|cuda --target targets/... --cache-dir ...`），并支持经由 `tests/test_m2_multigpu_golden.py --export-multigpu / --verify-exported` 在离线无编译器、无 `numpy` 的多卡主机上以纯系统 `python3 -IS` + 独立 CUDA `libhefra_runtime.so` 验证。
 
@@ -157,7 +158,7 @@ B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`�
 uv run --locked --with pytest python -m pytest tests/ -q
 HEFRA_JOBS=4 uv run --locked hefra --build-only
 HEFRA_TEST_NATIVE=1 HEFRA_JOBS=4 uv run --locked --with pytest python -m pytest \
-  tests/test_{dialects,mlir_passes,native,hw_cpp,single_track_demo,stage1_native,m0_golden,cli_e2e,benchmarks_stage1_native,stage2_cuda,stage2_multigpu,m2_multigpu_golden}.py
+  tests/test_{dialects,mlir_passes,native,hw_cpp,stage1_native,m0_golden,cli_e2e,benchmarks_stage1_native,stage2_cuda,stage2_multigpu,m2_multigpu_golden}.py
 ```
 
 ## 手动构建与测试

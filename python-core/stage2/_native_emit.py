@@ -5,15 +5,20 @@ launch geometry/bindings. None of these grant trust to an import or image.
 """
 
 import heapq
+from math import prod
 import re
 import struct
 
-from ._native_math import require as _require
 from .._single_track_runtime import serialize_sections
+from ._native_math import require as _require
 from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
 
-_RELEASE = 9  # HEFRA_VM_RELEASE
+# runtime/include/hefra_rt/{runtime.h,vm.h}
+_HOST_VIEW = 8
+_CONST, _RELEASE, _CALL_IMPORT, _RETURN = 1, 9, 15, 16
+_DTYPES = {'i64': (1, 8), 'ui64': (2, 8), 'f64': (3, 8), 'i32': (4, 4),
+           'f32': (5, 4), 'ui8': (6, 1), 'ui32': (7, 4)}
 
 # Session-level builtins from runtime/src/c_api.cpp::prepare_vm. Counts are
 # (i64 args, ref args, i64 results, ref results); all refs here are HOST_VIEW.
@@ -27,11 +32,65 @@ _INT_BUILTINS = {
 }
 _SCHEDULED_SIGNATURES = {name: (n, 0, 0, 0) for name, n in _INT_BUILTINS.items()}
 _SCHEDULED_SIGNATURES.update({'hal.upload_rank': (5, 1, 0, 0), 'hal.download_like_rank': (4, 1, 0, 1)})
+_SESSION_SIGNATURES = {'hal.upload': (2, 1, 0, 0), 'hal.download_like': (2, 1, 0, 1),
+                       'hal.read_i64': (2, 0, 1, 0), 'hal.fill': (4, 0, 0, 0),
+                       'hal.copy': (5, 0, 0, 0), 'param.load': (1, 0, 0, 0)}
+
+
+def _sig(op):
+    from ..mlir import ir
+    return ir.FunctionType(ir.TypeAttr(op.attributes['function_type']).value)
+
+
+def _is_ref(typ):
+    from ..mlir import ir
+    if isinstance(typ, ir.IntegerType) and typ.is_signless and typ.width == 64:
+        return False
+    _require(str(typ) == '!vm.ref<8>', f'unsupported VM slot type: {typ}')
+    return True
+
+
+def _signature(sig):
+    counts = []
+    for types in (sig.inputs, sig.results):
+        refs = sum(_is_ref(t) for t in types)
+        counts.extend((len(types) - refs, refs))
+    _require(max(counts) <= 64, 'VM signature exceeds 64 slots per bank')
+    return bytes(counts) + bytes([_HOST_VIEW] * (counts[1] + counts[3]))
+
+
+def _view_contracts(decl, count):
+    from ..mlir import ir
+    views = decl.attributes['views'] if 'views' in decl.attributes else ()
+    _require(isinstance(views, (ir.ArrayAttr, tuple)) and len(views) == count,
+             'vm.import needs one static views contract per HOST_VIEW')
+    data = bytearray()
+    for attr in views:
+        t = ir.TypeAttr(attr).value
+        _require(isinstance(t, ir.RankedTensorType) and t.encoding is None and t.has_static_shape and t.rank <= 8,
+                 'expected an unencoded static tensor HOST_VIEW contract of rank <= 8')
+        elem = str(t.element_type)
+        _require(elem in _DTYPES, f'unsupported HOST_VIEW element type: {elem}')
+        dtype, size = _DTYPES[elem]
+        _require(size * prod(t.shape) <= 64 << 20, 'HOST_VIEW exceeds 64 MiB')
+        data.extend(struct.pack(f'<BB{t.rank}q', dtype, t.rank, *t.shape))
+    return data
+
+
+def _check_session_import(name, signature, decl):
+    # The linker still checks every name against the caller's trusted allowlist and registry.
+    if not name.startswith(('hal.', 'param.')):
+        return
+    _require(tuple(signature[:4]) == _SESSION_SIGNATURES.get(name),
+             f'unsupported session builtin or signature: {name}')
+    if name == 'hal.download_like':
+        src, dst = decl.attributes['views']
+        _require(src == dst, 'hal.download_like result contract must match its template')
 
 
 def _emit_imports(mod):
     from ..mlir import ir
-    from .._single_track_emit import _block, _check_session_import, _sig, _signature, _view_contracts
+    from ._native_mlir import _block
     imports = {}
     table = bytearray(b'HIM1\0')
     for view in _block(mod).operations:
@@ -62,13 +121,15 @@ def _emit_imports(mod):
 def emit_vm(vm) -> tuple[bytes, bytes]:
     """Encode an optional private initializer and one export. Return (HVM1, HIM1)."""
     from ..mlir import ir
-    from .._single_track_emit import _block, _verified
+    from ._native_mlir import _block, _name
     op = vm
     if isinstance(vm, ir.Module):
         vm.operation.verify()
         _require(len(vm.body.operations) == 1, 'expected exactly one vm.module')
         op = vm.body.operations[0]
-    mod = _verified(op, 'vm.module')
+    mod = op.operation
+    _require(_name(mod) == 'vm.module', 'expected registered vm.module')
+    mod.verify()
     decls = [v.operation for v in _block(mod).operations]
     _require(all(v.name in ('vm.func', 'vm.import', 'vm.export', 'vm.initializer') for v in decls),
              'unexpected HVM1 declaration')
@@ -87,7 +148,7 @@ def emit_vm(vm) -> tuple[bytes, bytes]:
 
 def _emit_function(func, imports, exported):
     from ..mlir import ir
-    from .._single_track_emit import _block, _is_ref, _sig, _signature, _HOST_VIEW, _CALL_IMPORT, _CONST, _RETURN
+    from ._native_mlir import _block
     sig = _sig(func) if exported else ir.FunctionType.get([], [])
     signature = _signature(sig)
     block = _block(func)

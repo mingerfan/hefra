@@ -1,4 +1,4 @@
-"""S0 CPU bundle writer and session client (runtime.h, vm.h and bundle.h v1)."""
+"""Shared native bundle serialization and session bindings (C ABI v1)."""
 
 from array import array
 from contextlib import contextmanager
@@ -181,56 +181,3 @@ def _read_result(lib, ref, dtype, code, count):
     if view.byte_length:
         values.frombytes(ct.string_at(view.data, view.byte_length))
     return values.tolist()
-
-
-def run_self_describing_bundle(path, a, b, summary=None, *, bundle_sha256: bytes, residue_format: str,
-                               allowlist: tuple[str, ...]) -> tuple[list[int], list[float] | None, HefraSessionStats]:
-    """Invoke S0 export 0 with two flat component/limb/coeff vectors and an optional f64 vector.
-
-    Supply the independently approved digest and allowed import names; session_open can
-    execute trusted native code. Register any allowed host extension before calling.
-    The returned stats include measured live allocations after native close.
-    """
-    options = _options(bundle_sha256, allowlist)
-    if residue_format not in _RESIDUES:
-        raise ValueError(f"unsupported residue format: {residue_format!r}")
-    dtype, code = _RESIDUES[residue_format]
-    # array's integer conversions reject negative/out-of-width words (ctypes would wrap).
-    vectors = [(dtype, array(code, iter(a))), (dtype, array(code, iter(b)))]
-    count = len(vectors[0][1])
-    if len(vectors[1][1]) != count:
-        raise ValueError("residue vectors must have equal lengths")
-    if summary is not None:
-        vectors.append((_F64, array("d", iter(summary))))
-
-    lib = _runtime()
-    inputs = (_Handle * len(vectors))()
-    outputs = (_Handle * (1 if summary is None else 2))()  # VM requires initially NULL slots
-    stats = HefraSessionStats()
-    with _session(lib, Path(path).read_bytes(), options) as session:
-        try:
-            for i, (input_dtype, values) in enumerate(vectors):
-                view = _View()
-                shape = _I64(len(values))
-                inputs[i] = lib.hefra_vm_alloc_host_view(input_dtype, 1, ct.byref(shape), ct.byref(view))
-                if not inputs[i]:
-                    raise RuntimeError(f"hefra_vm_alloc_host_view failed for argument {i}")
-                _check_view(view, input_dtype, len(values), len(values) * values.itemsize)
-                if not view.is_writable:
-                    raise RuntimeError("new host view is not writable")
-                if view.byte_length:
-                    ct.memmove(view.data, values.buffer_info()[0], view.byte_length)
-            args = _Args(ref_args=inputs, num_ref_args=len(inputs), ref_rets=outputs, num_ref_rets=len(outputs))
-            _check(lib.hefra_session_invoke(session, 0, ct.byref(args)), "hefra_session_invoke")
-            result = _read_result(lib, outputs[0], dtype, code, count)
-            host_summary = None if summary is None else _read_result(lib, outputs[1], _F64, "d", 3)
-        finally:
-            # Inputs were borrowed by invoke. Each successful result slot holds
-            # its own +1, even if an export returned a reference to an input.
-            for slots in (outputs, inputs):
-                for ref in slots:
-                    if ref:
-                        lib.hefra_vm_ref_release(ref)
-        _check(lib.hefra_session_close(session), "hefra_session_close")
-        _check(lib.hefra_session_inspect(session, ct.byref(stats)), "hefra_session_inspect")
-    return result, host_summary, stats

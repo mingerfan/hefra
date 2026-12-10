@@ -458,6 +458,24 @@ with create_context():
         self.pipeline(reloaded, FUSE)
         self.assertEqual(str(reloaded), text)
 
+    def test_fusion_reuses_kernel_for_ciphertext_components(self):
+        module = self.parse(f'''!c = {CT}
+          module attributes {{fhe.crypto_context={CONTEXT}}} {{
+            func.func @sub(%x: !c, %y: !c) -> !c {{
+              %z = fhe.sub %x, %y : (!c,!c) -> !c
+              return %z : !c
+            }} }}''')
+        self.pipeline(module, GATE_A, LOWER, GATE_B, FUSE)
+        exe, = [op for op in module.body.operations if op.operation.name == 'flow.executable']
+        fn, = [op for op in exe.regions[0].blocks[0].operations if op.operation.name == 'func.func']
+        self.assertEqual([op.operation.name for op in fn.regions[0].blocks[0].operations
+                          if op.operation.name.startswith('rns.')], ['rns.poly_sub'])
+        lo, hi = [op for op in self.body_ops(module) if op.operation.name == 'flow.dispatch']
+        self.assertEqual(lo.attributes['callee'], hi.attributes['callee'])
+        self.assertEqual(len(lo.operands), 9)  # Seven launch operands and two input polys.
+        self.assertEqual(len(hi.operands), 9)
+        self.assertNotEqual(list(lo.operands)[7:], list(hi.operands)[7:])
+
     def test_fusion_boundaries(self):
         for module in (self.chain(args='%a, %a'),  # two uses, not one
                        self.chain('{affinity=#flow.device_affinity<@gpu1, [0]>}')):

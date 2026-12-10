@@ -2,7 +2,7 @@
 from math import prod
 
 from ..mlir import inspect_attr, inspect_type, ir
-from .._single_track_lower import _block, _constant, _host, _integer, _op
+from ._native_mlir import _block, _constant, _host, _integer, _op
 from ._native_geometry import plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require

@@ -17,6 +17,7 @@ from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
 from ._native_hw import select_target
 from ._native_kernels import compile_elf
+from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
@@ -96,7 +97,6 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots):
-    from .._single_track_lower import _block, _host
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, plan_rank_sites, schedule_async
     from ._native_cuda_kernels import plan_cuda_sites
@@ -177,7 +177,6 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
 
 def _plaintext_count(flow):
     """Count distinct logical PT encodes before choosing a materialization route."""
-    from .._single_track_lower import _block, _host
     keys = set()
     for view in _block(_host(flow)).operations:
         op = view.operation

@@ -24,9 +24,11 @@ import zipfile
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] in ('stage1', 'stage2', 'serve'):
     sys.path[:0] = [sys.argv[2], str(Path(__file__).resolve().parent)]
 
-import test_single_track_demo as demo
-
-U32, U64 = demo.FORMATS
+ROOT = Path(__file__).resolve().parents[1]
+EXT = 'benchmarks/single_track_neg_opt'
+FOLD = 'bench-single-track-neg-opt-fold'
+SUMMARY = 'ext_hefra_host_summary_l2_stats'
+U32, U64 = 'canonical_u32_le', 'canonical_u64_le'
 COMPILER = Path('compiler')
 STORE = Path('parameters')
 ROUTES = ('raw', 'coeff', 'pt')
@@ -88,7 +90,7 @@ def _models(source):
 
     @host_pipeline
     def hybrid(x, y, summary):
-        return activation(x, y), host.ext_call(demo.SUMMARY, summary, side_effect='io')
+        return activation(x, y), host.ext_call(SUMMARY, summary, side_effect='io')
 
     @fhe_func(logN=3, input_bounds={'x': .5})
     def many(x: fhe.Ciphertext):
@@ -102,7 +104,7 @@ def _models(source):
     def ref_stress(x, summary):
         y = many(x)
         for _ in range(90):
-            stats = host.ext_call(demo.SUMMARY, summary, side_effect='io')
+            stats = host.ext_call(SUMMARY, summary, side_effect='io')
         return y, stats
 
     @fhe_func(logN=3, input_bounds={'x': .5})
@@ -128,7 +130,7 @@ def _stage1():
         ctx = CryptoContext(*fields, 'dual' if fmt == U32 else 'single', 'test-only-ternary')
         compile_stage1(model, _s1(name), context=ctx, profile=Profile(bottom_scale=_bottom(name, fields[3])),
                        host_pipeline=hybrid if name in ('baseline', 'activation') else ref_stress if name == 'many' else None,
-                       extra_passes=(demo.FOLD,) if name == 'activation' else ())
+                       extra_passes=(FOLD,) if name == 'activation' else ())
     source.unlink()  # Stage 2 gets only the saved handoff.
 
 
@@ -153,7 +155,7 @@ def _stage2(keysets):
     assert base.count('rns.poly_neg') == 6 and 'rns.poly_neg' not in folded
     assert folded.count('rns.poly_sub') == base.count('rns.poly_sub') + 2
     assert len(manifest['recipes']) == 1
-    assert manifest['host_pipeline']['ops'][-1]['callee'] == demo.SUMMARY
+    assert manifest['host_pipeline']['ops'][-1]['callee'] == SUMMARY
     for name, fmt in CASES.items():
         weighted = name.startswith('weighted-')
         program = 'weighted' if weighted else name
@@ -436,7 +438,7 @@ def _serve(approvals):
         mounts = {(scope, key): Path(p) for scope, key, p in row['mounts']}
         inputs, want = row['inputs'], row['expected']
         hybrid = name in ('activation', 'many')
-        allow = BUILTINS + ((demo.SUMMARY,) if hybrid else ())
+        allow = BUILTINS + ((SUMMARY,) if hybrid else ())
         policy = dict(residue_format=fmt, bundle_sha256=bytes.fromhex(row['digest']), allowlist=allow,
                       mounts=mounts)
         if not any(len(x) == len(want) for x in inputs):
@@ -517,9 +519,9 @@ class M0GoldenTest(unittest.TestCase):
             if 'HEFRA_TEST_WHEEL' in os.environ:
                 wheel = Path(os.environ['HEFRA_TEST_WHEEL'])
             else:
-                subprocess.run([sys.executable, str(demo.ROOT / 'scripts/build_wheel.py'),
+                subprocess.run([sys.executable, str(ROOT / 'scripts/build_wheel.py'),
                                 '--dialects', 'func,arith', '--passes', 'none', '--extensions',
-                                f'{demo.EXT},extensions/hefra_host_summary', '--allow-non-packaged',
+                                f'{EXT},extensions/hefra_host_summary', '--allow-non-packaged',
                                 '--output-dir', str(tmp)], check=True)
                 wheel, = tmp.glob('*.whl')
             with zipfile.ZipFile(wheel) as z:

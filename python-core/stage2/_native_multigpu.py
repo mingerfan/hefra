@@ -24,7 +24,7 @@ def contract_multiply_add(module):
     (rather than patching two physical launches) keeps all three operands
     live at the consumer, even when the product and add aren't adjacent.
     """
-    from .._single_track_lower import _block, _host, _op
+    from ._native_mlir import _block, _host, _op
     from ..mlir import ir, passmanager, selected_components
     passes = selected_components()['passes']
     if {'canonicalize', 'cse'}.issubset(passes):

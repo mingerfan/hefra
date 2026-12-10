@@ -361,7 +361,7 @@ def _prepare(root, work, groups):
 def _stage1(work, groups):
     from hefra.dsl.native import fhe, fhe_func
     from hefra.stage1.native import CryptoContext, Profile, compile_stage1
-    from test_m0_golden import WEIGHTS, _models
+    from test_m0_golden import FOLD, WEIGHTS, _models
     source = work / 'external-weights.f64'
     source.write_bytes(struct.pack('<4d', *WEIGHTS))
     models, hybrid, _ = _models(source)
@@ -378,7 +378,6 @@ def _stage1(work, groups):
         options = {}
         if group == 'activation':
             from hefra.bench.single_track_neg_opt import register_passes
-            from test_single_track_demo import FOLD
             register_passes()
             compile_stage1(models[group], work / 'baseline.s1', context=ctx, profile=profile, host_pipeline=hybrid)
             options.update(host_pipeline=hybrid, extra_passes=(FOLD,))

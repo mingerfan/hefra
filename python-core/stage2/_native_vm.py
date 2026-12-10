@@ -1,5 +1,5 @@
 """Resolve HAL submissions into HDS1 sites and an executable VM SSA function."""
-from .._single_track_lower import _block, _host, _integer, _number, _op
+from ._native_mlir import _block, _host, _integer, _number, _op
 from ._native_geometry import read_launch_geometry
 from ..mlir import ir
 from ._native_host import host_abi

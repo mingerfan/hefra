@@ -51,7 +51,7 @@ def plan_geometry(name, n, limbs, width, digits=0, hw: DeviceLimits | None = Non
 
 def read_launch_geometry(values):
     """Read HDS1 u32 dimensions from verified arith.constant SSA definitions."""
-    from .._single_track_lower import _number
+    from ._native_mlir import _number
     dims = tuple(map(_number, values))
     require(len(dims) == 7 and all(0 < d < 2**32 for d in dims[:6]), 'invalid static launch dimensions')
     grid, block, shared = dims[:3], dims[3:6], dims[6]
