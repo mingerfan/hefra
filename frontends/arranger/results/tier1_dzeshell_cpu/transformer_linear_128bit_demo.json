@@ -1,0 +1,41 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/transformer_linear_128bit_demo",
+  "ring_degree": 16384,
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "transformer_linear_128bit_out0": {
+      "depth": 2,
+      "stage1_s": 6.322142915974837,
+      "stage2_s": 65.53507709299447,
+      "exec_ms": 2421.529045,
+      "max_abs_err": 4.326937086407412e-09,
+      "max_imag": 4.302981165956521e-09,
+      "rel_l2_err": 2.6445377046733723e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    },
+    "transformer_linear_128bit_out1": {
+      "depth": 2,
+      "stage1_s": 7.229889084002934,
+      "stage2_s": 66.15514997794526,
+      "exec_ms": 2504.91987,
+      "max_abs_err": 4.0885394672562654e-09,
+      "max_imag": 3.70121776426243e-09,
+      "rel_l2_err": 2.76990687699509e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    },
+    "transformer_linear_128bit_out2": {
+      "depth": 2,
+      "stage1_s": 7.610013619996607,
+      "stage2_s": 66.17448788299225,
+      "exec_ms": 2476.807336,
+      "max_abs_err": 3.969922945213106e-09,
+      "max_imag": 3.5730906912614017e-09,
+      "rel_l2_err": 2.6785210554417007e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    }
+  }
+}

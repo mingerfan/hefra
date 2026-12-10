@@ -1,0 +1,41 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/transformer_linear_split_demo",
+  "ring_degree": 2048,
+  "catalog": "single",
+  "security_profile": "test-only-ternary",
+  "functions": {
+    "transformer_linear_split_out0": {
+      "depth": 2,
+      "stage1_s": 7.771491263993084,
+      "stage2_s": 10.071966796997003,
+      "exec_ms": 427.641574,
+      "max_abs_err": 4.2479486594970695e-10,
+      "max_imag": 3.8387647236930957e-10,
+      "rel_l2_err": 6.783359819696505e-10,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    },
+    "transformer_linear_split_out1": {
+      "depth": 2,
+      "stage1_s": 7.67139044997748,
+      "stage2_s": 9.9605748540489,
+      "exec_ms": 430.296868,
+      "max_abs_err": 3.648387703059086e-10,
+      "max_imag": 4.767059958461081e-10,
+      "rel_l2_err": 6.766306844404775e-10,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    },
+    "transformer_linear_split_out2": {
+      "depth": 2,
+      "stage1_s": 7.048343995993491,
+      "stage2_s": 9.493291677033994,
+      "exec_ms": 406.818856,
+      "max_abs_err": 5.422967630508424e-10,
+      "max_imag": 3.8538349027313173e-10,
+      "rel_l2_err": 6.733077930589176e-10,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14
+    }
+  }
+}

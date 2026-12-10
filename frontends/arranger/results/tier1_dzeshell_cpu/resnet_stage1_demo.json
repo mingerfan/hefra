@@ -1,0 +1,19 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/resnet_stage1_demo",
+  "ring_degree": 4096,
+  "catalog": "single",
+  "security_profile": "test-only-ternary",
+  "functions": {
+    "resnet_stage1_conv_relu": {
+      "depth": 8,
+      "stage1_s": 2.4348677480011247,
+      "stage2_s": 11.054533098998945,
+      "exec_ms": 797.310464,
+      "max_abs_err": 8.589139399717283e-10,
+      "max_imag": 6.017442272084072e-10,
+      "rel_l2_err": 6.277115669773568e-10,
+      "original_ckks_tol_pass": true,
+      "evk_count": 21
+    }
+  }
+}
