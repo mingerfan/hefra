@@ -208,7 +208,7 @@ def _run(args):
         args.bundle, *request['inputs'], bundle_sha256=bytes.fromhex(request['bundle_sha256']),
         residue_format=request['residue_format'], allowlist=tuple(request['allowlist']),
         param_store_dir=request.get('param_store_dir'), output_words=request.get('output_words'),
-        summary=summary, **options)
+        summary=summary, allow_research=args.allow_research, **options)
     # CPU retains a None summary slot; CUDA returns just (words, stats) without summary.
     print(json.dumps(result[:1] if summary is None else result[:2], allow_nan=False))
 
@@ -260,6 +260,7 @@ def main(argv):
     inspect.add_argument("--json", action="store_true")
     run = commands.add_parser("run", help="Invoke a trusted native CPU or CUDA bundle")
     run.add_argument("bundle", type=Path)
+    run.add_argument("--allow-research", action="store_true", help="Allow research kernels in this trusted bundle")
     run.add_argument("--plan", metavar="NAME", help="Select the single Plan ('cpu', 'cuda', or ID 2)")
     pins = run.add_mutually_exclusive_group()
     pins.add_argument("--cuda-uuid", help="Pin one full NVIDIA GPU UUID")

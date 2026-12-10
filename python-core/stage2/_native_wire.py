@@ -1,4 +1,4 @@
-"""Single-CPU bundle section IDs (kind == ID); independent of the MLIR emitter."""
+"""Bundle wire helpers, independent of the MLIR emitter."""
 
 from ..cache import canonical_json
 
@@ -7,11 +7,17 @@ PLAN_INDEX, PLAN, CODE, IMPORTS, DISPATCH_TABLE, EXEC, ELF, PARAM_INDEX = 1, 2, 
 RESIDUES = {'canonical_u32_le': 1, 'canonical_u64_le': 2}  # HefraBindingFormat
 
 
-def features(residue_format):
+# HEFRA_FEATURE_OPAQUE_CALL_RESEARCH in hefra_rt/bundle.h. This policy is
+# independent of the residue format (Route B is bit 0).
+OPAQUE_CALL_RESEARCH = 1 << 2
+
+
+def features(residue_format, *, research=False):
     if residue_format not in RESIDUES:
         raise ValueError(f'unsupported residue format: {residue_format!r}')
-    # The M0 u32 profile opts in to Route B; never enable research features.
-    return int(residue_format == 'canonical_u32_le')
+    if type(research) is not bool:
+        raise ValueError('research opt-in must be a boolean')
+    return int(residue_format == 'canonical_u32_le') | (OPAQUE_CALL_RESEARCH if research else 0)
 
 
 def uint(n, bits):

@@ -672,6 +672,17 @@ void load_schedule(State &s, const Verified &v, const HefraBundleMetadata &p, co
     op.exe = images[site.rank].at(site.exec_meta_id);
     require(op.ordinal < op.exe->kernels.size() && site.entry_name == op.exe->kernels[op.ordinal].name,
             "scheduled export ordinal/entry_name mismatch");
+    // A precompiled CPU DSO's export table lives in the DSO itself. Confirm
+    // the unary ABI and scratch budget assumed by the offline research linker.
+    if (p.resources.device_kind == HEFRA_PLAN_CPU && (p.feature_bits & HEFRA_FEATURE_OPAQUE_CALL_RESEARCH) &&
+        (metadata(v, site.exec_meta_id).feature_bits & HEFRA_FEATURE_OPAQUE_CALL_RESEARCH)) {
+      const auto &k = op.exe->kernels[op.ordinal];
+      require(k.access.size() == 2 && k.access[0] == HEFRA_BINDING_RO && k.access[1] == HEFRA_BINDING_RW &&
+              k.format[0] == p.residue_format && k.format[1] == p.residue_format && k.in_place.empty() &&
+              !k.constants && !k.cpu_local_scratch_bytes && site.launch.binding_count == 2 &&
+              site.launch.bindings[0].length == site.launch.bindings[1].length,
+              "external CPU export disagrees with unary ciphertext dispatch ABI");
+    }
     bind_spans(op, site.launch, p.residue_format, op.site_rules);
     // Dry-run the actual constants if known. Only dynamic minima must be
     // deferred to invoke. No probe or borrowed bundle view survives open.

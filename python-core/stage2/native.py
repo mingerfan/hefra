@@ -1,4 +1,5 @@
 """Offline AOT compilation of verified Stage 1 RNS bytecode for CPU or CUDA."""
+from dataclasses import replace
 from hashlib import sha256
 from math import prod
 import os
@@ -12,7 +13,9 @@ from tempfile import TemporaryDirectory
 from ..mlir import ir, passmanager
 from ..stage1.native import VerifiedNativeArtifact, verify_rns_artifact
 from . import _native_wire as wire
+from ._external_cuda import CudaKernel
 from ._native_emit import emit_bundle, emit_cuda_bundle
+from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
 from ._native_hw import select_target
@@ -23,7 +26,7 @@ from ._native_stream import to_stream
 from ._native_vm import _resolve, build_vm, to_vm
 
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
-           'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS']
+           'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall']
 _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
@@ -95,13 +98,14 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
 
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
-                 nvcc, async_queues, pack_slabs, num_slots):
+                 nvcc, async_queues, pack_slabs, num_slots, externals):
     from .._single_track_lower import _block, _host
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, plan_rank_sites, schedule_async
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
-    order, result, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True)
+    from ._external_cuda import LinkedCudaEntry
+    order, result, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True, externals=externals)
     try:
         from .. import mlir as mlir_mod
         fused = fuse and getattr(mlir_mod, 'has_nvptx_codegen', lambda: False)()
@@ -111,15 +115,28 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     # NVPTX bakes the full basis into the image. Decompose on a mesh rather
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
-    names = {i: op.attributes['hefra.flow_symbol'].value for i, (op, *_) in enumerate(kernels)
-             if fused and not isinstance(op, tuple) and op.name == 'flow.executable'}
+    names = {i: k[0].attributes['hefra.flow_symbol'].value for i, k in enumerate(kernels)
+             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and k[0].name == 'flow.executable'}
+    # Logical image slots 0/1 are reserved for static/fused kernels. Compact
+    # only the images actually referenced by physical dispatches at emission.
+    provider_slots, provider_images, external_indices = {}, {}, {}
+    for i, k in enumerate(kernels):
+        if isinstance(k, LinkedCudaEntry):
+            idx = provider_slots.setdefault(k.image, 2 + len(provider_slots))
+            external_indices[i] = idx
+            _, contracts = provider_images.setdefault(idx, (k.image, {}))
+            if contracts.setdefault(k.entry, k.contract) != k.contract:
+                raise ValueError(f'conflicting CUDA ABI for {k.entry} within one image')
     plain = sum(p['scope'] != 'evk' for p in params.parameters)
     use_async = (ranks > 1 or async_queues is True or pack_slabs is True or params.needs_slab
                  or (async_queues is None and plain > 8))
     plan = None
+    if use_async and externals:
+        raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
-        plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None)
-        use_async = async_queues is None and len(plan.init) + sum(map(len, plan.groups)) > 1024
+        plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
+                               external_images=external_indices)
+        use_async = not externals and async_queues is None and len(plan.init) + sum(map(len, plan.groups)) > 1024
     launches, init, infer = [], [], []
 
     def append(site, is_init):
@@ -162,17 +179,33 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     if roots[0] + workspace + persistent + sum(caps) > target.limits.memory_bytes:
         raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
     vm = build_vm(hal, width, result, infer, pipeline, summary, host_views, init_order=init, **vm_options)
-    images = [_static_cuda(sm, kernel_dir, cache_dir, nvcc)]
-    if names:
+    used = sorted({row[1].image for row in launches})
+    sources = dict(provider_images)
+    if 0 in used:
+        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc)
+    if 1 in used:
         entry_names = list(dict.fromkeys(names.values()))
         image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
         contracts = {k['entry_name']: k for k in meta}
         if len(contracts) != len(meta) or set(contracts) != set(entry_names):
             raise ValueError('NVPTX codegen returned unexpected CUDA entry names')
-        images.append((image, contracts))
+        sources[1] = image, contracts
+    images, indexes, by_bytes = [], {}, {}
+    for i in used:
+        image, contracts = sources[i]
+        idx = by_bytes.setdefault(image, len(images))
+        indexes[i] = idx
+        if idx == len(images):
+            images.append((image, dict(contracts)))
+        else:
+            for name, contract in contracts.items():
+                if images[idx][1].setdefault(name, contract) != contract:
+                    raise ValueError(f'conflicting CUDA ABI for {name} within one image')
+    if any(key != value for key, value in indexes.items()):
+        launches = [(init_only, replace(site, image=indexes[site.image]), *rest) for init_only, site, *rest in launches]
     return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
                             persistent_bytes=persistent, workspace_bytes=workspace,
-                            slot_bytes=caps, parameters=params.parameters, numerical_status=status, **wire_options)
+                            slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals), **wire_options)
 
 
 def _plaintext_count(flow):
@@ -198,7 +231,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    include_host_summary=None, host_pipeline=None, allow_research=False,
                    evk_content_ids=None, device=None, collective_domain=None, host_view_contracts=None,
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
-                   kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None):
+                   kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
+                   kernel_bindings=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     Multi-rank CUDA always uses static HDS1 v3. Small single-device models
@@ -210,6 +244,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     physical slots, an open-time table initializer and, when available, the
     native profile's fused pointwise compiler. ``kernel_dir`` designates the
     static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
+    For research imports, kernel_bindings maps (semantic_id, contract_sha256)
+    to trusted (KernelCall, target) -> CpuKernel or CudaKernel selectors for this compilation.
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
     artifact = verify_rns_artifact(directory, allow_research=allow_research)
@@ -225,6 +261,16 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         raise ValueError('pack_slabs and async_queues must be booleans or None')
     flow = artifact.module
     with flow.context, ir.Location.unknown():
+        owner = ir.FlatSymbolRefAttr.get(target.device)
+        flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
+        externals = {}
+        if artifact.manifest['imports']:
+            externals = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings,
+                                            allow_research=allow_research, single_workgroup=force_single_workgroup)
+            if externals and cuda:
+                if async_queues or pack_slabs:
+                    raise ValueError('external CUDA kernels currently require a single queue without slab packing')
+                async_queues = pack_slabs = False
         nplain = _plaintext_count(flow) if cuda else 0
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
@@ -234,14 +280,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if len(target.devices) > 1:
             from ._native_multigpu import contract_multiply_add
             contract_multiply_add(flow)
-        owner = ir.FlatSymbolRefAttr.get(target.device)
-        flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
         stream = to_stream(flow, ctx, width, params, None if preplan_async else num_slots, slot_bytes, hw=target.limits,
-                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda)
+                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
         hal = to_hal(stream)
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
@@ -250,22 +294,29 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
-                                  async_queues, pack_slabs, num_slots)
+                                  async_queues, pack_slabs, num_slots, externals)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:
                 raise ValueError('M0 ELF requires a baseline Linux x86_64/aarch64 compiler')
             target_hash = targets[platform.machine()]
             vm, kernels, sites, roots, loads = to_vm(hal, ctx, width, params.parameters, pipeline,
-                                                     include_host_summary, host_view_contracts)
+                                                     include_host_summary, host_view_contracts, externals=externals)
             caps = [roots[i+2] for i in range(len(params.parameters))]
-            scratch_peak = max(g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in kernels)
+            local = [k for k in kernels if not isinstance(k, LinkedCpuEntry)] if externals else kernels
+            scratch_peak = max((g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in local), default=0)
             if sum(roots.values()) + min(max(caps, default=0), 1 << 20) + scratch_peak > target.limits.memory_bytes:
                 raise ValueError('arena, workspace, slots, staging and worker scratch exceed CPU memory capacity')
-            image = compile_elf(kernels, ctx, width, target_hash)
+            image = compile_elf(local, ctx, width, target_hash) if local else None
+            site_images = None
+            if externals:
+                sites, site_images = link_cpu_sites(kernels, sites, image)
+                image = None
             bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
-                                 parameters=params.parameters, loads=loads, numerical_status=status)
+                                 parameters=params.parameters, loads=loads, numerical_status=status,
+                                 site_images=site_images, research=bool(externals),
+                                 research_images={e.image for e in externals.values()})
     params.publish()
     out = Path(out_hefra_path)
     out.write_bytes(bundle)

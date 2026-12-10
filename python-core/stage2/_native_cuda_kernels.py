@@ -1,11 +1,12 @@
 """Plan physical launches for already-resolved, single-queue HAL dispatches.
 
-plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None) -> CudaPlan
+plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None) -> CudaPlan
 
 ``kernels`` and ``sites`` are exactly the logical kernel and site lists from
 _native_vm._resolve (before HVM emission). ``fused_names`` optionally maps
 logical kernel ordinal -> compiled NVPTX entry name; omit entries that were
-not compiled. Neither the logical site list nor its bindings are mutated. CPU
+not compiled. ``external_images`` maps each linked external kernel ordinal
+onto its physical CUBIN index. Neither the sites nor their bindings are mutated. CPU
 geometry and a primitive's trailing CPU-only workspace span are replaced, not
 forwarded. The physical ABI is documented in runtime/cuda/rns_dispatch_kernels.cu.
 
@@ -16,7 +17,7 @@ adjacent ModDown/Add, the second group may materialize both results. The two
 other fields, persistent_bytes and workspace_bytes, are the required total
 capacities of root 0xffffffff and root 1, respectively (not increments).
 
-Launch fields: image (0 = static library, 1 = fused image), name, grid, block,
+Launch fields: image (by convention 0 = static library, 1 = fused image), name, grid, block,
 shared (dynamic shared bytes), bindings (tuple of (resource, format, offset,
 length), matching _resolve), access (0=RO, 1=RW), aligns (minimum byte
 alignment per pointer), constants (u64 slots appended after all pointers).
@@ -27,6 +28,7 @@ from dataclasses import dataclass
 from math import prod
 import re
 
+from ._external_cuda import LinkedCudaEntry
 from ._native_geometry import CRT
 from ._native_kernels import _catalog, _crt_indices, _get, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
@@ -152,6 +154,9 @@ class _Planner:
     def launch(self, name, reads, writes, constants=(), *, gx=None, gy=1, shared=0, init=False, image=0, aligns=None):
         gx = (self.n + _THREADS-1)//_THREADS if gx is None else gx
         require(0 < gx < 2**31 and 0 < gy < 2**16, 'invalid CUDA launch dimensions')
+        self._append_launch(image, name, (gx, gy, 1), (_THREADS, 1, 1), shared, reads, writes, constants, aligns, init)
+
+    def _append_launch(self, image, name, grid, block, shared, reads, writes, constants, aligns, init):
         require(self.site_count < self.site_limit, 'expanded CUDA plan exceeds the HDS1 site limit')
         bindings, constants = (*reads, *writes), tuple(constants)
         require(0 < len(bindings) <= 4096 and len(constants) <= 4 and
@@ -171,7 +176,7 @@ class _Planner:
                         'overlapping CUDA input/output or temporary')
         self.site_count += 1
         (self.init if init else self.group).append(
-            Launch(image, name, (gx, gy, 1), (_THREADS, 1, 1), shared, bindings, access, aligns, constants))
+            Launch(image, name, grid, block, shared, bindings, access, aligns, constants))
 
     def static(self, name, reads, writes, constants, *, raw=False, aligns=None, **dims):
         # In this cubin all RO pointers precede all RW pointers (raw_fft's
@@ -494,6 +499,21 @@ class _Planner:
             _signature(op.results, outputs)
         return op, route, reads, writes
 
+    def external_site(self, entry, bindings, image, grid, block, shared):
+        g = entry.geometry
+        require((grid, block, shared) == (g.grid, g.block, g.shared_bytes), 'external CUDA site geometry mismatch')
+        require(len(bindings) == 2 and entry.contract['binding_format'] == [self.fmt, self.fmt],
+                'external CUDA ciphertext signature mismatch')
+        ports = tuple(map(tuple, bindings))
+        # Slot resources hold parameters, not ciphertexts. Imported kernels
+        # cannot access planner workspace, persistent storage, or a sub-limb.
+        for r, fmt, off, n in ports:
+            require(r == 0 and fmt == self.fmt and n == entry.byte_length,
+                    'expected whole arena ciphertexts for external CUDA dispatch')
+        self.group = []
+        self._append_launch(image, entry.entry, grid, block, shared, ports[:1], ports[1:], entry.constants,
+                            entry.contract['binding_min_align'], False)
+
     def site(self, entry, bindings, fused):
         op, route, reads, writes = self.logical_ports(entry, bindings)
         self.group = []
@@ -534,18 +554,25 @@ def slot_schedule(readers, parameters, limit):
     return schedule, mappings, caps
 
 
-def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False):
+def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None):
     """See the module docstring for the logical input and physical launch ABI."""
     planner = _Planner(context, word_bytes, v3=v3)
     fused = {} if fused_names is None else dict(fused_names)
     require(all(type(i) is int and 0 <= i < len(kernels) and isinstance(s, str) and
                 re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', s) for i, s in fused.items()),
             'invalid fused CUDA kernel mapping')
+    external = {} if external_images is None else dict(external_images)
+    require(all(type(i) is int and type(idx) is int and idx >= 0 for i, idx in external.items()) and
+            external.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)} and
+            external.keys().isdisjoint(fused), 'invalid external CUDA image mapping')
     groups = []
-    for i, _, _, _, _, bindings in sites:
+    for i, _, grid, block, shared, bindings in sites:
         require(0 <= i < len(kernels), 'unknown logical CUDA kernel ordinal')
-        planner.site(kernels[i], bindings, fused.get(i))
-        planner.fuse_down_add(groups)
+        if i in external:
+            planner.external_site(kernels[i], bindings, external[i], grid, block, shared)
+        else:
+            planner.site(kernels[i], bindings, fused.get(i))
+            planner.fuse_down_add(groups)
         groups.append(tuple(planner.group))
     require(groups, 'empty CUDA plan')
     return CudaPlan(tuple(planner.init), tuple(groups), planner.persist.peak, planner.scratch.peak)

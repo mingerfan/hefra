@@ -1,0 +1,78 @@
+# Link an author-built CPU or CUDA kernel into a model
+
+A research `fhe.custom_call` names a logical operation, not a Python callback
+or a file. Compile Stage 1 with a `CustomCall(contract, 'B')` registration and
+`allow_research=True`. To compile the resulting `.s1` for a device, supply a
+trusted Python selector for **that semantic ID and contract digest**. No CMake
+extension declaration, global provider manifest or kernel build hook is involved.
+The author builds the final images separately.
+
+```python
+from pathlib import Path
+from hefra.stage2 import CpuKernel, CudaKernel, compile_stage2_cpu, compile_stage2_cuda
+
+images = Path(__file__).resolve().parent / 'dist'
+
+def select(call, target):
+    # The caller is responsible for implementing the logical contract on these
+    # exact ports. In particular use the ordered per-limb primes, not one modulus
+    # for every row. call.params holds the static FHE parameters.
+    if target.width != 8:
+        return None
+    if target.backend == 'cpu':
+        return CpuKernel(image=images/'double.so', entry='run', ordinal=0,
+                         residue_format='canonical_u64_le')
+    if target.backend == 'cuda' and target.sm == 80:
+        port, = call.inputs
+        count = port['ncomp'] * len(port['basis']) * call.ring_degree
+        return CudaKernel(image=images/'double.sm80.cubin', entry='run',
+                          sidecar=images/'double.meta.json',
+                          grid=((count + 255)//256, 1, 1), constants=(count,))
+    return None
+
+bindings = {(contract.semantic_id, contract.sha256): select}
+compile_stage2_cpu('model.s1', 'model.cpu.hefra', kernel_bindings=bindings, allow_research=True)
+compile_stage2_cuda('model.s1', 'model.cuda.hefra', hw_query='targets/1x_a800_pcie.toml',
+                    kernel_bindings=bindings, allow_research=True)
+```
+
+## Dispatch contract in this version
+
+- One ciphertext input and one result of **identical** RNS type, in two
+  distinct buffers: input RO, output RW, no aliases. Each is contiguous
+  `[component][ordered limb][coefficient]`, in the selected canonical u32/u64
+  format. No implicit conversion, EVKs, provider workspace or local CPU scratch.
+- CPU: native baseline Linux x86-64/aarch64 DSO, fixed block `(1,1,1)`, no
+  scalar slots. Optional `grid=(gx,gy,gz)` is a count of workgroups; each
+  workgroup is responsible for its own partition. Export the standard
+  `hefra_cpu_executable_query_v1` and an entry in its `HefraCpuExportTable`.
+  `ordinal` is the zero-based index **in this DSO**, not in the Plan. The
+  build machine needs GNU `readelf` to audit the ELF without loading it. DSO
+  dependencies are limited to the baseline C/C++ runtime, libc, libm, libdl,
+  libpthread and librt; private DSOs and RPATH/RUNPATH are not supported.
+  The real table is checked when the
+  trusted bundle is opened (including the entry name at the declared ordinal).
+  See [the ABI](../include/hefra/DispatchABI.h) and [CPU test image](../tests/fixtures/external_cpu_affine.c).
+- CUDA: single GPU/queue, exact supported SM, precompiled CUBIN, fixed block
+  and binding contract in a [schema-v1 sidecar](../extensions/hefra_cuda_pointwise/PolyScaleAdd.meta.json).
+  Supply the grid, up to four u64 constants and any dynamic shared-memory size
+  for each call. The link step audits the CUBIN and sidecar against the target;
+  it does not invoke nvcc on the provider. Other built-in kernels in the same
+  Plan still use their usual offline compilation path. Multi-rank, async and
+  packed-slab provider scheduling are not supported.
+
+## What is retained
+
+The Plan contains the actual selected kernel bytes, image-local entry references,
+launch geometry and resource bindings. It contains no author path or selector.
+Same bytes via two paths occupy one image section; different images can both
+export `run`. Two calls to the same implementation still produce two dispatches.
+A fresh compile of a black-box `.s1` without a matching selector fails, even if
+some other model with the same logical ID has previously been compiled.
+
+A binary digest identifies bytes; it does **not** establish semantic correctness
+or trust. Research Plans retain the `Unknown` numerical status. At deployment,
+use the usual independently approved bundle digest and import allowlist **and**
+explicitly pass `allow_research=True` to the Python runner, or use `hefra run
+--allow-research`. No original `.so`, `.cubin`, sidecar, selector or compiler
+is needed to execute the bundle. Native images run as trusted code.

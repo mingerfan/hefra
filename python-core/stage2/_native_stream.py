@@ -64,7 +64,7 @@ def _entry(module, ordinal, impl, ins, outs, route, geometry):
 
 
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
-              reusable_slots=False):
+              reusable_slots=False, externals=None):
     fn = _host(flow)
     src = _block(fn)
     module = ir.Module.create()
@@ -111,6 +111,15 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             require(entry == 'entry', 'unknown pointwise export')
             impl = ir.SymbolTable(flow.operation)[symbol].operation
             args = args[7:]
+        elif op.name == 'flow.extern_kernel':
+            key = op.attributes['manifest_ref'].value
+            entry = (externals or {}).get(key)
+            require(entry is not None and entry.entry == op.attributes['callee'].value and
+                    op.attributes['affinity'] == affinity, 'unresolved or nonlocal external kernel')
+            g = entry.geometry
+            require(read_launch_geometry(args[:7], allow_shared=True) == (g.grid, g.block, g.shared_bytes),
+                    'external kernel geometry mismatch')
+            args = args[7:]
         elif op.name not in ('rns.poly_neg', 'rns.poly_add', 'rns.poly_sub', 'rns.poly_mul', 'rns.poly_madd',
                              'rns.drop_limbs', 'rns.automorphism', 'rns.ntt', 'rns.intt', 'rns.mod_up',
                              'rns.key_switch_inner', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis',
@@ -120,10 +129,14 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         key = (impl.name, ins, outs, tuple(sorted(_attrs(impl).items())), route)
         if key not in entries:
             i = len(entries)
-            geometry = plan_geometry(impl.name, ctx.N, len(_info(outs[0])['basis']), width,
-                                     scratch_count(impl, ctx), hw, force_single_workgroup=force_single_workgroup)
-            ref = _entry(module, i, impl, ins, outs, route, geometry)
-            work = workspace_size((impl, route) if route else impl, ctx)
+            if op.name == 'flow.extern_kernel':
+                # A flat ref names a linked image export, not a generated MLIR function.
+                geometry, ref, work = entry.geometry, ir.FlatSymbolRefAttr.get(op.attributes['manifest_ref'].value), 0
+            else:
+                geometry = plan_geometry(impl.name, ctx.N, len(_info(outs[0])['basis']), width,
+                                         scratch_count(impl, ctx), hw, force_single_workgroup=force_single_workgroup)
+                ref = _entry(module, i, impl, ins, outs, route, geometry)
+                work = workspace_size((impl, route) if route else impl, ctx)
             entries[key] = (i, ref, work, geometry)
             max_work = max(max_work, work)
         ordinal, ref, work, geometry = entries[key]
