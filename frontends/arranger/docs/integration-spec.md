@@ -132,12 +132,28 @@ flowchart LR
 | `transformer_linear_128bit_demo` | 16384 / 8192 | **`128-bit-ternary`** | 2 / `auto` | 3 | `3.97e-9–4.33e-9` | `3.57e-9–4.30e-9` | `2.64e-8–2.77e-8` | `2.42–2.50 s` | **3/3 通过** |
 | `resnet_stage1_128bit_demo` | 32768 / 16384 | **`128-bit-ternary`** | 8 / `raw` | 1 | `7.66e-9` | `7.60e-9` | `7.77e-9` | `4.84 s` | **1/1 通过** |
 
-### 6.2 进行中与待执行（已起草完整方案交 Codex）
+- **Tier 1B 真实 `hefra` Stage 2 单卡 A800 CUDA 实测（`dzeshell` / `gpu9`，作业 `6889376`，`128-bit-ternary` 16/16 全通）**：
+  - 独立 CUDA 版 `libhefra_runtime.so` 零改上游源码编译通过（仓库外补入 `EM_CUDA=190` / `SHF_COMPRESSED=0x800`）。
+  - 4 组臂共 **16/16** 函数（16 次预热 + 48 次正式调用）全部满足 `live_allocations == 0`、`validation_bytes_read == 0` 及原逐槽 CKKS 容差（`1e-5 + 1e-4|ref|`），原始 JSON 位于 [`results/tier1b_dzeshell_a800/`](file:///Users/lhohy/Projects/hefra-arranger-bridge/results/tier1b_dzeshell_a800)：
 
-| 编号 | 任务 | 规格文档 | 核心内容 |
+| 实测臂（全部 `128-bit-ternary`） | `N` / 分片 | A800 在线中位合计 | 保留显存峰值 | 单分片 H2D | 精度（最大误差 / 容差） | 横向对照 |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Arm 1 · Transformer Linear | 16384 / 3 | **81.59 ms** | 0.073 GiB | — | 原容差 **3/3** | 较 CPU ELF（`7,403.26 ms`）提速 **90.74×** |
+| Arm 2 · ResNet 卷积+激活 | 32768 / 1 | **86.57 ms** | 0.670 GiB | — | 原容差 **1/1** | 较 CPU ELF（`4,842.54 ms`）提速 **55.94×**，`encode_route=auto` 原生通过 |
+| Arm 3 · 全尺寸 BERT L0 `Linear768` | 65536 / 6 | **1,356.84 ms** | **0.684 GiB** | 622.5 MiB | 整张量 `4.64e-8`，**6/6** | R27a：`199.43 ms` / `21.70 GiB` / `0/4` 容差 / 安全 `NOT_MET` |
+| Arm 4 · 全尺寸 BERT L0 `Res+LN2` | 65536 / 6 | **736.17 ms** | **0.899 GiB** | 790.5 MiB | 近似 `1.78e-8`（精确 L2 `2.62e-4`），**6/6** | R27a：`253.62 ms` / `15.75 GiB` / `4/4` 容差 / 安全 `NOT_MET` |
+
+  - **Arm 3–4 时延差距的定量归因（直接支撑上游 P0 诉求 #1）**：
+    1. **单输出强制拆片导致 6× 重复计算**：`Res+LN2` 中占约 90% 开销的共享均值/方差与 15 阶 Remez `rsqrt` 被 6 个独立分片各算了一遍（单分片仅 `121.4–126.6 ms`）；`Linear768` 中 6 路输入的共享 baby-step 旋转也被重复执行 6 次。
+    2. **按次开关会话导致每分片重复 H2D 传输**：`run_cuda_bundle` 每次调用重新上传 EVK 与权重（Arm 3 每分片 `622.5 MiB`、6 分片共 `3.73 GiB`；Arm 4 每分片 `790.5 MiB`、6 分片共 `4.74 GiB`），均计入当前单次调用时延。
+    3. **显存与安全优势显著**：`hefra` 在正式 `128-bit-ternary` 下仅占 **0.68–0.90 GiB 显存**（不到 R27a 的 **1/17–1/31**）且原逐槽容差 **12/12 全通**。一旦上游落地多输出与常驻会话，`Res+LN2` 有望压至 `~120–140 ms`（快于 R27a），`Linear768` 结合 `dual` u32 catalog 也有望压至 `~200–250 ms`。
+
+### 6.2 阶段总表
+
+| 编号 | 任务 | 规格文档 | 状态与结论 |
 | --- | --- | --- | --- |
-| **R28a** | Poseidon 侧 `pt_agent` → `arranger` 重命名 | [R28a-rename-pt-agent-to-arranger.md](file:///Users/lhohy/Projects/Poseidon/DSL/DSL_agent/docs/arranger/specs/R28a-rename-pt-agent-to-arranger.md) | **已完成（`R28A_MAC_PASS`）**：迁移 1,287 个脚本文件 + 107 个文档文件，T1–T4 4/4 + 29 组回归 144/144 + 桥接库 7/7 通过 |
-| **P1B** | 单卡 A800 CUDA 真密文验证 + 全尺寸 BERT-base L0 | [P1B-hefra-a800-single-gpu-eval.md](file:///Users/lhohy/Projects/hefra-arranger-bridge/docs/P1B-hefra-a800-single-gpu-eval.md) | **已就绪，可立即交 Codex 执行**：在 `dzeshell` `dzagexclu12` 构建独立 CUDA 版 `libhefra_runtime.so` 并运行 4 组全 **`128-bit-ternary`** 臂（16 函数，含 `N=65536` 真实全尺寸 BERT-base L0 `Linear768` 与 `Res+LN2`），直比 Tier 1 CPU 与 Poseidon R27a |
+| **R28a** | Poseidon 侧 `pt_agent` → `arranger` 重命名 | [R28a-rename-pt-agent-to-arranger.md](file:///Users/lhohy/Projects/Poseidon/DSL/DSL_agent/docs/arranger/specs/R28a-rename-pt-agent-to-arranger.md) | **已完成（`R28A_MAC_PASS`）**，已提交并推送至 `Poseidon` `lhy-agent-dsl`（`25e384e3`） |
+| **P1B** | 单卡 A800 CUDA 真密文验证 + 全尺寸 BERT-base L0 | [P1B-hefra-a800-single-gpu-eval.md](file:///Users/lhohy/Projects/hefra-arranger-bridge/docs/P1B-hefra-a800-single-gpu-eval.md) | **已完成（`P1B_A800_PASS`）**：4 臂 16/16 函数在 `128-bit-ternary` 下全通原逐槽容差；待同步进 `hefra` `dsl` 分支 |
 
 ---
 

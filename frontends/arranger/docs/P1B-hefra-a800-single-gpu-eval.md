@@ -118,9 +118,9 @@
 ### 2.4 在 `dzeshell` 独立构建零 LLVM 的 CUDA 版 `libhefra_runtime.so` 并执行单卡 A800 四臂实测
 
 1. 将更新后的 `/Users/lhohy/Projects/hefra-arranger-bridge`（不含 `__pycache__` 和 `._*`）同步到 `dzeshell:$HOME/hefra-tier1/hefra-arranger-bridge/`。
-2. 在 `dzeshell` 上通过**单次自动退出** `srun` 作业申请单卡 A800：
+2. 在 `dzeshell` 上通过**单次自动退出** `srun` 作业申请单卡 A800（该 8 卡 64 核节点按每卡 8 核配比调度）：
    ```bash
-   srun -p dzagexclu12 -N 1 -n 1 -c 16 --gres=gpu:1 -t 00:30:00 --job-name=hefra-p1b-a800 bash -s
+   srun -p dzagexclu12 -N 1 -n 1 -c 8 --gres=gpu:1 -t 00:30:00 --job-name=hefra-p1b-a800 bash -s
    ```
 3. 在作业内依次执行：
    - **步骤 A（约 5 秒）**：在独立目录 `$HOME/hefra-tier1/runtime-cuda-build` 构建独立 CUDA 版 `libhefra_runtime.so`（不修改 `hefra` 源码，不污染 Python wheel 的 CPU 版运行时）：
@@ -141,8 +141,9 @@
            -DCMAKE_CXX_COMPILER="$GCC12_CXX" \
            -DCMAKE_CUDA_HOST_COMPILER="$GCC12_CXX" \
            -DCMAKE_CXX_FLAGS="-include $HOME/hefra-tier1/glibc217_compat.h" \
+           -DCMAKE_CUDA_FLAGS="-DEM_CUDA=190 -DSHF_COMPRESSED=0x800" \
            -DBUILD_TESTING=OFF
-     cmake --build "$HOME/hefra-tier1/runtime-cuda-build" -j 16
+     cmake --build "$HOME/hefra-tier1/runtime-cuda-build" -j 8
      ```
      验证 `nvidia-smi --query-gpu=name,uuid,memory.total --format=csv,noheader` 与 `ldd "$HOME/hefra-tier1/runtime-cuda-build/libhefra_runtime.so" | grep cuda`。
    - **步骤 B（四臂单卡 A800 实测，全部 `--security-profile 128-bit-ternary --catalog single --warmup 1 --runs 3`）**：

@@ -1,0 +1,21 @@
+Slurm accounting
+6889376|COMPLETED|0:0|00:26:45|billing=8,cpu=8,gres/gpu=1,mem=63176M,node=1
+6889376.extern|COMPLETED|0:0|00:26:45|billing=8,cpu=8,gres/gpu=1,mem=63176M,node=1
+6889376.0|COMPLETED|0:0|00:26:45|cpu=8,gres/gpu=1,mem=63176M,node=1
+
+Active queue
+JOBID PARTITION      NAME           ST NODELIST(REASON)
+
+Stage 1 contexts: arm N Q P ceil_log2(QP) budget profile numerical_status count
+arm1_transformer_linear_128bit 16384 3 2 255 438 128-bit-ternary Unknown 3
+arm2_resnet_stage1_128bit 32768 9 2 525 881 128-bit-ternary Unknown 1
+arm3_bert_base_l0_linear768 65536 3 2 255 1770 128-bit-ternary Unknown 6
+arm4_bert_base_l0_res_ln2 65536 10 2 570 1770 128-bit-ternary Unknown 6
+contexts_verified 16
+
+Local evidence checks
+{"label": "arm1_transformer_linear_128bit", "functions": 3, "tol_passes": 3, "sec": "128-bit-ternary", "ring_degree": 16384, "median_ms": 81.59060600000001, "reserve_gib": 0.07324322313070297, "s1_s": 21.637876916967798, "s2_s": 20.243417649995536, "max_abs": 4.326937086407412e-09, "max_imag": 4.302981165956521e-09, "max_fn_rel_l2": 2.7699068769950905e-08, "tensor_check": null}
+{"label": "arm2_resnet_stage1_128bit", "functions": 1, "tol_passes": 1, "sec": "128-bit-ternary", "ring_degree": 32768, "median_ms": 86.569625, "reserve_gib": 0.6696858257055283, "s1_s": 1.85667781799566, "s2_s": 36.25019173003966, "max_abs": 7.660264644826498e-09, "max_imag": 7.598425361675736e-09, "max_fn_rel_l2": 7.774976173132301e-09, "tensor_check": null}
+{"label": "arm3_bert_base_l0_linear768", "functions": 6, "tol_passes": 6, "sec": "128-bit-ternary", "ring_degree": 65536, "median_ms": 1356.83968, "reserve_gib": 0.684083066880703, "s1_s": 422.32593839091714, "s2_s": 491.04571119492175, "max_abs": 4.75700761457168e-08, "max_imag": 5.1028606467908795e-08, "max_fn_rel_l2": 7.813131093742959e-08, "tensor_check": {"tensor_max_abs_err_vs_approx": 4.6396124990522036e-08, "tensor_rel_l2_vs_exact": 5.438686962028182e-08, "tensor_original_ckks_tol_pass_vs_approx": true}}
+{"label": "arm4_bert_base_l0_res_ln2", "functions": 6, "tol_passes": 6, "sec": "128-bit-ternary", "ring_degree": 65536, "median_ms": 736.166921, "reserve_gib": 0.8989366590976715, "s1_s": 10.780003200867213, "s2_s": 267.83670929202344, "max_abs": 1.7830134924068375e-08, "max_imag": 1.855485057473396e-08, "max_fn_rel_l2": 1.492521016001842e-09, "tensor_check": {"tensor_max_abs_err_vs_approx": 1.7830134924068375e-08, "tensor_rel_l2_vs_exact": 0.00026245316457788485, "tensor_original_ckks_tol_pass_vs_approx": true}}
+functions=16/16 pass=16/16 invocations=64/64

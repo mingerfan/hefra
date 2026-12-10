@@ -1,0 +1,78 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/transformer_linear_128bit_demo",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "ring_degree": 16384,
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "transformer_linear_128bit_out0": {
+      "depth": 2,
+      "stage1_s": 7.60175342898583,
+      "stage2_s": 12.205612886988092,
+      "exec_ms_runs": [
+        27.110005,
+        27.103355,
+        27.659466
+      ],
+      "exec_ms_median": 27.110005,
+      "reserved_vram_bytes": 78644312,
+      "h2d_bytes": 54919168,
+      "d2h_bytes": 524288,
+      "max_abs_err": 4.326937086407412e-09,
+      "max_imag": 4.302981165956521e-09,
+      "rel_l2_err": 2.6445377046733723e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "transformer_linear_128bit_out1": {
+      "depth": 2,
+      "stage1_s": 6.7936570509918965,
+      "stage2_s": 3.941505617054645,
+      "exec_ms_runs": [
+        27.270736,
+        27.249776,
+        27.371305
+      ],
+      "exec_ms_median": 27.270736,
+      "reserved_vram_bytes": 78644312,
+      "h2d_bytes": 54919168,
+      "d2h_bytes": 524288,
+      "max_abs_err": 4.0885394672562654e-09,
+      "max_imag": 3.70121776426243e-09,
+      "rel_l2_err": 2.7699068769950905e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "transformer_linear_128bit_out2": {
+      "depth": 2,
+      "stage1_s": 7.242466436990071,
+      "stage2_s": 4.096299145952798,
+      "exec_ms_runs": [
+        27.442485,
+        27.209865,
+        27.200645
+      ],
+      "exec_ms_median": 27.209865,
+      "reserved_vram_bytes": 78644312,
+      "h2d_bytes": 54919168,
+      "d2h_bytes": 524288,
+      "max_abs_err": 3.969922945213106e-09,
+      "max_imag": 3.5730906912614017e-09,
+      "rel_l2_err": 2.678521055441701e-08,
+      "original_ckks_tol_pass": true,
+      "evk_count": 14,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    }
+  },
+  "warmup": 1,
+  "runs": 3,
+  "total_exec_ms_median": 81.59060600000001,
+  "max_reserved_vram_bytes": 78644312,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary"
+}

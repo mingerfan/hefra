@@ -1,0 +1,36 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/resnet_stage1_128bit_demo",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "ring_degree": 32768,
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "resnet_stage1_128bit": {
+      "depth": 8,
+      "stage1_s": 1.85667781799566,
+      "stage2_s": 36.25019173003966,
+      "exec_ms_runs": [
+        86.569625,
+        84.05698,
+        86.733744
+      ],
+      "exec_ms_median": 86.569625,
+      "reserved_vram_bytes": 719069680,
+      "h2d_bytes": 626262016,
+      "d2h_bytes": 1048576,
+      "max_abs_err": 7.660264644826498e-09,
+      "max_imag": 7.598425361675736e-09,
+      "rel_l2_err": 7.774976173132301e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 20,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    }
+  },
+  "warmup": 1,
+  "runs": 3,
+  "total_exec_ms_median": 86.569625,
+  "max_reserved_vram_bytes": 719069680,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary"
+}

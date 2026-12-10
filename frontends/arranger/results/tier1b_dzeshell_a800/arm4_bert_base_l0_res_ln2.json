@@ -1,0 +1,146 @@
+{
+  "export_dir": "/work/home/lihaoyu26/hefra-tier1/hefra-arranger-bridge/examples/bert_base_l0_res_ln2_128bit",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "ring_degree": 65536,
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "bert_base_l0_res_ln2_128bit_out0": {
+      "depth": 9,
+      "stage1_s": 1.4756994329509325,
+      "stage2_s": 45.64955733000534,
+      "exec_ms_runs": [
+        126.593171,
+        127.166572,
+        125.984081
+      ],
+      "exec_ms_median": 126.593171,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.7830134924068375e-08,
+      "max_imag": 1.2986754517933671e-08,
+      "rel_l2_err": 1.4791365327572626e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "bert_base_l0_res_ln2_128bit_out1": {
+      "depth": 9,
+      "stage1_s": 1.8071327270008624,
+      "stage2_s": 44.727351128996816,
+      "exec_ms_runs": [
+        122.863815,
+        122.312861,
+        122.377946
+      ],
+      "exec_ms_median": 122.377946,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.3567619916443618e-08,
+      "max_imag": 1.3210589804255924e-08,
+      "rel_l2_err": 1.4816890795866561e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "bert_base_l0_res_ln2_128bit_out2": {
+      "depth": 9,
+      "stage1_s": 1.837821758002974,
+      "stage2_s": 44.521728625986725,
+      "exec_ms_runs": [
+        122.622885,
+        121.770065,
+        122.583294
+      ],
+      "exec_ms_median": 122.583294,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.3571565427028531e-08,
+      "max_imag": 1.272954324735623e-08,
+      "rel_l2_err": 1.4715141690837326e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "bert_base_l0_res_ln2_128bit_out3": {
+      "depth": 9,
+      "stage1_s": 1.8104312350042164,
+      "stage2_s": 44.16268144600326,
+      "exec_ms_runs": [
+        121.361083,
+        121.482413,
+        121.195249
+      ],
+      "exec_ms_median": 121.361083,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.2813053285043452e-08,
+      "max_imag": 1.855485057473396e-08,
+      "rel_l2_err": 1.471767193184727e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "bert_base_l0_res_ln2_128bit_out4": {
+      "depth": 9,
+      "stage1_s": 1.9060057099559344,
+      "stage2_s": 44.43624324002303,
+      "exec_ms_runs": [
+        121.439704,
+        121.590363,
+        121.766333
+      ],
+      "exec_ms_median": 121.590363,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.3606103799190805e-08,
+      "max_imag": 1.2133358239032129e-08,
+      "rel_l2_err": 1.478648464154352e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    },
+    "bert_base_l0_res_ln2_128bit_out5": {
+      "depth": 9,
+      "stage1_s": 1.9429123379522935,
+      "stage2_s": 44.33914752100827,
+      "exec_ms_runs": [
+        121.949284,
+        121.326863,
+        121.661064
+      ],
+      "exec_ms_median": 121.661064,
+      "reserved_vram_bytes": 965225888,
+      "h2d_bytes": 828899328,
+      "d2h_bytes": 2097152,
+      "max_abs_err": 1.5533806241307957e-08,
+      "max_imag": 1.206584886146824e-08,
+      "rel_l2_err": 1.492521016001842e-09,
+      "original_ckks_tol_pass": true,
+      "evk_count": 8,
+      "live_allocations": 0,
+      "validation_bytes_read": 0
+    }
+  },
+  "warmup": 1,
+  "runs": 3,
+  "total_exec_ms_median": 736.166921,
+  "max_reserved_vram_bytes": 965225888,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary",
+  "tensor_check": {
+    "tensor_max_abs_err_vs_approx": 1.7830134924068375e-08,
+    "tensor_rel_l2_vs_exact": 0.00026245316457788485,
+    "tensor_original_ckks_tol_pass_vs_approx": true
+  }
+}
