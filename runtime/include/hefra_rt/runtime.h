@@ -90,6 +90,16 @@ typedef struct HefraHostFnSignature {
  uint32_t num_i64_args,num_ref_args; const HefraRefTypeId *ref_arg_types;
  uint32_t num_i64_rets,num_ref_rets; const HefraRefTypeId *ref_ret_types;
 } HefraHostFnSignature;
+/* Standalone SDK mirror; see hefra/ExtFunc.h for the unary RNS host ABI. */
+#define HEFRA_HOST_DSO_QUERY_SYMBOL "hefra_host_executable_query_v1"
+typedef struct HefraHostExport {
+ const char *entry_name; HefraHostFn fn; HefraHostFnSignature signature; uint32_t dtype,reserved;
+} HefraHostExport;
+typedef struct HefraHostExportTable {
+ uint32_t abi_version,struct_size,export_count,reserved; const HefraHostExport *exports;
+} HefraHostExportTable;
+typedef const HefraHostExportTable *(*HefraHostQueryLibraryFn)(void);
+const HefraHostExportTable *hefra_host_executable_query_v1(void);
 #endif
 #define HEFRA_LAYOUT(T,N,F,O) HEFRA_STATIC_ASSERT(sizeof(T)==(N) && offsetof(T,F)==(O),#T " layout")
 HEFRA_STATIC_ASSERT(sizeof(void*)==8,"64-bit pointers required");
@@ -103,6 +113,8 @@ HEFRA_LAYOUT(HefraHostBufferView,96,shape,32);
 HEFRA_LAYOUT(HefraHostCallArgs,64,num_ref_rets,56);
 HEFRA_LAYOUT(HefraHostCallContext,56,alloc_host_view,48);
 HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
+HEFRA_LAYOUT(HefraHostExport,56,dtype,48);
+HEFRA_LAYOUT(HefraHostExportTable,24,exports,16);
 /* Standalone session API, version 1 (distinct from both extension ABIs).
  * Inputs, including bundle bytes, must be immutable during open. Native code
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.
@@ -179,7 +191,7 @@ typedef struct HefraSessionOptions {
   const char *const *allowlist;        /* includes builtins; empty grants nothing */
   /* Independently trusted digest of the ENTIRE approved bundle (32 raw
    * bytes), mandatory with sidecars OR when loading an embedded HCL1/HDS1
-   * executable. dlopen may run native code during open, even if no dispatch
+   * executable or a bundled host DSO. dlopen may run native code during open, even if no dispatch
    * is invoked. Do not derive this approval from untrusted input. */
   const uint8_t *bundle_sha256;
   uint32_t deployment_count, reserved;

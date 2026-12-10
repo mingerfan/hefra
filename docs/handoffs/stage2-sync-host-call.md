@@ -1,4 +1,8 @@
-# 下一项任务：为 FHE 黑盒显式选择同步宿主实现（尚未实现）
+# 设计交接：为 FHE 黑盒显式选择同步宿主实现
+
+单设备实现与可用接口见 [external-kernels.md](../external-kernels.md#explicit-synchronous-host-implementation)。回归入口：`HEFRA_TEST_NATIVE=1 python -m pytest -q tests/test_stage2_sync_host.py`；另在可见 V100/A800、具备对应 SM 离线工具链时，设 `HEFRA_TEST_CUDA_STAGE2=1` 和 `HEFRA_RUNTIME_LIB` 指向启用 CUDA 的 standalone runtime 以运行真机用例。C++ 运行时的 `test_session_host` 单独检查授权在加载 DSO 之前完成。当前不实现分片宿主 ABI。
+
+以下为原始设计约束。
 
 起点：从包含提交 `27ab653` 的 `main` 创建新分支和独立工作区。保持 Stage 1 的 `fhe.custom_call → rns.opaque_call` 与硬件无关；不要修改 `main`。第 1 步的设备路径已实现：多卡 Plan 逐调用点核验端口放置，设备核仅在指定卡执行一次。**放置失败必须原样报错，不能转为 host call**。现有导入 ABI 是一入一出同类型密文，并非任意 `rns.poly` 接口。
 

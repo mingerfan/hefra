@@ -24,10 +24,12 @@ from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
+from ._sync_host import LinkedHostEntry, SyncHostFunction
 from ._native_vm import _resolve, build_vm, to_vm
 
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
-           'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall']
+           'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall',
+           'SyncHostFunction']
 _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
@@ -98,6 +100,12 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
     return image, contracts
 
 
+def _host_images(externals):
+    entries = [e for e in externals.values() if isinstance(e, LinkedHostEntry)]
+    # None = legacy/device-only; {} = research host plan with only pre-registered imports.
+    return {e.symbol: (e.image, e.entry) for e in entries if e.image} if entries else None
+
+
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals):
     from ._native_kernels import _info
@@ -135,7 +143,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
-                               external_images=external_indices)
+                               external_images=external_indices,
+                               host_boundaries=any(isinstance(e, LinkedHostEntry) for e in externals.values()))
         use_async = not externals and async_queues is None and len(plan.init) + sum(map(len, plan.groups)) > 1024
     launches, init, infer = [], [], []
 
@@ -206,7 +215,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         launches = [(init_only, replace(site, image=indexes[site.image]), *rest) for init_only, site, *rest in launches]
     return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
                             persistent_bytes=persistent, workspace_bytes=workspace,
-                            slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals), **wire_options)
+                            slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals),
+                            host_images=_host_images(externals), **wire_options)
 
 
 def _plaintext_count(flow):
@@ -245,7 +255,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     native profile's fused pointwise compiler. ``kernel_dir`` designates the
     static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
-    to trusted (KernelCall, target) -> CpuKernel or CudaKernel selectors for this compilation.
+    to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
     artifact = verify_rns_artifact(directory, allow_research=allow_research)
@@ -316,7 +326,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
                                  parameters=params.parameters, loads=loads, numerical_status=status,
                                  site_images=site_images, research=bool(externals),
-                                 research_images={e.image for e in externals.values()})
+                                 research_images={e.image for e in externals.values() if isinstance(e, LinkedCpuEntry)},
+                                 host_images=_host_images(externals))
     params.publish()
     out = Path(out_hefra_path)
     out.write_bytes(bundle)

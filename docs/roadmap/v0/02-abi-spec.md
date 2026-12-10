@@ -285,6 +285,8 @@ typedef void (*HefraHostFn)(
 #endif
 ```
 
+**Stage 2 研究态密文宿主导入**也遵循上述同步签名。独立部署的宿主 `.so` 在包内作为 `HOST_ELF`，通过 `hefra_host_executable_query_v1` 导出 `HefraHostExportTable`（`include/hefra/ExtFunc.h`），不复用 CPU dispatch 查询表。Plan 将 VM import 显式绑定到镜像和镜像内的入口；运行时须独立批准 bundle 哈希、研究授权与导入名。预注册实现则必须已存在于同一 runtime 的注册表中；不从作者路径加载函数。详见 [Stage 2 API 示例](../../external-kernels.md#explicit-synchronous-host-implementation)。
+
 ### 2.3 `OP_CALL_IMPORT` 的 Gather / Commit 原子所有权协议
 
 VM 执行一次外部调用严格分 **3 步**（杜绝 `in == out` 同槽踩踏、重复引用泄漏和异常双释）：

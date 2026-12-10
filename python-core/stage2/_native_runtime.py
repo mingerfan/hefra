@@ -124,7 +124,8 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
         entries = record(index, wire.PARAM_INDEX)['entries'] if index else []
         ordinal, nargs, degree = 0, None, None
         if backend == 'cuda':
-            if not plan.get('dispatch_table_id'):
+            if not plan.get('dispatch_table_id') and not (
+                    'host_imports' in plan and not plan['exec_meta_ids'] and 'logical_ranks' not in plan['resources']):
                 raise ValueError('scheduled CUDA execution requires an embedded HDS1 table')
             vm = section(plan['vm_code_id'], wire.CODE)
             header = ct.string_at(vm.data, min(vm.length, 1024))

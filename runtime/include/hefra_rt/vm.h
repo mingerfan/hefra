@@ -122,14 +122,18 @@ typedef enum HefraVmOpcode {
 #ifdef __cplusplus
 } // extern "C"
 namespace hefra::rt {
-/* Session-local HAL bindings (integers and host views). Never stored in the
- * global registry. Callee/user_data must outlive the verified module. */
+/* Session-local bindings. Never stored in the global registry. Builtins are
+ * reserved to hal. and param.; rns_dtype marks a REQUIRED non-builtin import
+ * from an embedded host image (unary identical rank-3 RNS views). As for a
+ * registered user function, the VM enforces borrowed inputs / fresh outputs.
+ * Callee/user_data must outlive the verified module. */
 struct VmBuiltin {
   const char *name;
   uint32_t inputs, outputs;
   HefraHostFn fn;
   void *user_data;
   uint32_t view_inputs = 0, view_outputs = 0;
+  uint32_t rns_dtype = 0;
 };
 HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imports, size_t imports_size,
                        const uint8_t *rodata, size_t rodata_size, const char *const *allowlist,

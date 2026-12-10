@@ -260,9 +260,18 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
             "invalid allowed name");
     names.emplace(allow[i]);
   }
+  std::map<std::string, const hefra::rt::VmBuiltin*> required_hosts;
+  for (size_t i = 0; i < nlocals; ++i) {
+    const auto& b = locals[i];
+    if (b.rns_dtype)
+      verify(!builtin(b.name) && required_hosts.emplace(b.name, &b).second,
+             "reserved or duplicate embedded host import");
+  }
   std::vector<Import> out;
-  if (!r.left)
+  if (!r.left) {
+    verify(required_hosts.empty(), "missing embedded host import");
     return out;
+  }
   r.magic("HIM1");
   auto n = r.count(kImports);
   auto& reg = registry();
@@ -273,13 +282,18 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     verify(valid_name(name) && names.erase(name), "unauthorized or duplicate import");
     auto sig = signature(r);
     Binding host{};
-    if (locals && builtin(name)) {
-      auto it = std::find_if(locals, locals + nlocals, [&](const auto &b){ return name == b.name; });
-      if (it == locals + nlocals) throw error(HEFRA_STATUS_NOT_FOUND, "unknown session builtin");
-      host = {{it->inputs, it->outputs, Bytes(it->view_inputs, HEFRA_REF_HOST_VIEW),
-               Bytes(it->view_outputs, HEFRA_REF_HOST_VIEW)},
-              it->fn,
-              it->user_data};
+    const hefra::rt::VmBuiltin* local = nullptr;
+    if (auto it = required_hosts.find(name); it != required_hosts.end()) {
+      verify(!reg.names.count(name), "ambiguous registered and embedded host import");
+      local = it->second;
+      required_hosts.erase(it);
+    } else if (locals && builtin(name)) {
+      local = std::find_if(locals, locals + nlocals, [&](const auto &b){ return name == b.name; });
+      if (local == locals + nlocals) throw error(HEFRA_STATUS_NOT_FOUND, "unknown session builtin");
+    }
+    if (local) {
+      host = {{local->inputs, local->outputs, Bytes(local->view_inputs, HEFRA_REF_HOST_VIEW),
+               Bytes(local->view_outputs, HEFRA_REF_HOST_VIEW)}, local->fn, local->user_data};
     } else {
       auto it = reg.names.find(name);
       if (it == reg.names.end()) throw error(HEFRA_STATUS_NOT_FOUND, "unregistered import");
@@ -287,7 +301,15 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     }
     verify(sig == host.sig, "import signature mismatch");
     out.push_back({std::move(host), !builtin(name), shapes(r, sig.ra), shapes(r, sig.ro)});
+    if (local && local->rns_dtype) {
+      const auto& im = out.back();
+      const auto& a = im.in.at(0);
+      const auto& b = im.out.at(0);
+      verify(a.dtype == local->rns_dtype && a.rank == 3 && a.bytes && b.dtype == a.dtype &&
+                 b.rank == a.rank && b.dims == a.dims, "embedded host import RNS view contract mismatch");
+    }
   }
+  verify(required_hosts.empty(), "embedded host binding has no corresponding HIM1 import");
   r.end();
   return out;
 }

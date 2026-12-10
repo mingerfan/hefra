@@ -7,6 +7,7 @@ from ._native_geometry import plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
 from ._native_schedule import pack, prefetch
+from ._sync_host import LinkedHostEntry
 
 
 def _attrs(op):
@@ -111,6 +112,20 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             require(entry == 'entry', 'unknown pointwise export')
             impl = ir.SymbolTable(flow.operation)[symbol].operation
             args = args[7:]
+        elif op.name == 'rns.opaque_call':
+            binding = op.attributes['hefra.host_binding'].value
+            require(isinstance((externals or {}).get(binding), LinkedHostEntry), 'unresolved sync host binding')
+            src_value, = args
+            src_value = aliases.get(src_value, src_value)
+            dst_value, = outputs
+            t = len(sites)
+            ends[src_value] = starts[dst_value] = ends[dst_value] = t
+            sizes[dst_value] = _size(dst_value, ctx, width)
+            # Include the host boundary in the same liveness/slot schedule as
+            # dispatches, but never give it an executable or launch ordinal.
+            readers.append(())
+            sites.append((None, binding, None, [(0, fmt, src_value)], [(0, fmt, dst_value)]))
+            continue
         elif op.name == 'flow.extern_kernel':
             key = op.attributes['manifest_ref'].value
             entry = (externals or {}).get(key)
@@ -232,6 +247,9 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 spans.append((r, off, off+n))
                 ports.append(resource(r, off, n))
                 formats.append(form)
+            if ordinal is None:
+                done = _op('stream.sync_host_call', [*ports, done], [tp], binding=ir.StringAttr.get(ref)).result
+                continue
             geom = (*geometry.grid, *geometry.block, geometry.shared_bytes)
             operands = [index_constant(n) for n in geom] + ports
             captures = list(dict.fromkeys(operands))

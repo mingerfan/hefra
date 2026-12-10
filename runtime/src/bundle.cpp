@@ -52,6 +52,8 @@ struct Metadata {
   uint32_t collective_table_id = 0, dispatch_table_id = 0;
   uint64_t persistent_bytes = 0;
   std::vector<uint64_t> slots; // empty = legacy one-to-one typed slots
+  bool has_host_imports = false;
+  std::vector<hefra::rt::HostImport> host_imports;
   std::vector<uint32_t> executables, ranks;
   uint32_t transport = HEFRA_PLAN_TRANSPORT_NONE;
 };
@@ -447,6 +449,25 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
     });
   }
   feature_bits(j, f, enabled, m);
+  if (f.opt("host_imports")) {
+    m.has_host_imports = true;
+    check(m.fields.feature_bits & HEFRA_FEATURE_OPAQUE_CALL_RESEARCH, "host imports require research opt-in");
+    std::set<View> symbols;
+    j.array([&] {
+      Fields h(j);
+      h.key("entry");
+      auto entry = name(j);
+      h.key("image_id");
+      auto image_id = link(v, j.u32(), HEFRA_SECTION_HOST_ELF);
+      h.key("import");
+      auto symbol = name(j);
+      h.end();
+      check(symbol.find('-') == View::npos && symbol.substr(0, 4) != "hal." && symbol.substr(0, 6) != "param." &&
+                symbols.size() < 64 && symbols.insert(symbol).second,
+            "invalid, reserved, duplicate or excessive host import");
+      m.host_imports.push_back({symbol, entry, image_id});
+    });
+  }
   if (f.opt("imports_id")) m.fields.imports_id = link(v, j.u32(), HEFRA_SECTION_IMPORTS);
   f.key("numerical_status");
   View status = j.str();
@@ -457,6 +478,8 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
   if (f.opt("param_index_id")) m.fields.param_index_id = link(v, j.u32(), HEFRA_SECTION_PARAM_INDEX);
   residue_format(j, f, m);
   m.fields.resources = resources(j, f, m);
+  check(!m.has_host_imports || (m.ranks.size() <= 1 && m.fields.imports_id),
+        "host imports require a single device and HIM1 imports");
   if (f.opt("rodata_id")) m.fields.rodata_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   f.key("version");
   check(j.u32() == 1, "unsupported JSON version");
@@ -872,7 +895,7 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
 }
 
 void add_section(HefraVerifiedBundle &v, const HefraBundleSection &s) {
-  check(s.kind >= HEFRA_SECTION_PLAN_INDEX && s.kind <= HEFRA_SECTION_PARAM_INDEX, "unknown TOC kind");
+  check(s.kind >= HEFRA_SECTION_PLAN_INDEX && s.kind <= HEFRA_SECTION_HOST_ELF, "unknown TOC kind");
   check(s.id != 0 && v.ordinals.emplace(s.id, uint32_t(v.sections.size())).second,
         "zero or duplicate section id");
   check(s.alignment && !(s.alignment & (s.alignment - 1)), "section alignment not a power of two");
@@ -1012,6 +1035,10 @@ extern "C" HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, 
   out->exec_meta_count = static_cast<uint32_t>(it->second.executables.size());
   out->exec_meta_ids = it->second.executables.data();
   return {};
+}
+const std::vector<hefra::rt::HostImport> *hefra::rt::host_imports(const HefraVerifiedBundle &v, uint32_t id) {
+  auto it = v.meta.find(id);
+  return it == v.meta.end() || !it->second.has_host_imports ? nullptr : &it->second.host_imports;
 }
 const hefra::rt::CudaMetaTable *hefra::rt::cuda_meta_table(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.cuda_meta.find(id);

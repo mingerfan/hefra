@@ -4,6 +4,7 @@ HIM1 describes imports, HVM1 describes their invocation, and HDS1 describes
 launch geometry/bindings. None of these grant trust to an import or image.
 """
 
+from collections.abc import Mapping
 import heapq
 from math import prod
 import re
@@ -81,6 +82,11 @@ def _check_session_import(name, signature, decl):
     # The linker still checks every name against the caller's trusted allowlist and registry.
     if not name.startswith(('hal.', 'param.')):
         return
+    typed = re.fullmatch(r'hal\.rns_(download|upload|flatten)\.(0|[1-9][0-9]?)', name)
+    if typed and int(typed[2]) < 64:
+        expected = {'download': (5, 0, 0, 1), 'upload': (2, 1, 0, 0), 'flatten': (0, 1, 0, 1)}[typed[1]]
+        _require(tuple(signature[:4]) == expected, f'incorrect synchronous RNS transfer ABI: {name}')
+        return
     _require(tuple(signature[:4]) == _SESSION_SIGNATURES.get(name),
              f'unsupported session builtin or signature: {name}')
     if name == 'hal.download_like':
@@ -88,7 +94,7 @@ def _check_session_import(name, signature, decl):
         _require(src == dst, 'hal.download_like result contract must match its template')
 
 
-def _emit_imports(mod):
+def _emit_imports(mod, host_symbols, residue_format):
     from ..mlir import ir
     from ._native_mlir import _block
     imports = {}
@@ -111,14 +117,22 @@ def _emit_imports(mod):
         else:
             _require(not name.startswith('hal.dispatch'), 'expected scheduled HDS1 dispatch import')
             _check_session_import(name, signature, op)
+        if name in host_symbols:
+            _require(tuple(signature[:4]) == (0, 1, 0, 1), 'expected a unary RNS host import signature')
+            a, b = op.attributes['views']
+            typ = ir.TypeAttr(a).value
+            elem = {'canonical_u32_le': 'ui32', 'canonical_u64_le': 'ui64'}[residue_format]
+            _require(a == b and typ.rank == 3 and min(typ.shape) > 0 and str(typ.element_type) == elem,
+                     f'incorrect RNS host import view contracts: {name}')
         imports[name] = len(imports), sig
         table.extend(bytes([len(name)]) + name.encode('ascii') + signature)
         table.extend(views)
+    _require(set(host_symbols) <= imports.keys(), 'embedded host binding without a VM import')
     table[4] = len(imports)
     return imports, bytes(table)
 
 
-def emit_vm(vm) -> tuple[bytes, bytes]:
+def emit_vm(vm, *, host_symbols=(), residue_format=None) -> tuple[bytes, bytes]:
     """Encode an optional private initializer and one export. Return (HVM1, HIM1)."""
     from ..mlir import ir
     from ._native_mlir import _block, _name
@@ -137,7 +151,7 @@ def emit_vm(vm) -> tuple[bytes, bytes]:
     export, = (v for v in decls if v.name == 'vm.export')
     _require(export.attributes['entry'].value == func.attributes['sym_name'].value, 'wrong HVM1 export')
     initializers = [v for v in decls if v.name == 'vm.initializer']
-    imports, table = _emit_imports(mod)
+    imports, table = _emit_imports(mod, host_symbols, residue_format)
     functions = [_emit_function(f, imports, f == func) for f in (*initializers, func)]
     _require(sum(n for _, _, n in functions) <= 8192, 'HVM1 module instruction budget exceeded')
     code = (b'HVM1' + bytes((len(functions), 0 if initializers else 255, 0, 0))
@@ -277,8 +291,34 @@ def _param_entries(parameters, slot_bytes, loads):
     return entries
 
 
+_HOST_ELF = 10  # HEFRA_SECTION_HOST_ELF; never a CPU Dispatch executable
+
+
+def _host_bindings(plan, sections, host_images, research):
+    """Embed snapshotted host bytes, deduplicated independently of device images."""
+    if host_images is None:
+        return
+    _require(research and isinstance(host_images, Mapping) and len(host_images) <= 64,
+             'host_images requires a research plan and a mapping of VM import names')
+    records = plan['host_imports'] = []  # [] distinguishes the explicit preregistered-only path
+    image_ids = {}
+    for symbol, spec in sorted(host_images.items()):
+        _require(isinstance(symbol, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.]{0,254}', symbol) and
+                 not symbol.startswith(('hal.', 'param.')), f'invalid or reserved host import: {symbol}')
+        _require(isinstance(spec, (list, tuple)) and len(spec) == 2, 'host_images expects (bytes, entry)')
+        image, entry = spec
+        _require(type(image) is bytes and image.startswith(b'\x7fELF') and isinstance(entry, str) and
+                 re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}', entry), 'invalid host image or entry')
+        if image not in image_ids:
+            # Device and collective section IDs are bounded below 65536.
+            image_ids[image] = 65536 + len(image_ids)
+            sections.append((_HOST_ELF, image_ids[image], image))
+        records.append({'import': symbol, 'entry': entry, 'image_id': image_ids[image]})
+
+
 def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, workspace_bytes, slot_bytes,
-                parameters, loads, numerical_status, site_images=None, research=False, research_images=None) -> bytes:
+                parameters, loads, numerical_status, site_images=None, research=False, research_images=None,
+                host_images=None) -> bytes:
     """Serialize a single-plan CPU bundle using the runtime's validating writer.
 
     Pass one ELF containing all entries, or elf=None and an ordered list or
@@ -287,7 +327,11 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
     For v1 the VM must pass the physical slot index to param.load. Parameters
     provide scope, key and byte_length; typed scopes also carry a `descriptor`.
     """
-    images, site_exec_ids = _cpu_images(elf, site_images, len(sites))
+    if not sites and host_images is not None:
+        _require(elf is None and site_images in (None, [], ()), 'surplus CPU image for host-only plan')
+        images, site_exec_ids = {}, []
+    else:
+        images, site_exec_ids = _cpu_images(elf, site_images, len(sites))
     feature_bits = wire.features(residue_format, research=research)
     common = dict(version=1, feature_bits=str(feature_bits), residue_format=residue_format)
     if numerical_status == 'Verified':
@@ -303,14 +347,18 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
                      workspace_bytes=str(_uint(workspace_bytes, 64)), queue_count=1, event_capacity=8,
                      staging_chunk_bytes=str(chunk), staging_chunks=int(bool(entries)))
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
-                imports_id=wire.IMPORTS, exec_meta_ids=[exe for exe, _ in images.values()],
-                dispatch_table_id=wire.DISPATCH_TABLE)
-    code, imports = emit_vm(vm)
-    sections = [(wire.PLAN_INDEX, wire.PLAN_INDEX, struct.pack('<I', wire.PLAN)),
-                (wire.CODE, wire.CODE, code), (wire.IMPORTS, wire.IMPORTS, imports),
-                (wire.DISPATCH_TABLE, wire.DISPATCH_TABLE, _dispatch_table(sites, target_hash, site_exec_ids))]
-    marked = set(images) if research and research_images is None else set(research_images or ())
-    _require(marked <= images.keys() and bool(marked) == research, 'incorrect external CPU executable set')
+                imports_id=wire.IMPORTS, exec_meta_ids=[exe for exe, _ in images.values()])
+    sections = [(wire.PLAN_INDEX, wire.PLAN_INDEX, struct.pack('<I', wire.PLAN))]
+    _host_bindings(plan, sections, host_images, research)
+    code, imports = emit_vm(vm, host_symbols=host_images or (), residue_format=residue_format)
+    sections.extend([(wire.CODE, wire.CODE, code), (wire.IMPORTS, wire.IMPORTS, imports)])
+    if sites:
+        plan['dispatch_table_id'] = wire.DISPATCH_TABLE
+        sections.append((wire.DISPATCH_TABLE, wire.DISPATCH_TABLE, _dispatch_table(sites, target_hash, site_exec_ids)))
+    marked = (set(images) if research and research_images is None and host_images is None
+              else set(research_images or ()))
+    _require(marked <= images.keys() and (bool(marked) or host_images is not None) == research,
+             'incorrect external CPU executable set')
     for image, (exec_id, image_id) in images.items():
         bits = wire.features(residue_format, research=image in marked)
         sections.extend([(wire.EXEC, exec_id, _json(dict(common, feature_bits=str(bits), image_id=image_id))),
@@ -411,10 +459,14 @@ def _collective_table(groups, rank_count):
 
 
 def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
-                     slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False):
+                     slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False,
+                     host_images=None):
     """Use the target's queue budget and rank order for async HDS1 v3 plans."""
-    sections = _cuda_tables(sm, images, sites, v3=target is not None)
-    code, imports = emit_vm(vm)
+    if not sites and host_images is not None:
+        _require(not images, 'surplus CUDA image for host-only plan')
+        sections = []
+    else:
+        sections = _cuda_tables(sm, images, sites, v3=target is not None)
     bits = wire.features(residue_format, research=research)
     common = dict(version=1, feature_bits=str(bits), residue_format=residue_format)
     entries = [wire.parameter_entry(p, p['byte_length']) for p in parameters]
@@ -434,7 +486,12 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
         numerical_status = 'Unknown' if bits else 'Proven Safe'
     _require(not research or numerical_status == 'Unknown', 'research plans require Unknown numerical status')
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
-                imports_id=wire.IMPORTS, exec_meta_ids=[], dispatch_table_id=wire.DISPATCH_TABLE)
+                imports_id=wire.IMPORTS, exec_meta_ids=[])
+    _require(host_images is None or rank_count == 1, 'host imports require a single-device CUDA plan')
+    _host_bindings(plan, sections, host_images, research)
+    code, imports = emit_vm(vm, host_symbols=host_images or (), residue_format=residue_format)
+    if sites:
+        plan['dispatch_table_id'] = wire.DISPATCH_TABLE
     if collective_groups:
         _require(rank_count > 1, 'HCG1 requires a multi-rank target')
         plan['collective_table_id'] = _COLLECTIVE_TABLE

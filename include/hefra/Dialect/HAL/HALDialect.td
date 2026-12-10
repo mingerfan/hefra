@@ -87,6 +87,8 @@ def HAL_ChannelCollectiveGroupOp : HAL_Op<"channel_collective_group", (ins HAL_C
     `await` `(` $waits `)` attr-dict `->` type($signals) }];
   let hasVerifier = 1;
 }
+def HAL_SyncHostCallOp : HAL_Op<"sync_host_call", (ins HAL_Buffer:$src, HAL_Buffer:$dst,
+    HAL_Fence:$wait, StrAttr:$binding), (outs HAL_Fence:$signal)>;
 def HAL_FenceCreateOp : HAL_Op<"fence_create", (ins), (outs HAL_Fence:$fence)>;
 def HAL_FenceJoinOp : HAL_Op<"fence_join", (ins Variadic<HAL_Fence>:$waits), (outs HAL_Fence:$joined)>;
 def HAL_FenceAwaitOp : HAL_Op<"fence_await", (ins HAL_Fence:$fence)>;

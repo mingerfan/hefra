@@ -22,6 +22,7 @@
 #define HEFRA_ENABLE_CUDA 0
 #endif
 #ifdef __linux__
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -123,6 +124,47 @@ struct ImageFile {
   }
 #endif
 };
+// The sealed fd (and thus dlopen cache key) lives until AFTER dlclose. One
+// handle per distinct host image in this candidate; no process registrations.
+struct HostExecutable {
+  ImageFile file;
+#ifdef __linux__
+  void *handle = nullptr;
+  ~HostExecutable() { if (handle) dlclose(handle); }
+#endif
+  std::map<std::string_view, const HefraHostExport*> exports;
+  void load(HefraBundleSection image) {
+#ifdef __linux__
+    auto path = file.materialize(image);
+    handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    require(handle, "cannot load bundled host DSO");
+    auto *query = dlsym(handle, HEFRA_HOST_DSO_QUERY_SYMBOL);
+    Dl_info origin{};
+    require(query && dladdr(query, &origin) && origin.dli_fname && path == origin.dli_fname,
+            "missing host query in bundled host DSO");
+    const auto *t = reinterpret_cast<HefraHostQueryLibraryFn>(query)();
+    require(t && t->abi_version == HEFRA_HOST_CALL_ABI_VERSION && t->struct_size == sizeof(*t) &&
+                !t->reserved && t->exports && t->export_count && t->export_count <= 64,
+            "invalid host export table");
+    for (uint32_t i = 0; i < t->export_count; ++i) {
+      const auto &e = t->exports[i];
+      require(e.entry_name && e.fn && !e.reserved, "invalid host export");
+      std::string_view name(e.entry_name, strnlen(e.entry_name, 256));
+      require(!name.empty() && name.size() < 256 && name.front() != '.' &&
+                  name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == name.npos &&
+                  exports.emplace(name, &e).second, "invalid or duplicate host export name");
+      const auto &s = e.signature;
+      require(!s.num_i64_args && !s.num_i64_rets && s.num_ref_args == 1 && s.num_ref_rets == 1 &&
+                  s.ref_arg_types && s.ref_ret_types && *s.ref_arg_types == HEFRA_REF_HOST_VIEW &&
+                  *s.ref_ret_types == HEFRA_REF_HOST_VIEW && (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64),
+              "wrong unary RNS host export signature");
+    }
+#else
+    (void)image;
+    throw status(HEFRA_STATUS_UNSUPPORTED, "host ELF needs Linux");
+#endif
+  }
+};
 struct State;
 struct Rank;
 struct Dispatch {
@@ -190,6 +232,8 @@ struct Domain {
 struct State {
   std::unique_ptr<HalRuntime> hal;
   std::vector<std::unique_ptr<ImageFile>> files;
+  std::map<uint32_t, std::unique_ptr<HostExecutable>> host_executables;
+  std::vector<HefraHostFn> host_functions; // stable slots pinned by the VM, filled before initialization
   HefraParamStore store;
   std::vector<HefraParamRequirement> params;
   std::vector<HefraBindingFormat> param_formats; // validated against the trusted mounts
@@ -402,7 +446,7 @@ void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
     a->i64_rets[0] = *word;
   });
 }
-template <bool upload, bool ranked = false>
+template <bool upload, bool ranked = false, bool rns = false>
 void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
     auto *i = a->i64_args;
@@ -413,6 +457,9 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     HefraHostBufferView view{};
     auto *ref = a->ref_args[0];
     require(ctx->inspect_host_view(ref, &view), "invalid host view");
+    if constexpr (rns)
+      require(i[0] == 0 && view.rank == 3 && view.byte_length &&
+              (view.dtype == HEFRA_DTYPE_U32 || view.dtype == HEFRA_DTYPE_U64), "invalid RNS upload");
     const uint64_t offset = i[1];
     require(offset <= root->byte_length && view.byte_length <= root->byte_length - offset,
             "host view exceeds resource");
@@ -428,6 +475,41 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
                           upload, ranked ? s.copy_queue() : 0, edge.wait);
     if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
     edge.publish(std::move(next));
+  });
+}
+// A synchronous copy of one whole ciphertext, without borrowing an export
+// argument as a shape template. The VM independently checks the returned
+// HOST_VIEW against the compiled HIM1 contract before invoking user code.
+void rns_download(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &rank = *static_cast<Rank *>(data);
+    auto &s = *rank.session;
+    const auto *i = a->i64_args;
+    require((i[1] == 4 || i[1] == 8) && i[2] > 0 && i[3] > 0 && i[4] > 0,
+            "invalid RNS host view shape");
+    HefraHostBufferView v{};
+    auto *ref = ctx->alloc_host_view(ctx->runtime, i[1] == 4 ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64, 3, i+2, &v);
+    require(ref, "cannot allocate RNS host view");
+    a->ref_rets[0] = ref;
+    hefra_vm_ref_retain(ref);
+    std::shared_ptr<HefraVmRef> lease(ref, hefra_vm_ref_release);
+    s.last = host_copy(rank, rank.root(0), i[0], std::shared_ptr<void>(lease, v.data), v.byte_length,
+                       false, 0, s.last);
+    must(s.hal->await(s.last));
+  });
+}
+// Preserve the existing flat public ciphertext ABI without a redundant
+// upload/download when the last definition was made on the host.
+void rns_flatten(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *, HefraStatus *out) {
+  *out = guard([&] {
+    HefraHostBufferView v{}, flat{};
+    require(ctx->inspect_host_view(a->ref_args[0], &v) && v.rank == 3 && v.byte_length &&
+            (v.dtype == HEFRA_DTYPE_U32 || v.dtype == HEFRA_DTYPE_U64), "invalid RNS host result");
+    int64_t n = v.byte_length / (v.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
+    auto *ref = ctx->alloc_host_view(ctx->runtime, v.dtype, 1, &n, &flat);
+    require(ref && flat.byte_length == v.byte_length, "cannot flatten RNS host result");
+    a->ref_rets[0] = ref;
+    std::memcpy(flat.data, v.data, v.byte_length);
   });
 }
 template <bool explicit_slot, bool async = false>
@@ -513,6 +595,9 @@ void collective_async(const HefraHostCallContext *, const HefraHostCallArgs *a, 
     edge.publish({});
   });
 }
+void call_host(const HefraHostCallContext *ctx, const HefraHostCallArgs *args, void *slot, HefraStatus *out) {
+  (*static_cast<HefraHostFn*>(slot))(ctx, args, nullptr, out);
+}
 void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
                 const HefraSessionOptions &o, bool scheduled, bool embedded_hcg) {
   std::vector<VmBuiltin> local;
@@ -529,6 +614,18 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     if (!scheduled) {
       prepare_dispatch(rank, p, d);
       for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
+    }
+  }
+  const auto *hosts = host_imports(*v, s.stats.plan_id);
+  if (hosts && s.ranks.size() == 1) {
+    // HIM1 has one static view signature per import. Contract ordinals allow
+    // two different levels/shapes in one Plan without weakening that check.
+    for (unsigned i = 0; i < 64; ++i) {
+      auto name = [&](const char *base) { return names.emplace_back(base + std::to_string(i)).c_str(); };
+      auto *rank = &s.ranks.front();
+      local.push_back({name("hal.rns_download."), 5, 0, rns_download, rank, 0, 1});
+      local.push_back({name("hal.rns_upload."), 2, 0, view_io<true, false, true>, rank, 1, 0});
+      local.push_back({name("hal.rns_flatten."), 0, 0, rns_flatten, rank, 1, 1});
     }
   }
   local.push_back({"hal.fence_join", 3, 0, join_slots, &s});
@@ -559,11 +656,39 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
       }
     }
   }
+  if (hosts) {
+    const uint32_t dtype = p.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+    require(o.bundle_sha256, "synchronous host plan requires a trusted bundle SHA-256");
+    s.host_functions.resize(hosts->size());
+    for (size_t i = 0; i < hosts->size(); ++i)
+      local.push_back({names.emplace_back((*hosts)[i].symbol).c_str(), 0, 0, call_host, &s.host_functions[i],
+                       1, 1, dtype});
+  }
   auto code = section(v, p.vm_code_id), imports = section(v, p.imports_id), ro = section(v, p.rodata_id);
   HefraVmModule *m;
   must(vm_prepare(code.data, code.length, imports.data, imports.length, ro.data, ro.length, o.allowlist,
                   o.allow_count, local.data(), local.size(), &m));
   s.vm.reset(m);
+}
+void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
+  // No host constructors or queries until the independent approvals, HIM1
+  // linkage and all device/parameter bindings have succeeded. The VM is not
+  // initialized (and thus cannot invoke a slot) until every DSO is linked.
+  const auto *hosts = host_imports(*v, s.stats.plan_id);
+  if (!hosts) return;
+  const uint32_t dtype = residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+  for (size_t i = 0; i < hosts->size(); ++i) {
+    const auto &h = (*hosts)[i];
+    auto &exe = s.host_executables[h.image_id];
+    if (!exe) {
+      exe = std::make_unique<HostExecutable>();
+      exe->load(section(v, h.image_id));
+    }
+    auto it = exe->exports.find(h.entry);
+    require(it != exe->exports.end(), "missing bundled host export entry");
+    require(it->second->dtype == dtype, "host export residue dtype mismatch");
+    s.host_functions[i] = it->second->fn;
+  }
 }
 void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
                   uint64_t features) {
@@ -863,7 +988,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
       require(std::memcmp(rank.uuid, mapping->ranks[j].uuid, 16) != 0, "duplicate rank UUID");
     s->ranks[i].suffix = ".rank." + std::to_string(rank.logical_rank);
   }
-  prepare_vm(*s, v, p, d, o, schedule != nullptr, cg != nullptr); // allowlist, link and verify; no callbacks or VM execution
+  prepare_vm(*s, v, p, d, o, schedule != nullptr, cg != nullptr); // verify and link; no VM execution
   s->hal = std::make_unique<HalRuntime>(r.event_capacity);
   std::vector<int32_t> ordinals;
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
@@ -902,6 +1027,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
       link_group(*s, s->domain->groups[i], groups[i], HefraBindingFormat(p.residue_format));
   }
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
+  load_host_code(*s, v, p.residue_format);
   {
     struct InitializeScope {
       State &s;

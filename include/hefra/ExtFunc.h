@@ -119,6 +119,32 @@ typedef struct HefraHostFnSignature {
   const HefraRefTypeId* ref_ret_types;
 } HefraHostFnSignature;
 
+// Standalone research host executable ABI. A Linux DSO exports just the C
+// query below (default visibility); neither registration nor a Hefra runtime
+// dependency is needed. The query and the table/strings/arrays it returns
+// must remain valid until dlclose. No constructors may register callbacks.
+// Each unique entry_name is a path-free export identifier (1..255 bytes),
+// NOT the VM import/allowlist name. The session passes NULL as user_data.
+// For v1, signature is (HOST_VIEW) -> (HOST_VIEW), no integers. dtype is
+// HEFRA_DTYPE_U32 or HEFRA_DTYPE_U64. Views are dense canonical residues in
+// [ciphertext component][ordered basis limb][coefficient] order. The result
+// must be fresh and have the same shape/dtype; allocate it via ctx. Never
+// retain an argument/result or use a device pointer, stream or async work.
+#define HEFRA_HOST_DSO_QUERY_SYMBOL "hefra_host_executable_query_v1"
+typedef struct HefraHostExport {
+  const char* entry_name;
+  HefraHostFn fn;
+  HefraHostFnSignature signature;
+  uint32_t dtype, reserved; // reserved=0
+} HefraHostExport;
+typedef struct HefraHostExportTable {
+  uint32_t abi_version, struct_size; // HEFRA_HOST_CALL_ABI_VERSION, sizeof(table)
+  uint32_t export_count, reserved;   // 1..64, zero
+  const HefraHostExport* exports;
+} HefraHostExportTable;
+typedef const HefraHostExportTable* (*HefraHostQueryLibraryFn)(void);
+const HefraHostExportTable* hefra_host_executable_query_v1(void);
+
 #ifdef __cplusplus
 } // extern "C"
 #define HEFRA_HOST_ASSERT static_assert
@@ -175,6 +201,12 @@ HEFRA_HOST_FIELD(HefraHostFnSignature, ref_arg_types, 8);
 HEFRA_HOST_FIELD(HefraHostFnSignature, num_i64_rets, 16);
 HEFRA_HOST_FIELD(HefraHostFnSignature, num_ref_rets, 20);
 HEFRA_HOST_FIELD(HefraHostFnSignature, ref_ret_types, 24);
+
+HEFRA_HOST_ASSERT(sizeof(HefraHostExport) == 56, "host export size");
+HEFRA_HOST_FIELD(HefraHostExport, signature, 16);
+HEFRA_HOST_FIELD(HefraHostExport, dtype, 48);
+HEFRA_HOST_ASSERT(sizeof(HefraHostExportTable) == 24, "host export table size");
+HEFRA_HOST_FIELD(HefraHostExportTable, exports, 16);
 
 #undef HEFRA_HOST_FIELD
 #undef HEFRA_HOST_ASSERT

@@ -38,7 +38,8 @@ typedef enum HefraTocKind {
   HEFRA_TOC_EXEC_META,
   HEFRA_TOC_CPU_ELF,
   HEFRA_TOC_CUDA_CUBIN,
-  HEFRA_TOC_PARAM_INDEX
+  HEFRA_TOC_PARAM_INDEX,
+  HEFRA_TOC_HOST_ELF
 } HefraTocKind;
 #define HEFRA_FEATURE_ROUTE_B_DUAL_PRIME (UINT64_C(1) << 0)
 #define HEFRA_FEATURE_RATIONAL_RESCALE (UINT64_C(1) << 1)
@@ -73,7 +74,8 @@ typedef enum HefraSectionKind {
   HEFRA_SECTION_EXEC_META,
   HEFRA_SECTION_CPU_ELF,
   HEFRA_SECTION_CUDA_CUBIN,
-  HEFRA_SECTION_PARAM_INDEX
+  HEFRA_SECTION_PARAM_INDEX,
+  HEFRA_SECTION_HOST_ELF
 } HefraSectionKind;
 
 #define HEFRA_FEATURE_RNS_OPAQUE_CALL HEFRA_FEATURE_OPAQUE_CALL_RESEARCH
@@ -202,6 +204,12 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * "exec_meta_ids":[u32,...], "imports_id", "param_index_id", "rodata_id",
  * "vm_code_id" (u32, reference of the named kind). Example:
  * {"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","version":1}
+ * Optional PLAN_META host_imports:[{entry:name,image_id:u32,import:name},...]
+ * binds distinct non-builtin HIM1 imports (at most 64) to HOST_ELF query-table
+ * entries for this session only. Empty array: preregistered callbacks only.
+ * Requires OPAQUE_CALL_RESEARCH, Unknown status and a single device. No image
+ * or entry is inferred from an import name. HOST_ELF is not a CPU_ELF and
+ * may never be referenced by EXEC_META. A host-only plan needs no HDS1.
  * Optional PLAN_META `resources` has required keys:
  * arena_alignment:u32, arena_bytes:u64, device_kind:"cpu"|"cuda", event_capacity:u32,
  * queue_count:u32, staging_chunk_bytes:u64, staging_chunks:u32, target_sm:u32,
@@ -268,6 +276,14 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 #include <string_view>
 #include <vector>
 namespace hefra::rt {
+// Borrowed from PLAN_META for the lifetime of the verified bundle. Null for
+// legacy plans, non-null (possibly empty) for explicit synchronous host plans.
+struct HostImport {
+  std::string_view symbol, entry;
+  uint32_t image_id;
+};
+const std::vector<HostImport> *host_imports(const HefraVerifiedBundle &, uint32_t plan_id);
+
 // Borrowed entry name; empty for legacy external deployments.
 std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);
 

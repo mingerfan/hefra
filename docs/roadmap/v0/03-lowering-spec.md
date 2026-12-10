@@ -135,7 +135,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **重算子、外部核与 `rns.opaque_call`（路线 B）链接**：
   - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；
   - **`rns.opaque_call` 链接、审批核验与多卡逐返回值布局边界**：
-    - **链接与数值审批核验**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失/不兼容 provider 或未启研究授权直接报硬错误）；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
+    - **链接与数值审批核验**：Stage 2 按 `(semantic_id, contract_sha256)` 逐调用点运行受信 selector。`CpuKernel` / `CudaKernel` 固定为走 Dispatch ABI 的 `flow.extern_kernel`；显式 `SyncHostFunction` 则产生 `stream.sync_host_call` → `hal.sync_host_call` → 同步 VM import。后者目前只支持单设备完整密文的一入一出，按声明的 `[component][有序 basis][coefficient]` 形状传递 canonical u32/u64；不能隐式 gather、解密，或因设备绑定失败而改走宿主。缺失/不兼容绑定或未启研究授权直接报硬错误；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
     - **多卡调用点的单设备前置条件**：根据每个输入端口的实际放置，检查其完整、有序的逻辑视图能否在指定执行卡上读取；每个返回值按自身类型及布局校验能否仅在该卡写入。满足则仅在该卡 dispatch 一次；否则在此调用点报错。不据 Plan 卡数拒编，也不默认 gather、拆回原布局、逐卡复制调用或退化为宿主外调。需要搬运时由调用方在黑盒之外显式安排，空分片不等于副本；不得在核内私藏跨卡通信。当前 native 导入 ABI 仅实现同类型一入一出密文。
     - **显存全账与解耦**：全部 gather 缓冲、输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界均入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
 

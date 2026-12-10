@@ -148,6 +148,15 @@ def Stream_CmdCollectiveOp : Stream_Op<"cmd_collective", [AttrSizedOperandSegmen
   let hasVerifier = 1;
 }
 
+// A synchronous boundary in the host schedule, never inside cmd_execute.
+// The host sees typed copies, not these arena subviews or the timepoint.
+def Stream_SyncHostCallOp : Stream_Op<"sync_host_call"> {
+  let arguments = (ins Stream_Transient:$src, Stream_Transient:$dst, Stream_Timepoint:$wait,
+      StrAttr:$binding);
+  let results = (outs Stream_Timepoint:$done);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
 def Stream_CmdExtCallOp : Stream_Op<"cmd_ext_call"> {
   let arguments = (ins FlatSymbolRefAttr:$callee, Variadic<Stream_HostView>:$host_views);
   let results = (outs Variadic<Stream_HostView>:$out_host_views);
