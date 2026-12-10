@@ -639,12 +639,13 @@ def _extension_env(tmp, env):
     """
     import subprocess
     import zipfile
-    from hefra import build
+    from hefra._native.loader import installed_bundle_root
+    from hefra._native.manifest import read_bundle_manifest_raw
     env = dict(env, HEFRA_EXTENSIONS=EXTENSIONS)
     wheel = os.environ.get('HEFRA_TEST_WHEEL')
     if not wheel:
-        base = build.installed_bundle_root()
-        if base and set(EXTENSIONS.split(',')) <= build.read_bundle_manifest_raw(base)['extensions'].keys():
+        base = installed_bundle_root()
+        if base and set(EXTENSIONS.split(',')) <= read_bundle_manifest_raw(base)['extensions'].keys():
             return env
         # build_wheel must import *this checkout*, even if the caller is using
         # an installed compiler wheel that doesn't contain the optional pass.

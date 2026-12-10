@@ -12,6 +12,8 @@ import tempfile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
+from hefra.layers import get_layers, layer_packages
+
 from .check_extension import check_extension_sources
 from .components import build_targets, read_manifest, select_components
 from .extensions import (
@@ -20,7 +22,6 @@ from .extensions import (
     resolve_and_load_extensions,
     validate_extension_component_requirements,
 )
-from .layers import get_layers, layer_packages
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 

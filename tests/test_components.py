@@ -11,7 +11,7 @@ from types import ModuleType
 import unittest
 from unittest import mock
 
-from hefra import components
+from hefra._build import components
 from hefra.component_spec import CoreSpec, DialectSpec, PassSpec
 
 
@@ -114,7 +114,7 @@ class ComponentsTest(unittest.TestCase):
                     components.require(kind, names, manifest)
                 self.assertIn("not_enabled", str(error.exception))
                 self.assertIn("Allowed:", str(error.exception))
-                self.assertIn("Python description under python-core/components/", str(error.exception))
+                self.assertIn("Python description under python-core/_build/components/", str(error.exception))
                 for name in manifest[kind]:
                     self.assertIn(name, str(error.exception))
 
@@ -191,7 +191,7 @@ class ComponentsTest(unittest.TestCase):
         original = path.read_text(encoding="utf-8")
         py_compile.compile(str(path), doraise=True)
         before = path.stat()
-        name = "hefra.components.core"
+        name = "hefra._build.components.core"
         previous = ModuleType(name)
         previous.COMPONENTS = (CoreSpec(("StaleCache",)),)
         with mock.patch.dict(sys.modules, {name: previous}):
@@ -208,7 +208,7 @@ class ComponentsTest(unittest.TestCase):
 
     def test_temporary_modules_restore_prior_sys_modules_even_when_collection_fails(self):
         self.description("temporary.py")
-        name = "hefra.components.temporary"
+        name = "hefra._build.components.temporary"
         for existing in (False, True):
             for valid in (False, True):
                 with self.subTest(existing=existing, valid=valid):

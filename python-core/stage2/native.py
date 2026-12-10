@@ -31,7 +31,7 @@ _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_
 def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
     """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
     from ..cache import ContentStore
-    from ..check_extension import audit_cuda_cubin, validate_cuda_sidecar
+    from .._native.cuda_image import audit_cuda_cubin, validate_cuda_sidecar
     root = Path(kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR') or
                 Path(__file__).resolve().parents[2] / 'runtime/cuda')
     source = root / 'rns_dispatch_kernels.cu'

@@ -13,7 +13,7 @@ import sys
 from uuid import UUID
 
 from ..cache import ContentStore
-from .._runtime_ffi import (
+from .._native.ffi import (
     HefraSessionStats, _Args, _Bytes, _F64, _Handle, _I64, _Options, _P, _RESIDUES,
     _Section, _Status, _U32, _U64, _View, _byte_ptr, _check, _check_view,
     _options, _read_result, _runtime, _session,

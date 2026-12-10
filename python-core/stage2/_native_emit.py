@@ -9,7 +9,7 @@ from math import prod
 import re
 import struct
 
-from .._runtime_ffi import serialize_sections
+from .._native.ffi import serialize_sections
 from ._native_math import require as _require
 from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint

@@ -41,15 +41,23 @@ if _loaded_pkg_dir != EXPECTED_PACKAGE_DIR:
         f"expected {EXPECTED_PACKAGE_DIR}. Run using this checkout's editable environment."
     )
 
-from hefra import build as hefra_build
-from hefra.check_extension import audit_cuda_cubin
-from hefra.dependencies import build_lock
+from hefra._build import build as hefra_build
+from hefra._build.dependencies import build_lock
+from hefra._native import manifest as bundle_manifest
+from hefra._native.cuda_image import audit_cuda_cubin
+from hefra._native.errors import BuildError
 from hefra.layers import get_layers
 
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".txt", ".j2", ".cfg", ".toml", ".md", ".h"})
 _TEXT_BASENAMES = frozenset({"METADATA", "WHEEL", "RECORD"})
 _SKIP_DIR_NAMES = frozenset({"__pycache__"})
 _SKIP_FILE_SUFFIXES = frozenset({".pyc", ".pyo"})
+# The editable setuptools layout is intentionally broader than the binary wheel.
+_WHEEL_SOURCE_MODULES = (
+    "__init__.py", "__main__.py", "cache.py", "cli.py", "component_spec.py",
+    "extension_spec.py", "hw.py", "layers.py", "mlir.py",
+)
+_WHEEL_SOURCE_PACKAGES = ("_native", "dsl", "stage1", "stage2")
 _REQUIRED_LICENSE_FILES = (
     "LLVM-LICENSE.TXT",
     "MLIR-LICENSE.TXT",
@@ -337,13 +345,36 @@ def _stage_tree_files(
             shutil.copy2(src, dst)
 
 
+def _stage_python_sources(source_dir: Path, dest_root: Path) -> None:
+    """Copy the explicit runtime Python layout, not the editable source package."""
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for name in _WHEEL_SOURCE_MODULES:
+        src = source_dir / name
+        if src.is_symlink() or not src.is_file():
+            raise RuntimeError(f"Missing or symlinked runtime Python module: {src}")
+        shutil.copy2(src, dest_root / name)
+    for name in _WHEEL_SOURCE_PACKAGES:
+        src = source_dir / name
+        if src.is_symlink() or not (src / "__init__.py").is_file():
+            raise RuntimeError(f"Missing or symlinked runtime Python package: {src}")
+        _stage_tree_files(src, dest_root / name)
+
+
+def _installed_roots(manifest: dict) -> set[str]:
+    return {"_mlir", "include", *(layer["package"] for layer in manifest["layers"])}
+
+
 def _validate_installed_bundle(
     installed_hefra_dir: Path,
     *,
     allow_non_packaged: bool,
 ) -> dict:
     """Strictly validate the installed manifest, Python ABI match, and every advertised file."""
-    manifest = hefra_build.read_bundle_manifest_raw(installed_hefra_dir)
+    manifest = bundle_manifest.read_bundle_manifest_raw(installed_hefra_dir)
+    unexpected = sorted(p.name for p in installed_hefra_dir.iterdir()
+                        if p.name not in _installed_roots(manifest))
+    if unexpected:
+        raise RuntimeError(f"Unexpected top-level payloads in the CMake install tree: {unexpected}")
     ext_suffix = manifest["python"]["ext_suffix"]
     libs_dir = installed_hefra_dir / "_mlir" / "_mlir_libs"
     if not libs_dir.is_dir():
@@ -483,7 +514,7 @@ def assemble_wheel(
     with tempfile.TemporaryDirectory(prefix="hefra-wheel-stage-") as stage_tmp:
         stage_root = Path(stage_tmp)
         hefra_stage = stage_root / "hefra"
-        _stage_tree_files(repo_root / "python-core", hefra_stage, allow_linktime_so_skip=False)
+        _stage_python_sources(repo_root / "python-core", hefra_stage)
         _stage_tree_files(installed_hefra_dir, hefra_stage, allow_linktime_so_skip=True)
 
         device_errors = _audit_cuda_payloads(stage_root, manifest, cuda_arch)
@@ -568,29 +599,24 @@ allow_non_packaged = sys.argv[3] == "1"
 sys.path.insert(0, str(site_dir))
 
 import hefra
-from hefra import build
+from hefra._native import loader
+from hefra._native.manifest import read_bundle_manifest_raw
 
 hefra_file = Path(hefra.__file__).resolve()
 assert hefra_file.is_relative_to(site_dir), f"Loaded hefra from wrong location: {hefra_file}"
-assert build.is_packaged_install(), "Expected packaged install mode"
+assert loader.is_packaged_install(), "Expected packaged install mode"
+assert importlib.util.find_spec("hefra._build") is None, "Source build tools leaked into the wheel"
 
 # Harmless namespace probe before importing hefra.mlir must not break packaged bootstrap.
 assert importlib.util.find_spec("hefra._mlir.ir") is not None
 
-try:
-    build.build_native()
-except build.BuildError:
-    pass
-else:
-    raise AssertionError("build_native() must fail in packaged install mode")
-
 from hefra.mlir import create_context, dialect_module, ir, passmanager, rewrite
 
-manifest = build.read_bundle_manifest_raw(site_dir / "hefra")
-comps = build.selected_components()
+manifest = read_bundle_manifest_raw(site_dir / "hefra")
+comps = loader.selected_components()
 assert list(comps["dialects"]) == manifest["dialects"], (comps["dialects"], manifest["dialects"])
 assert list(comps["passes"]) == manifest["passes"], (comps["passes"], manifest["passes"])
-assert build.selected_extensions() == manifest["extensions"]
+assert loader.selected_extensions() == manifest["extensions"]
 
 # Import and verify every extension advertised in the manifest.
 for ext_id, meta in manifest["extensions"].items():
@@ -692,6 +718,13 @@ cli_script.write_text(
 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
     assert ep_callable([str(cli_script), "cli-ok"]) == 0
     assert ep_callable(["--build-only"]) == 1
+    for command in ("compile", "inspect", "run"):
+        try:
+            ep_callable([command, "--help"])
+        except SystemExit as error:
+            assert error.code == 0
+        else:
+            raise AssertionError(f"Expected argparse help for hefra {command}")
 assert marker_file.read_text(encoding="utf-8") == "cli-ok"
 
 print("smoke-ok")
@@ -953,19 +986,30 @@ def verify_wheel(
                         )
 
         # 4. Strict manifest, tag consistency, & advertised artifact verification.
-        manifest_entry = f"hefra/_mlir/{hefra_build.BUNDLE_MANIFEST_NAME}"
+        manifest_entry = f"hefra/_mlir/{bundle_manifest.BUNDLE_MANIFEST_NAME}"
         manifest: dict | None = None
         if manifest_entry not in info_by_name:
             errors.append(f"Missing bundle manifest in wheel: {manifest_entry}")
         else:
             try:
                 raw_manifest = json.loads(zf.read(info_by_name[manifest_entry]).decode("utf-8"))
-                manifest = hefra_build.validate_bundle_manifest_payload(raw_manifest, manifest_entry)
-            except (ValueError, hefra_build.BuildError) as error:
+                manifest = bundle_manifest.validate_bundle_manifest_payload(raw_manifest, manifest_entry)
+            except (ValueError, BuildError) as error:
                 errors.append(f"Invalid bundle manifest in wheel: {error}")
 
         wheel_plat_tag: str | None = None
         if manifest is not None:
+            roots = _installed_roots(manifest).union(_WHEEL_SOURCE_PACKAGES)
+            modules = {f"hefra/{name}" for name in _WHEEL_SOURCE_MODULES}
+            for name in info_by_name:
+                if name.startswith("hefra/") and name not in modules:
+                    root, sep, _ = name.removeprefix("hefra/").partition("/")
+                    if not sep or root not in roots:
+                        errors.append(f"Unexpected package payload in wheel: {name}")
+            required_sources = modules.union(f"hefra/{pkg}/__init__.py" for pkg in _WHEEL_SOURCE_PACKAGES)
+            for name in sorted(required_sources - info_by_name.keys()):
+                errors.append(f"Missing runtime Python source in wheel: {name}")
+
             ext_suffix = manifest["python"]["ext_suffix"]
             py_tag = manifest["python"]["py_tag"]
             abi_tag = manifest["python"]["abi_tag"]
@@ -1236,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
             verify=args.verify,
             check_manylinux_deps=args.check_manylinux_deps,
         )
-    except (hefra_build.BuildError, RuntimeError, OSError, ValueError) as error:
+    except (RuntimeError, OSError, ValueError) as error:
         print(f"[hefra] Wheel build failed: {error}", file=sys.stderr)
         return 1
     return 0

@@ -42,7 +42,7 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 
 ## 选择 MLIR 组件
 
-在 [`python-core/components/`](python-core/components/) 中维护上游方言、Pass 的声明，内容只包括
+在 [`python-core/_build/components/`](python-core/_build/components/) 中维护上游方言、Pass 的声明，内容只包括
 名称、上游 CMake target、头文件以及 C++ 类型或工厂函数。新增符合规范的描述模块会被自动发现；
 不需要在 C++ 中再维护一份上游注册名单。默认启用全部已声明项，也可以按次选择：
 
@@ -87,11 +87,11 @@ with create_context() as ctx:
 ### 公共库 API 稳定性边界
 
 - **Public API（作为库对外稳定）**：`hefra.__version__`、`hefra.mlir`（`ir`、`passmanager`、`rewrite`、`create_context`、`dialect_module`）、`hefra.ext.<name>`（含 C++ 源码的扩展提供 `register_passes()`，纯 Python 扩展直接导出其 Python 子模块）、`UnsupportedComponentError`、`UnsupportedExtensionError`。
-- **Internal API（仅开发态/内部使用）**：`hefra.build`、`hefra.generate`、`hefra.check_extension`、`hefra._mlir` 内部布局，以及未标记 `packaged=True` 的层（如 `benchmarks/`、`examples/`）。
+- **Internal API（不保证兼容）**：`hefra._build` 是源码构建工具，`hefra._native` 和 `hefra._mlir` 是原生绑定与运行时的内部实现。未标记 `packaged=True` 的层（如 `benchmarks/`、`examples/`）同样不是公共库接口。
 
 ### 生成代码的边界
 
-[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra.generate`。
+[`cmake/Components.cmake`](cmake/Components.cmake) 在 **配置阶段**调用 `python -B -m hefra._build.generate`。
 Jinja2 根据当前组件、扩展层注册表与扩展选择生成文件到构建目录的 `generated/`，内容不变不重写：
 
 - `components.cmake`：上游 target 与选中方言列表，用于增量构建 LLVM/MLIR 和链接 Hefra。
@@ -194,8 +194,8 @@ HEFRA_TEST_NATIVE=1 HEFRA_EXPECT_PROFILE=example uv run --locked hefra --extensi
 
 面向 PyPI 分发时，Hefra 区分两种运行态：
 
-- **开发态（Editable Checkout）**：自动检查 `.deps/ready.lock` 并按需触发 CMake/Ninja 增量编译。
-- **安装态（Prebuilt Wheel）**：检测到包内已自带 `_mlir/_mlir_libs/_hefraRegistration*.so` 与 `_mlir/_bundle_manifest.json` 时，直接加载预编译运行时，不依赖源码树、CMake 或 Ninja（禁用 C++ 重编参数，用户可通过 `hefra.mlir.{ir, passmanager, rewrite}` 编写纯 Python 下降与 Pass 编排）。
+- **开发态（Editable Checkout）**：`hefra._build` 自动检查 `.deps/ready.lock` 并按需触发 CMake/Ninja 增量编译。
+- **安装态（Prebuilt Wheel）**：包内的 `hefra._native` 根据 `_mlir/_bundle_manifest.json` 加载预编译运行时与扩展，不依赖源码树、CMake 或 Ninja。Wheel 按清单带上运行所需的 Python 模块，不包含 `hefra._build` 或其模板。C++ 重编参数禁用，但仍可通过 `hefra.mlir.{ir, passmanager, rewrite}` 编写纯 Python 下降与 Pass 编排。
 
 使用 [`scripts/build_wheel.py`](scripts/build_wheel.py) 可在本地构建仅包含 `packaged=True` 层与第三方许可证声明（LLVM/MLIR、nanobind）的 PEP 427 二进制 Wheel，并在发布到 `dist/` 前完成 `RECORD`、符号链接、ELF `RPATH/DT_NEEDED` 与隔离环境（无源码树、空 `PATH`）纯 Python Lowering 冒烟校验；同时 [`_build_backend.py`](_build_backend.py) 保留极速 editable 安装，并阻止通用 `pip wheel .` / `python -m build` 误产出不含原生运行时的空壳纯 Python Wheel：
 

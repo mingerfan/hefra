@@ -10,8 +10,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from hefra import components, extensions, generate
-from hefra.check_extension import (
+from hefra._build import components, extensions, generate
+from hefra._build.check_extension import (
     audit_object_files,
     audit_preprocessed_sources,
     check_extension_sources,
@@ -471,7 +471,7 @@ int main() {
     def test_audit_object_files_fails_closed_when_nm_is_missing(self):
         fake_obj = self.root / "fake.o"
         fake_obj.write_bytes(b"")
-        with mock.patch("hefra.check_extension.shutil.which", return_value=None):
+        with mock.patch("hefra._build.check_extension.shutil.which", return_value=None):
             errors = audit_object_files(
                 [fake_obj],
                 extension_id="benchmarks/foo",

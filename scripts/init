@@ -21,8 +21,8 @@ if "hefra" not in sys.modules:
     bootstrap = ModuleType("hefra")
     bootstrap.__path__ = [str(ROOT / "python-core")]
     sys.modules["hefra"] = bootstrap
-from hefra.dependencies import DependencyError, build_lock, lock_digest, require_ready
-from hefra.profiles import PROFILES, resolve_profile
+from hefra._build.dependencies import DependencyError, build_lock, lock_digest, require_ready
+from hefra._build.profiles import PROFILES, resolve_profile
 
 
 def configure_source(cache: Path) -> Path | None:

@@ -59,7 +59,7 @@ class HefraSessionStats(ct.Structure):
 
 @cache
 def _runtime():
-    from .mlir import ir  # bootstrap the selected native profile, including its host registry
+    from ..mlir import ir  # bootstrap the selected native profile, including its host registry
 
     if sys.byteorder != "little" or ct.sizeof(_Handle) != 8:
         raise RuntimeError("Hefra runtime ABI v1 requires a little-endian 64-bit host")

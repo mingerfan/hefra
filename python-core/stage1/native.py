@@ -80,7 +80,7 @@ def _binary_identity(path, stat_key):
 
 
 def _native_identity():
-    from ..build import load_native
+    from .._native.loader import load_native
     registration = Path(load_native().__file__)
     # Pass names are not implementations. In particular two L2 extensions can
     # register the same name in different build profiles.
