@@ -154,6 +154,9 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **`auto` 静态混用规则**：先过滤合法路线（检查 `i64` 范围、目标后端是否具备对应编码核、单步 workspace 是否装入显存），再用 `HwQuery.estimate_move_us` 与 `estimate_kernel_us` 基于**每卡实际 `Q_slice` 长度与实际准备次数**（非单纯 SSA 引用次数）逐份选择最省总时间/满足预算的路线（同一张多卡图内高层大权重自动选 `coeff_gpu`/`online_gpu`，低层 $L \le G$ 或常驻权重自动选 `offline_rns`）。
 
 ### 3.4 Pass 2.4b & 2.5：双/三队列资源调度 + 显式静态 N 槽判环 + 显存预算（`flow → stream`）
+
+**当前单卡 CUDA 异步实现**：`compile_stage2(..., async_queues=True, ir_dump_dir=...)` 输出 `logical.stream.mlir`（保守的逻辑绑定）、`scheduled.stream.mlir`（打包和物理 kernel 展开后的推理提交）与 `scheduled.hal.mlir`。后者的队列与 fence 直接决定 VM 推理提交；初始化和宿主输入/输出仍按 Session ABI 处理。`param_copy_queue=q` 可显式指定目标支持的单卡复制队列，同时开启异步调度；目标不支持该编号时拒编。允许重叠不等于保证真机时长重叠。多卡仍走原调度器；下述多卡条目属架构规格。
+
 1. **队列划分**：每卡分配 `0=compute`、`1=copy`、`2=comm`（可映射到独立流或串行流）。
 2. **显式静态 N 槽预取环（覆盖 `@evk` 与 `@raw/@coeff/@pt`）**：
    - 编译器根据每卡显存预算分配固定 $K$ 个 `!stream.resource<slot>`；
