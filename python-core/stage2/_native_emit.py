@@ -24,7 +24,8 @@ _DTYPES = {'i64': (1, 8), 'ui64': (2, 8), 'f64': (3, 8), 'i32': (4, 4),
 # (i64 args, ref args, i64 results, ref results); all refs here are HOST_VIEW.
 _INT_BUILTINS = {
     'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
-    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4, 'param.load_slot_async': 5,
+    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4,
+    'param.load_slot_async': 5, 'param.load_slot_async_on': 6,
     'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3,
     'hal.fill_rank': 7, 'hal.copy_rank': 8,
     **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)},
