@@ -58,6 +58,25 @@ class MergeGateTest(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertTrue(bad in errors[0] or repr(bad) in errors[0], errors[0])
 
+    def test_arthas_role_allows_only_its_slot(self):
+        self.assertEqual(
+            gate.validate_paths_for_role(
+                ["arthas/fast_ntt/hefra_ext.py", "arthas/fast_ntt/Ntt.cu", "arthas/fast_ntt/sub/Ntt.meta.json"],
+                role="arthas",
+                target="fast_ntt",
+            ),
+            [],
+        )
+        for bad in ("arthas/other/x.cu", "arthas/fast_ntt", "arthas/plan_server/tools.py",
+                    "python-core/layers.py", "extensions/x/y.cpp", "runtime/cuda/rns_dispatch_kernels.cu"):
+            with self.subTest(path=bad):
+                errors = gate.validate_paths_for_role([bad], role="arthas", target="fast_ntt")
+                self.assertEqual(len(errors), 1)
+        for target in (None, "", "plan_server", "bad-name"):
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    gate.validate_paths_for_role([], role="arthas", target=target)
+
     def test_hoist_role_allows_extensions_benchmarks_tests_and_blocks_l0(self):
         self.assertEqual(
             gate.validate_paths_for_role(

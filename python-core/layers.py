@@ -141,6 +141,17 @@ LAYERS: tuple[LayerSpec, ...] = (
         auto_expose_py=False,
         pass_prefix_template="{hyphen}-",
     ),
+    # Arthas integration: opt-in only, never in default/hoisted/packaged builds or wheels;
+    # its own pass/host-function prefixes keep it from colliding with other layers.
+    LayerSpec(
+        directory="arthas",
+        package="arthas",
+        ext_func_prefix_template="arthas_{name}_",
+        default_enabled=False,
+        packaged=False,
+        auto_expose_py=False,
+        pass_prefix_template="arthas-{hyphen}-",
+    ),
 )
 
 

@@ -222,7 +222,7 @@ def test_offline_external_cuda(tmp_path, monkeypatch, sm, fmt):
 @pytest.mark.parametrize('case,match', [
     ('sm', '(?i)SM'), ('format', '(?i)format'), ('packed', '(?i)parameter|slot'), ('access', '(?i)RO|RW|access'),
     ('shared', '(?i)shared'), ('entry', '(?i)entry|export'), ('research', '(?i)research|opt-in'),
-    ('key', '(?i)binding|selector'), ('evk', '(?i)EVK|ciphertext'), ('async', '(?i)queue|async'),
+    ('key', '(?i)binding|selector'), ('evk', '(?i)EVK|ciphertext'),
 ])
 def test_external_cuda_rejections(tmp_path, case, match):
     from hefra.stage2.native import CudaKernel, compile_stage2_cuda
@@ -244,6 +244,28 @@ def test_external_cuda_rejections(tmp_path, case, match):
                             residue_format=U64, kernel_bindings={(key[0], '0'*64) if case == 'key' else key: select},
                             async_queues=case == 'async', allow_research=case != 'research')
     assert not path.exists()
+
+
+@NATIVE
+def test_external_cuda_async_single_gpu(tmp_path):
+    """Opt-in async queues on one GPU: the G=1 ranked planner takes external sites (HDS1 v3)."""
+    from hefra.stage2 import inspect_bundle
+    from hefra.stage2.native import CudaKernel, compile_stage2_cuda
+    s1 = tmp_path/'program.s1'
+    key, _ = _stage1(s1, calls=2)  # external only: no static library, no nvcc
+    sidecar = _sidecar(tmp_path, U64, 0)
+    image = tmp_path/'external_cuda_unary.cu.cubin'
+    image.write_bytes(cubin_fixture(80, 7, [(ENTRY, 2)]))
+
+    def select(call, target):
+        return CudaKernel(image=image, entry=ENTRY, sidecar=sidecar, grid=(1, 1, 1))
+
+    queued = compile_stage2_cuda(s1, tmp_path/'queued.hefra', hw_query=TARGET[80], allow_research=True,
+                                 kernel_bindings={key: select}, async_queues=True)
+    single = compile_stage2_cuda(s1, tmp_path/'single.hefra', hw_query=TARGET[80], allow_research=True,
+                                 kernel_bindings={key: select})
+    (q,), (s,) = (inspect_bundle(b)['plans'].values() for b in (queued, single))
+    assert q['metadata']['resources']['queue_count'] == 3 and s['metadata']['resources']['queue_count'] == 1
 
 
 def _ordered_mesh(directory):

@@ -100,6 +100,20 @@ def validate_paths_for_role(
                     f"Benchmark agent for '{target}' may only modify 'benchmarks/{target}/', "
                     f"but touched: {raw}"
                 )
+    elif role == "arthas":
+        # Arthas writes only its own opt-in slot directory (python-core/layers.py:
+        # default_enabled=False, packaged=False); plan_server is maintained by people.
+        if not target or not _VALID_TARGET.fullmatch(target) or target == "plan_server":
+            raise ValueError(f"Arthas role requires a valid slot --target name, got {target!r}")
+        for raw in paths:
+            normalized = _parse_repo_posix_path(raw)
+            if normalized is None:
+                errors.append(f"Invalid path in diff: {raw!r}")
+                continue
+            if normalized.parts[:2] != ("arthas", target) or len(normalized.parts) < 3:
+                errors.append(
+                    f"Arthas slot '{target}' may only modify 'arthas/{target}/', but touched: {raw}"
+                )
     elif role == "hoist":
         for raw in paths:
             normalized = _parse_repo_posix_path(raw)
@@ -148,8 +162,8 @@ def _run_step(label: str, cmd: list[str], cwd: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--role", required=True, choices=("benchmark", "hoist"))
-    parser.add_argument("--target", help="Benchmark name (required for --role benchmark)")
+    parser.add_argument("--role", required=True, choices=("benchmark", "hoist", "arthas"))
+    parser.add_argument("--target", help="Benchmark name (--role benchmark) or Arthas slot name (--role arthas)")
     parser.add_argument("--base-ref", default="HEAD", help="Git ref to diff against (default: HEAD)")
     parser.add_argument(
         "--working-tree",
@@ -209,6 +223,16 @@ def main(argv: list[str] | None = None) -> int:
             [python, "-B", "-m", "hefra", "--extensions", "hoisted", "--build-only"],
             repo_root,
         )
+        if args.role == "arthas":
+            slot = repo_root / "arthas" / args.target
+            if slot.is_dir() and (any(slot.glob("*.cpp")) or (slot / "hefra_ext.py").is_file()):
+                _run_step(
+                    f"Building default profile + arthas/{args.target}",
+                    [python, "-B", "-m", "hefra", "--extra-ext", f"arthas/{args.target}", "--build-only"],
+                    repo_root,
+                )
+            print("[merge-gate] All checks passed.", flush=True)
+            return 0
         bench_targets = (
             [args.target]
             if args.role == "benchmark"
