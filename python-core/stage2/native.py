@@ -19,7 +19,7 @@ from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
-from ._native_hw import select_target
+from ._native_hw import cuda_queue_count, select_target
 from ._value_names import value_names, value_table
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
@@ -101,8 +101,36 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
     return image, contracts
 
 
+def _link_async_schedule(hal, launches, params, queues):
+    """Link the schedule's ordinal references to the immutable HDS/parameter tables."""
+    from ._native_cuda_kernels import _PERSISTENT
+    from ._native_math import require
+    next_site = sum(initial for initial, *_ in launches)
+    for view in _block(_host(hal)).operations:
+        op = view.operation
+        a = op.attributes
+        if op.name == 'hal.device_queue_param_load':
+            p = int(a['hefra.param'])
+            require(0 <= p < len(params), 'invalid physical parameter ordinal')
+            record = params[p]
+            require((record['scope'], record['key']) == (a['scope'].value, a['key'].value) and
+                    [[int(x) for x in span] for span in a['spans']] == [[0, record['byte_length'], 0]],
+                    'physical load disagrees with parameter table')
+        elif op.name == 'hal.command_buffer_create':
+            first, count = int(a['hefra.first']), int(a['hefra.count'])
+            require(first == next_site and 0 < count <= len(launches) - first, 'invalid inference HDS range')
+            slots = {r-2 for _, site, _, _ in launches[first:first+count]
+                     for r, *_ in site.bindings if 2 <= r < _PERSISTENT}
+            require(slots == set(a['hefra.read_slots']), 'schedule read set disagrees with HDS range')
+            next_site += count
+    require(next_site == len(launches), 'unsubmitted HDS inference sites')
+    return [(initial, site, rank, q if initial else queues[i])
+            for i, (initial, site, rank, q) in enumerate(launches)]
+
+
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
-                 nvcc, async_queues, pack_slabs, num_slots, externals, overrides=None, report=None):
+                 nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue=None, dump_dir=None,
+                 overrides=None, report=None):
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, plan_rank_sites, schedule_async
     from ._native_cuda_kernels import plan_cuda_sites
@@ -157,7 +185,22 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
             result, names, tile_mappings=mappings if packed and plain > 32 else None,
             external_images=external_indices)
-        launches, init, infer = schedule_async(groups, initial, mappings, target)
+        if ranks == 1:
+            # The first HAL is only the logical binding/geometry input. Once physical
+            # slots and sites are known, the scheduled Stream determines all inference
+            # submissions; do not also invoke the legacy fence scheduler here.
+            from ._native_async_stream import scheduled_stream
+            from ._native_async_hal import lower_schedule
+            scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
+                                                         caps, copy_queue=param_copy_queue)
+            if dump_dir is not None:
+                (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
+            physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target))
+            if dump_dir is not None:
+                (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
+            launches = _link_async_schedule(physical_hal, launches, params.parameters, queues)
+        else:
+            launches, init, infer = schedule_async(groups, initial, mappings, target)
 
         def shard_size(ty):
             ct = _info(ty)
@@ -253,7 +296,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    evk_content_ids=None, device=None, collective_domain=None, host_view_contracts=None,
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
-                   kernel_bindings=None, extra_passes=(), kernel_overrides=None, report=None):
+                   kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
+                   extra_passes=(), kernel_overrides=None, report=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     Multi-rank CUDA always uses static HDS1 v3. Small single-device models
@@ -265,6 +309,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     physical slots, an open-time table initializer and, when available, the
     native profile's fused pointwise compiler. ``kernel_dir`` designates the
     static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
+    param_copy_queue selects an explicit logical parameter-transfer queue on a
+    single CUDA device and opts into async scheduling. Invalid queues are rejected.
+    ir_dump_dir optionally receives the logical Stream and, for single-rank async
+    CUDA, the post-packing Stream and HAL inference submission schedules.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel or CudaKernel selectors for this compilation.
 
@@ -307,6 +355,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         raise ValueError('force_single_workgroup is a CPU-only geometry')
     if any(x is not None and type(x) is not bool for x in (pack_slabs, async_queues)):
         raise ValueError('pack_slabs and async_queues must be booleans or None')
+    if param_copy_queue is not None:
+        if (not cuda or len(target.devices) != 1 or async_queues is False or type(param_copy_queue) is not int
+                or not 0 <= param_copy_queue < cuda_queue_count(target)):
+            raise ValueError('param_copy_queue must select an available queue on a single async CUDA device')
+        async_queues = True
+    dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
     with flow.context, ir.Location.unknown():
         owner = ir.FlatSymbolRefAttr.get(target.device)
@@ -347,6 +401,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         # one slab may share one physical slot even in the very same kernel.
         stream = to_stream(flow, ctx, width, params, None if preplan_async else num_slots, slot_bytes, hw=target.limits,
                            force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
+        if dump_dir is not None:
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            (dump_dir / 'logical.stream.mlir').write_text(str(stream) + '\n')
         hal = to_hal(stream)
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
@@ -355,7 +412,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
-                                  async_queues, pack_slabs, num_slots, externals, kernel_overrides, report)
+                                  async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
+                                  kernel_overrides, report)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:

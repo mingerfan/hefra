@@ -430,15 +430,25 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     edge.publish(std::move(next));
   });
 }
-template <bool explicit_slot, bool async = false>
+enum class ParamLoad { ImplicitSlot, Slot, Async, AsyncOn };
+template <ParamLoad mode>
 void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
+    constexpr bool async = mode == ParamLoad::Async || mode == ParamLoad::AsyncOn;
     const auto *args = a->i64_args;
     auto &rank = call_rank<async>(data, args);
     auto &s = *rank.session;
-    auto edge = async ? FenceEdge(s, args[2], args[3]) : FenceEdge(s);
-    uint64_t i = args[0];
-    uint64_t slot = explicit_slot ? uint64_t(args[1]) : i;
+    const uint64_t i = *args++;
+    const uint64_t slot = mode == ParamLoad::ImplicitSlot ? i : uint64_t(*args++);
+    uint32_t queue = 0;
+    if constexpr (mode == ParamLoad::AsyncOn) {
+      const uint64_t requested = *args++;
+      require(requested < s.queue_count, "parameter load queue out of range");
+      queue = static_cast<uint32_t>(requested);
+    } else if constexpr (async) {
+      queue = s.copy_queue();
+    }
+    auto edge = async ? FenceEdge(s, args[0], args[1]) : FenceEdge(s);
     require(i < s.params.size() && slot < rank.slot_count(), "parameter ordinal or slot out of range");
     const auto &param = s.params[i];
     auto dst = rank.root(2 + slot);
@@ -454,7 +464,7 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
       dst = std::move(typed);
     }
     HefraFence next;
-    must(s.store.async_load_spans(rank.device, async ? s.copy_queue() : 0, param, edge.wait, dst, next));
+    must(s.store.async_load_spans(rank.device, queue, param, edge.wait, dst, next));
     edge.publish(std::move(next));
     ++s.stats.parameter_loads;
   });
@@ -522,8 +532,8 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     local.push_back({name("hal.fill"), 4, 0, buffer_op<false, false>, &rank});
     local.push_back({name("hal.copy"), 5, 0, buffer_op<true, false>, &rank});
     local.push_back({name("hal.read_i64"), 2, 1, read_i64, &rank});
-    local.push_back({name("param.load"), 1, 0, load_param_slot<false>, &rank});
-    local.push_back({name("param.load_slot"), 2, 0, load_param_slot<true>, &rank});
+    local.push_back({name("param.load"), 1, 0, load_param_slot<ParamLoad::ImplicitSlot>, &rank});
+    local.push_back({name("param.load_slot"), 2, 0, load_param_slot<ParamLoad::Slot>, &rank});
     local.push_back({name("hal.upload"), 2, 0, view_io<true>, &rank, 1, 0});
     local.push_back({name("hal.download_like"), 2, 0, view_io<false>, &rank, 1, 1});
     if (!scheduled) {
@@ -533,7 +543,8 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   }
   local.push_back({"hal.fence_join", 3, 0, join_slots, &s});
   local.push_back({"hal.fence_await", 1, 0, await_slot, &s});
-  local.push_back({"param.load_slot_async", 5, 0, load_param_slot<true, true>, &s});
+  local.push_back({"param.load_slot_async", 5, 0, load_param_slot<ParamLoad::Async>, &s});
+  local.push_back({"param.load_slot_async_on", 6, 0, load_param_slot<ParamLoad::AsyncOn>, &s});
   local.push_back({"hal.upload_rank", 5, 0, view_io<true, true>, &s, 1, 0});
   local.push_back({"hal.download_like_rank", 4, 0, view_io<false, true>, &s, 1, 1});
   local.push_back({"hal.copy_rank", 8, 0, buffer_op<true, true>, &s});

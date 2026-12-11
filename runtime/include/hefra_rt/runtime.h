@@ -260,8 +260,11 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * param.load_slot(entry,slot) selects the physical parameter slot explicitly.
  * These imports require explicit allowlist grants.
  * The above share a legacy implicit ordering chain. Session-level async
- * dispatch, ranked transfers, param.load_slot_async and hal.collective_async
+ * dispatch, ranked transfers, async parameter loads and hal.collective_async
  * instead take explicit fence indices (0=empty/discard, 1..63 reusable).
+ * param.load_slot_async(rank,entry,slot,wait,signal) uses the copy queue (1
+ * when available, else 0); param.load_slot_async_on(rank,entry,slot,queue,wait,signal)
+ * uses the specified rank-local queue (0 <= queue < plan.resources.queue_count).
  * See the runtime spec for signatures and range grouping semantics.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);

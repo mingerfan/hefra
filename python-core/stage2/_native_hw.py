@@ -28,6 +28,11 @@ class Target:
     replicas: tuple[str, ...] = ()
 
 
+def cuda_queue_count(target):
+    """Number of logical queues actually exported by the CUDA plan (legacy: one)."""
+    return min(3, target.limits.queues) if target is not None else 1
+
+
 def _query_and_placement(query):
     if isinstance(query, (str, PathLike)):
         query = load_query(query)

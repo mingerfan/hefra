@@ -10,6 +10,7 @@ import re
 import struct
 
 from .._native.ffi import serialize_sections
+from ._native_hw import cuda_queue_count
 from ._native_math import require as _require
 from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
@@ -24,7 +25,8 @@ _DTYPES = {'i64': (1, 8), 'ui64': (2, 8), 'f64': (3, 8), 'i32': (4, 4),
 # (i64 args, ref args, i64 results, ref results); all refs here are HOST_VIEW.
 _INT_BUILTINS = {
     'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
-    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4, 'param.load_slot_async': 5,
+    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4,
+    'param.load_slot_async': 5, 'param.load_slot_async_on': 6,
     'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3,
     'hal.fill_rank': 7, 'hal.copy_rank': 8,
     **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)},
@@ -423,7 +425,7 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
     chunks = (4 if target is not None else 1) if entries else 0
     chunk_limit = (4 if target is not None else 1) << 20
     resources = dict(device_kind='cuda', target_sm=sm, arena_alignment=64,
-                     queue_count=min(3, target.limits.queues) if target is not None else 1,
+                     queue_count=cuda_queue_count(target),
                      event_capacity=max(64, 16 * rank_count) if target is not None else 8,
                      arena_bytes=str(arena_bytes), workspace_bytes=str(workspace_bytes),
                      persistent_bytes=str(persistent_bytes), staging_chunks=chunks,

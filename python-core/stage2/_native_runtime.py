@@ -25,7 +25,7 @@ from . import _native_wire as wire
 # separate, explicit allowlist entry even when a plan imports them.
 CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.fill_rank', 'hal.copy_rank',
                        'hal.fence_join', 'hal.fence_await', 'param.load_slot_async', 'hal.dispatch_async',
-                       'hal.dispatch_range_async')
+                       'hal.dispatch_range_async', 'param.load_slot_async_on')
 MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async')
 
 
