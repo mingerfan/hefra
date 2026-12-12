@@ -39,7 +39,8 @@ class AsyncStreamTest(unittest.TestCase):
     def checked_ops(self, mod):
         host, = mod.body.operations
         self.assertEqual(host.operation.name, 'func.func')
-        self.assertEqual(str(host.operation.attributes['function_type']), '() -> ()')
+        self.assertEqual(str(host.operation.attributes['function_type']), '(!stream.timepoint) -> ()')
+        self.upload, = host.regions[0].blocks[0].arguments
         self.assertTrue(mod.operation.verify())
         self.assertTrue(self.ir.Module.parse(str(mod)).operation.verify())
         return contents(host)
@@ -74,7 +75,7 @@ class AsyncStreamTest(unittest.TestCase):
         self.assertEqual([load.operands[1] for load in (a_load, b_load, c_load)],
                          [start.result, start.result, compute[1].result])
         self.assertLess(ops.index(compute[0]), ops.index(b_load))
-        self.assertEqual(compute[0].operands[0], a_load.result)
+        self.assertEqual(set(compute[0].operands[0].owner.operands), {self.upload, a_load.result})
         for i, load in ((1, b_load), (2, c_load)):
             join = compute[i].operands[0].owner
             self.assertEqual(join.name, 'stream.timepoint_join')
@@ -110,7 +111,7 @@ class AsyncStreamTest(unittest.TestCase):
             self.assertEqual(inspect_attr(op.attributes['copy_affinity'])['queues'], [2])
         ex, = get_ops(ops, 'cmd_execute')
         self.assertEqual(list(ex.attributes['hefra.read_slots']), [0, 1])
-        self.assertEqual(set(ex.operands[0].owner.operands), {v.result for v in loads})
+        self.assertEqual(set(ex.operands[0].owner.operands), {self.upload, *(v.result for v in loads)})
         roots = get_ops(ops, 'resource_alloc')
         self.assertEqual([(int(v.attributes['alloc_id']), int(v.attributes['length'])) for v in roots],
                          [(2, 64), (3, 64), (4, 64), (0xffffffff, 20)])
@@ -138,7 +139,7 @@ class AsyncStreamTest(unittest.TestCase):
         ex, = get_ops(ops, 'cmd_execute')
         self.assertEqual(len(contents(ex)), 2)
         self.assertEqual(list(ex.attributes['hefra.read_slots']), [])
-        self.assertEqual(ex.operands[0].owner.name, 'stream.timepoint_immediate')
+        self.assertEqual(ex.operands[0], self.upload)
 
     def test_link_to_immutable_bundle_tables(self):
         from hefra.stage2._native_async_hal import lower_schedule

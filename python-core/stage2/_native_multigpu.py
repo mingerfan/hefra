@@ -7,7 +7,7 @@ layout: an entire extended polynomial on exactly one rank. These layouts are
 properties of definitions, NOT offsets, types, or kernel ordinals.
 """
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ._external_cuda import LinkedCudaEntry, LocalCudaCall
 from ._native_cuda_kernels import _ARITH, _ALIGN, _PERSISTENT, _Planner, _sub, plan_cuda_sites, slot_schedule
@@ -542,83 +542,3 @@ def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
     views = {(i, j): [(2 + mapping[index[p]], sites[i][-1][j][1], off, n) for off, n in slices[p]]
              for i, (row, mapping) in enumerate(zip(operands, mappings, strict=True)) for j, p in row.items()}
     return views, mappings, caps
-
-
-@dataclass(eq=False, slots=True)
-class _Residency:
-    param: int
-    slot: int
-    previous: object
-    first: int
-    last: int
-    ranks: set = field(default_factory=set)
-
-
-def schedule_async(groups, init, mappings, target):
-    """Batch static sites until a real dependency (collective or new slot version).
-
-    Fence 0 is never signaled, 1 chains compute, 2 is a temporary, and
-    3+slot carries the joined ready events for all ranks using that version.
-    Each replacement is submitted immediately after the batch containing the
-    previous version's LAST reader. At that point fence 1 *is* exactly its
-    last-use fence, not a global barrier; unrelated batches needn't finish.
-    """
-    sites, blocks, versions, resident = [], [], [], {}
-
-    def launch(initializing, rank, site):
-        require(site.shared <= target.limits.shared_mem_per_block, 'CUDA launch exceeds shared memory capacity')
-        sites.append((initializing, site, rank, 0))
-
-    for _, rank, site in init:
-        launch(True, rank, site)
-    init_order = [('hal.dispatch_range_async', 0, len(init), 0, 1)] if init else []
-    for group, mapping in zip(groups, mappings, strict=True):
-        physical = {s: p for p, s in mapping.items()}
-        for op, *args in group:
-            if op != 'launch':
-                symbol = {'collective': 'hal.collective_async', 'fill': 'hal.fill_rank'}[op]
-                blocks.append([symbol, *args])
-                continue
-            rank, site = args
-            slots = sorted({r-2 for r, *_ in site.bindings if 2 <= r < _PERSISTENT})
-            fresh = any(s not in resident or resident[s].param != physical[s] for s in slots)
-            if fresh or not blocks or blocks[-1][0] != 'hal.dispatch_range_async':
-                blocks.append(['hal.dispatch_range_async', len(sites), 0])
-            block = len(blocks) - 1
-            blocks[block][2] += 1
-            for s in slots:
-                v = resident.get(s)
-                if v is None or v.param != physical[s]:
-                    v = _Residency(physical[s], s, v, block, block)
-                    resident[s] = v
-                    versions.append(v)
-                v.last = block
-                v.ranks.add(rank)
-            launch(False, rank, site)
-
-    loads, joins = defaultdict(list), defaultdict(list)
-    for v in versions:
-        # On first load prefetch before an intervening synchronous collective,
-        # but after the preceding compute submit (staging a slab may block on
-        # pinned-ring backpressure). For reuse the old reader defines the edge.
-        i = v.first
-        if v.previous is not None:
-            i = v.previous.last + 1
-        else:
-            while i and blocks[i-1][0] != 'hal.dispatch_range_async':
-                i -= 1
-        loads[i].append(v)
-        joins[v.first].append(3 + v.slot)
-    order = []
-    for i, cmd in enumerate(blocks):
-        for v in loads[i]:
-            ready = 3 + v.slot
-            for j, r in enumerate(sorted(v.ranks)):
-                order.append(('param.load_slot_async', r, v.param, v.slot, int(v.previous is not None),
-                              2 if j else ready))
-                if j:
-                    order.append(('hal.fence_join', ready, ready, 2))
-        for ready in joins[i]:
-            order.append(('hal.fence_join', 1, 1, ready))
-        order.append((*cmd, 1, 1))
-    return sites, init_order, order

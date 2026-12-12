@@ -131,25 +131,21 @@ def test_padded_views_preserve_component_stride(limbs, ranks):
 
 def test_prefetch_waits_only_on_the_previous_reader():
     from types import SimpleNamespace
-    from hefra.stage2._native_multigpu import schedule_async
-    t = SimpleNamespace(limits=SimpleNamespace(shared_mem_per_block=0))
+    from hefra.stage2._native_async_schedule import schedule
+    t = SimpleNamespace(devices=('gpu0', 'gpu1'), limits=SimpleNamespace(shared_mem_per_block=0))
     def reads(slot):
         return [('launch', r, SimpleNamespace(bindings=[(2+slot, 2, 0, 64)], shared=0)) for r in (0, 1)]
     # Read A in slot 0; load B into free slot 1; read A again; only now
     # may the copy queue overwrite slot 0 with C. Both ranks must signal.
-    _, _, cmds = schedule_async([reads(0), reads(1), reads(0), reads(0)], [],
-                                 [{10: 0}, {11: 1}, {10: 0}, {12: 0}], t)
-    dispatch = [i for i, c in enumerate(cmds) if c[0] == 'hal.dispatch_range_async']
-    loads = [(i, c) for i, c in enumerate(cmds) if c[0] == 'param.load_slot_async']
-    assert len(dispatch) == 3 and len(loads) == 6
-    for i, (_, rank, param, slot, wait, sig) in loads:
-        assert sig and rank in (0, 1)
-        if param == 11:
-            assert dispatch[0] < i < dispatch[1] and slot == 1 and wait == 0
-        elif param == 12:
-            assert dispatch[1] < i < dispatch[2] and slot == 0 and wait == 1
-    assert not any(c[0] == 'hal.fence_await' for c in cmds)
-    assert ('hal.fence_join', 1, 1, 4) in cmds  # compute waits for both ranks' B load
+    tasks, terminal, _, _ = schedule([reads(0), reads(1), reads(0), reads(0)], [],
+                                     [{10: 0}, {11: 1}, {10: 0}, {12: 0}], t,
+                                     [dict(byte_length=64)]*13, [64, 64], [])
+    for rank in (0, 1):
+        load_a, a, load_b, ba, load_c, c = [task for task in tasks if task.rank == rank]
+        assert [load.args for load in (load_a, load_b, load_c)] == [(0, 10), (1, 11), (0, 12)]
+        assert not load_a.waits and not load_b.waits and load_c.waits == (ba,)
+        assert a.waits == (None, load_a) and ba.waits == (a, load_b) and ba.args[1] == 2
+        assert c.waits == (ba, load_c) and c in terminal
 
 
 @pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native Stage 1 artifact')

@@ -113,7 +113,7 @@ def _link_async_schedule(hal, launches, params, queues):
             require((record['scope'], record['key']) == (a['scope'].value, a['key'].value) and
                     [[int(x) for x in span] for span in a['spans']] == [[0, record['byte_length'], 0]],
                     'physical load disagrees with parameter table')
-        elif op.name == 'hal.command_buffer_create':
+        elif op.name == 'hal.command_buffer_create' and 'hefra.first' in a:
             first, count = int(a['hefra.first']), int(a['hefra.count'])
             require(first == next_site and 0 < count <= len(launches) - first, 'invalid inference HDS range')
             slots = {r-2 for _, site, _, _ in launches[first:first+count]
@@ -128,7 +128,7 @@ def _link_async_schedule(hal, launches, params, queues):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir):
     from ._native_kernels import _info
-    from ._native_multigpu import bind_parameters, plan_rank_sites, schedule_async
+    from ._native_multigpu import bind_parameters, plan_rank_sites
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
     from ._external_cuda import LinkedCudaEntry
@@ -183,22 +183,19 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
             result, names, tile_mappings=mappings if packed and plain > 32 else None,
             external_images=external_indices)
-        if ranks == 1:
-            # The first HAL is only the logical binding/geometry input. Once physical
-            # slots and sites are known, the scheduled Stream determines all inference
-            # submissions; do not also invoke the legacy fence scheduler here.
-            from ._native_async_stream import scheduled_stream
-            from ._native_async_hal import lower_schedule
-            scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
-                                                         caps, copy_queue=param_copy_queue)
-            if dump_dir is not None:
-                (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
-            physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target))
-            if dump_dir is not None:
-                (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
-            launches = _link_async_schedule(physical_hal, launches, params.parameters, queues)
-        else:
-            launches, init, infer = schedule_async(groups, initial, mappings, target)
+        # The first HAL supplies logical bindings/geometry. Only the scheduled
+        # Stream determines inference submissions, for one or many ranks.
+        from ._native_async_stream import scheduled_stream
+        from ._native_async_hal import lower_schedule
+        scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
+                                                     caps, copy_queue=param_copy_queue, hcg=hcg)
+        if dump_dir is not None:
+            (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
+        physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target),
+                                                     launches=launches, hcg=hcg, target=target)
+        if dump_dir is not None:
+            (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
+        launches = _link_async_schedule(physical_hal, launches, params.parameters, queues)
 
         def shard_size(ty):
             ct = _info(ty)
@@ -288,8 +285,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
     param_copy_queue selects an explicit logical parameter-transfer queue on a
     single CUDA device and opts into async scheduling. Invalid queues are rejected.
-    ir_dump_dir optionally receives the logical Stream and, for single-rank async
-    CUDA, the post-packing Stream and HAL inference submission schedules.
+    ir_dump_dir optionally receives the logical Stream and, for async CUDA,
+    the post-packing Stream and HAL schedules in target rank order.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel or CudaKernel selectors for this compilation.
     """

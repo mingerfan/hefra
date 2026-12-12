@@ -31,13 +31,14 @@ def execute(name, first, wait, slots, *, queue='#compute'):
 
 def program(*ops, output):
     return ('#copy = #flow.device_affinity<@g,[2]>\n#compute = #flow.device_affinity<@g,[1]>\n'
-            '!slot = !stream.resource<slot>\nmodule { func.func @infer() {\n'
+            '!slot = !stream.resource<slot>\nmodule { func.func @infer(%upload: !stream.timepoint) {\n'
             '%start = stream.timepoint_immediate\n%n = arith.constant 1:index\n%z = arith.constant 0:index\n' +
             '\n'.join(ops) + f'\nstream.timepoint_await %{output}\nreturn\n}} }}')
 
 
 def example(copy_wait='start'):
-    return program(alloc(0), alloc(1), load('a', 4, 0), execute('A', 3, 'a', [0]),
+    return program(alloc(0), alloc(1), load('a', 4, 0), '%ready = stream.timepoint_join(%upload, %a)',
+                   execute('A', 3, 'ready', [0]),
                    load('b', 5, 1, copy_wait), '%j = stream.timepoint_join(%A, %b)',
                    execute('BA', 4, 'j', [1, 0]), load('c', 6, 0, 'BA'),
                    execute('C', 6, 'c', [0]), output='C')
@@ -111,6 +112,7 @@ class AsyncHALTest(unittest.TestCase):
     def test_reject_missing_edges_or_unfaithful_ranges(self):
         text = example()
         for old, new, error in (
+                ('await(%ready)', 'await(%a)', 'uploads'),
                 ('%s0, %BA', '%s0, %A', 'last reader'),
                 ('await(%c)', 'await(%BA)', 'wait for slot load'),
                 ('await(%j)', 'await(%b)', 'previous compute submission'),
@@ -128,7 +130,7 @@ class AsyncHALTest(unittest.TestCase):
     def test_compute_without_loads(self):
         # A plain arena binding (rather than an immutable slot) needs only
         # the host upload dependency; no join or host synchronization.
-        text = program(alloc(0), execute('done', 0, 'start', [0]), output='done')
+        text = program(alloc(0), execute('done', 0, 'upload', [0]), output='done')
         text = text.replace('resource<slot>', 'resource<transient>').replace('alloc_id=2', 'alloc_id=0')
         text = text.replace('hefra.read_slots=array<i32:0>', 'hefra.read_slots=array<i32>')
         _, commands, sites = self.compile(text)
@@ -139,14 +141,16 @@ class AsyncHALTest(unittest.TestCase):
         text = program(alloc(0), load('a', 0, 0), load('b', 1, 0), execute('B', 0, 'b', [0]), output='B')
         with self.assertRaisesRegex(ValueError, 'previous load'):
             self.compile(text)
-        text = program(alloc(0), alloc(1), load('a', 0, 0), load('b', 1, 1), execute('B', 0, 'b', [1]), output='B')
+        text = program(alloc(0), alloc(1), load('a', 0, 0), load('b', 1, 1),
+                       '%ready = stream.timepoint_join(%upload, %b)', execute('B', 0, 'ready', [1]), output='B')
         with self.assertRaisesRegex(ValueError, 'outstanding parameter loads'):
             self.compile(text)
 
     def test_long_chain_reuses_fences_but_preserves_a_live_fork(self):
         # Retain the first compute across many reuses. Loading the free slot
         # is allowed to depend on d0 alone, NOT the most recent compute.
-        ops = [alloc(0), alloc(1), load('a', 0, 0), execute('d0', 0, 'a', [0])]
+        ops = [alloc(0), alloc(1), load('a', 0, 0), '%ready = stream.timepoint_join(%upload, %a)',
+               execute('d0', 0, 'ready', [0])]
         for i in range(1, 101):
             ops.append(execute(f'd{i}', i, f'd{i - 1}', [0]))
         ops += [load('b', 1, 1, 'd0'), '%both = stream.timepoint_join(%d100, %b)',
@@ -164,7 +168,7 @@ class AsyncHALTest(unittest.TestCase):
         def wide(n):
             slots = range(n)
             ops = [alloc(s) for s in slots] + [load(f'p{s}', s, s) for s in slots]
-            ops += ['%join = stream.timepoint_join(' + ','.join(f'%p{s}' for s in slots) + ')',
+            ops += ['%join = stream.timepoint_join(%upload,' + ','.join(f'%p{s}' for s in slots) + ')',
                     execute('done', 0, 'join', slots)]
             return program(*ops, output='done')
         _, commands, _ = self.compile(wide(62))
