@@ -3,9 +3,14 @@
     python tests/test_m2_multigpu_golden.py --export-multigpu DIR --suite all --target-sm 70 --wrong-sm 80
     python3 -IS DIR/test_m2_multigpu_golden.py --verify-exported DIR --runtime-lib LIB --report-json results.json
 
+Opt-in sharded keyswitch and two-input compute/broadcast profiling packs:
+    python tests/test_m2_multigpu_golden.py --export-multigpu DIR --target-sm 80 --skip-wrong-sm --m2-ranks 8 --m2-compute --no-fuse
+    python3 -IS DIR/test_m2_multigpu_golden.py --verify-exported DIR --runtime-lib LIB --case m2_compute_u64_8x_p2p
+
 DIR (including the CKKS client for benchmark packs) and LIB must be trusted
 publisher inputs. No compiler, site-packages, or other source files are used
-by the verifier. Each session is opened once and invoked twice.
+by the verifier. Each session is opened once with one warmup and --repeat
+checked steady invocations (default 1). JSON includes samples and the median.
 """
 import argparse
 from array import array
@@ -18,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+from statistics import median
 import struct
 import sys
 import tempfile
@@ -26,6 +32,9 @@ SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parent.parent
 U32, U64 = 'canonical_u32_le', 'canonical_u64_le'
 _WORD = {U32: ('I', 7), U64: ('Q', 2)}  # array typecode, HefraHostDType
+_M2_RANKS = (2, 3, 4, 8)
+_M2_TRANSPORTS = ('p2p', 'host_staged')
+_M2_ADD_STEPS = 8
 
 # Caller approvals, not parsed imports and not supplied by the manifest.
 CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.fill_rank', 'hal.copy_rank',
@@ -306,7 +315,7 @@ def _check_view(v, tag, count, width):
 _TRAFFIC = ('h2d_bytes', 'd2h_bytes', 'collective_p2p_bytes', 'collective_d2h_bytes', 'collective_h2d_bytes')
 
 
-def _run_session_twice(lib, root, row, uuids, inputs, *, expected=None, mount_paths=None):
+def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None):
     """Return (logical output residue array, post-close counters + steady invoke metrics).
 
     `inputs` and optional `expected` are unpadded logical word arrays. Inputs
@@ -334,8 +343,8 @@ def _run_session_twice(lib, root, row, uuids, inputs, *, expected=None, mount_pa
                 assert refs[i] and view.writable
                 _check_view(view, tag, len(v), width)
                 ct.memmove(view.data, v.buffer_info()[0], view.byte_length)
-            reference = expected
-            for n in (1, 2):
+            reference, samples = expected, []
+            for n in range(1, repeat+2):
                 _check(lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args)), 'invoke ' + row['bundle'])
                 parts = []
                 for i, handle in enumerate(out):
@@ -354,6 +363,8 @@ def _run_session_twice(lib, root, row, uuids, inputs, *, expected=None, mount_pa
                 steady_ms = (after.invocation_wall_ns - previous.invocation_wall_ns) / 1e6
                 traffic = {k: getattr(after, k) - getattr(previous, k) for k in _TRAFFIC}
                 assert steady_ms > 0 and min(traffic['h2d_bytes'], traffic['d2h_bytes']) > 0
+                if n > 1:  # exclude the first invocation and Session creation
+                    samples.append(steady_ms)
                 assert after.dispatch_submissions > previous.dispatch_submissions
                 if row.get('suite') == 'async_overlap':
                     assert after.parameter_loads - previous.parameter_loads >= row['slab_count'] > 1
@@ -361,7 +372,7 @@ def _run_session_twice(lib, root, row, uuids, inputs, *, expected=None, mount_pa
                                        ('collective_h2d_bytes', 1)]:
                     if after.transport != transport:
                         assert traffic[key] == 0, (row['bundle'], key, traffic[key])
-                    elif row.get('suite') in ('m2', 'b1', 'b2', 'b3') and after.rank_count > 1:
+                    elif row.get('suite') in ('m2', 'm2_compute', 'b1', 'b2', 'b3') and after.rank_count > 1:
                         assert traffic[key] > 0, (row['bundle'], key, traffic[key])
                 previous = after
         finally:
@@ -369,9 +380,9 @@ def _run_session_twice(lib, root, row, uuids, inputs, *, expected=None, mount_pa
                 if handle:
                     lib.hefra_vm_ref_release(handle)
         _check(lib.hefra_session_close(session), 'close')
-        closed = _inspect(lib, session, row, 2, closed=True)
+        closed = _inspect(lib, session, row, repeat+1, closed=True)
     stats = {k: getattr(closed, k) for k, _ in closed._fields_}
-    stats.update(steady_exec_ms=steady_ms, steady_bytes=traffic)
+    stats.update(steady_exec_ms=median(samples), steady_samples_ms=samples, steady_bytes=traffic)
     return actual, stats
 
 
@@ -436,7 +447,7 @@ def _metrics(name, seg, stats):
           f"{stats['steady_exec_ms']:14.3f} {stats['reserved_vram_bytes']:14d} {traffic}  {comparison}", flush=True)
 
 
-def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks):
+def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
     segments = row['segments']
     assert len(segments) == (7 if row['suite'] == 'b3' else 1)
     slots = row['input']
@@ -454,8 +465,8 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks):
             paths = _benchmark_mounts(root, seg, client, cache)
             # P02: encrypt the *actual* previous decryption, not the plaintext reference.
             encrypted = client.encrypt(slots, basis, scale, nonce=i)
-            actual, stats = _run_session_twice(lib, root, exe, _gpus(seg['target_sm'], seg['ranks']),
-                                                [encrypted], mount_paths=paths)
+            actual, stats = _run_session(lib, root, exe, _gpus(seg['target_sm'], seg['ranks']),
+                                         [encrypted], mount_paths=paths, repeat=repeat)
             slots = client.decrypt(actual, out_basis, out_scale, ncomp=2)
         finally:
             client.close()
@@ -492,13 +503,17 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks):
     return summary
 
 
-def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None):
+def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, repeat=1):
     if not __debug__:
         raise RuntimeError('verification requires enabled assertions; do not use -O')
     root, runtime_lib = Path(root).resolve(strict=True), str(Path(runtime_lib).resolve(strict=True))
     manifest = json.loads((root / 'manifest.json').read_bytes())
     rows = manifest['cases']
     assert manifest['version'] == 1 and rows
+    if case is not None:
+        rows = [row for row in rows if row['name'] == case]
+        if len(rows) != 1:
+            raise ValueError(f'expected exactly one exported case named {case!r}')
     lib = _library(runtime_lib)
     report = dict(version=1, cases=[], negatives=[])
     print('Case                         Target                 Ranks Transport   Catalog          '
@@ -508,29 +523,32 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None):
         ckks = None
         for row in rows:
             suite = row['suite']
-            if suite in ('m2', 'async_overlap'):
-                if suite == 'm2':
-                    assert row['ranks'] in (2, 3) and row['transport'] in (1, 2)
+            if suite in ('m2', 'm2_compute', 'async_overlap'):
+                if suite != 'async_overlap':
+                    assert row['ranks'] in _M2_RANKS and row['transport'] in (1, 2)
                 uuids = _gpus(row['target_sm'], row['ranks'])
                 code = _WORD[row['residue_format']][0]
                 inputs = [array(code, _pack_path(root, p).read_bytes()) for p in row['inputs']]
                 want = _pack_path(root, row['expected']).read_bytes()
                 assert want == _pack_path(root, row['cpu_expected']).read_bytes(), 'CPU != Oracle'
-                _, stats = _run_session_twice(lib, root, row, uuids, inputs, expected=array(code, want))
+                _, stats = _run_session(lib, root, row, uuids, inputs, expected=array(code, want), repeat=repeat)
                 _metrics(row['name'], row, stats)
                 report['cases'].append(dict(stats, name=row['name'], suite=suite, target_sm=row['target_sm'],
                                             residue_format=row['residue_format']))
             elif suite in ('b1', 'b2', 'b3'):
                 if ckks is None:
                     ckks = _ckks_module(root)
-                report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks))
+                report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat))
             else:
                 raise ValueError(f'unknown golden suite: {suite!r}')
     m2 = next((row for row in rows if row['suite'] == 'm2'), None)
-    if m2 is not None:
+    if m2 is not None and case is None:
         wrong = manifest['wrong_sm']
-        assert wrong['target_sm'] != m2['target_sm']
-        for fault in ('wrong_sm', 'tamper', 'digest', 'dup_uuid', 'bad_uuid', 'allowlist'):
+        faults = ['tamper', 'digest', 'dup_uuid', 'bad_uuid', 'allowlist']
+        if wrong is not None:
+            assert wrong['target_sm'] != m2['target_sm']
+            faults.insert(0, 'wrong_sm')
+        for fault in faults:
             row = wrong if fault == 'wrong_sm' else m2
             # Bind the known GOOD host UUID(s) even to the bundle for the wrong SM.
             with _opened(lib, root, row, _gpus(m2['target_sm'], row['ranks']), {}, fault=fault):
@@ -557,18 +575,38 @@ def _m2_target(work, sm, ranks, transport):
     if ranks == 1:
         assert transport is None
         return TARGET[sm]
-    assert ranks in (2, 3) and transport in ('p2p', 'host_staged')
+    assert ranks in _M2_RANKS and transport in _M2_TRANSPORTS
     suffix = '_staged' if transport == 'host_staged' else ''
     mesh = ROOT / 'targets' / f'{ranks}x_v100_pcie{suffix}.toml'
-    if sm == 70:
+    if sm == 70 and mesh.is_file():
         return mesh
-    # No checked-in sm80 mesh. Retarget the SAME directed links and rank
-    # order, retaining conservative resource bounds; never downgrade P2P.
-    assert sm == 80
-    target = work / f'{mesh.stem}.sm80.toml'
-    text = mesh.read_text()
-    assert text.count('"cuda-sm70"') == ranks
-    target.write_text(text.replace('"cuda-sm70"', '"cuda-sm80"'))
+    target = work / f'{ranks}x_sm{sm}_{transport}.toml'
+    if ranks in (2, 3):
+        # Retain the existing conservative SM80 test meshes.
+        assert sm == 80
+        text = mesh.read_text()
+        assert text.count('"cuda-sm70"') == ranks
+        target.write_text(text.replace('"cuda-sm70"', '"cuda-sm80"'))
+        return target
+    # Replicate the checked-in GPU limits and both host links. The P2P
+    # contract requires *every* directed pair; no implicit staged fallback.
+    _, cpu, gpu, *host_links = TARGET[sm].read_text().strip().split('\n\n')
+    members = [f'gpu{i}' for i in range(ranks)]
+    blocks = [f'schema_version = 1\nname = "{target.stem}"\nspmd_multi_node = false', cpu]
+    blocks.extend(gpu.replace('gpu0', dev) for dev in members)
+    blocks.append(f'[[collective_domains]]\nid = "gpu_mesh"\nordered_members = {json.dumps(members)}\n'
+                  f'transport = "{transport}"')
+    peer = transport == 'p2p'
+    link = 'pcie' if peer else 'host_staged'
+    profile = ('pcie4_x16' if sm == 80 else 'pcie3_pix_x16') if peer else 'host_staged'
+    for src in members:
+        blocks.extend(link.replace('gpu0', src) for link in host_links)
+        for dst in members:
+            if src != dst:
+                blocks.append(f'[[links]]\nsrc = "{src}"\ndst = "{dst}"\n'
+                              f'transport = "{link}"\n'
+                              f'peer_access = {json.dumps(peer)}\nprofile_key = "{profile}"')
+    target.write_text('\n\n'.join(blocks) + '\n')
     return target
 
 
@@ -579,17 +617,27 @@ def _m2_masks(overlap):
     return [tuple(v * i / 32 for v in WEIGHTS) for i in range(1, 7 if overlap else 2)]
 
 
-def _m2_trace(s1, fmt, overlap):
+def _m2_wide_fields(fmt, n):
+    from benchmarks._native_dsl_engine import _ntt_primes
+    # Keep at least eight working rows *after* rescale. One digit per
+    # working prime makes every rank contribute to both exact reductions.
+    drop = 2 if fmt == U32 else 1
+    q = _ntt_primes(n, 30 if fmt == U32 else 45, 8 + drop)
+    p = _ntt_primes(n, 29 if fmt == U32 else 55, 2)
+    levels = tuple(q[:i] for i in range(drop, len(q) + 1, drop))
+    return n, q, p, levels, tuple((m,) for m in q)
+
+
+def _m2_trace(s1, fmt, overlap, *, wide=False):
     import struct
     from hefra.dsl.native import fhe, fhe_func
     from hefra.stage1.native import CryptoContext, Profile, compile_stage1
     from test_m0_golden import WEIGHTS, _divisor
     from test_m1_gpu_golden import U32, _fields
-    fields = _fields('x4_u32' if fmt == U32 else 'x4_u64')
-    # Even on the single-prime catalog all THREE ranks own nonempty digits
-    # during the top-level switch. The u32 route drops two different ranks'
-    # limbs on rescale. Use full, non-diagonal RLWE switch keys for both.
-    if fmt != U32:
+    fields = _m2_wide_fields(fmt, 8) if wide else _fields('x4_u32' if fmt == U32 else 'x4_u64')
+    # Even on the original single-prime catalog all THREE ranks own nonempty
+    # digits during the top-level switch. Use full RLWE switch keys for both.
+    if not wide and fmt != U32:
         fields = (*fields[:-1], tuple((q,) for q in fields[1]))
     masks = _m2_masks(overlap)
 
@@ -609,19 +657,25 @@ def _m2_trace(s1, fmt, overlap):
     return fields
 
 
+def _m2_scales(levels):
+    from test_m0_golden import _divisor
+    scales = [_divisor(levels, 1)]
+    for i in range(1, len(levels)):
+        scales.append(math.sqrt(_divisor(levels, i) * scales[-1]))
+    return scales
+
+
 def _m2_vectors(fields, overlap):
     from dataclasses import replace
-    from math import sqrt
     from oracle import ckks
     from oracle.crypto_context import CryptoContext
     from oracle.rns_math import poly_add
     from test_m0_golden import WEIGHTS, _divisor, _flatten
     ctx = CryptoContext(*fields)
     levels = ctx.basis_at_level
-    middle = _divisor(levels, 1)
-    top = sqrt(_divisor(levels, 2) * middle)
+    middle, top = _m2_scales(levels)[-2:]
     sk = ckks.keygen(ctx, 17)
-    x = ckks.encrypt((-.25+.0625j, .125j, -.1875j, .0625-.125j), levels[2], top, sk, ctx, 23)
+    x = ckks.encrypt((-.25+.0625j, .125j, -.1875j, .0625-.125j), levels[-1], top, sk, ctx, 23)
     z, keys = x, []
     if not overlap:
         relin, rot = ckks.evk_gen_relin(sk, ctx, 31), ckks.evk_gen_rot(-1, sk, ctx, 37)
@@ -633,23 +687,84 @@ def _m2_vectors(fields, overlap):
         pt = ckks.encode_pt(bias, z.basis, z.scale, ctx=ctx)
         z = replace(z, components=(poly_add(z.components[0], pt), z.components[1]))
     if overlap:
-        s = _divisor(levels, 2) * middle / z.scale
+        s = _divisor(levels, len(levels) - 1) * middle / z.scale
         z = ckks.rescale_next(ckks.mul_plain(z, ckks.encode_pt(WEIGHTS, z.basis, s, ctx=ctx), s))
     return _flatten(x.components), _flatten(z.components), keys
 
 
-def _m2_fixture(root, work, fmt, *, overlap=False):
+def _m2_compute(s1, fmt):
+    """Two live branches: rescale x (broadcast) and independently add y.
+
+    The branches meet only at the checked sum. This is a profiling workload,
+    not evidence of measured overlap; use the CUDA timeline for that.
+    """
+    from dataclasses import replace
+    from random import Random
+    from hefra.dsl.native import fhe, fhe_func
+    from hefra.stage1.native import CryptoContext, Profile, compile_stage1
+    from oracle import ckks
+    from oracle.crypto_context import CryptoContext as OracleContext
+    from oracle.rns_math import Poly, ntt
+    from test_m0_golden import _divisor, _flatten
+    log_n = 14
+    fields = _m2_wide_fields(fmt, 1 << log_n)
+    n, q, _, levels, _ = fields
+    divisor = _divisor(levels, len(levels) - 1)
+
+    @fhe_func(logN=log_n, input_bounds={'x': .5, 'y': .5})
+    def program(x: fhe.Ciphertext, y: fhe.Ciphertext):
+        # Materialize the independent operand before x's scratch is reused.
+        # Keep two terms live in the add chain after rescale in source order
+        # so some adds can move across the last broadcast without aliasing it.
+        u = v = fhe.mod_drop(y, len(levels) - 2)
+        raw = fhe.const_raw('quarter', data=struct.pack('<d', .25) * (n // 2), shape=(n // 2,))
+        z = fhe.rescale_next(fhe.mul_plain(x, fhe.encode(raw, scale=divisor)))
+        for _ in range(_M2_ADD_STEPS):
+            u, v = v, v + u
+        return z + v
+
+    ctx = CryptoContext(*fields, 'dual' if fmt == U32 else 'single', 'test-only-ternary')
+    profile = Profile(bottom_scale=_divisor(levels, 1))
+    compile_stage1(program, s1, context=ctx, profile=profile)
+    scale = _m2_scales(levels)[-1]
+    oracle = OracleContext(*fields)
+    sk = ckks.keygen(oracle, 17)
+    secret = ntt(Poly.from_coeffs(sk.coeffs, q, oracle))
+
+    def encrypt(value, seed):
+        # As in M1's large oracle, avoid the quadratic slot embedding, not
+        # the full RLWE samples. A constant slot vector is exactly DC.
+        pt = ntt(Poly.from_coeffs((round(scale * value),) + (0,) * (n - 1), q, oracle))
+        return ckks.Ciphertext(ckks._rlwe(pt, secret, Random(seed)), scale, sk.keyset)
+
+    x, y = encrypt(.125, 23), encrypt(-.0625, 29)
+    weight = ntt(Poly.from_coeffs((round(divisor * .25),) + (0,) * (n - 1), q, oracle))
+    z = ckks.rescale_next(ckks.mul_plain(x, weight, divisor))
+    assert abs(z.scale - scale) <= 8 * 2**-52 * scale
+    u = v = ckks.mod_drop(y, z.basis)
+    for _ in range(_M2_ADD_STEPS):
+        u, v = v, ckks.add(v, u)
+    out = ckks.add(z, replace(v, scale=z.scale))
+    return fields, [_flatten(x.components), _flatten(y.components)], _flatten(out.components)
+
+
+def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False):
     """Compile M0 once per logical case, not once per target. Never use GPU answers as goldens."""
     from hashlib import sha256
     from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
     from test_m0_golden import BUILTINS, _evk_blob
     from test_m1_gpu_golden import _words
-    stem = ('overlap' if overlap else 'keyswitch') + '-' + fmt
+    stem = ('compute' if compute else 'overlap' if overlap else 'keyswitch') + '-' + fmt
     src = work / stem
     src.mkdir(parents=True)
     s1 = src / 'program.s1'
-    fields = _m2_trace(s1, fmt, overlap)
-    x, expected, keys = _m2_vectors(fields, overlap)
+    if compute:
+        fields, inputs, expected = _m2_compute(s1, fmt)
+        keys = []
+    else:
+        fields = _m2_trace(s1, fmt, overlap, wide=wide)
+        x, expected, keys = _m2_vectors(fields, overlap)
+        inputs = [x]
     ids, mounts = {}, {}
     keydir = root / 'm2-evks'
     keydir.mkdir(exist_ok=True)
@@ -662,7 +777,7 @@ def _m2_fixture(root, work, fmt, *, overlap=False):
     options = dict(residue_format=fmt, evk_content_ids=ids, encode_route='coeff' if overlap else 'pt')
     store = src / 'cpu-params'
     cpu = compile_stage2_cpu(s1, src / 'cpu.hefra', param_store_dir=store, **options)
-    words, _, info = run_cpu_bundle(cpu, x, bundle_sha256=sha256(cpu.read_bytes()).digest(),
+    words, _, info = run_cpu_bundle(cpu, *inputs, bundle_sha256=sha256(cpu.read_bytes()).digest(),
                                     residue_format=fmt, allowlist=BUILTINS, output_words=len(expected),
                                     mounts=mounts, param_store_dir=store)
     assert info.invocations_completed == 1 and info.validation_bytes_read == info.live_allocations == 0
@@ -676,9 +791,10 @@ def _m2_fixture(root, work, fmt, *, overlap=False):
         return str(path.relative_to(root))
 
     n = fields[0]
-    assert len(x) == 2 * n * len(fields[3][-1]) and len(expected) == 2 * n * len(fields[3][-2])
-    row = dict(suite='async_overlap' if overlap else 'm2', N=n, residue_format=fmt,
-               input_limbs=[len(fields[3][-1])], output_limbs=len(fields[3][-2]), inputs=[save('x', x)],
+    assert all(len(v) == 2 * n * len(fields[3][-1]) for v in inputs) and len(expected) == 2 * n * len(fields[3][-2])
+    row = dict(suite='m2_compute' if compute else 'async_overlap' if overlap else 'm2', N=n, residue_format=fmt,
+               input_limbs=[len(fields[3][-1])] * len(inputs), output_limbs=len(fields[3][-2]),
+               inputs=[save(label, v) for label, v in zip('xy', inputs)],
                expected=save('oracle', expected), cpu_expected=save('cpu', words))
     return s1, options, mounts, row
 
@@ -729,12 +845,63 @@ def _m2_calls(code, him):
     raise AssertionError('unterminated inference export')
 
 
+def _m2_sites(hds, ranks):
+    magic, version, _, count, _ = struct.unpack_from('<4sIIIQ', hds)
+    assert (magic, version) == (b'HDS1', 3)
+    pos, sites = 24, []
+    for _ in range(count):
+        _, _, rank, queue, *_, nconst, nbind, flags = struct.unpack_from('<14I', hds, pos)
+        assert queue == 0 and 0 <= rank < ranks
+        pos += 56
+        roots = [struct.unpack_from('<I', hds, pos+48*j)[0] for j in range(nbind)]
+        pos += 48 * nbind
+        name = hds[pos+1:pos+1+hds[pos]].decode('ascii')
+        sites.append((rank, [r-2 for r in roots if 2 <= r < 0xffffffff], name))
+        pos += 1 + hds[pos] + (8*nconst if flags & 2 else 0)
+    assert pos == len(hds)
+    return sites
+
+
+def _m2_compute_windows(calls, sites, ranks, transport):
+    """Static fork/join witness, distinct from both prefetch and measured overlap."""
+    clocks, deps, adds = {0: set()}, {}, [[] for _ in range(ranks)]
+    c = None
+    for pc, (op, a) in enumerate(calls):
+        if op == 'hal.fence_join':
+            dst, src, other = a
+            clocks[dst] = clocks[src] | clocks[other]
+            continue
+        if op == 'hal.download_like_rank':
+            break
+        assert op in ('hal.upload_rank', 'param.load_slot_async', 'hal.dispatch_range_async',
+                      'hal.fill_rank', 'hal.collective_async'), op
+        wait, signal = a[-2:]
+        deps[pc] = clocks[wait]  # reusable slots: snapshot before publishing
+        clocks[signal] = deps[pc] | {pc}
+        if op == 'hal.collective_async':
+            c = pc  # last broadcast of the second component
+        if op == 'hal.dispatch_range_async':
+            for rank, _, kernel in sites[a[0]:a[0]+a[1]]:
+                if kernel.startswith('hefra_poly_add_'):
+                    adds[rank].append(pc)
+    # U and C must be unordered, then both feed the final sum B. Staging
+    # may block on the host, so only U submitted before C counts there.
+    assert c is not None
+    witnesses = []
+    for rank, commands in enumerate(adds):
+        assert len(commands) == 2 * (_M2_ADD_STEPS + 1)  # chain + final sum, two CT components
+        b = commands[-1]
+        if any(c not in deps[u] and u not in deps[c] and {u, c} <= deps[b]
+               and (transport == 'p2p' or u < c) for u in commands[:-2]):
+            witnesses.append(rank)
+    return witnesses
+
+
 def _m2_overlap_proof(bundle, ranks, copy_queue=1):
     """Witness on each rank: Q0 reads A, Q1 loads B with no edge from that
     dispatch and no intervening host wait, then Q0 actually consumes B.
     Merely declaring the async import or preloading two slabs does not pass.
     """
-    import struct
     from hefra.stage2 import inspect_bundle
     image = bundle.read_bytes()
     report = inspect_bundle(bundle)
@@ -748,22 +915,10 @@ def _m2_overlap_proof(bundle, ranks, copy_queue=1):
     slabs = plan['param_index']['entries']
     assert len(slabs) > 1 and all(p['scope'] == 'raw' and 'dtype' not in p for p in slabs)
     assert len(plan['metadata']['resources']['slot_bytes']) == 2
-    hds = section('dispatch_table_id')
-    magic, version, _, count, _ = struct.unpack_from('<4sIIIQ', hds)
-    assert (magic, version) == (b'HDS1', 3)
-    pos, sites = 24, []
-    for _ in range(count):
-        _, _, rank, queue, *_, nconst, nbind, flags = struct.unpack_from('<14I', hds, pos)
-        assert queue == 0 and 0 <= rank < ranks
-        pos += 56
-        roots = [struct.unpack_from('<I', hds, pos+48*j)[0] for j in range(nbind)]
-        sites.append((rank, [r-2 for r in roots if 2 <= r < 0xffffffff]))
-        pos += 48 * nbind
-        pos += 1 + hds[pos] + (8*nconst if flags & 2 else 0)
-    assert pos == len(hds)
+    sites = _m2_sites(section('dispatch_table_id'), ranks)
     # Fences are reusable integer *slots*: snapshot provenance before writing
     # the signal. Joins merge clocks without blocking. Await/download and the
-    # synchronous part of a collective end the overlap window conservatively.
+    # potentially blocking staged collective end the window conservatively.
     clocks, resident, readers, candidates = {0: set()}, {}, {}, set()
     last_read = {}
     witnesses, consumed = set(), set()
@@ -792,7 +947,7 @@ def _m2_overlap_proof(bundle, ranks, copy_queue=1):
             start, nsite, wait, signal = a
             assert nsite > 0 and 0 <= start < start+nsite <= len(sites)
             reads = {}
-            for rank, slots in sites[start:start+nsite]:
+            for rank, slots, _ in sites[start:start+nsite]:
                 for slot in slots:
                     ordinal, load = resident[rank, slot]
                     assert load in clocks[wait], 'compute not gated on the load of its current slab'
@@ -835,9 +990,10 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
     if overlap:
         record['slab_count'] = _m2_overlap_proof(bundle, ranks, 1 if copy_queue is None else copy_queue)
     else:
-        # Pin the *sharded* KS path, not just the output of an equivalent
-        # replicated path. Rescale broadcasts, digit gathers and the exact
-        # modular reduction must ALL actually be submitted by the export.
+        # Pin actual uploads and collective submissions, not just declarations
+        # or the output of an equivalent replicated path. KS requires rescale
+        # broadcasts, digit gathers AND exact modular reductions. The two-input
+        # profiling workload uses only the broadcasts from one CT rescale.
         report = inspect_bundle(bundle)
         plan, = report['plans'].values()
         image = bundle.read_bytes()
@@ -850,8 +1006,21 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
             ops.append(op)
             pos += 24 + (8 * limbs if op == 3 else 0) + 24 * ranks
         assert pos == len(table)
-        calls = _m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']])
-        assert {ops[a[0]] for name_, a in calls if name_ == 'hal.collective_async'} == {1, 2, 3}
+        calls = list(_m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']]))
+        assert [a[0] for op, a in calls if op == 'hal.collective_async'] == list(range(len(ops)))
+        assert sum(op == 'hal.upload_rank' for op, _ in calls) == ranks * len(row['inputs'])
+        assert {op for op, _ in calls if op.startswith('param.load_slot')} == {'param.load_slot_async'}
+        sites = _m2_sites(sections[meta['dispatch_table_id']], ranks)
+        if row['suite'] == 'm2_compute':
+            assert ops == [1] * (4 if row['residue_format'] == U32 else 2)
+            windows = _m2_compute_windows(calls, sites, ranks, transport)
+            record['compute_window_ranks'] = windows
+            print(f'{name}: HVM1 permits independent add/broadcast on {len(windows)}/{ranks} ranks', flush=True)
+        else:
+            assert set(ops) == {1, 2, 3}
+            owners = {r for op, a in calls if op == 'hal.dispatch_range_async'
+                      for r, _, kernel in sites[a[0]:a[0]+a[1]] if kernel.startswith('hefra_key_switch_inner_')}
+            assert owners == set(range(ranks)), ('missing key-switch compute', owners)
     return dict(record, **row, name=name)
 
 
@@ -860,14 +1029,23 @@ def _publish_m2(root, work, args, manifest):
     fmts = {'both': (U64, U32), 'single': (U64,), 'dual': (U32,)}[args.catalogs]
     if args.wrong_sm == args.target_sm:
         raise ValueError('--wrong-sm must differ from --target-sm')
+    sizes = args.m2_ranks or (2, 3)
+    transports = args.m2_transports or _M2_TRANSPORTS
+    manifest['wrong_sm'] = None  # explicitly skipped for single-SM toolchains
     for fmt in fmts:
-        fixture = _m2_fixture(root, work, fmt)
-        for ranks in (2, 3):
-            for transport in ('p2p', 'host_staged'):
-                name = f'm2_01_{fmt.split("_")[1]}_{ranks}x_{transport}'
-                manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name))
-        if fmt == fmts[0]:
-            manifest['wrong_sm'] = _m2_variant(root, work, args, fixture, args.wrong_sm, 2, 'p2p', 'wrong_sm')
+        for compute in ((False, True) if args.m2_compute else (False,)):
+            fixture = _m2_fixture(root, work, fmt, wide=max(sizes) > 3, compute=compute)
+            prefix = 'm2_compute' if compute else 'm2_01'
+            for ranks in sizes:
+                for transport in transports:
+                    name = f'{prefix}_{fmt.split("_")[1]}_{ranks}x_{transport}'
+                    row = _m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name)
+                    manifest['cases'].append(row)
+            if fmt == fmts[0] and not compute and args.wrong_sm is not None:
+                manifest['wrong_sm'] = _m2_variant(root, work, args, fixture, args.wrong_sm,
+                                                   sizes[0], transports[0], 'wrong_sm')
+    if args.m2_ranks or args.m2_transports:
+        return  # explicit topology matrix: do not require other devices or P2P
     fixture = _m2_fixture(root, work, fmts[0], overlap=True)
     for ranks, transport in ((1, None), (2, 'p2p')):
         manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, ranks, transport,
@@ -877,8 +1055,8 @@ def _publish_m2(root, work, args, manifest):
 def test_m2_abi_and_fail_closed_compile(tmp_path):
     import os
     _abi_check()
-    for ranks in (1, 2, 3):
-        for limbs in (1, 2, 3, 4, 5):  # empty ranks, partial last rank group, exact division
+    for ranks in (1, *_M2_RANKS):
+        for limbs in (1, 2, 3, 4, 5, 8, 9, 10):  # empty ranks, partial last rank group, exact division
             layout = _ShardLayout(limbs, 8, ranks)
             logical = array('I', range(layout.words))
             parts = layout.split(logical)
@@ -900,6 +1078,30 @@ def test_m2_abi_and_fail_closed_compile(tmp_path):
         with pytest.raises(ValueError, match=reason):
             compile_stage2_cuda(s1, out, hw_query=invalid)
         assert not out.exists(), 'rejected mesh must not publish a fallback plan'
+
+
+def test_m2_wide_handoff_offline(tmp_path):
+    import subprocess
+    import pytest
+    if os.environ.get('HEFRA_TEST_NATIVE') != '1':
+        pytest.skip('set HEFRA_TEST_NATIVE=1 for offline AOT (no driver required)')
+    from test_stage2_multigpu import _verify as verify_bundle
+    root = tmp_path / 'pack'
+    subprocess.run([sys.executable, str(SCRIPT), '--export-multigpu', str(root), '--target-sm', '80',
+                    '--skip-wrong-sm', '--m2-ranks', '4', '8', '--m2-compute', '--no-fuse'],
+                   check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
+    manifest = json.loads((root / 'manifest.json').read_bytes())
+    assert manifest['wrong_sm'] is None and (root / SCRIPT.name).read_bytes() == SCRIPT.read_bytes()
+    rows = manifest['cases']
+    assert len(rows) == 16 and {(r['suite'], r['residue_format'], r['ranks'], r['transport']) for r in rows} == {
+        (suite, fmt, ranks, t) for suite in ('m2', 'm2_compute') for fmt in (U32, U64)
+        for ranks in (4, 8) for t in (1, 2)}
+    for row in rows:
+        verify_bundle((root / row['bundle']).read_bytes(), row['residue_format'])
+        assert row['logical_ranks'] == list(range(row['ranks'])) and row['output_limbs'] >= row['ranks']
+        assert (root / row['expected']).read_bytes() == (root / row['cpu_expected']).read_bytes()
+        if row['suite'] == 'm2_compute':
+            assert len(row['inputs']) == 2 and row['compute_window_ranks'] == row['logical_ranks']
 
 
 def test_m2_async_overlap_schedule_offline(tmp_path, monkeypatch):
@@ -1150,13 +1352,24 @@ def _publish(args, suites):
 def _main():
     if not __debug__:
         raise RuntimeError('do not disable verification assertions with -O')
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--export-multigpu', type=Path, metavar='DIR')
     mode.add_argument('--verify-exported', type=Path, metavar='DIR')
     p.add_argument('--suite', default='m2', help='m2, b1, b2, b3, comma-separated selection, or all')
     p.add_argument('--target-sm', type=int, choices=(70, 80), default=70)
-    p.add_argument('--wrong-sm', type=int, choices=(70, 80), default=80)
+    negative = p.add_mutually_exclusive_group()
+    negative.add_argument('--wrong-sm', type=int, choices=(70, 80), default=80)
+    negative.add_argument('--skip-wrong-sm', dest='wrong_sm', action='store_const', const=None,
+                          help='omit only the wrong-SM rejection gate on single-SM compiler hosts')
+    p.add_argument('--m2-ranks', nargs='+', type=int, choices=_M2_RANKS,
+                   help='export just these M2 mesh sizes instead of the default 2/3 + prefetch cases')
+    p.add_argument('--m2-transports', nargs='+', choices=_M2_TRANSPORTS,
+                   help='export just these M2 transports (default both)')
+    p.add_argument('--m2-compute', action='store_true',
+                   help='also export independent compute + rescale broadcasts at N=16384')
+    p.add_argument('--case', help='verify only this exact case name, without negative opens (for profiling)')
+    p.add_argument('--repeat', type=int, default=1, help='checked steady invokes per Session after warmup (report median)')
     p.add_argument('--catalogs', choices=('single', 'dual', 'both'), default='both')
     p.add_argument('--targets', nargs='+', help='target TOML stems for benchmarks (space or comma separated)')
     p.add_argument('--small', action='store_true', help='use N=512 benchmark fixtures instead of full size')
@@ -1166,16 +1379,28 @@ def _main():
     p.add_argument('--evk-cache-dir', type=Path)
     p.add_argument('--report-json', type=Path)
     args = p.parse_args()
+    m2_options = args.m2_ranks or args.m2_transports or args.m2_compute
     if args.verify_exported:
+        if m2_options:
+            p.error('--m2-* options select cases at export time; use --case for verification')
         if not args.runtime_lib:
             p.error('provide --runtime-lib or HEFRA_RUNTIME_LIB')
         os.environ['PATH'] = ''
-        _verify(args.verify_exported, args.runtime_lib, args.evk_cache_dir, args.report_json)
+        if args.repeat < 1:
+            p.error('--repeat must be positive')
+        _verify(args.verify_exported, args.runtime_lib, args.evk_cache_dir, args.report_json, args.case, args.repeat)
     else:
+        if args.case or args.repeat != 1:
+            p.error('--case and --repeat require --verify-exported')
         known = ['m2', 'b1', 'b2', 'b3']
         suites = known if args.suite == 'all' else args.suite.split(',')
         if set(suites) - set(known) or len(suites) != len(set(suites)):
             p.error('expected a unique comma-separated selection of m2,b1,b2,b3, or all')
+        if m2_options and 'm2' not in suites:
+            p.error('--m2-* options require the m2 suite')
+        for selection in (args.m2_ranks, args.m2_transports):
+            if selection and len(set(selection)) != len(selection):
+                p.error('expected unique ranks and transports')
         if 'm2' in suites and args.wrong_sm == args.target_sm:
             p.error('--wrong-sm must differ from --target-sm for m2')
         _publish(args, suites)
