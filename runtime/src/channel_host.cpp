@@ -10,7 +10,7 @@ namespace ch = hefra::rt::channel;
 struct HefraChannel {
   uint32_t backend, count, format;
   uint64_t next_seq = 0;
-  bool poisoned = false;
+  std::atomic<bool> poisoned{false}; // HAL may report a late group failure on its progress thread
   std::mutex mutex;
   ch::CudaChannel *cuda = nullptr;
 };
@@ -182,6 +182,45 @@ HefraStatus hefra_channel_collective(HefraChannel *h, const HefraCollective *c, 
   return ch::result();
 } catch (...) {
   return ch::result(HEFRA_STATUS_INTERNAL, "collective failed");
+}
+
+HefraStatus ch::queue_p2p(HalRuntime &hal, const std::shared_ptr<HefraChannel> &h, const HefraCollective &c,
+                          const std::vector<QueueTarget> &targets, std::vector<HefraFence> &signals,
+                          HefraChannelBytes &bytes) {
+  bytes = {};
+#if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+  if (!h || h->backend != HEFRA_CHANNEL_P2P || targets.size() != h->count)
+    return invalid("incomplete HAL P2P group");
+  std::lock_guard<std::mutex> lock(h->mutex);
+  if (h->poisoned)
+    return result(HEFRA_STATUS_DEVICE_ERROR, "channel failed; cannot submit a new collective");
+  size_t width = h->format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+  auto s = validate(*h, c, width);
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+  for (uint32_t i = 0; i < h->count; ++i)
+    if (c.ranks[i].ready_event)
+      return invalid("Session collectives require HAL fence dependencies");
+  s = validate_cuda(*h->cuda, c);
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+
+  auto copied = std::make_shared<HefraChannelBytes>();
+  auto issue = [h, c, width, copied](const auto &streams) {
+    return enqueue_cuda(*h->cuda, c, width, *copied, streams);
+  };
+  // CUDA copies have no cancellation API. Fail closed without taking the
+  // submitter's mutex; HAL drains or quarantines every affected stream.
+  auto abort = [h]() noexcept { h->poisoned = true; };
+  s = hal.queue_execute_group(targets, std::move(issue), std::move(abort), signals);
+  if (s.code != HEFRA_STATUS_OK)
+    return s;
+  ++h->next_seq;
+  bytes = *copied;
+  return result();
+#else
+  return result(HEFRA_STATUS_UNSUPPORTED, "CUDA transport not built");
+#endif
 }
 
 HefraStatus hefra_channel_destroy(HefraChannel **handle) try {

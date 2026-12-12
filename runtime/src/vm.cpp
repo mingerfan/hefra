@@ -993,6 +993,10 @@ HefraStatus hefra::rt::vm_prepare(const uint8_t *code, size_t nc, const uint8_t 
     *out = m.release();
   });
 }
+bool hefra::rt::vm_uses_builtin(const HefraVmModule &m, decltype(VmBuiltin::fn) fn) {
+  return std::any_of(m.imports.begin(), m.imports.end(),
+                     [fn](const auto &i) { return !i.user && i.host.fn == fn; });
+}
 HefraStatus hefra::rt::vm_initialize(HefraVmModule *m) {
   return guarded([&] {
     require(m, "missing module");

@@ -1,6 +1,7 @@
 // Integrated HFR0 loader. A candidate owns its entire runtime:
 // neither VM globals nor queue errors can leak across fallback or sessions.
 #include "hefra_rt/bundle.h"
+#define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
 #include "hefra_rt/param_store.h"
 #include "hefra_rt/rns_kernels.h"
@@ -185,7 +186,14 @@ struct Group {
 struct Domain {
   HefraChannel *channel = nullptr;
   uint64_t next_sequence = 0;
+  HefraFence tail; // last full-domain P2P completion, even when the VM discards its signal
   std::vector<Group> groups;
+  static void dispose(Domain *d) noexcept {
+    hefra_channel_destroy(&d->channel);
+    // Unconfirmed DMA on a synchronous channel: quarantine descriptors,
+    // subspan/root references and the channel itself until process exit.
+    if (!d->channel) delete d;
+  }
 };
 struct State {
   std::unique_ptr<HalRuntime> hal;
@@ -195,7 +203,7 @@ struct State {
   std::vector<HefraBindingFormat> param_formats; // validated against the trusted mounts
   bool initializing = false;
   std::vector<Rank> ranks;
-  std::unique_ptr<Domain> domain;
+  std::shared_ptr<Domain> domain; // every in-flight HAL group also owns this domain
   std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
   std::vector<Dispatch> sites; // HDS1 global site IDs, independent of logical rank names
   uint32_t queue_count = 1;
@@ -216,15 +224,12 @@ struct State {
     require(i < fences.size(), "signal fence out of range");
     return i ? &fences[i] : nullptr;
   }
-  ~State() {
-    if (hal) hal->drain();
-    if (domain && domain->channel) {
-      hefra_channel_destroy(&domain->channel);
-      // A lost context may leave DMA unconfirmed. Retain ALL descriptors,
-      // subspan/root references and the channel itself until process exit.
-      if (domain->channel) domain.release();
-    }
+  void reset_fences() {
+    fences.fill({});
+    last = {};
+    if (domain) domain->tail = {};
   }
+  ~State() { if (hal) hal->drain(); }
 };
 void Rank::submit(CommandBuffer cb, uint32_t q) {
   session->last = execute(q, session->last, std::move(cb));
@@ -491,12 +496,31 @@ void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDepl
     }
   }
 }
-void run_collective(Group &g) {
+void run_collective(Group &g, const FenceEdge *edge = nullptr) {
   auto &s = *g.session;
-  g.call.seq_id = s.domain->next_sequence;
+  auto &domain = *s.domain;
+  auto call = g.call; // immutable snapshot; the same group can be enqueued again before completion
+  call.seq_id = domain.next_sequence;
   HefraChannelBytes b{};
-  must(hefra_channel_collective(s.domain->channel, &g.call, &b)); // synchronous completion
-  ++s.domain->next_sequence;
+  HefraFence done;
+  if (edge && s.info.transport == HEFRA_PLAN_P2P) {
+    // Copies run on the destination stream and can read ANY rank's send.
+    // Every destination must observe all producers and all previous readers,
+    // not just its own FIFO, even when consecutive calls use unrelated slots.
+    HefraFence wait;
+    must(fence_join(edge->wait, domain.tail, wait));
+    std::vector<QueueTarget> targets;
+    targets.reserve(s.ranks.size());
+    for (const auto &rank : s.ranks) targets.push_back({rank.device, s.queue_count, wait});
+    std::vector<HefraFence> parts;
+    must(channel::queue_p2p(*s.hal, {s.domain, domain.channel}, call, targets, parts, b));
+    for (const auto &part : parts) must(fence_join(done, part, done));
+    domain.tail = done;
+  } else {
+    if (edge) must(s.hal->await(edge->wait)); // CPU simulation and pinned host staging are blocking
+    must(hefra_channel_collective(domain.channel, &call, &b));
+  }
+  ++domain.next_sequence;
   s.info.collective_cpu_copy_bytes += b.cpu_copy;
   s.info.collective_local_d2d_bytes += b.local_d2d;
   s.info.collective_p2p_bytes += b.p2p;
@@ -504,6 +528,7 @@ void run_collective(Group &g) {
   s.info.collective_h2d_bytes += b.h2d;
   s.info.d2h_bytes += b.d2h;
   s.info.h2d_bytes += b.h2d;
+  if (edge) edge->publish(std::move(done));
 }
 void collective(const HefraHostCallContext *, const HefraHostCallArgs *, void *data, HefraStatus *out) {
   *out = guard([&] {
@@ -518,9 +543,7 @@ void collective_async(const HefraHostCallContext *, const HefraHostCallArgs *a, 
     const auto *i = a->i64_args;
     require(uint64_t(i[0]) < s.domain->groups.size(), "collective group out of range");
     FenceEdge edge(s, i[1], i[2]);
-    must(s.hal->await(edge.wait)); // channel owns its comm streams; no barrier on unrelated work
-    run_collective(s.domain->groups[i[0]]);
-    edge.publish({});
+    run_collective(s.domain->groups[i[0]], &edge);
   });
 }
 void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
@@ -862,7 +885,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     require(!mapping->reserved && mapping->rank_count == topology.rank_count && mapping->ranks &&
                 mapping->collective_count <= 4096 && (!mapping->collective_count || mapping->collectives),
             "invalid domain sidecar");
-    s->domain = std::make_unique<Domain>();
+    s->domain = std::shared_ptr<Domain>(new Domain, Domain::dispose);
     s->domain->groups.resize(cg ? cg->groups.size() : mapping->collective_count);
   }
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
@@ -875,6 +898,12 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     s->ranks[i].suffix = ".rank." + std::to_string(rank.logical_rank);
   }
   prepare_vm(*s, v, p, d, o, schedule != nullptr, cg != nullptr); // allowlist, link and verify; no callbacks or VM execution
+  // Legacy sidecar-only plans need neither a group reservation nor an extra
+  // HAL stream. Reject impossible async reservations before any device work.
+  const bool async_p2p = topology.transport == HEFRA_PLAN_P2P && vm_uses_builtin(*s->vm, collective_async);
+  if (async_p2p)
+    require(r.event_capacity >= topology.rank_count, "event pool smaller than P2P group",
+            HEFRA_STATUS_OUT_OF_MEMORY);
   s->hal = std::make_unique<HalRuntime>(r.event_capacity);
   std::vector<int32_t> ordinals;
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
@@ -885,7 +914,9 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
       require(mapping || d.plan_id, "CUDA requires trusted UUID binding", HEFRA_STATUS_UNSUPPORTED);
       int ordinal = device_ordinal(mapping ? mapping->ranks[i].uuid : d.cuda_uuid, r.target_sm);
       ordinals.push_back(ordinal);
-      must(s->hal->cuda_device(ordinal, r.queue_count, rank.device));
+      // The trailing HAL queue is private. Bundle validation, explicit queue
+      // selection and copy_queue() still see exactly the declared queue_count.
+      must(s->hal->cuda_device(ordinal, r.queue_count + async_p2p, rank.device));
     }
   }
   if (mapping) {
@@ -922,8 +953,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     must(vm_initialize(s->vm.get()));
   }
   must(s->hal->drain());
-  s->fences.fill({});
-  s->last = {};
+  s->reset_fences();
   return s;
 }
 } // namespace
@@ -1027,8 +1057,7 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
     });
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
-    st.fences.fill({});
-    st.last = {};
+    st.reset_fences();
     auto elapsed = std::chrono::steady_clock::now() - start;
     st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
     if (vm_status.code || hw_status.code) {
@@ -1082,10 +1111,12 @@ extern "C" HefraStatus hefra_session_close(HefraSession *s) {
     std::lock_guard<std::mutex> lock(s->gate);
     if (s->state) {
       auto st = s->state->hal->drain();
-      if (s->state->domain) {
-        auto ch = hefra_channel_destroy(&s->state->domain->channel);
-        if (s->state->domain->channel) must(ch); // keep all operands; close may retry
-        if (!st.code) st = ch;
+      // On a HAL error a quarantined group may still own the domain. Let
+      // its final owner dispose of the channel, never free scratch or peer
+      // links underneath an unconfirmed stream.
+      if (!st.code && s->state->domain) {
+        st = hefra_channel_destroy(&s->state->domain->channel);
+        if (s->state->domain->channel) must(st); // keep all operands; close may retry
       }
       // Keep the device counters (not buffers) alive across disposal. Report
       // measured post-close liveness rather than assuming a drain freed roots.
