@@ -344,6 +344,18 @@ def _planned_polynomial(module, raw, x, key):
     raise AssertionError('missing func.return')
 
 
+def _polynomial_slots(artifact, module, raw, c, profile, slots):
+    sk = ckks.keygen(c, 53)
+    x = ckks.encrypt(slots, c.basis_at_level[-1], _ladder(c, profile.bottom_scale)[-1], sk, c, 27)
+    rk = ckks.evk_gen_relin(sk, c, 15)
+    expected = _planned_polynomial(module, raw, x, rk)
+    decoded = []
+    for actual, want in zip(_evaluate(artifact, [x], {'ks0.relin': rk}), expected, strict=True):
+        _exact(actual, want)
+        decoded.append(ckks.decrypt(actual, sk, c))
+    return decoded
+
+
 def test_recipes_polynomials_and_isolated_region(tmp_path):
     from hefra.dsl.native import fhe, fhe_func, host, host_pipeline
     from hefra.stage1.native import Profile, compile_stage1, fhe_expand_and_inline, fhe_level_and_scale_plan
@@ -377,15 +389,144 @@ def test_recipes_polynomials_and_isolated_region(tmp_path):
     assert artifact.manifest['host_pipeline'] == json.loads(json.dumps(pipeline.trace()))
     host_call = artifact.manifest['host_pipeline']['ops'][-1]
     assert (host_call['op'], host_call['callee'], host_call['side_effect']) == ('ext_call', 'bench_summary', 'io')
-    sk = ckks.keygen(c, 53)
-    x = ckks.encrypt(SLOTS, c.basis_at_level[-1], _ladder(c, profile.bottom_scale)[-1], sk, c, 27)
-    rk = ckks.evk_gen_relin(sk, c, 15)
-    expected = _planned_polynomial(module, raw, x, rk)
     polys = [lambda t: .5*t+.5*t*t, lambda t: .5*t+.25*t*t, lambda t: .5*t+.4*t*t,
              lambda t: .125+t**3, lambda t: 2*t*t-1]
-    for actual, want, poly in zip(_evaluate(artifact, [x], {'ks0.relin': rk}), expected, polys, strict=True):
-        _exact(actual, want)
-        assert ckks.decrypt(actual, sk, c) == pytest.approx([poly(t) for t in SLOTS], abs=1e-7)
+    for actual, poly in zip(_polynomial_slots(artifact, module, raw, c, profile, SLOTS), polys, strict=True):
+        assert actual == pytest.approx([poly(t) for t in SLOTS], abs=1e-7)
+
+
+def test_custom_exp_and_inv_sqrt_recipes(tmp_path):
+    from hefra.dsl.native import fhe, fhe_func
+    from hefra.stage1.native import (Profile, Recipe, RecipeRegistry, RecipeStep, compile_stage1,
+                                     fhe_expand_and_inline, fhe_level_and_scale_plan)
+    ctx, c = _catalog()
+    profile = Profile()
+    exp = Recipe('hefra.exp@1', 'test.taylor2@1', (-.5, .5), .035,
+                 (RecipeStep('poly_eval', (0,), ('monomial', (1., 1., .5))),), 'Taylor remainder <= exp(.5)/48')
+    inv = Recipe('hefra.inv_sqrt@1', 'test.tangent@1', (.5, 1.5), .165,
+                 (RecipeStep('poly_eval', (0,), ('monomial', (1.5, -.5))),),
+                 'Convex; worst tangent error at x=.5 is sqrt(2)-1.25')
+    recipes = RecipeRegistry((exp, inv))
+
+    @fhe_func(logN=3, input_bounds={'x': exp.domain})
+    def graph(x: fhe.Ciphertext):
+        return fhe.exp(x, profile=exp.profile, domain=exp.domain), fhe.inv_sqrt(x+1., profile=inv.profile)
+
+    module, raw = graph.trace()
+    fhe_expand_and_inline(module, ctx, recipes=recipes, raw_sources=raw)
+    assert not _ops(module, 'fhe.nonlinear') and not _ops(module, 'fhe.poly_eval')
+    fhe_level_and_scale_plan(module, ctx, profile, raw_sources=raw)
+    artifact = _reload(compile_stage1(graph, tmp_path/'custom', context=ctx, recipes=recipes).root)
+    assert artifact.manifest['numerical_status'] == 'Verified'
+    assert artifact.manifest['recipes'] == [exp.fingerprint(), inv.fingerprint()]
+    e, r = _polynomial_slots(artifact, module, raw, c, profile, SLOTS)
+    assert e == pytest.approx([1+t+.5*t*t for t in SLOTS], abs=1e-7)
+    assert r == pytest.approx([1-.5*t for t in SLOTS], abs=1e-7)
+    assert e == pytest.approx([math.exp(t) for t in SLOTS], abs=exp.approx_error)
+    assert r == pytest.approx([1/math.sqrt(t+1) for t in SLOTS], abs=inv.approx_error)
+    with pytest.warns(UserWarning, match='error budget'):
+        tight = compile_stage1(graph, tmp_path/'tight', context=ctx, recipes=recipes, profile=Profile(E_max=.1))
+    assert tight.manifest['numerical_status'] == 'Unknown'
+
+    @fhe_func(logN=3, input_bounds={'x': exp.domain})
+    def wrong_input(x: fhe.Ciphertext):
+        return fhe.inv_sqrt(x, profile=inv.profile)
+
+    with pytest.raises(ValueError, match='nonlinear domain violation'):
+        compile_stage1(wrong_input, tmp_path/'outside', context=ctx, recipes=recipes)
+    for fn, recipe, source in ((fhe.exp, exp, graph), (fhe.inv_sqrt, inv, wrong_input)):
+        with pytest.raises(TypeError, match='profile'):
+            fn(None)
+        with pytest.raises(ValueError, match='unregistered nonlinear recipe'):
+            compile_stage1(source, tmp_path/'missing', context=ctx)
+        with pytest.raises(ValueError, match='domain conflicts'):
+            recipes.resolve(recipe.fn, recipe.profile, domain=(-1., 1.))
+
+
+@pytest.mark.parametrize('fn, domain', [
+    ('hefra.exp@1', (-math.inf, 1.)), ('hefra.exp@1', (1., 1.)), ('hefra.exp@1', (2., 1.)),
+    ('hefra.inv_sqrt@1', (1., math.nan)), ('hefra.inv_sqrt@1', (0., 1.)), ('hefra.inv_sqrt@1', (-1., 1.)),
+])
+def test_invalid_nonlinear_recipe_domain(fn, domain):
+    from hefra.stage1.native import Recipe, RecipeStep
+    with pytest.raises(ValueError, match='domain'):
+        Recipe(fn, 'test.fit@1', domain, .1, (RecipeStep('square', (0,)),), 'test only')
+
+
+def test_normalized_polynomials_ckks_and_depth(tmp_path):
+    import numpy as np
+    from hefra.dsl.native import fhe, fhe_func
+    from hefra.mlir import inspect_type
+    from hefra.stage1.native import CryptoContext, Profile, compile_stage1, fhe_expand_and_inline, fhe_level_and_scale_plan
+    # Four squarings for T16, plus one level for the affine multiply.
+    q = Q64 + (1099511625409, 1099511624993, 1099511624161)
+    levels = tuple(q[:i] for i in range(1, len(q)+1))
+    digits = tuple(q[i:i+2] for i in range(0, len(q), 2))
+    ctx = CryptoContext(8, q, P64, levels, digits, 'single', 'test-only-ternary')
+    c = OracleContext(8, q, P64, levels, digits)
+    profile = Profile()
+    domain, slots = (1., 5.), (1., 1.75, 3.625, 5.)
+    mono = (.125, 1., 1.)
+    cheb = (.125, 1.) + (0.,)*14 + (1.,)
+
+    @fhe_func(logN=3, input_bounds={'x': domain})
+    def graph(x: fhe.Ciphertext):
+        return (fhe.poly_eval(x, mono, domain=domain),
+                fhe.poly_eval(x, mono, domain=domain, normalize_domain=True),
+                fhe.poly_eval(x, cheb, basis='chebyshev', domain=domain, normalize_domain=True))
+
+    module, raw = graph.trace()
+    direct, *mapped = _ops(module, 'fhe.poly_eval')
+    assert direct.operands[0] == _block(module).arguments[0]
+    assert tuple(v.value for v in direct.attributes['domain']) == domain
+    assert all(tuple(v.value for v in op.attributes['domain']) == (-1., 1.) for op in mapped)
+    fhe_expand_and_inline(module, ctx, raw_sources=raw)
+    short = replace(ctx, working_prime_universe=q[:-1], basis_at_level=levels[:-1],
+                    digit_partition=tuple((p,) for p in q[:-1]))
+    with pytest.raises(ValueError, match='UNSAT'):
+        fhe_level_and_scale_plan(module, short, profile, raw_sources=raw)
+    fhe_level_and_scale_plan(module, ctx, profile, raw_sources=raw)
+    assert [inspect_type(v.type)['level'] for v in _block(module).operations[-1].operands] == [4, 3, 0]
+    artifact = _reload(compile_stage1(graph, tmp_path/'normalized', context=ctx, profile=profile).root)
+    assert artifact.manifest['numerical_status'] == 'Verified'
+    xs = np.asarray(slots)
+    ts = 2*(xs-domain[0])/(domain[1]-domain[0])-1
+    expected = (np.polynomial.polynomial.polyval(xs, mono), np.polynomial.polynomial.polyval(ts, mono),
+                np.polynomial.chebyshev.chebval(ts, cheb))
+    for actual, want in zip(_polynomial_slots(artifact, module, raw, c, profile, slots), expected, strict=True):
+        np.testing.assert_allclose(actual, want, rtol=0, atol=1e-7)
+
+
+@pytest.mark.parametrize('domain, literals', [
+    (None, ()), ((-1., 1.), ()), ((1., 3.), (-2.,)), ((-2., 2.), (.5,)), ((-2., 4.), (1/3, -1/3)),
+])
+def test_normalized_poly_eval_only_needed_literals(domain, literals):
+    from hefra.dsl.native import fhe, fhe_func
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return (fhe.poly_eval(x, (0., 1.), domain=domain, normalize_domain=True),
+                fhe.poly_eval(x, (.5, 0.), domain=domain, normalize_domain=True))
+
+    module, raw = graph.trace()
+    assert list(raw.values()) == [struct.pack('<d', v)*4 for v in literals]
+    assert len(_ops(module, 'fhe.mul_plain')) + len(_ops(module, 'fhe.add_plain')) == len(literals)
+
+
+@pytest.mark.parametrize('domain, coeffs', [
+    ((0.,), (1.,)), ((math.nan, 1.), (1.,)), ((0., math.inf), (1.,)), ((1., 1.), (1.,)),
+    ((2., 1.), (1.,)), ((0., math.ulp(0.)), (1.,)), ((-1e308, 1e308), (1.,)),
+    ((1e308, 1.5e308), (1.,)), (None, ()), (None, (math.nan,)), (None, (math.inf,)), (None, (10**400,)),
+])
+def test_invalid_normalized_poly_eval(domain, coeffs):
+    from hefra.dsl.native import fhe, fhe_func
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return fhe.poly_eval(x, coeffs, domain=domain, normalize_domain=True)
+
+    with pytest.raises(ValueError, match='domain|coefficients'):
+        graph.trace()
 
 
 def test_custom_call_routes(tmp_path):

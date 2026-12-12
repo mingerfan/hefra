@@ -41,8 +41,9 @@
 - 遇到未验证分解的 `fhe.bootstrap` 或未注册非线性近似 profile，直接拒编。
 
 ### 2.2 Pass 1.1：`fhe-expand-and-inline`
-- **`fhe.nonlinear` 展开**：按 `(fn, profile, params)` 查不可变注册表，将配方实例化为有限、隔离、无副作用的纯 `fhe` SSA 子图（允许由多段 `fhe.poly_eval` 与受检基础 `fhe` 算术组成，覆盖复合 ReLU、牛顿迭代 `inv_sqrt`、缩域平方 `exp`、`silu/sign/sigmoid` 等；严禁捕获外部值、密文条件分支、递归或内嵌 `rns/flow/reinterpret_scale`）。展开时把 L0 管理的**区间前提与近似误差分析记录**锚定到真实输入/输出 SSA 边上留待 Gate 1A 核查；未知配方、重复冲突注册或残余未展开节点直接拒编；
-- `fhe.poly_eval` 按既定明文/密文乘法树展开（不凭估算深度，最终由真实展开图重新计深）；
+- **`fhe.nonlinear` 展开**：按 `(fn, profile, params)` 查不可变注册表，将配方实例化为有限、隔离、无副作用的纯 `fhe` SSA 子图（允许由多段 `fhe.poly_eval` 与受检基础 `fhe` 算术组成，例如复合 ReLU、牛顿迭代 `inv_sqrt`、缩域平方 `exp`；严禁捕获外部值、密文条件分支、递归或内嵌 `rns/flow/reinterpret_scale`）。展开时把 L0 管理的**区间前提与近似误差分析记录**锚定到真实输入/输出 SSA 边上留待 Gate 1A 核查；未知配方、重复冲突注册或残余未展开节点直接拒编；
+  - `hefra.exp@1` 和 `hefra.inv_sqrt@1` 仅接受调用方提供的 `Recipe`。区间端点须有限且 `lo < hi`，逆平方根还要求 `lo > 0`。显式选择的 `domain` 必须与配方一致，Gate 1A 要求真实输入边的参考实槽区间包含于该域。拟合、近似误差上界 `approx_error` 及依据 `evidence` 由调用方提供；编译器记录指纹并计入误差预算，不自动拟合或证明拟合质量。
+- **`fhe.poly_eval` 展开**：直接在 SSA 操作数上按既定明文/密文乘法树求值。仅在 DSL 显式选择 `normalize_domain=True` 时，追踪阶段先用 `fhe.mul_plain` 和 `fhe.add_plain` 构造 $t=\alpha x+\beta$，其中 $\alpha=2/(hi-lo)$，$\beta=-(hi+lo)/(hi-lo)$，再生成 `domain=[-1, 1]`、系数不变的 `fhe.poly_eval`。拒绝非有限系数或不可表示的仿射映射（含斜率舍入为零）。若 $\alpha=1$ 则省略乘法，若 $\beta=0$ 则省略加法；恒等映射和常数多项式不发射额外操作。非平凡乘法的层数、重缩放与明文编码误差由后续规划和 Gate 1A 按实际图计入。配方中的 `RecipeStep('poly_eval', ...)` 不隐式归一化；
 - `fhe.region` 必须同时通过 `IsolatedFromAbove` + body 递归无副作用检查，随后内联替换 `fhe.yield`；`fhe.custom_call` 在此步保持原样并校验其注册语义契约存在（v0 仍拒绝未定链的任意 `bridge_to_rns`）。
 
 ### 2.3 Pass 1.2：`fhe-level-and-scale-plan`（确定性全 DAG `binary64` 规划）
