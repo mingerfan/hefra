@@ -43,4 +43,4 @@ nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite -o b1-tr
 
 V100 和 A800 共 34 个矩阵案例，每例 1 次预热、7 次稳态均与 CPU 和整数 Oracle 逐位相同。4/8 卡按真实分片验收，不代表更多卡必然更快。例如 8×A800 的小尺寸 `m2_01_u64` 实测 P2P 38.71 ms，`host_staged` 15.00 ms；而 `m2_compute_u64` 为 8.48 和 9.40 ms。通信方式由 Plan 指定，不自动切换。
 
-大模型 `test_full_n32768_scaling[stage3b-2]` 是离线编译和包校验，不是 GPU 性能数据。它有 62607 个 HDS 站点、956 次集合通信；共享前沿和安全合批后共 6132 条 HVM1 指令，未提高 8192 条限制。
+大模型 `test_full_n32768_scaling[stage3b-2]` 是离线编译和包校验，不是 GPU 性能数据。它有 62607 个 HDS 站点、956 次集合通信；共享前沿和安全合批后共 6132 条 HVM1 指令，低于当时的 8192 条限制。后续扩容与实测见 [arranger 兼容性验收](arranger-compat.md)。
