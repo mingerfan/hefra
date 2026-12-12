@@ -16,6 +16,7 @@ projects its ordered active digit and limb coordinates at compile time.
 from collections.abc import Mapping
 import ctypes as ct
 import errno
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import os
@@ -31,6 +32,18 @@ from ._native_wire import parameter_entry, parameter_identity
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
 SLAB_MAX_BYTES = 64 << 20
+
+
+@lru_cache(maxsize=64)
+def _zero_digest(length):
+    # Never trust a file length as an allocation size. Only called for
+    # validated compact slots or encoder results of known ring dimensions.
+    block = bytes(min(length, 65536))
+    digest = sha256()
+    while length:
+        digest.update(block[:length])
+        length -= min(length, len(block))
+    return digest.hexdigest()
 
 
 def _align64(n):
@@ -220,7 +233,16 @@ class ParamPlanner:
         return self._add('evk', key, 2 * len(digits) * len(basis) * row_bytes, desc, evk=evk)
 
     def encode(self, op):
-        """Plan one constant encode; return (actual route, parameter slot)."""
+        """Assign a mount only for encodes still live after RNS simplification."""
+        record = self._constant(op)
+        return record[0], self._add(*record)
+
+    def encodes_zero(self, op):
+        """Check the chosen representation exactly, without reading raw-route data."""
+        _, key, length, _, _ = self._constant(op)
+        return key == _zero_digest(length)
+
+    def _constant(self, op):
         op = op.operation
         if op.name != 'rns.encode_ckks':
             raise ValueError(f'not an rns.encode_ckks: {op.name}')
@@ -246,7 +268,7 @@ class ParamPlanner:
         if route == 'raw':
             # No read, round-trip, or padding here: compact f64 is itself the
             # operand. The encoder kernel zero-extends absent slots.
-            return route, self._add(route, key, length, dict(dtype='f64_le', shape=[length // 8]), path)
+            return route, key, length, dict(dtype='f64_le', shape=[length // 8]), path
 
         from ._native_kernels import encode_constant
         scale, basis = pt['scale'], tuple(pt['basis'])
@@ -269,8 +291,9 @@ class ParamPlanner:
             if type(data) is not bytes or len(data) != expected:
                 raise ValueError('constant encoder produced an invalid parameter blob')
             digest = sha256(data).hexdigest()
-            self._encodes[cache_key] = self._add(route, digest, len(data), desc, data)
-        return route, self._encodes[cache_key]
+            payload = self._payloads.setdefault((route, digest, expected), data)
+            self._encodes[cache_key] = route, digest, expected, desc, payload
+        return self._encodes[cache_key]
 
     def finalize_cuda(self, first_use, rank_count, pack_slabs):
         """Replace logical parameters with whole-slot mounts in first-use order.

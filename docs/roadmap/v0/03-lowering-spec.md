@@ -113,6 +113,8 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 ## 三、Stage 2 精确规格（单机多卡切分、N 槽判环与下降）
 
 ### 3.1 Pass 2.1 & 2.2：外部 TOML 配置注入 + 单机多卡切分（`rns → flow`）
+- **验证后的 RNS 化简**：仅在 Gate 1A 和重载 Gate 1B 之后、Flow 融合之前处理纯 SSA；不能提前删除配方的数值分析锚点。CPU 和 CUDA 共用已选的 `canonicalize` / `cse` 和死代码清理，保留外部调用。`x-x` 以及实际所选 `pt` / `coeff` 表示全零的编码可传播精确零；`raw` 路线只识别紧凑载荷全零的摘要，不读载荷猜测量化结果。不得按浮点幅度阈值剪枝，同一常量须按各自 Scale 判定。
+- **零值及挂载**：在相同多项式类型上化简加、减、乘、旋转及零输入的 KeySwitch；需要返回的零仍物化所有密文分量。精确零的 `INTT → rescale → NTT` 可改为目标基投影，保留 `ct_pack` 的输出类型和 Scale。仅为仍活跃的参数分配挂载；不同描述符共享物理内容的正确性不得依赖本化简。
 - **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；核对 `u32` 后端支持范围时必须逐个校验素数实值，严禁凭“约 30-bit”口头放行。
 - **三种一等公民多卡放置（规则式默认放置器 + `placement.toml` 覆盖）**：
   1. **按 Limb 切分**：把当前有序工作基 $B$ 划分为 $G$ 个互不相交的有序 `Q_slice` 分给 `@gpu0..@gpu_{G-1}`；
@@ -131,7 +133,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
      - **模式 B：Limb 切分 KS（输入汇聚型）**：
        - 各目标 owner 取得**所有活动 digit 的源块**，本地 `mod_up` 到自有目标并 NTT，加载 **`all_digits × local_targets`** 的 EVK；无 digit 归约；若 `P` 复制计算则零 `P` 通信，若 `P` 分片计算（显式声明 `P_local` 布局）则在 `mod_down` 前必须 `AllGather(P)` 拿齐两个分量完整的 `P` 系数余数。
   3. **按独立密文 / Batch 并行**：不同样本/独立分支按 `#hefra.device.affinity` 分配到不同卡，跨卡边插入 `flow.tensor.transfer`（按可用链接选 `p2p` 或显式 `host_staged`）。
-- **明文编码节点保留（不提前物化）**：`rns.encode_ckks` 映射为纯值语义 `flow.encode_plain`，结果携带目标多卡 `#hefra.dist.layout`（标记每张卡只需生成的 `Q_slice`）；**无需为编码新增任何跨卡 collective**（各非空切片卡独立生成本卡有序素数对应的 canonical bit-reversed NTT 明文）。
+- **存活的明文编码节点**（所选离线编码结果可缓存复用）：`rns.encode_ckks` 映射为纯值语义 `flow.encode_plain`，结果携带目标多卡 `#hefra.dist.layout`（标记每张卡只需生成的 `Q_slice`）；**无需为编码新增任何跨卡 collective**（各非空切片卡独立生成本卡有序素数对应的 canonical bit-reversed NTT 明文）。
 - **EVK 多 Span 展开**：`rns.evk_ref` 按所选 KS 模式严格展开对应的 `(digit_id, target_prime_id, comp)` 坐标与物理步长，生成多 Span 列表并合并连续段（传统前缀基自然合并为“Q 前缀 + P 尾”，非嵌套基自动兼容，严禁单一前缀假设）。
 - **重算子、外部核与 `rns.opaque_call`（路线 B）链接**：
   - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；

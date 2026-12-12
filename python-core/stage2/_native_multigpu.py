@@ -26,16 +26,7 @@ def contract_multiply_add(module):
     live at the consumer, even when the product and add aren't adjacent.
     """
     from ._native_mlir import _block, _host, _op
-    from ..mlir import ir, passmanager, selected_components
-    passes = selected_components()['passes']
-    if {'canonicalize', 'cse'}.issubset(passes):
-        passmanager.PassManager.parse('builtin.module(canonicalize,cse)').run(module.operation)
-    else:
-        # Also support minimal wheels with no optional upstream passes. Dead
-        # pack operations don't count as uses of the arithmetic they box.
-        for view in list(_block(_host(module)).operations):
-            if view.operation.name == 'rns.ct_pack' and not list(view.result.uses):
-                view.operation.erase()
+    from ..mlir import ir
     for add in list(_block(_host(module)).operations):
         if add.operation.name != 'rns.poly_add':
             continue

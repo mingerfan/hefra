@@ -22,6 +22,7 @@ from ._native_hw import cuda_queue_count, select_target
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
+from ._native_simplify import simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
 from ._native_vm import _resolve, build_vm, to_vm
@@ -325,6 +326,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
                               evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
+        simplify_rns(flow, params)
         if len(target.devices) > 1:
             from ._native_multigpu import contract_multiply_add
             contract_multiply_add(flow)
