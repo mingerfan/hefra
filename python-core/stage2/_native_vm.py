@@ -13,7 +13,6 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
     sites, order, kernels, loads = [], [], {}, []
     previous = None
     loaded = {}
-    identities = {(p['scope'], p['key']): i for i, p in enumerate(parameters)}
     for v in _block(host).operations:
         op = v.operation
         a, args = op.attributes, list(op.operands)
@@ -33,9 +32,11 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
         elif op.name == 'hal.device_queue_param_load':
             r, off, n = spans[args[1]]
             require(args[2] == previous and 2 <= r < 2+len(parameters), 'invalid HAL parameter load')
-            ordinal = identities[a['scope'].value, a['key'].value]
+            ordinal = int(a['hefra.param'])
+            require(0 <= ordinal < len(parameters), 'invalid logical parameter ordinal')
             p = parameters[ordinal]
-            require((reusable_slots or r-2 == ordinal) and off == 0 and
+            require((p['scope'], p['key']) == (a['scope'].value, a['key'].value) and
+                    (reusable_slots or r-2 == ordinal) and off == 0 and
                     [[int(x) for x in s] for s in a['spans']] == [[0, p['byte_length'], 0]] and n >= p['byte_length'],
                     'HAL load must select the full immutable parameter')
             loads.append((ordinal, r-2))

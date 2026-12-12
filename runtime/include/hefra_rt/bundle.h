@@ -244,9 +244,11 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * A name is 1..255 ASCII letters/digits/_/./- with no leading dot. ids is
  * an ordered array of distinct u32. Hex strings are fixed width, lowercase.
  * content_id is the SHA-256 of the externally supplied content, not a path;
- * the verifier never reads that content. Each (scope,content_id) is unique
- * within an index. scale_bits denotes a positive finite IEEE binary64 bit
- * pattern (including subnormals), never a rounded JSON floating-point value.
+ * the verifier never reads that content. An index may contain the same
+ * (scope,content_id) with distinct typed descriptors (e.g. different scales).
+ * Each complete decoded descriptor must be unique; slot_bytes and spans are
+ * transfer details, not identity. scale_bits denotes a positive finite IEEE
+ * binary64 bit pattern (including subnormals), never a rounded JSON value.
  * Spans must be nonempty, positive length, within both byte_length (source)
  * and slot_bytes (destination); destination spans must not overlap.
  * Span offsets/lengths, slot_bytes and byte_length are whole physical elements.
@@ -354,8 +356,9 @@ struct HefraParamRequirement; // include hefra_rt/param_store.h for its definiti
  * and arrays and is independent of the bundle. On error out is unchanged.
  * ParamStore type contract: HefraParamRequirement has descriptor, slot_bytes
  * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length}).
- * descriptor has the other fields above with their wire names; scale_bits is
- * a decoded uint64_t. No pointers into source JSON or parameter payloads. */
+ * The logical mount key is the complete descriptor: all remaining fields
+ * with their wire names, including scale_bits decoded to uint64_t. No
+ * pointers into source JSON or parameter payloads. */
 HefraStatus decode_param_index(const HefraVerifiedBundle *bundle, uint32_t section_id,
                                std::vector<HefraParamRequirement> &out);
 } // namespace hefra::rt

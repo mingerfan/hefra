@@ -40,6 +40,15 @@ def parameter_entry(p, capacity):
                 spans=[dict(src_byte_offset='0', dst_byte_offset='0', byte_length=str(size))])
 
 
+def parameter_identity(entry):
+    """Identity of a typed, immutable PARAM_INDEX entry, not a transfer.
+
+    Use the canonical wire representation (including exact scale bits). The
+    ordered catalog supplies compact ordinals; no second digest on the wire.
+    """
+    return canonical_json({k: v for k, v in entry.items() if k not in ('slot_bytes', 'spans')})
+
+
 def binding_format(entry, residue_format):
     scope = entry['scope']
     if scope in ('evk', 'pt'):

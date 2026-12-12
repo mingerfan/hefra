@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -540,6 +541,74 @@ void test_mounts_only(const Bytes &elf) {
   check(result == 4 && st.file_bytes_read == 8 && st.parameter_loads == 1 && st.dispatch_submissions == 1,
         "HDS1 dispatch did not consume mounted parameter");
 }
+void test_typed_aliases(const Bytes &elf) {
+  ScheduledBundle b{elf, {load, read}, schedule({writer(0, 0)})};
+  replace_field(b.plan, "\"residue_format\"", "\"param_index_id\":9,\"residue_format\"");
+  replace_field(b.plan, "\"staging_chunk_bytes\":\"0\",\"staging_chunks\":0",
+                "\"staging_chunk_bytes\":\"8\",\"staging_chunks\":1");
+  // 0.5 at scale 2^40 and 0.25 at scale 2^41 have the same nonzero DC coefficient.
+  constexpr int64_t coeff = INT64_C(1) << 39;
+  const std::string first =
+      R"({"byte_length":"8","content_id":"22f23252fcd4f43ed48d75ca5e7323df657fbff031410740d914a01433e7580f",)"
+      R"("context_id":"ctx","encoder_convention":"enc","scale_bits":"4270000000000000","scope":"coeff",)"
+      R"("slot_bytes":"8","slot_order":"natural","spans":[{"byte_length":"8","dst_byte_offset":"0","src_byte_offset":"0"}]})";
+  auto second = first;
+  replace_field(second, "4270000000000000", "4280000000000000");
+  auto placed = second;
+  replace_field(placed, "\"slot_bytes\":\"8\"", "\"slot_bytes\":\"16\"");
+  replace_field(placed, "\"dst_byte_offset\":\"0\"", "\"dst_byte_offset\":\"8\"");
+  auto index = [](const std::string &entries) {
+    return text("{\"entries\":[" + entries + R"(],"feature_bits":"0","residue_format":"canonical_u64_le","version":1})");
+  };
+  auto plan = index(first + "," + placed);
+  auto catalog = index(second + "," + first); // independent order and destination layout
+  Bytes manifest;
+  must(serialize({section(9, 25, catalog)}, manifest));
+  auto close_file = [](FILE *f) { std::fclose(f); };
+  std::unique_ptr<FILE, decltype(close_file)> tmp(std::tmpfile(), close_file);
+  check(tmp && std::fwrite(&coeff, sizeof(coeff), 1, tmp.get()) == 1 && !std::fflush(tmp.get()),
+        "cannot create shared parameter fixture");
+  auto path = "/proc/self/fd/" + std::to_string(fileno(tmp.get()));
+  HefraSessionMount mounts[]{{path.c_str(), 1, HEFRA_FORMAT_I64_LE}, {path.c_str(), 0, HEFRA_FORMAT_I64_LE}};
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, manifest.data(), manifest.size(), 25, 2, mounts};
+  Approved a(b, {section(9, 9, plan)});
+  a.opts.deployments = &d;
+  a.opts.deployment_count = 1;
+  std::swap(mounts[0], mounts[1]);
+  a.reject("accepted swapped trusted scales");
+  std::swap(mounts[0], mounts[1]);
+  mounts[1].manifest_entry = 1;
+  HefraSession *invalid;
+  check(a.open(&invalid).code == HEFRA_STATUS_VERIFICATION_FAILED && !invalid,
+        "did not check the second trusted descriptor against its plan entry");
+  mounts[1].manifest_entry = 0;
+  mounts[1].binding_format = HEFRA_FORMAT_RAW_BYTES;
+  a.reject("accepted wrong binding format for shared content");
+  mounts[1].binding_format = HEFRA_FORMAT_I64_LE;
+  mounts[1].immutable_path = "/proc/self/fd/-1";
+  a.reject("shared content bypassed the second trusted path");
+  mounts[1].immutable_path = path.c_str();
+  auto s = a.open();
+  unsigned handles = 0;
+  for (const auto &fd : std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(fd.path(), path, ec)) ++handles;
+  }
+  check(handles == 2, "expected one fixture fd and one shared read-only fd");
+  tmp.reset();
+  HefraSessionInspection info{};
+  must(hefra_session_inspect_full(s.get(), &info));
+  check(!info.validation_bytes_read && !info.stats.file_bytes_read && info.stats.slot_bytes == 24,
+        "shared mount read payload or used catalog slot layout");
+  for (int64_t i : {0, 1}) {
+    must(invoke(s, 0, {i}));
+    int64_t result = -1;
+    must(invoke(s, 1, {2 + i, 8 * i}, &result));
+    check(result == coeff, "incorrect shared coefficient or destination span");
+  }
+  auto st = stats(s);
+  check(st.file_bytes_read == 16 && st.parameter_loads == 2, "wrong shared transfer accounting");
+}
 // No GPU, driver or native code needed to check the packed HCK1 reader.
 void test_hck1() {
   Bytes wire = text("HCK1");
@@ -704,6 +773,7 @@ int main(int argc, char **argv) {
     test_bad_schedules(elf);
     test_native_link(elf);
     test_mounts_only(elf);
+    test_typed_aliases(elf);
     test_persistent(elf);
     test_physical_slots(elf);
     return 0;

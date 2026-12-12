@@ -9,11 +9,12 @@ struct HefraParamSpan {
   uint64_t src_byte_offset, dst_byte_offset, byte_length;
 };
 
-// Manifest of ONE immutable content object. Supplied by the trusted mount
-// provider, independently of the requirements decoded from PARAM_INDEX. IDs
-// are not filenames. ordered_prime_ids is the ordered basis at this level;
-// digit_ids is also ordered, not a set. scale_bits is the bit pattern, never
-// an approximate floating-point value (0 means absent). See bundle.h.
+// One logical interpretation of immutable bytes. content_id identifies the
+// bytes; every descriptor field participates in logical identity. The trusted
+// provider supplies this independently of PARAM_INDEX. IDs are not filenames.
+// ordered_prime_ids is the ordered basis at this level; digit_ids is also
+// ordered, not a set. scale_bits is the bit pattern, never an approximate
+// floating-point value (0 means absent). See bundle.h.
 struct HefraParamDescriptor {
   std::string scope, content_id;
   uint64_t byte_length = 0;
@@ -26,7 +27,11 @@ struct HefraParamDescriptor {
   // (f64_le / f32_le) and shape specify compact row-major raw tensor data.
   std::string dtype;
   std::vector<uint64_t> shape;
+
+  bool operator==(const HefraParamDescriptor &) const;
+  bool operator<(const HefraParamDescriptor &) const;
 };
+// Slot layout and transfer spans are not part of the logical identity.
 struct HefraParamRequirement {
   HefraParamDescriptor descriptor;
   uint64_t slot_bytes = 0;
@@ -43,8 +48,9 @@ public:
   HefraParamStore(const HefraParamStore &) = delete;
   HefraParamStore &operator=(const HefraParamStore &) = delete;
 
-  // Append-only catalog, scoped by (scope, content_id). Deployment resolves
-  // trusted_path; the same read-only fd is held from mount through last DMA.
+  // Append-only catalog keyed by complete descriptor. Each trusted_path is
+  // opened and checked independently. Descriptors for the same immutable file
+  // may share a read-only fd, retained from mount through the last DMA.
   // Publisher must never modify/truncate a mounted inode in place (publish
   // new versions by rename). No hashing, mmap faults or reads on mount.
   HefraStatus mount_file(const HefraParamDescriptor &, const char *trusted_path);

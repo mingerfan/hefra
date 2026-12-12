@@ -94,7 +94,9 @@ void test_bundle() {
       R"({"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","param_index_id":9,"residue_format":"canonical_u64_le","rodata_id":5,"version":1,"vm_code_id":3})";
   const std::string exec =
       R"({"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})";
-  const std::string idx = param_json(pt_json());
+  const auto scaled = replace(pt_json(), "3ff0000000000001", "3ff0000000000002");
+  const auto reordered = replace(pt_json(), "[7,1,9]", "[9,1,7]");
+  const std::string idx = param_json(pt_json() + "," + scaled + "," + reordered);
   uint8_t plans[]{2, 0, 0, 0}, data[]{23, 45, 67};
   std::vector<HefraBundleSection> sections{
       {HEFRA_SECTION_PLAN_INDEX, 1, 64, plans, 4}, json(HEFRA_SECTION_PLAN_META, 2, plan),
@@ -114,7 +116,10 @@ void test_bundle() {
   CHECK(m.image_id == 7 && m.residue_format == HEFRA_FORMAT_CANONICAL_U64_LE);
   std::vector<HefraParamRequirement> decoded;
   OK(decode_param_index(v.get(), 9, decoded));
-  CHECK(decoded.size() == 1 && decoded[0].descriptor.scale_bits == UINT64_C(0x3ff0000000000001));
+  CHECK(decoded.size() == 3 && decoded[0].descriptor.scale_bits == UINT64_C(0x3ff0000000000001));
+  CHECK(decoded[1].descriptor.scale_bits == UINT64_C(0x3ff0000000000002) &&
+        decoded[1].descriptor.content_id == decoded[0].descriptor.content_id);
+  CHECK(decoded[2].descriptor.ordered_prime_ids == std::vector<uint32_t>({9, 1, 7}));
   for (unsigned i = 0; i < sections.size(); ++i) {
     HefraBundleSection s{}, ord{};
     OK(hefra_bundle_find(v.get(), sections[i].id, &s));
@@ -180,6 +185,10 @@ void test_bundle() {
   reject_json(1, replace(plan, "\"feature_bits\":\"0\"", "\"feature_bits\":\"2\""));
   reject_json(1, replace(plan, "canonical_u64_le", "canonical_u32_le")); // contradicts linked indices
   reject_json(5, replace(exec, "\"image_id\":7", "\"path\":\"/tmp/x\""));
+  reject_json(8, param_json(pt_json() + "," + pt_json()));
+  auto layout = replace(pt_json(), "\"slot_bytes\":\"32\"", "\"slot_bytes\":\"8\"");
+  layout = replace(layout, "\"24\"", "\"0\"");
+  reject_json(8, param_json(pt_json() + "," + layout)); // spans and slot size are not identity
   for (auto s : {replace(idx, "ctx", "/etc/passwd"), replace(idx, "ctx", "..\\\\evk"),
                  replace(idx, "3ff0000000000001", "7ff0000000000000"),
                  replace(idx, "3ff0000000000001", "3FF0000000000001"), replace(idx, "\"32\"", "32"),
@@ -276,6 +285,17 @@ void test_sparse_file() {
   wrong.byte_length--;
   wrong.content_id[0] = 'a';
   CHECK(store.mount_file(wrong, file.name).code);
+  // The digest alone must not suppress validation or conflate two inodes.
+  TempFile copy;
+  auto tensor = r;
+  tensor.descriptor.dtype = "f64_le";
+  tensor.descriptor.shape = {total / 8};
+  tensor.spans = {{0, 0, 8}};
+  CHECK(store.mount_file(tensor.descriptor, copy.name).code); // still empty
+  CHECK(ftruncate(copy.fd, total) == 0);
+  CHECK(pwrite(copy.fd, pattern, sizeof(pattern), total - 300) == ssize_t(sizeof(pattern)));
+  OK(store.mount_file(tensor.descriptor, copy.name));
+  OK(store.validate(tensor, HEFRA_FORMAT_F64_LE));
   CHECK(store.file_bytes_read() == 0 && store.validation_bytes_read() == 0);
   // Version rotation. Load must use the old inode, never reopen this path.
   TempFile replacement;
@@ -299,6 +319,7 @@ void test_sparse_file() {
   // In-place truncation violates the publishing contract. Detect a changed
   // size during validation, still without reading any more payload bytes.
   CHECK(ftruncate(file.fd, 1) == 0 && store.validate(r, HEFRA_FORMAT_RAW_BYTES).code);
+  OK(store.validate(tensor, HEFRA_FORMAT_F64_LE)); // independent open inode
   CHECK(store.file_bytes_read() == 264 && store.validation_bytes_read() == 0 && store.h2d_bytes_submitted() == 0);
   OK(runtime.drain());
 }
@@ -325,17 +346,25 @@ void test_descriptors() {
   raw.descriptor.content_id = pt.descriptor.content_id;
   raw.descriptor.dtype = "f32_le";
   raw.descriptor.shape = {2, 4};
-  // One identical content ID in each of the four scopes. PROT_NONE causes
+  auto scaled = pt;
+  ++scaled.descriptor.scale_bits;
+  // One content ID across four scopes and two pt scales. PROT_NONE causes
   // even a one-byte validation-time access to fault, unlike a timing test.
   void *ptr = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   CHECK(ptr != MAP_FAILED);
   std::atomic<int> leases{0};
   {
     HefraParamStore store;
-    for (auto *r : {&pt, &coeff, &evk, &raw})
+    for (auto *r : {&pt, &scaled, &coeff, &evk, &raw})
       OK(store.mount_memory_entry(
           r->descriptor, ptr, 32, false, [](void *p) { ++*static_cast<std::atomic<int> *>(p); }, &leases));
     OK(store.validate(pt, HEFRA_FORMAT_CANONICAL_U64_LE));
+    OK(store.validate(scaled, HEFRA_FORMAT_CANONICAL_U64_LE));
+    auto missing = scaled;
+    ++missing.descriptor.scale_bits;
+    CHECK(store.validate(missing, HEFRA_FORMAT_CANONICAL_U64_LE).code == HEFRA_STATUS_VERIFICATION_FAILED);
+    missing.descriptor.content_id[0] = 'c';
+    CHECK(store.validate(missing, HEFRA_FORMAT_CANONICAL_U64_LE).code == HEFRA_STATUS_NOT_FOUND);
     OK(store.validate(coeff, HEFRA_FORMAT_I64_LE));
     OK(store.validate(evk, HEFRA_FORMAT_CANONICAL_U64_LE));
     OK(store.validate(raw, HEFRA_FORMAT_F32_LE));
@@ -366,9 +395,9 @@ void test_descriptors() {
                   pt.descriptor, ptr, 32, false, [](void *p) { ++*static_cast<std::atomic<int> *>(p); },
                   &leases)
               .code);
-    CHECK(leases == 0);
+    CHECK(leases == 0 && !store.validation_bytes_read());
   }
-  CHECK(leases == 4 && munmap(ptr, 4096) == 0);
+  CHECK(leases == 5 && munmap(ptr, 4096) == 0);
 }
 void test_memory_lifetime(bool pinned) {
   HalRuntime runtime(4);

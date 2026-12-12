@@ -615,7 +615,11 @@ void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, con
     const auto &m = d.mounts[i];
     require(m.manifest_entry < catalog.size() && m.binding_format <= HEFRA_FORMAT_F32_LE,
             "bad trusted mount");
-    must(s.store.mount_file(catalog[m.manifest_entry].descriptor, m.immutable_path));
+    // The trusted catalog has independent ordinals. Match this mount itself,
+    // not just the set of descriptors already present in the store.
+    const auto &trusted = catalog[m.manifest_entry].descriptor;
+    require(trusted == s.params[i].descriptor, "parameter manifest disagrees with plan descriptor");
+    must(s.store.mount_file(trusted, m.immutable_path));
     auto format = HefraBindingFormat(m.binding_format);
     must(s.store.validate(s.params[i], format));
     s.param_formats.push_back(format);

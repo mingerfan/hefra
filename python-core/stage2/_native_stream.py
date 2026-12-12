@@ -218,7 +218,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 p = params.parameters[i]
                 span = ir.ArrayAttr.get([_integer(n) for n in (0, p['byte_length'], 0)])
                 done = _op('stream.param_load', [roots[2+physical_slot], done], [tp], scope=ir.StringAttr.get(p['scope']),
-                           key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity).result
+                           key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity,
+                           **{'hefra.param': _integer(i, 32)}).result
                 continue
             ordinal, ref, geometry, reads, writes = sites[i]
             ports, formats, spans = [], [], []

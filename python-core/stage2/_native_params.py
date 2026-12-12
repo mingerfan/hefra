@@ -5,7 +5,8 @@ ordered ``manifest.json`` contain no payloads or Stage 1 paths. The runtime
 mounts a regular file of exactly ``byte_length`` bytes. Every slot is a
 single span (src=dst=0), not a slice into an unprojected source object.
 
-All keys, including EVKs, are the SHA-256 of the actual file. Stage 1 does
+All keys, including EVKs, are the SHA-256 of the actual file. Distinct typed
+parameters may reference the same immutable file. Stage 1 does
 not possess evaluation keys: the caller supplies an independently provisioned
 keyset catalog {logical key_name: content SHA-256}. A key is mounted ONCE,
 not once per use/level. The full physical layout is the v0 EVK coordinate
@@ -25,6 +26,7 @@ from weakref import finalize
 from ..cache import ContentStore, canonical_json
 from ..mlir import inspect_type
 from ..stage1._native_data import scale_bits
+from ._native_wire import parameter_entry, parameter_identity
 
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
@@ -114,7 +116,7 @@ class _CoeffEncoder:
 
 class ParamPlanner:
     def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None,
-                 prefer_coeff=False, merge_plain=False):
+                 prefer_coeff=False):
         if type(word_bytes) is not int or word_bytes not in (4, 8):
             raise ValueError('word_bytes must be 4 or 8')
         self.artifact = artifact
@@ -123,8 +125,7 @@ class ParamPlanner:
         self._keyset = dict(evk_content_ids or {})
         self._capacity = slot_bytes
         self._prefer_coeff = prefer_coeff
-        self._merge_plain = merge_plain
-        self.needs_slab = False
+        self._payloads = {}
         self._coeff_encoder = None
         self._finalized = False
         if slot_bytes is not None and (type(slot_bytes) is not int or slot_bytes <= 0):
@@ -147,31 +148,21 @@ class ParamPlanner:
     def _add(self, scope, key, size, descriptor, source=None, evk=None):
         if self._finalized:
             raise ValueError('parameter planning is already finalized')
-        ident = (scope, key)
         # Only `descriptor` enters the PARAM_INDEX typed fields. Full keys
         # additionally carry off-wire information for the mount provider.
         rec = dict(scope=scope, key=key, byte_length=size, descriptor=descriptor)
         if evk is not None:
             rec.update(evk=evk, level=descriptor['level'])
+        ident = parameter_identity(parameter_entry(rec, size))
         if ident in self._indices:
             idx = self._indices[ident]
-            # ParamStore permits only one typed descriptor per (scope, ID).
-            previous = self.parameters[idx]
-            if rec != previous:
-                # A constant (notably all-zero weights) can encode to the
-                # very same bytes at different scales. The slot is untyped
-                # for packed weights; preserve the route and PT basis, not
-                # a spurious dependence on the source's encoding scale.
-                if (not self._merge_plain or scope not in ('coeff', 'pt') or
-                        descriptor.get('ordered_prime_ids') != previous['descriptor'].get('ordered_prime_ids') or
-                        size != previous['byte_length']):
-                    raise ValueError(f'{scope}/{key}: conflicting parameter mount descriptors')
-                self.needs_slab = True
+            if rec != self.parameters[idx]:
+                raise ValueError(f'{scope}/{key}: conflicting off-wire parameter metadata')
             return idx
         idx = self._indices[ident] = len(self.parameters)
         self.parameters.append(rec)
         if source is not None:
-            self._sources[idx] = source
+            self._sources[idx] = self._payloads.setdefault((scope, key, size), source)
         return idx
 
     def _rns(self, basis, *, extended=False):
@@ -294,7 +285,7 @@ class ParamPlanner:
             raise ValueError('expected 1..64 CUDA ranks')
         limit = min(SLAB_MAX_BYTES, self._capacity or SLAB_MAX_BYTES)
         row_bytes = self.ctx.N * self.word_bytes
-        rank_slices = {}
+        rank_slices, packed, aliases = {}, {}, {}
         groups = []  # first-use ordered mounts, each with its logical items
         open_slab, slab_end = None, 0
         for i in first_use:
@@ -307,6 +298,14 @@ class ParamPlanner:
             if self._capacity is not None and extent > self._capacity:
                 raise ValueError('parameter does not fit slot byte capacity')
             if pack_slabs and rec['scope'] != 'evk':
+                # A slab contains untyped bytes. Reuse the slice, not the
+                # logical parameter, when the physical rank layout agrees.
+                key = rec['scope'], rec['key'], tuple(spans)
+                first = packed.setdefault(key, i)
+                if first != i:
+                    rank_slices[i] = rank_slices[first]
+                    aliases[i] = first
+                    continue
                 if extent > limit:
                     raise ValueError('plaintext exceeds CUDA slab capacity')
                 start = _align64(slab_end)
@@ -350,7 +349,7 @@ class ParamPlanner:
                 source = bytes(slab)
                 rec = dict(scope='raw', key=sha256(source).hexdigest(), byte_length=size, descriptor={})
 
-            ident = rec['scope'], rec['key']
+            ident = parameter_identity(parameter_entry(rec, rec['byte_length']))
             if ident in indices:
                 ordinal = indices[ident]
                 if parameters[ordinal] != rec:
@@ -363,6 +362,8 @@ class ParamPlanner:
             for i in items:
                 index_map[i] = ordinal
 
+        index_map.update((i, index_map[first]) for i, first in aliases.items())
+        self._payloads.clear()
         self.parameters, self._sources, self._indices = parameters, sources, indices
         self._encodes.clear()
         self._finalized = True

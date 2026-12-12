@@ -155,7 +155,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             if contracts.setdefault(k.entry, k.contract) != k.contract:
                 raise ValueError(f'conflicting CUDA ABI for {k.entry} within one image')
     plain = sum(p['scope'] != 'evk' for p in params.parameters)
-    use_async = (ranks > 1 or async_queues is True or pack_slabs is True or params.needs_slab
+    use_async = (ranks > 1 or async_queues is True or pack_slabs is True
                  or (async_queues is None and plain > 8))
     plan = None
     if use_async and externals and ranks == 1:
@@ -175,7 +175,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         launches.append((is_init, site))
     vm_options, wire_options = {}, {}
     if use_async:
-        packed = (plain > 8 or params.needs_slab) if pack_slabs is None else pack_slabs
+        packed = plain > 8 if pack_slabs is None else pack_slabs
         views, mappings, caps = bind_parameters(order, sites, params, target, num_slots, packed)
         fn = _block(_host(flow))
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
@@ -324,7 +324,6 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
-                              merge_plain=cuda and can_pack,
                               evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
         if len(target.devices) > 1:
             from ._native_multigpu import contract_multiply_add

@@ -339,7 +339,7 @@ def publish_wire(root, bundle, store, mount_paths, fmt, *, regenerate=False, cas
         _link_or_copy(store / 'manifest.json', dest / 'params' / 'manifest.json')
     catalog.write_bytes(data)
     mounts = []
-    for e in entries:
+    for e, ordinal in zip(entries, ordinals, strict=True):
         scope, key = identity = e['scope'], e['content_id']
         source = Path(mount_paths.get(identity, store / scope / (key + '.bin')))
         if source.stat().st_size != int(e['byte_length']):
@@ -354,7 +354,7 @@ def publish_wire(root, bundle, store, mount_paths, fmt, *, regenerate=False, cas
             else:
                 rel = Path('params') / scope / (key + '.bin')
                 _link_or_copy(source, root / rel)
-        mounts.append([str(rel), ordinals[identity], rt.wire.binding_format(e, fmt)])
+        mounts.append([str(rel), ordinal, rt.wire.binding_format(e, fmt)])
     roots = [int(res[k]) for k in ('arena_bytes', 'workspace_bytes', 'persistent_bytes')]
     return dict(bundle=str(bundle.relative_to(root)), bundle_sha256=sha256(image).hexdigest(),
                 catalog=str(catalog.relative_to(root)), mounts=mounts, export_ordinal=1-image[off+5],

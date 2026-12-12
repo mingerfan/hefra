@@ -46,7 +46,7 @@ def to_hal(stream):
             elif op.name == 'stream.param_load':
                 slot, wait = args
                 value = _op('hal.device_queue_param_load', [device, slot, wait], [fence], queue=_integer(0, 32),
-                            **{k: a[k] for k in ('scope', 'key', 'spans')}).result
+                            **{k: a[k] for k in ('scope', 'key', 'spans', 'hefra.param')}).result
             elif op.name == 'stream.cmd_execute':
                 body = _block(op)
                 captures = dict(zip(body.arguments, args[1:], strict=True))

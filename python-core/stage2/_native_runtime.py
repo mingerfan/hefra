@@ -210,7 +210,13 @@ def _catalog(lib, directory, bundle, entries, index, residue_format):
         finally:
             if data_ptr:
                 lib.hefra_bundle_free(data_ptr)
-    return data, {(e['scope'], e['content_id']): i for i, e in enumerate(catalog)}
+    by_descriptor = {wire.parameter_identity(e): i for i, e in enumerate(catalog)}
+    if len(by_descriptor) != len(catalog):
+        raise ValueError('duplicate parameter descriptor in trusted manifest')
+    try:
+        return data, [by_descriptor[wire.parameter_identity(e)] for e in entries]
+    except KeyError as error:
+        raise RuntimeError('parameter descriptor missing from trusted manifest') from error
 
 
 def _attach_mounts(options, lib, bundle, digest, residue_format, mounts, directory, *, backend='cpu', cuda_uuids=None):
@@ -265,10 +271,13 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
     explicit = dict(mounts) if mounts is not None else {}
     manifest, ordinals = _catalog(lib, directory, bundle, entries, index, residue_format)
     records = (_Mount * len(entries))()
+    unused = set(explicit)
     for i, e in enumerate(entries):
+        # Paths identify physical files; multiple logical entries may share one.
         identity = (e['scope'], e['content_id'])
         if identity in explicit:
-            path = explicit.pop(identity)
+            path = explicit[identity]
+            unused.discard(identity)
         elif directory is not None:
             # Scope and lowercase SHA are schema-validated. ContentStore only
             # stats the file: it never hashes/faults parameter payloads here.
@@ -278,11 +287,9 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
         path = os.fsencode(path)
         if not path or b'\0' in path:
             raise ValueError('mount path must be nonempty and NUL-free')
-        if identity not in ordinals:
-            raise ValueError(f'parameter missing from trusted manifest: {identity}')
-        records[i] = _Mount(path, ordinals[identity], wire.binding_format(e, residue_format))
-    if explicit:
-        raise ValueError(f'unused parameter mounts: {tuple(explicit)!r}')
+        records[i] = _Mount(path, ordinals[i], wire.binding_format(e, residue_format))
+    if unused:
+        raise ValueError(f'unused parameter mounts: {tuple(unused)!r}')
     deployment.manifest_bytes, deployment.manifest_size = _byte_ptr(manifest), len(manifest)
     deployment.manifest_id, deployment.mount_count, deployment.mounts = index, len(records), records
 

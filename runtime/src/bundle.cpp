@@ -362,12 +362,12 @@ HefraParamRequirement param_entry(Json &j) {
 void param_entries(Json &j, Fields &f, HefraVerifiedBundle &v, uint32_t id) {
   f.key("entries");
   auto &entries = v.params[id];
-  std::set<std::pair<std::string, std::string>> identities;
+  // Ordinals survive vector growth and avoid copying the descriptor arrays.
+  auto less = [&entries](size_t a, size_t b) { return entries[a].descriptor < entries[b].descriptor; };
+  std::set<size_t, decltype(less)> identities(less);
   j.array([&] {
-    auto r = param_entry(j);
-    const auto &d = r.descriptor;
-    check(identities.emplace(d.scope, d.content_id).second, "duplicate parameter identity");
-    entries.push_back(std::move(r));
+    entries.push_back(param_entry(j));
+    check(identities.insert(entries.size() - 1).second, "duplicate parameter descriptor");
   });
 }
 void check_entry_formats(const std::vector<HefraParamRequirement> &entries, uint32_t format) {
