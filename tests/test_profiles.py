@@ -5,8 +5,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from hefra import build, components, profiles
-from hefra.dependencies import DependencyError, lock_digest, require_ready
+from hefra._build import build, components, profiles
+from hefra._build.dependencies import DependencyError, lock_digest, require_ready
+from hefra._native import loader
 
 
 class ProfileTest(unittest.TestCase):
@@ -57,8 +58,9 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(DependencyError, '--profile aot-cpu'):
             require_ready(self.root, 'aot-cpu')
         layout.receipt.write_text(layout.fingerprint + '\n')
-        with (mock.patch.object(build, 'ROOT', self.root), mock.patch.object(build, '_prepared', None),
-              mock.patch.object(build, '_native', None), mock.patch.object(build, 'command') as run,
+        with (mock.patch.object(build, 'ROOT', self.root), mock.patch.object(loader, '_prepared', None),
+              mock.patch.object(loader, '_native', None), mock.patch.object(loader, 'PACKAGE_DIR', self.root),
+              mock.patch.object(build, 'command') as run,
               mock.patch.object(build, 'registration_path', return_value=self.root / 'deps.lock'),
               mock.patch.dict('os.environ', HEFRA_PROFILE='aot-cuda')):
             path = build.build_native(profile='aot-cpu')
@@ -66,4 +68,4 @@ class ProfileTest(unittest.TestCase):
             self.assertIn('aot-cpu', configure)
             self.assertIn(f'-DMLIR_DIR={layout.llvm_build}/lib/cmake/mlir', configure)
             self.assertEqual(path.parent, self.root / 'build/profiles')
-            self.assertNotIn('gpu', build.selected_components()['dialects'])
+            self.assertNotIn('gpu', loader.selected_components()['dialects'])

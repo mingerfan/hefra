@@ -270,6 +270,7 @@ static HefraStatus link_cpu_table(Device dev, const HefraCpuExportTable *table, 
       uint64_t threads;
       if (ks[i].fixed_block != Dim3{} && !product(ks[i].fixed_block, threads))
         return malformed("invalid fixed block dimensions");
+      ks[i].cpu_local_scratch_bytes = m.local_scratch_bytes;
       if (!names.insert(ks[i].name).second) return malformed("duplicate CPU entry");
       es.push_back({m.fn, m.local_scratch_bytes, m.local_scratch_align});
     }

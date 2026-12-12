@@ -11,8 +11,10 @@ import unittest
 from unittest import mock
 
 import hefra
-from hefra import build, extensions, generate, layers
-from hefra.check_extension import check_extension_sources
+from hefra import layers
+from hefra._build import build, extensions, generate
+from hefra._build.check_extension import check_extension_sources
+from hefra._native import loader
 from hefra.layers import LayerSpec, validate_layers
 
 _VALID_CPP = """#include "hefra/Extension.h"
@@ -217,7 +219,7 @@ class CustomLayerEndToEndTest(unittest.TestCase):
         with (
             mock.patch.object(layers, "LAYERS", extended),
             mock.patch.dict(sys.modules),
-            mock.patch.object(build, "extension_package_dir", return_value=staged) as pkg_dir_fn,
+            mock.patch.object(loader, "extension_package_dir", return_value=staged) as pkg_dir_fn,
         ):
             for name in ("hefra.exp", "hefra.exp.fhe_try"):
                 sys.modules.pop(name, None)
@@ -258,7 +260,7 @@ class CustomLayerEndToEndTest(unittest.TestCase):
         with (
             mock.patch.object(layers, "LAYERS", extended),
             mock.patch.dict(sys.modules),
-            mock.patch.object(build, "extension_package_dir", side_effect=lambda p: pkg_dirs[p]),
+            mock.patch.object(loader, "extension_package_dir", side_effect=lambda p: pkg_dirs[p]),
         ):
             for name in (
                 "hefra.sys", "hefra.sys.mod_a",
@@ -292,8 +294,9 @@ class CustomLayerEndToEndTest(unittest.TestCase):
         (self.root / "benchmarks").symlink_to(external)
         stderr = io.StringIO()
         with (
-            mock.patch.object(launcher, "ROOT", self.root),
-            mock.patch.object(launcher, "build_native") as build_fn,
+            mock.patch.object(launcher, "is_packaged_install", return_value=False),
+            mock.patch.object(build, "ROOT", self.root),
+            mock.patch.object(build, "build_native") as build_fn,
             mock.patch.object(launcher.runpy, "run_path") as run_fn,
             redirect_stderr(stderr),
         ):
@@ -371,7 +374,7 @@ class CustomLayerEndToEndTest(unittest.TestCase):
             f'set(PY "{sys.executable}")\n'
             'set(GEN_DIR "${CMAKE_BINARY_DIR}/generated")\n'
             'execute_process(\n'
-            '  COMMAND "${PY}" -B -m hefra.generate --output-dir "${GEN_DIR}" '
+            '  COMMAND "${PY}" -B -m hefra._build.generate --output-dir "${GEN_DIR}" '
             '--project-root "${CMAKE_SOURCE_DIR}" --extensions foo\n'
             '  COMMAND_ERROR_IS_FATAL ANY)\n'
             'include("${GEN_DIR}/extensions-watch.cmake")\n'

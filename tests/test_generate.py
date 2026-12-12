@@ -13,7 +13,9 @@ from unittest import mock
 
 from jinja2 import UndefinedError
 
-from hefra import build, components, extensions, generate
+from hefra._build import components, extensions, generate
+from hefra._native.errors import BuildError
+from hefra._native.manifest import validate_bundle_manifest_payload
 
 
 OUTPUT_NAMES = ("components.cmake", "DialectRegistration.inc", "PassRegistration.inc")
@@ -175,7 +177,7 @@ class GenerateTest(unittest.TestCase):
                 self.assertIn('kernel.cu', generate.render_extension_watches(None, exts))
                 raw = json.loads(generate.render_bundle_manifest(self.manifest, exts))
                 self.assertNotIn(str(root), json.dumps(raw))
-                self.assertEqual(build.validate_bundle_manifest_payload(raw, 'fixture'), raw)
+                self.assertEqual(validate_bundle_manifest_payload(raw, 'fixture'), raw)
                 entry = raw['extensions']['extensions/demo']
                 for kind, api in [('passes', 'register_passes'), ('host_funcs', 'register_ext_funcs')]:
                     self.assertEqual(entry['has_' + kind], kind in kinds)
@@ -185,16 +187,16 @@ class GenerateTest(unittest.TestCase):
                 self.assertEqual(entry['cuda_kernels'], {'kernel.cu': hashlib.sha256(b'device').hexdigest()})
                 for bit in ('has_passes', 'has_host_funcs', 'has_cuda_kernels'):
                     saved = entry.pop(bit)
-                    with self.assertRaises(build.BuildError):
-                        build.validate_bundle_manifest_payload(raw, 'fixture')
+                    with self.assertRaises(BuildError):
+                        validate_bundle_manifest_payload(raw, 'fixture')
                     entry[bit] = 1
-                    with self.assertRaises(build.BuildError):
-                        build.validate_bundle_manifest_payload(raw, 'fixture')
+                    with self.assertRaises(BuildError):
+                        validate_bundle_manifest_payload(raw, 'fixture')
                     entry[bit] = saved
                 raw['schema'] = 1
                 for bit in ('has_passes', 'has_host_funcs', 'has_cuda_kernels'):
                     del entry[bit]
-                legacy = build.validate_bundle_manifest_payload(raw, 'fixture')['extensions']['extensions/demo']
+                legacy = validate_bundle_manifest_payload(raw, 'fixture')['extensions']['extensions/demo']
                 self.assertTrue(legacy['has_passes'])
                 self.assertFalse(legacy['has_host_funcs'] or legacy['has_cuda_kernels'])
 

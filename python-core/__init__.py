@@ -4,30 +4,30 @@ Importing Hefra alone does not build or load the selected MLIR profile.
 """
 
 import builtins as _builtins
-from importlib import import_module as _import_module
 from importlib.abc import Loader as _Loader, MetaPathFinder as _MetaPathFinder
 from importlib.machinery import ModuleSpec as _ModuleSpec
 import sys as _sys
 
-from .layers import LayerSpec
-from .components import UnsupportedComponentError
-from .extensions import UnsupportedExtensionError
+from ._native.errors import UnsupportedComponentError, UnsupportedExtensionError
+from .layers import LayerSpec, _RESERVED_HEFRA_PACKAGES
 
 __all__ = ["LayerSpec", "UnsupportedComponentError", "UnsupportedExtensionError"]
 __version__ = "0.4.0"
 
 
 class _HefraLayerLoader(_Loader):
-    def __init__(self, layer: LayerSpec) -> None:
-        self._layer = layer
+    def __init__(self, package: str, directory: str) -> None:
+        self._package = package
+        self._directory = directory
 
     def create_module(self, spec: _ModuleSpec):
         return None
 
     def exec_module(self, module) -> None:
-        build_mod = _import_module("hefra.build")
-        pkg_dir = build_mod.extension_package_dir(self._layer.package)
-        module.__doc__ = f"Auto-discovered Hefra extensions for '{self._layer.directory}/'."
+        from ._native.loader import extension_package_dir
+
+        pkg_dir = extension_package_dir(self._package)
+        module.__doc__ = f"Auto-discovered Hefra extensions for '{self._directory}/'."
         module.__package__ = module.__name__
         module.__path__ = [_builtins.str(pkg_dir)] if pkg_dir is not None else []
 
@@ -39,15 +39,14 @@ class _HefraLayerFinder(_MetaPathFinder):
         if not fullname.startswith("hefra."):
             return None
         package = fullname[6:]
-        if "." in package or not package:
+        if not package or "." in package or package.startswith("_") or package in _RESERVED_HEFRA_PACKAGES:
             return None
-        layers_mod = _sys.modules.get("hefra.layers")
-        if layers_mod is None:
+        from ._native.loader import extension_layer_directory
+
+        directory = extension_layer_directory(package)
+        if directory is None:
             return None
-        layer = layers_mod.layer_by_package().get(package)
-        if layer is None:
-            return None
-        return _ModuleSpec(fullname, _HefraLayerLoader(layer), is_package=True)
+        return _ModuleSpec(fullname, _HefraLayerLoader(package, directory), is_package=True)
 
 
 def _install_layer_finder() -> None:
@@ -63,7 +62,7 @@ _install_layer_finder()
 
 def __getattr__(name: str):
     if name == "mlir_version":
-        from .build import load_native
+        from ._native.loader import load_native
 
         return load_native().mlir_version
     raise _builtins.AttributeError(name)

@@ -9,6 +9,7 @@ properties of definitions, NOT offsets, types, or kernel ordinals.
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from ._external_cuda import LinkedCudaEntry, LocalCudaCall
 from ._native_cuda_kernels import _ARITH, _ALIGN, _PERSISTENT, _Planner, _sub, plan_cuda_sites, slot_schedule
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
@@ -96,12 +97,21 @@ def _analyze(logical, kernels, sites, inputs, result, g):
     for i, (ordinal, _, _, _, _, bindings) in enumerate(sites):
         require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
         entry = kernels[ordinal]
-        op, route, reads, writes = logical.logical_ports(entry, bindings)
+        if isinstance(entry, LinkedCudaEntry):
+            op = entry.placement
+            require(isinstance(op, LocalCudaCall) and len(bindings) == 2 and
+                    logical.length(op.port_type) == entry.byte_length, 'missing ranked CUDA port contract')
+            ins = outs = (op.port_type,)
+            route = None
+            reads, writes = (bindings[0],), (bindings[1],)
+        else:
+            op, route, reads, writes = logical.logical_ports(entry, bindings)
+            ins, outs = entry[1:3]
         require(all(r[0] != 0 or _addr(r) in latest for r in reads), 'arena read without reaching definition')
         uses = tuple(latest.get(_addr(r)) for r in reads)
         defs = tuple((i, j) for j in range(len(writes)))
         latest.update((_addr(w), d) for w, d in zip(writes, defs, strict=True))
-        s = _Site(i, op, route, entry[1], entry[2], reads, writes, uses, defs)
+        s = _Site(i, op, route, ins, outs, reads, writes, uses, defs)
         tags = tuple(digits.get(u) for u in uses)
         if op.name == 'rns.mod_up':
             require(uses[0] is not None and tags == (None,), 'expected striped working-basis ModUp source')
@@ -384,8 +394,34 @@ def _encode_tile(tile, offset, p, views, aliases, exports):
     p.ntt(poly, out, qs*len(tile), False)
 
 
+def _local_external(s, site, entry, image, ranks, host_defs, cmds):
+    """Prove residency from typed ownership, not from a padded buffer's capacity."""
+    loc = s.op
+    owner = ranks[loc.rank]
+    whole = owner.logical.basis(loc.port_type)
+    layout = [p.basis(loc.port_type) for p in ranks]
+    where = f'{loc.semantic_id} at site {s.index} on {loc.device} (rank {loc.rank})'
+    require(layout[loc.rank] == whole, f'{where}: input[0] is not wholly local: '
+            f'need ordered basis {whole}; actual bases by rank: {layout}; no implicit transfer')
+    # Same-type arena output inherits the ordinary cyclic placement. Merely
+    # computing one replica would not materialize any other nonempty result.
+    require(not any(qs for r, qs in enumerate(layout) if r != loc.rank),
+            f'{where}: output[0] requires a nonlocal write; no implicit transfer')
+    ports = [owner.local_span(span, loc.port_type, d in host_defs) for span, d in
+             zip((*s.reads, *s.writes), (*s.uses, *s.defs), strict=True)]
+    owner.external_site(entry, ports, image, *site[2:5])
+    owner.flush(cmds)
+    if s.defs[0] in host_defs:
+        # HOST_VIEW returns a uniform padded CT on every rank. Never expose
+        # stale arena bytes on the empty ranks (including on repeated invoke).
+        for p in ranks:
+            if p is not owner:
+                r, _, off, n = p.local_span(s.writes[0], loc.port_type, True)
+                cmds.append(('fill', p.rank, r, off, n, 0))
+
+
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_span, fused_names=None,
-                    *, tile_mappings=None):
+                    *, tile_mappings=None, external_images=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
 
     groups[i] replaces logical site i. Commands are ('launch', rank, Launch),
@@ -404,10 +440,13 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span
                   for j, span in enumerate(bindings)]
             rebased.append((*prefix, bs))
-        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True)
+        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images)
         return ([[('launch', 0, x) for x in group] for group in plan.groups],
                 [('launch', 0, x) for x in plan.init], plan.workspace_bytes, plan.persistent_bytes, [])
 
+    images = dict(external_images or {})
+    require(images.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)},
+            'invalid ranked external CUDA image mapping')
     logical = _Planner(ctx, width, v3=True)
     nodes, external, first, gathers, reserved = _analyze(logical, kernels, sites, input_spans, result_span, G)
     tiles, skip, exports = {}, set(), {}
@@ -420,7 +459,11 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         cmds = []
         for p in ranks:
             p.scratch.end = reserved  # site-local scratch cannot clobber a live gather
-        if s.index in tiles:
+        if isinstance(s.op, LocalCudaCall):
+            site = sites[s.index]
+            ordinal = site[0]
+            _local_external(s, site, kernels[ordinal], images[ordinal], ranks, external, cmds)
+        elif s.index in tiles:
             batch, off = tiles[s.index]
             for p in ranks:
                 _encode_tile(batch, off, p, param_views, aliases[p.rank], exports)

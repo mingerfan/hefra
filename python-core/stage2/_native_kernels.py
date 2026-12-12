@@ -453,14 +453,15 @@ class _Image:
 
 def compile_elf(kernels, context, word_bytes, target_hash) -> bytes:
     """Compile (native op, input types, output types, workspace bytes, launch geometry) entries."""
-    from ..build import ROOT, is_packaged_install
+    from .._native.loader import is_packaged_install
     require(type(target_hash) is int and 0 <= target_hash < 2**64, 'invalid target triple hash')
     image = _Image(context, word_bytes)
     for item in kernels:
         require(len(image.entries) < 16384, 'too many HDS1 CPU kernels')
         image.entry(*item)
     require(image.entries, 'empty CPU kernel image')
-    include = Path(__file__).resolve().parents[1] / 'include' if is_packaged_install() else ROOT / 'include'
+    parent = 1 if is_packaged_install() else 2
+    include = Path(__file__).resolve().parents[parent] / 'include'
     march = {'aarch64':'armv8-a', 'x86_64':'x86-64'}[platform.machine()]
     with tempfile.TemporaryDirectory(prefix='hefra-aot-') as tmp:
         out = Path(tmp) / 'kernels.so'

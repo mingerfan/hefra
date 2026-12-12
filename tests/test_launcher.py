@@ -11,7 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 from hefra import __main__ as launcher
-from hefra import build
+from hefra._build import build
+from hefra._native import loader
+from hefra._native.errors import BuildError
 
 
 class LauncherTests(unittest.TestCase):
@@ -22,8 +24,14 @@ class LauncherTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, self.env, clear=True))
         self.enterContext(redirect_stdout(StringIO()))
         self.stderr = self.enterContext(redirect_stderr(StringIO()))
+        self.cse_script = self.root / "examples" / "cse_demo" / "run.py"
+        self.cse_script.parent.mkdir(parents=True)
+        self.cse_script.touch()
+        (self.cse_script.parent / "MarkModule.cpp").write_text('HEFRA_REGISTER_PASSES(r) {}\n', encoding="utf-8")
+        self.enterContext(mock.patch.object(launcher, "is_packaged_install", return_value=False))
+        self.enterContext(mock.patch.object(build, "ROOT", self.root))
         self.build_native = self.enterContext(
-            mock.patch.object(launcher, "build_native", return_value=self.build_dir)
+            mock.patch.object(build, "build_native", return_value=self.build_dir)
         )
 
     def test_no_args_is_rejected_before_build(self):
@@ -36,7 +44,7 @@ class LauncherTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_script_in_extension_dir_auto_detects_script_extension(self):
-        cse_script = launcher.ROOT / "examples" / "cse_demo" / "run.py"
+        cse_script = self.cse_script
         steps = mock.Mock()
         steps.attach_mock(self.build_native, "build")
         with mock.patch.object(launcher.runpy, "run_path") as run:
@@ -102,8 +110,7 @@ class LauncherTests(unittest.TestCase):
             )
             self.build_native.reset_mock()
 
-            cse_script = launcher.ROOT / "examples" / "cse_demo" / "run.py"
-            self.assertEqual(launcher.main(["--build-only", str(cse_script)]), 0)
+            self.assertEqual(launcher.main(["--build-only", str(self.cse_script)]), 0)
             self.build_native.assert_called_once_with(
                 dialects=None, passes=None, extensions=None,
                 script_extension="examples/cse_demo", extra_extensions=(),
@@ -126,8 +133,9 @@ class NativeBuildTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.object(build, "ROOT", self.root))
-        self.enterContext(mock.patch.object(build, "_prepared", None))
-        self.enterContext(mock.patch.object(build, "_native", None))
+        self.enterContext(mock.patch.object(loader, "_prepared", None))
+        self.enterContext(mock.patch.object(loader, "_native", None))
+        self.enterContext(mock.patch.object(loader, "PACKAGE_DIR", self.root / "python-core"))
         self.enterContext(mock.patch.dict(os.environ, {"HEFRA_JOBS": "5"}, clear=True))
         self.enterContext(mock.patch.object(build.shutil, "which", return_value="/fake/tool"))
         self.command = self.enterContext(mock.patch.object(build, "command"))
@@ -146,7 +154,7 @@ class NativeBuildTests(unittest.TestCase):
         self.release_build.mkdir(parents=True)
 
     def make_bundle(self):
-        extension = build.registration_path(self.release_build)
+        extension = loader.registration_path(self.release_build)
         extension.parent.mkdir(parents=True, exist_ok=True)
         extension.touch()
         return extension
@@ -179,7 +187,7 @@ class NativeBuildTests(unittest.TestCase):
         demo_cpp.parent.mkdir(parents=True)
         demo_cpp.write_text("HEFRA_REGISTER_PASSES(r) {}\n", encoding="utf-8")
 
-        with self.assertRaisesRegex(build.BuildError, "Expected registration extension is missing"):
+        with self.assertRaisesRegex(BuildError, "Expected registration extension is missing"):
             build.build_native(script_extension="examples/cse_demo")
         configure = self.command.call_args_list[0].args[1]
         build_path = Path(configure[configure.index("-B") + 1])
@@ -190,7 +198,7 @@ class NativeBuildTests(unittest.TestCase):
         self.make_bundle()
         self.ready_lock.unlink()
 
-        with self.assertRaisesRegex(build.BuildError, r"\./scripts/init"):
+        with self.assertRaisesRegex(BuildError, r"\./scripts/init"):
             build.build_native()
 
         self.command.assert_not_called()
@@ -199,7 +207,7 @@ class NativeBuildTests(unittest.TestCase):
         self.make_bundle()
         self.deps_lock.write_bytes(self.deps_lock.read_bytes() + b"\n")
 
-        with self.assertRaisesRegex(build.BuildError, r"\./scripts/init"):
+        with self.assertRaisesRegex(BuildError, r"\./scripts/init"):
             build.build_native()
 
         self.command.assert_not_called()
@@ -217,7 +225,7 @@ class NativeBuildTests(unittest.TestCase):
         bundle = self.make_bundle()
         script = self.root / "run.py"
         script.write_text("raise AssertionError('must not run')\n", encoding="utf-8")
-        self.command.side_effect = [None, build.BuildError("MLIR build failed")]
+        self.command.side_effect = [None, BuildError("MLIR build failed")]
 
         stderr = StringIO()
         with mock.patch.object(launcher.runpy, "run_path") as run, redirect_stderr(stderr):
@@ -238,15 +246,15 @@ class NativeBuildTests(unittest.TestCase):
         original_path = list(sys.modules["hefra"].__path__)
         try:
             with mock.patch.dict(sys.modules), mock.patch.object(
-                build.importlib, "import_module", return_value=fake_reg,
+                loader.importlib, "import_module", return_value=fake_reg,
             ) as imp:
                 sys.modules.pop("hefra._mlir", None)
-                loaded = build.load_native()
+                loaded = loader.load_native()
                 self.assertIs(loaded, fake_reg)
                 imp.assert_called_once_with("hefra._mlir._mlir_libs._hefraRegistration")
                 fake_reg.register_passes.assert_called_once_with()
                 # Repeated load_native() returns cached module without re-registering.
-                self.assertIs(build.load_native(), fake_reg)
+                self.assertIs(loader.load_native(), fake_reg)
                 fake_reg.register_passes.assert_called_once_with()
         finally:
             sys.modules["hefra"].__path__[:] = original_path

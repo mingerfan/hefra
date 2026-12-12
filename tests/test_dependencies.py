@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from hefra.dependencies import DependencyError, lock_digest, require_ready
-from hefra.profiles import resolve_profile
+from hefra._build.dependencies import DependencyError, lock_digest, require_ready
+from hefra._build.profiles import resolve_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]

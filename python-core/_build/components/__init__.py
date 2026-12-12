@@ -5,16 +5,14 @@ import sys
 from threading import RLock
 from types import ModuleType
 
-from ..component_spec import CoreSpec, DialectSpec, PassSpec
+from hefra._native.errors import UnsupportedComponentError
+from hefra.component_spec import CoreSpec, DialectSpec, PassSpec
+
 from ..profiles import resolve_profile
 
 COMPONENTS_DIR = Path(__file__).resolve().parent
 _description_lock = RLock()
 _missing = object()
-
-
-class UnsupportedComponentError(ValueError):
-    pass
 
 
 def read_manifest(directory: Path | None = None, *, profile: str | None = None) -> dict:
@@ -88,7 +86,7 @@ def require(kind: str, names: list[str], manifest: dict | None = None) -> None:
         raise UnsupportedComponentError(
             f"Unsupported {kind}: {', '.join(map(str, unknown))}. "
             f"Allowed: {', '.join(entries) or '(none)'}. "
-            "Add a supported Python description under python-core/components/ before using it."
+            "Add a supported Python description under python-core/_build/components/ before using it."
         )
 
 

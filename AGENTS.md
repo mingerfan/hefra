@@ -87,9 +87,9 @@ EXTENSION = ExtensionSpec(
 ## 5. 扩展层注册与 PyPI / 库兼容红线（L0 & L1 公共层）
 
 1. **单一扩展层注册表**：所有顶层自动发现目录统一在 `python-core/layers.py` 的 `LAYERS`（`LayerSpec`）中声明，通过动态子包查找器映射为 `hefra.<package>.*`；**禁止**在 `cmake/Components.cmake`、`extensions.cmake.j2`、`check_extension.py` 或静态壳子目录中再次硬编码目录名。顶层扩展层目录本身也不得是符号链接。
-2. **运行期禁止假设源码树或构建工具存在**：对外运行期路径（`hefra.mlir`、`hefra.ext.*` 及 `build.load_native()` 的安装态分支）不得读取 `CMakeLists.txt`、`deps.lock`、`.deps/`，也不得调用 `cmake` / `ninja` / `git`。安装态组件与扩展元数据统一来自构建期生成的 `_mlir/_bundle_manifest.json`（含 Python ABI 元数据）。
+2. **运行期禁止假设源码树或构建工具存在**：对外运行期路径（`hefra.mlir`、`hefra.ext.*` 及 `hefra._native.loader.load_native()` 的安装态分支）不得读取 `CMakeLists.txt`、`deps.lock`、`.deps/`，也不得调用 `cmake` / `ninja` / `git`。安装态组件与扩展元数据统一来自构建期生成的 `_mlir/_bundle_manifest.json`（含 Python ABI 元数据）。`hefra._build` 及其模板仅用于源码构建，不打入预编译 Wheel；安装态路径不得导入它。
 3. **区分 Public API 与 Internal API**：
    - **Public API（对外稳定）**：`hefra.__version__`、`hefra.mlir`（`ir`、`passmanager`、`rewrite`、`create_context`、`dialect_module`）、`hefra.ext.<name>`（含 C++ 源码的扩展提供 `register_passes()`，纯 Python 扩展直接导出其 Python 子模块）、`UnsupportedComponentError`、`UnsupportedExtensionError`。
-   - **Internal API（不保证兼容）**：`hefra.build`、`hefra.generate`、`hefra.check_extension`、`hefra._mlir` 内部布局、`packaged=False` 的实验/基准/示例层。
+   - **Internal API（不保证兼容）**：`hefra._build`、`hefra._native`、`hefra._mlir` 内部布局、`packaged=False` 的实验/基准/示例层。
 4. **`packaged=True` 层必须完全自包含**：标记为 `packaged=True` 的层会通过 `--extensions packaged` 编入发布 Wheel，只能使用标准库与 `pyproject.toml` `[project].dependencies` 中声明的运行期依赖，禁止包含符号链接、引用 `packaged=False` 层或硬编码仓库路径；`ExtensionSpec.derived_from` 必须使用仓库相对 POSIX 路径。`packaged=False` 的本地实验、样例和工具可使用单独管理的开发依赖（例如 PyYAML），但发布代码不得隐式依赖它们。
 5. **CMake 安装规则、许可证与无宿主机路径泄漏**：新增任何安装态所需产物都必须配置 `install(... COMPONENT HefraPythonModules)`，禁止在生成文件、`_bundle_manifest.json` 或安装后的 ELF `RPATH/RUNPATH` 中残留宿主机绝对路径或非 `$ORIGIN` 路径；Wheel 必须随包附带 LLVM/MLIR 与 nanobind 许可证声明；不要破坏 `_build_backend.py` 防止空壳纯 Python Wheel 的保护，也不要破坏 `MLIR_BINDINGS_PYTHON_NB_DOMAIN=hefra` / `MLIR_PYTHON_PACKAGE_PREFIX=hefra._mlir.` 隔离。改动 L0 构建或打包链路后，应运行 `tests/test_packaging.py` 与 `python scripts/build_wheel.py --verify` 回归校验（正式 Linux 发包前还须在 `manylinux_2_28` 容器中经 `auditwheel repair` 认证）。

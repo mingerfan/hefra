@@ -1,6 +1,6 @@
 """Official MLIR bindings from Hefra's selected build profile.
 
-Importing this module bootstraps the profile via :func:`hefra.build.load_native`,
+Importing this module bootstraps the native profile,
 which registers the selected upstream passes with MLIR's process-wide pass
 registry. Use :func:`create_context` rather than a bare ``ir.Context()`` to make
 the profile's dialects available. ``ir`` and ``passmanager`` are the vendored
@@ -14,8 +14,8 @@ from importlib.util import find_spec
 import sys
 from types import ModuleType
 
-from .build import load_native, selected_components
-from .components import require
+from ._native.errors import UnsupportedComponentError
+from ._native.loader import load_native, selected_components
 
 _registration = load_native()
 from ._mlir import ir, passmanager, rewrite
@@ -57,7 +57,7 @@ def compile_flow_pointwise_cubin(module: ir.Module, sm: int, word_bytes: int, *,
     import subprocess
     import tempfile
 
-    from .check_extension import _audit_cuda_image
+    from ._native.cuda_image import _audit_cuda_image
 
     ptx, kernels = compile_flow_pointwise_ptx(module, sm, word_bytes, entry_names)
     assembler = ptxas or os.environ.get("HEFRA_PTXAS") or shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
@@ -94,6 +94,10 @@ def create_context() -> ir.Context:
 def dialect_module(name: str):
     """Return generated operation wrappers for a Hefra or selected upstream dialect."""
     if name not in {"fhe", "rns", "flow", "stream", "hal", "vm"}:
-        require("dialects", [name], selected_components())
+        dialects = selected_components()["dialects"]
+        if name not in dialects:
+            raise UnsupportedComponentError(
+                f"Unsupported dialects: {name}. Allowed: {', '.join(dialects) or '(none)'}."
+            )
     load_native()
     return import_module(f"._mlir.dialects.{name}", __package__)

@@ -294,15 +294,16 @@ Bytes groups(const Layout &l) {
 
 // Tiny assembler for straight-line calls with immediate i64 arguments. Keep
 // the whole async graph in one VM invoke (no implicit drains between edges).
-enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, Collective };
+enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, LoadOn, Collective };
 const char *const grants[]{"hal.dispatch_range_async", "param.load_slot_async",  "hal.fence_join",
                            "hal.upload_rank",          "hal.download_like_rank", "hal.dispatch_c1",
-                           "hal.collective_async"};
+                           "param.load_slot_async_on", "hal.collective_async"};
+unsigned import_count(const Layout &l) { return l.domain() ? std::size(grants) : unsigned(Collective); }
 Bytes imports(const Layout &l) {
   auto b = text("HIM1");
-  unsigned count = l.domain() ? 7 : 6;
+  unsigned count = import_count(l);
   b.push_back(count);
-  const uint8_t nargs[]{4, 5, 3, 5, 4, 2, 3};
+  const uint8_t nargs[]{4, 5, 3, 5, 4, 2, 6, 3};
   for (unsigned j = 0; j < count; ++j) {
     name(b, grants[j]);
     uint8_t in = j == Upload || j == Download, out = j == Download;
@@ -316,9 +317,9 @@ Bytes imports(const Layout &l) {
   return b;
 }
 struct Body : Bytes {
-  void call(uint8_t fn, std::initializer_list<unsigned> args, std::initializer_list<unsigned> refs = {}) {
+  void call(uint8_t fn, std::initializer_list<uint64_t> args, std::initializer_list<unsigned> refs = {}) {
     uint8_t j = 0;
-    for (unsigned x : args) {
+    for (uint64_t x : args) {
       insert(end(), {HEFRA_VM_CONST, j++});
       le(*this, x, 8);
     }
@@ -327,6 +328,8 @@ struct Body : Bytes {
     for (unsigned r : refs) push_back(r);
   }
 };
+// Q == queue_count, a wide i64 that narrows to Q0, and signed -1.
+constexpr uint64_t invalid_queues[]{3, UINT64_C(1) << 32, UINT64_MAX};
 Bytes program(const Layout &l) {
   const unsigned n = l.ranks;
   Body init, run, dynamic, wrong_phase;
@@ -344,10 +347,13 @@ Bytes program(const Layout &l) {
   };
   fan(1, [&](unsigned r, unsigned sig) { run.call(Upload, {r, 0, 0, 0, sig}, {r}); });
   for (unsigned pass = 0; pass < 3; ++pass) {
-    // Queue 1 prefetches the other slot independently of Queue 0. Reuse
+    // Exercise the legacy copy queue, then explicit queues 0 and 2. Reuse
     // slot 0 only once its first consumer (fence 4) no longer needs it.
     fan(2, [&](unsigned r, unsigned sig) {
-      run.call(Load, {r, ordinal(r, pass), pass % 2, pass == 2 ? 4u : 0u, sig});
+      const unsigned param = ordinal(r, pass);
+      if (pass == 0) run.call(Load, {r, param, 0, 0, sig});
+      else if (pass == 1) run.call(LoadOn, {r, param, 1, 0, 0, sig});
+      else run.call(LoadOn, {r, param, 0, 2, 4, sig});
     });
     run.call(Join, {3, pass ? 3 + pass : 1, 2});
     run.call(Range, {pass * n, n, 3, 4 + pass});
@@ -368,13 +374,13 @@ Bytes program(const Layout &l) {
   wrong_phase.call(Range, {3 * n - 1, 2, 0, 1});
 
   auto b = text("HVM1");
-  b.insert(b.end(), {4, 0, 0, 0});
+  b.insert(b.end(), {4 + std::size(invalid_queues), 0, 0, 0});
   Bytes bodies;
   auto func = [&](Body body, bool pub, uint8_t args, uint8_t outs) {
     body.push_back(HEFRA_VM_RETURN);
     for (unsigned i = 0; i < outs; ++i) body.push_back(args + i);
     const uint8_t refs = args + outs;
-    b.insert(b.end(), {uint8_t(pub), 5, refs, 0, args, 0, outs});
+    b.insert(b.end(), {uint8_t(pub), 6, refs, 0, args, 0, outs});
     b.insert(b.end(), args + outs, HEFRA_REF_HOST_VIEW); // signature
     b.insert(b.end(), refs, HEFRA_REF_HOST_VIEW);        // register types
     le(b, body.size(), 4);
@@ -384,6 +390,11 @@ Bytes program(const Layout &l) {
   func(run, true, n, next_ref - n);
   func(dynamic, true, 0, 0);
   func(wrong_phase, true, 0, 0);
+  for (uint64_t queue : invalid_queues) {
+    Body bad_queue;
+    bad_queue.call(LoadOn, {0, 0, 0, queue, 0, 1});
+    func(bad_queue, true, 0, 0);
+  }
   b.insert(b.end(), bodies.begin(), bodies.end());
   return b;
 }
@@ -632,7 +643,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
   HefraSessionOptions options{};
   options.abi_version = HEFRA_RUNTIME_ABI_VERSION;
   options.struct_size = sizeof(options);
-  options.allow_count = l.domain() ? 7 : 6;
+  options.allow_count = import_count(l);
   options.allowlist = grants;
   options.bundle_sha256 = digest.data();
   options.deployment_count = 1;
@@ -671,16 +682,21 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     domain.collective_count = 0;
     reject("accepted non-null collective override with zero count");
     domain.collectives = nullptr;
+  } else {
+    --options.allow_count; // old five-argument Load remains granted; LoadOn is not
+    reject("accepted ungranted param.load_slot_async_on");
+    ++options.allow_count;
   }
-  // Each failed invoke quarantines its own session. Both invalid exports
-  // must fail before the first (otherwise valid) range prefix is submitted.
-  for (unsigned fn : {2, 3}) {
+  // Each failed invoke quarantines its own session. Neither an invalid range
+  // nor an out-of-range load queue may submit work or read parameter bytes.
+  for (unsigned fn = 2; fn < 4 + std::size(invalid_queues); ++fn) {
     auto s = open();
     HefraHostCallArgs a{};
-    check(hefra_session_invoke(s.get(), fn, &a).code,
-          "accepted static override or init_only dispatch during invoke");
+    check(hefra_session_invoke(s.get(), fn, &a).code == HEFRA_STATUS_VERIFICATION_FAILED,
+          "expected verification failure for export " + to_string(fn));
     auto i = inspect(s);
-    check(i.stats.quarantined && i.stats.dispatch_submissions == n, "invalid invoke submitted work");
+    check(i.stats.quarantined && i.stats.dispatch_submissions == n && !i.stats.parameter_loads &&
+              !i.stats.file_bytes_read, "invalid invoke submitted work");
     close(s);
   }
   auto s = open();

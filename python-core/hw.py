@@ -392,7 +392,7 @@ def _native_api():
     # Loading hw.py and using load_query() remain independent of MLIR. Resolve
     # the common CAPI *next to the selected registration adapter*: a wheel can
     # contain only the versioned soname, while a build tree also has symlinks.
-    from .build import load_native
+    from ._native.loader import load_native
 
     root = Path(load_native().__file__).parent
     files = {p.resolve() for pattern in ("libHefraPythonCAPI.so*", "libHefraPythonCAPI*.dylib",

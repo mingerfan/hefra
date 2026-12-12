@@ -7,7 +7,7 @@ from ._native_hal import kernel
 from ._native_math import require
 
 
-def _resolve(hal, ctx, parameters, *, reusable_slots=False):
+def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
     host = _host(hal)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
@@ -43,10 +43,16 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False):
             loaded[r] = ordinal
             previous = op.result
         elif op.name == 'hal.command_buffer_dispatch':
-            launch = read_launch_geometry(args[2:9])
             ordinal, ref = int(a['entry_ordinal']), a['hefra.entry']
+            launch = read_launch_geometry(args[2:9], allow_shared=isinstance(ref, ir.FlatSymbolRefAttr))
             if ordinal not in kernels:
-                kernels[ordinal] = ((ref, launch), kernel(hal, ref, ctx, launch))
+                if isinstance(ref, ir.FlatSymbolRefAttr):
+                    impl = (externals or {}).get(ref.value)
+                    require(impl is not None and launch == (impl.geometry.grid, impl.geometry.block, impl.geometry.shared_bytes),
+                            'unresolved external HAL dispatch')
+                else:
+                    impl = kernel(hal, ref, ctx, launch)
+                kernels[ordinal] = ((ref, launch), impl)
             require((ref, launch) == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
@@ -74,8 +80,8 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False):
     return order, result, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads
 
 
-def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts):
-    order, result, kernels, sites, roots, loads = _resolve(hal, ctx, params)
+def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
+    order, result, kernels, sites, roots, loads = _resolve(hal, ctx, params, externals=externals)
     vm = build_vm(hal, width, result, order, pipeline, summary, host_view_contracts)
     return vm, kernels, sites, roots, loads
 

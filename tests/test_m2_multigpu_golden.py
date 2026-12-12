@@ -29,7 +29,7 @@ _WORD = {U32: ('I', 7), U64: ('Q', 2)}  # array typecode, HefraHostDType
 
 # Caller approvals, not parsed imports and not supplied by the manifest.
 CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.fill_rank', 'hal.copy_rank',
-                       'hal.fence_join', 'hal.fence_await', 'param.load_slot_async',
+                       'hal.fence_join', 'hal.fence_await', 'param.load_slot_async', 'param.load_slot_async_on',
                        'hal.dispatch_async', 'hal.dispatch_range_async')
 MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async')
 
@@ -729,7 +729,7 @@ def _m2_calls(code, him):
     raise AssertionError('unterminated inference export')
 
 
-def _m2_overlap_proof(bundle, ranks):
+def _m2_overlap_proof(bundle, ranks, copy_queue=1):
     """Witness on each rank: Q0 reads A, Q1 loads B with no edge from that
     dispatch and no intervening host wait, then Q0 actually consumes B.
     Merely declaring the async import or preloading two slabs does not pass.
@@ -765,14 +765,23 @@ def _m2_overlap_proof(bundle, ranks):
     # the signal. Joins merge clocks without blocking. Await/download and the
     # synchronous part of a collective end the overlap window conservatively.
     clocks, resident, readers, candidates = {0: set()}, {}, {}, set()
+    last_read = {}
     witnesses, consumed = set(), set()
     for pc, (op, a) in enumerate(_m2_calls(section('vm_code_id'), section('imports_id'))):
         if op == 'hal.fence_join':
             dst, src, other = a
             clocks[dst] = clocks[src] | clocks[other]
-        elif op == 'param.load_slot_async':
-            rank, ordinal, slot, wait, signal = a
+        elif op in ('param.load_slot_async', 'param.load_slot_async_on'):
+            if ranks == 1:
+                assert op == 'param.load_slot_async_on'
+                rank, ordinal, slot, q, wait, signal = a
+                assert q == copy_queue
+            else:
+                assert op == 'param.load_slot_async'
+                rank, ordinal, slot, wait, signal = a
             assert 0 <= ordinal < len(slabs) and slot in (0, 1) and signal
+            if (rank, slot) in last_read:
+                assert last_read[rank, slot] in clocks[wait], 'slab overwritten before its last reader finished'
             if rank in readers:
                 before, used = readers[rank]
                 if before not in clocks[wait] and any(s != slot and p != ordinal for s, p in used):
@@ -788,6 +797,7 @@ def _m2_overlap_proof(bundle, ranks):
                     ordinal, load = resident[rank, slot]
                     assert load in clocks[wait], 'compute not gated on the load of its current slab'
                     consumed.add(ordinal)
+                    last_read[rank, slot] = pc
                     if load in candidates:
                         witnesses.add(rank)
                     reads.setdefault(rank, set()).add((slot, ordinal))
@@ -805,7 +815,7 @@ def _m2_overlap_proof(bundle, ranks):
     return len(slabs)
 
 
-def _m2_variant(root, work, args, fixture, sm, ranks, transport, name):
+def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_queue=None, ir_dump_dir=None):
     from hefra.stage2 import compile_stage2_cuda, inspect_bundle
     import struct
     s1, options, mounts, row = fixture
@@ -817,12 +827,13 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name):
     compile_stage2_cuda(s1, bundle, hw_query=target, async_queues=True, pack_slabs=True,
                         slot_bytes=128 if overlap else None, cache_dir=args.cache_dir or work / 'cache',
                         kernel_dir=os.environ.get('HEFRA_CUDA_KERNEL_DIR', ROOT / 'runtime/cuda'),
-                        fuse_pointwise_nvptx=not args.no_fuse, param_store_dir=store, **options)
+                        fuse_pointwise_nvptx=not args.no_fuse, param_store_dir=store, param_copy_queue=copy_queue,
+                        ir_dump_dir=ir_dump_dir, **options)
     record = _publish_wire(root, bundle, store, mounts, row['residue_format'])
     assert (record['ranks'], record['target_sm'], record['transport']) == (
         ranks, sm, {None: 0, 'host_staged': 1, 'p2p': 2}[transport])
     if overlap:
-        record['slab_count'] = _m2_overlap_proof(bundle, ranks)
+        record['slab_count'] = _m2_overlap_proof(bundle, ranks, 1 if copy_queue is None else copy_queue)
     else:
         # Pin the *sharded* KS path, not just the output of an equivalent
         # replicated path. Rescale broadcasts, digit gathers and the exact
@@ -904,9 +915,15 @@ def test_m2_async_overlap_schedule_offline(tmp_path, monkeypatch):
     work.mkdir()
     fixture = _m2_fixture(root, work, U64, overlap=True)
     args = SimpleNamespace(cache_dir=None, no_fuse=False)
-    for sm, ranks, transport in ((80, 1, None), (80, 2, 'p2p')):
-        row = _m2_variant(root, work, args, fixture, sm, ranks, transport, f'async_overlap_{ranks}x')
+    for ranks, transport, queue in ((1, None, None), (1, None, 2), (2, 'p2p', None)):
+        row = _m2_variant(root, work, args, fixture, 80, ranks, transport, f'async_overlap_{ranks}x_{queue}',
+                          copy_queue=queue, ir_dump_dir=work / 'ir' if queue == 2 else None)
         assert row['slab_count'] > 1
+    from hefra.mlir import ir, create_context
+    with create_context():
+        for name in ('logical.stream', 'scheduled.stream', 'scheduled.hal'):
+            text = (work / 'ir' / (name + '.mlir')).read_text()
+            assert ir.Module.parse(text).operation.verify()
 
 
 def _m2_gpu_env(gate):

@@ -16,7 +16,9 @@ import warnings
 import zipfile
 
 from hefra import __main__ as launcher
-from hefra import build, components, extensions, generate
+from hefra._build import build, components, extensions, generate
+from hefra._native import loader, manifest as bundle_manifest
+from hefra._native.errors import BuildError
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -93,7 +95,7 @@ def _write_fake_bundle(
             ],
             "extensions": ext_entries if ext_entries is not None else {},
         }
-        (base_dir / "_mlir" / build.BUNDLE_MANIFEST_NAME).write_text(
+        (base_dir / "_mlir" / bundle_manifest.BUNDLE_MANIFEST_NAME).write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
         )
     return reg_file
@@ -123,11 +125,11 @@ class BundleManifestTest(unittest.TestCase):
         self.assertNotIn(str(root), rendered)
 
         bundle_dir = root / "staged_pkg"
-        manifest_path = bundle_dir / "_mlir" / build.BUNDLE_MANIFEST_NAME
+        manifest_path = bundle_dir / "_mlir" / bundle_manifest.BUNDLE_MANIFEST_NAME
         manifest_path.parent.mkdir(parents=True)
         manifest_path.write_text(rendered, encoding="utf-8")
 
-        loaded_comps, loaded_exts = build.read_bundle_manifest(bundle_dir)
+        loaded_comps, loaded_exts = bundle_manifest.read_bundle_manifest(bundle_dir)
         self.assertEqual(list(loaded_comps["dialects"]), ["arith"])
         self.assertEqual(list(loaded_comps["passes"]), ["cse"])
         self.assertIn("extensions/shared_opt", loaded_exts)
@@ -185,8 +187,8 @@ class BundleManifestTest(unittest.TestCase):
             {**base, "extensions": {"extensions/ok": {**valid_ext, "derived_from": "/abs/other/Pass.cpp"}}},
         ]
         for payload in bad_payloads:
-            with self.subTest(payload=payload), self.assertRaises(build.BuildError):
-                build.validate_bundle_manifest_payload(payload, "test-manifest")
+            with self.subTest(payload=payload), self.assertRaises(BuildError):
+                bundle_manifest.validate_bundle_manifest_payload(payload, "test-manifest")
 
 
 class PackagedRuntimeTest(unittest.TestCase):
@@ -216,20 +218,20 @@ class PackagedRuntimeTest(unittest.TestCase):
         (self.pkg_dir / "ext" / "shared_opt").mkdir(parents=True)
         (self.pkg_dir / "ext" / "shared_opt" / "__init__.py").write_text("VALUE = 7\n", encoding="utf-8")
 
-        self.enterContext(mock.patch.object(build, "PACKAGE_DIR", self.pkg_dir))
+        self.enterContext(mock.patch.object(loader, "PACKAGE_DIR", self.pkg_dir))
         self.enterContext(mock.patch.object(build, "ROOT", self.empty_root))
-        self.enterContext(mock.patch.object(build, "_prepared", None))
-        self.enterContext(mock.patch.object(build, "_native", None))
+        self.enterContext(mock.patch.object(loader, "_prepared", None))
+        self.enterContext(mock.patch.object(loader, "_native", None))
         self.enterContext(mock.patch.object(build.shutil, "which", return_value=None))
         self.command = self.enterContext(mock.patch.object(build, "command"))
 
     def test_packaged_runtime_loads_without_source_tree_or_build_tools(self):
-        self.assertTrue(build.is_packaged_install())
-        self.assertEqual(list(build.selected_components()["dialects"]), ["arith"])
-        self.assertEqual(list(build.selected_components()["passes"]), ["cse"])
-        self.assertEqual(list(build.selected_extensions()), ["extensions/shared_opt"])
+        self.assertTrue(loader.is_packaged_install())
+        self.assertEqual(list(loader.selected_components()["dialects"]), ["arith"])
+        self.assertEqual(list(loader.selected_components()["passes"]), ["cse"])
+        self.assertEqual(list(loader.selected_extensions()), ["extensions/shared_opt"])
 
-        with self.assertRaisesRegex(build.BuildError, "prebuilt package"):
+        with self.assertRaisesRegex(BuildError, "prebuilt package"):
             build.build_native()
         self.command.assert_not_called()
 
@@ -242,20 +244,34 @@ class PackagedRuntimeTest(unittest.TestCase):
 
         with (
             mock.patch.dict(sys.modules),
-            mock.patch.object(build.importlib, "import_module", return_value=fake_reg) as imp,
+            mock.patch.object(loader.importlib, "import_module", return_value=fake_reg) as imp,
         ):
             sys.modules["hefra._mlir"] = fake_ns
             sys.modules.pop("hefra._mlir._mlir_libs._hefraRegistration", None)
             sys.modules.pop("hefra._mlir._mlir_libs._mlir", None)
-            loaded = build.load_native()
+            loaded = loader.load_native()
             self.assertIs(loaded, fake_reg)
             imp.assert_called_once_with("hefra._mlir._mlir_libs._hefraRegistration")
             fake_reg.register_passes.assert_called_once_with()
-            self.assertIs(build.load_native(), fake_reg)
+            self.assertIs(loader.load_native(), fake_reg)
             fake_reg.register_passes.assert_called_once_with()
 
-            self.assertEqual(build.extension_package_dir("ext"), self.pkg_dir / "ext")
-            self.assertIsNone(build.extension_package_dir("bench"))
+            self.assertEqual(loader.extension_package_dir("ext"), self.pkg_dir / "ext")
+            self.assertIsNone(loader.extension_package_dir("bench"))
+        self.command.assert_not_called()
+
+    def test_extension_namespace_comes_from_manifest_without_loading_native(self):
+        path = self.pkg_dir / "_mlir" / bundle_manifest.BUNDLE_MANIFEST_NAME
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["layers"].append({
+            "directory": "local_tools", "package": "local_tools", "default_enabled": False, "packaged": True,
+        })
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with mock.patch.object(loader, "load_native") as load_fn:
+            spec = importlib.util.find_spec("hefra.local_tools")
+            self.assertIsNotNone(spec)
+            self.assertIsNotNone(spec.submodule_search_locations)
+            load_fn.assert_not_called()
         self.command.assert_not_called()
 
     def test_broken_wheel_with_wrong_abi_or_missing_manifest_never_falls_back_to_editable(self):
@@ -267,17 +283,17 @@ class PackagedRuntimeTest(unittest.TestCase):
         }
         broken_abi = self.tmp / "broken-abi" / "hefra"
         _write_fake_bundle(broken_abi, python_meta=cp311_meta, create_reg_binary=True)
-        with mock.patch.object(build, "PACKAGE_DIR", broken_abi):
-            self.assertTrue(build.is_packaged_install())
-            with self.assertRaisesRegex(build.BuildError, "Broken prebuilt Hefra installation"):
-                build.load_native()
+        with mock.patch.object(loader, "PACKAGE_DIR", broken_abi):
+            self.assertTrue(loader.is_packaged_install())
+            with self.assertRaisesRegex(BuildError, "Broken prebuilt Hefra installation"):
+                loader.load_native()
 
         missing_manifest = self.tmp / "missing-manifest" / "hefra"
         _write_fake_bundle(missing_manifest, python_meta=cp311_meta, create_manifest=False)
-        with mock.patch.object(build, "PACKAGE_DIR", missing_manifest):
-            self.assertTrue(build.is_packaged_install())
-            with self.assertRaisesRegex(build.BuildError, "manifest is missing"):
-                build.load_native()
+        with mock.patch.object(loader, "PACKAGE_DIR", missing_manifest):
+            self.assertTrue(loader.is_packaged_install())
+            with self.assertRaisesRegex(BuildError, "manifest is missing"):
+                loader.load_native()
         self.command.assert_not_called()
 
     def test_launcher_packaged_mode_usage_flags_and_runtime_errors(self):
@@ -409,7 +425,11 @@ class WheelAssemblyAndAuditTest(unittest.TestCase):
         self.assertIn(f"hefra/_mlir/_mlir_libs/{build_wheel._RUNTIME_NAME}", names)
         self.assertIn("hefra/include/hefra/DispatchABI.h", names)
         self.assertIn("hefra/include/hefra/ExtFunc.h", names)
-        self.assertFalse(any(n.startswith("hefra/codegen/") for n in names))
+        self.assertIn("hefra/_native/loader.py", names)
+        self.assertIn("hefra/_native/cuda_image.py", names)
+        self.assertIn("hefra/_native/ffi.py", names)
+        self.assertFalse(any(n.startswith(("hefra/_build/", "hefra/codegen/", "hefra/templates/")) for n in names))
+        self.assertNotIn("hefra/build.py", names)
         for lic in build_wheel._REQUIRED_LICENSE_FILES:
             self.assertTrue(any(n.endswith(f".dist-info/licenses/{lic}") for n in names), lic)
 

@@ -498,7 +498,7 @@ def _serve(approvals):
 
 def _assert_isolated(site):
     import hefra
-    from hefra.build import is_packaged_install
+    from hefra._native.loader import is_packaged_install
     assert is_packaged_install() and Path(hefra.__file__).resolve().parent == site / 'hefra'
     bad = LEGACY.intersection(sys.modules)
     assert not bad, f'parallel IR/evaluator imported: {sorted(bad)}'

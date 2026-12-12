@@ -9,7 +9,8 @@ from math import prod
 import re
 import struct
 
-from .._runtime_ffi import serialize_sections
+from .._native.ffi import serialize_sections
+from ._native_hw import cuda_queue_count
 from ._native_math import require as _require
 from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
@@ -24,7 +25,8 @@ _DTYPES = {'i64': (1, 8), 'ui64': (2, 8), 'f64': (3, 8), 'i32': (4, 4),
 # (i64 args, ref args, i64 results, ref results); all refs here are HOST_VIEW.
 _INT_BUILTINS = {
     'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
-    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4, 'param.load_slot_async': 5,
+    'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4,
+    'param.load_slot_async': 5, 'param.load_slot_async_on': 6,
     'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3,
     'hal.fill_rank': 7, 'hal.copy_rank': 8,
     **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)},
@@ -222,14 +224,35 @@ def _emit_function(func, imports, exported):
     return header, body, insns
 
 
-def _dispatch_table(sites, target_hash):
-    _require(0 < len(sites) <= 16384, 'expected 1..16384 HDS1 dispatch sites')
+def _cpu_images(elf, site_images, count):
+    """Assign one EXEC_META/CPU_ELF pair per image, in first-site order."""
+    _require(0 < count <= 16384, 'expected 1..16384 HDS1 dispatch sites')
+    if site_images is None:
+        site_images = (elf,) * count
+    else:
+        _require(elf is None, 'provide elf or site_images, not both')
+        _require(isinstance(site_images, (list, tuple)) and len(site_images) == count,
+                 'site_images must be a list or tuple with one ELF image per dispatch site')
+
+    images, site_exec_ids = {}, []
+    for image in site_images:
+        _require(type(image) is bytes and image.startswith(b'\x7fELF'), 'expected an ELF image')
+        if image not in images:
+            # Preserve the legacy pair and keep additional IDs clear of the
+            # fixed section IDs (including PARAM_INDEX and CUDA records).
+            extra = 16 + 2 * (len(images) - 1)
+            images[image] = (extra, extra + 1) if images else (wire.EXEC, wire.ELF)
+        site_exec_ids.append(images[image][0])
+    return images, site_exec_ids
+
+
+def _dispatch_table(sites, target_hash, site_exec_ids):
     out = bytearray(struct.pack('<4sIIIQ', b'HDS1', 1, 0, len(sites), _uint(target_hash, 64)))
-    for ordinal, name, grid, block, shared, bindings in sites:
+    for exec_id, (ordinal, name, grid, block, shared, bindings) in zip(site_exec_ids, sites, strict=True):
         _require(_uint(ordinal, 32) < 16384 and len(bindings) <= 4096, 'invalid HDS1 ordinal or binding count')
         _require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}', name),
                  'invalid CPU entry name')
-        out.extend(struct.pack('<14I', wire.EXEC, ordinal, 0, 0, *grid, *block, shared, 0, len(bindings), 0))
+        out.extend(struct.pack('<14I', exec_id, ordinal, 0, 0, *grid, *block, shared, 0, len(bindings), 0))
         for resource, fmt, offset, length in bindings:
             out.extend(struct.pack('<IIQQQQII', _uint(resource, 32), _uint(fmt, 32), _uint(offset, 64),
                                    _uint(length, 64), length, 0, 0, 0))
@@ -257,18 +280,22 @@ def _param_entries(parameters, slot_bytes, loads):
 
 
 def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, workspace_bytes, slot_bytes,
-                parameters, loads, numerical_status) -> bytes:
+                parameters, loads, numerical_status, site_images=None, research=False, research_images=None) -> bytes:
     """Serialize a single-plan CPU bundle using the runtime's validating writer.
 
-    One native ELF contains all site entries. For v1 the VM must pass the
-    physical slot index to param.load. Parameters provide scope, key and
-    byte_length; typed scopes also carry a `descriptor` per bundle.h.
+    Pass one ELF containing all entries, or elf=None and an ordered list or
+    tuple of ELF bytes in site_images. Each site's ordinal is image-local.
+    Research plans require runtime opt-in and carry Unknown numerical status.
+    For v1 the VM must pass the physical slot index to param.load. Parameters
+    provide scope, key and byte_length; typed scopes also carry a `descriptor`.
     """
-    _require(isinstance(elf, bytes) and elf.startswith(b'\x7fELF'), 'expected an ELF image')
-    common = dict(version=1, feature_bits=str(wire.features(residue_format)), residue_format=residue_format)
+    images, site_exec_ids = _cpu_images(elf, site_images, len(sites))
+    feature_bits = wire.features(residue_format, research=research)
+    common = dict(version=1, feature_bits=str(feature_bits), residue_format=residue_format)
     if numerical_status == 'Verified':
         # v1 has no approval record for feature-bearing plans (bundle.cpp).
-        numerical_status = 'Unknown' if wire.features(residue_format) else 'Proven Safe'
+        numerical_status = 'Unknown' if feature_bits else 'Proven Safe'
+    _require(not research or numerical_status == 'Unknown', 'research plans require Unknown numerical status')
     _require(numerical_status in ('Unknown', 'Proven Safe'), 'unsupported numerical status')
     entries = _param_entries(parameters, slot_bytes, loads)
     # Stream large files through a bounded staging chunk, not a second copy
@@ -278,12 +305,18 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
                      workspace_bytes=str(_uint(workspace_bytes, 64)), queue_count=1, event_capacity=8,
                      staging_chunk_bytes=str(chunk), staging_chunks=int(bool(entries)))
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
-                imports_id=wire.IMPORTS, exec_meta_ids=[wire.EXEC], dispatch_table_id=wire.DISPATCH_TABLE)
+                imports_id=wire.IMPORTS, exec_meta_ids=[exe for exe, _ in images.values()],
+                dispatch_table_id=wire.DISPATCH_TABLE)
     code, imports = emit_vm(vm)
     sections = [(wire.PLAN_INDEX, wire.PLAN_INDEX, struct.pack('<I', wire.PLAN)),
                 (wire.CODE, wire.CODE, code), (wire.IMPORTS, wire.IMPORTS, imports),
-                (wire.DISPATCH_TABLE, wire.DISPATCH_TABLE, _dispatch_table(sites, target_hash)),
-                (wire.EXEC, wire.EXEC, _json(dict(common, image_id=wire.ELF))), (wire.ELF, wire.ELF, elf)]
+                (wire.DISPATCH_TABLE, wire.DISPATCH_TABLE, _dispatch_table(sites, target_hash, site_exec_ids))]
+    marked = set(images) if research and research_images is None else set(research_images or ())
+    _require(marked <= images.keys() and bool(marked) == research, 'incorrect external CPU executable set')
+    for image, (exec_id, image_id) in images.items():
+        bits = wire.features(residue_format, research=image in marked)
+        sections.extend([(wire.EXEC, exec_id, _json(dict(common, feature_bits=str(bits), image_id=image_id))),
+                         (wire.ELF, image_id, image)])
     if entries:
         plan['param_index_id'] = wire.PARAM_INDEX
         sections.append((wire.PARAM_INDEX, wire.PARAM_INDEX, _json(dict(common, entries=entries))))
@@ -293,7 +326,11 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
 
 # Section *ids* are global, not per-kind. The second executable (when
 # present) is independent: no ordinal from the static library leaks into it.
-_CUDA_IDS = ((wire.EXEC, 8, 11), (12, 13, 14))  # EXEC_META, CUDA_CUBIN, HCK1
+def _cuda_ids(i):
+    if i == 0:
+        return wire.EXEC, 8, 11
+    base = 12 if i == 1 else 16 + 3 * (i-2)  # 15 is reserved for collectives
+    return base, base+1, base+2  # EXEC_META, CUDA_CUBIN, HCK1
 
 
 _COLLECTIVE_TABLE = 15  # dedicated RODATA id (not a section kind)
@@ -302,13 +339,18 @@ _COLLECTIVE_TABLE = 15  # dedicated RODATA id (not a section kind)
 def _cuda_tables(sm, images, sites, *, v3=False):
     """Encode HCK1 records in first-use order, then resolve HDS1 references."""
     sections, ordinals = [], {}
-    _require(len(images) in (1, 2) and sites, 'invalid scheduled CUDA plan')
+    _require(0 < len(images) <= 16384 and sites, 'invalid scheduled CUDA plan')
     columns = len(sites[0])
     _require(columns in (2, 4) and all(len(row) == columns for row in sites), 'inconsistent CUDA site layout')
     v3 = v3 or columns == 4
     _require(len(sites) <= (262144 if v3 else 16384), 'too many HDS1 sites')
+    used_exports = [{} for _ in images]
+    for row in sites:
+        s = row[1]
+        _require(type(s.image) is int and 0 <= s.image < len(images), 'unknown CUDA executable')
+        used_exports[s.image][s.name] = None
     for image_idx, (_, contracts) in enumerate(images):
-        used = dict.fromkeys(row[1].name for row in sites if row[1].image == image_idx)
+        used = used_exports[image_idx]
         _require(0 < len(used) <= 16384, 'empty or oversized CUDA executable contract')
         table = bytearray(struct.pack('<4s5I', b'HCK1', 1, 0, sm, 0, len(used)))
         for i, name in enumerate(used):
@@ -326,7 +368,7 @@ def _cuda_tables(sm, images, sites, *, v3=False):
                 table.extend(struct.pack('<2H', *pair))
             table.extend(bytes([len(name)]) + name.encode('ascii'))
             ordinals[image_idx, name] = i
-        sections.append((5, _CUDA_IDS[image_idx][2], bytes(table)))
+        sections.append((5, _cuda_ids(image_idx)[2], bytes(table)))
     table = bytearray(struct.pack('<4sIIIQ', b'HDS1', 3 if v3 else 2, 0, len(sites), 0))
     limit = (64 if v3 else 16) << 20
     for row in sites:
@@ -339,7 +381,7 @@ def _cuda_tables(sm, images, sites, *, v3=False):
                  k['constant_count'] == len(s.constants) and tuple(k['fixed_block_dim']) == s.block and
                  s.shared <= k['max_dynamic_shared_bytes'], f'CUDA launch disagrees with contract: {s.name}')
         flags = int(init) | (2 if v3 else 0)  # INIT_ONLY | STATIC_CONSTANTS
-        table.extend(struct.pack('<14I', _CUDA_IDS[s.image][0], ordinals[s.image, s.name],
+        table.extend(struct.pack('<14I', _cuda_ids(s.image)[0], ordinals[s.image, s.name],
                                  _uint(rank, 32), _uint(queue, 32), *s.grid, *s.block, s.shared,
                                  len(s.constants), len(s.bindings), flags))
         for resource, fmt, offset, length in s.bindings:
@@ -371,18 +413,19 @@ def _collective_table(groups, rank_count):
 
 
 def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
-                     slot_bytes, parameters, numerical_status, target=None, collective_groups=()):
+                     slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False):
     """Use the target's queue budget and rank order for async HDS1 v3 plans."""
     sections = _cuda_tables(sm, images, sites, v3=target is not None)
     code, imports = emit_vm(vm)
-    common = dict(version=1, feature_bits=str(wire.features(residue_format)), residue_format=residue_format)
+    bits = wire.features(residue_format, research=research)
+    common = dict(version=1, feature_bits=str(bits), residue_format=residue_format)
     entries = [wire.parameter_entry(p, p['byte_length']) for p in parameters]
     rank_count = len(target.devices) if target is not None else 1
     _require(1 <= rank_count <= 64 and (target is None or target.sm == sm), 'invalid scheduled CUDA target')
     chunks = (4 if target is not None else 1) if entries else 0
     chunk_limit = (4 if target is not None else 1) << 20
     resources = dict(device_kind='cuda', target_sm=sm, arena_alignment=64,
-                     queue_count=min(3, target.limits.queues) if target is not None else 1,
+                     queue_count=cuda_queue_count(target),
                      event_capacity=max(64, 16 * rank_count) if target is not None else 8,
                      arena_bytes=str(arena_bytes), workspace_bytes=str(workspace_bytes),
                      persistent_bytes=str(persistent_bytes), staging_chunks=chunks,
@@ -390,14 +433,16 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
     if rank_count > 1:
         resources.update(logical_ranks=list(range(rank_count)), transport=target.transport)
     if numerical_status == 'Verified':
-        numerical_status = 'Unknown' if wire.features(residue_format) else 'Proven Safe'
+        numerical_status = 'Unknown' if bits else 'Proven Safe'
+    _require(not research or numerical_status == 'Unknown', 'research plans require Unknown numerical status')
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
                 imports_id=wire.IMPORTS, exec_meta_ids=[], dispatch_table_id=wire.DISPATCH_TABLE)
     if collective_groups:
         _require(rank_count > 1, 'HCG1 requires a multi-rank target')
         plan['collective_table_id'] = _COLLECTIVE_TABLE
         sections.append((5, _COLLECTIVE_TABLE, _collective_table(collective_groups, rank_count)))
-    for (image, _), (exe, img, hck) in zip(images, _CUDA_IDS):
+    for i, (image, _) in enumerate(images):
+        exe, img, hck = _cuda_ids(i)
         sections.extend([(wire.EXEC, exe, _json(dict(common, cuda_meta_id=hck, image_id=img))), (8, img, image)])
         plan['exec_meta_ids'].append(exe)
     if entries:

@@ -14,10 +14,11 @@ import sys
 
 import pytest
 
-from hefra import _runtime_ffi as rt
-from hefra.check_extension import audit_cuda_cubin, check_extension_sources, validate_cuda_sidecar
-from hefra.dependencies import DependencyError, require_ready
-from hefra.extensions import discover_extensions, load_extension
+from hefra._build.check_extension import check_extension_sources
+from hefra._build.dependencies import DependencyError, require_ready
+from hefra._build.extensions import discover_extensions, load_extension
+from hefra._native import ffi as rt
+from hefra._native.cuda_image import audit_cuda_cubin, validate_cuda_sidecar
 
 from _cuda_fixtures import cubin_fixture
 
@@ -231,7 +232,7 @@ def test_host_elf_needed_even_without_so_suffix(tmp_path, wheel, monkeypatch, so
 @pytest.mark.skipif(not shutil.which("cmake") or not shutil.which("ninja"), reason="requires CMake and Ninja")
 def test_profile_gate_and_incremental_build_audit(tmp_path):
     """Exercise the generated CMake rule with a fixture compiler; no LLVM/CUDA build."""
-    from hefra import generate
+    from hefra._build import generate
 
     project, build = tmp_path / "project", tmp_path / "build"
     shutil.copytree(ROOT / EXT, project / EXT)
@@ -310,7 +311,8 @@ def aot_build():
         _cuda_uuid(int(arch.removesuffix("a")))
         raise
     env = dict(os.environ, HEFRA_PROFILE="aot-cuda", HEFRA_CUDA_ARCH=arch)
-    cmd = [sys.executable, "-c", f"from hefra.build import build_native; print(build_native(extensions={EXT!r}))"]
+    cmd = [sys.executable, "-c",
+           f"from hefra._build.build import build_native; print(build_native(extensions={EXT!r}))"]
     build = Path(subprocess.check_output(cmd, cwd=ROOT, env=env, text=True).strip())
     return arch, build / "mlir-python/hefra"
 

@@ -5,8 +5,8 @@ from pathlib import Path
 import runpy
 import sys
 
-from .build import BuildError, ROOT, build_native, is_packaged_install, load_native, status
-from .extensions import extension_for_script
+from ._native.errors import BuildError
+from ._native.loader import is_packaged_install, load_native, status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,6 +91,9 @@ def main(argv: list[str] | None = None) -> int:
         if script is not None and not args.build_only and not script.is_file():
             parser.error(f"Python script does not exist: {script}")
         try:
+            from ._build.build import ROOT, build_native
+            from ._build.extensions import extension_for_script
+
             script_extension = (
                 None if args.extensions is not None else extension_for_script(raw_script, ROOT)
             )

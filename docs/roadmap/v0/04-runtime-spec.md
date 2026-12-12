@@ -68,6 +68,7 @@ typedef struct HefraTocEntry {
 | `hal.dispatch_async(site,w,s)` / `hal.dispatch_async_c1..c4(site,常量...,w,s)` | 按站点队列提交；前者使用内嵌常量或无常量，后者不得覆盖内嵌值。 |
 | `hal.dispatch_range_async(start,count,w,s)` | 先检查整个区间（1..262144 个点，阶段正确，无需动态常量），按 `(rank,queue)` 各录制一个命令缓冲区，组内保留站点顺序。各组仅依赖 `w`，中途不 await，合并各组完成信号到 `s`。需要跨组顺序时必须拆分区间。 |
 | `param.load_slot_async(r,ordinal,slot,w,s)` / `hal.copy_rank(r,src,src_off,dst,dst_off,bytes,w,s)` | 在 Queue 1 预取/复制（仅有一条队列时用 0），可与 Queue 0 计算重叠。`hal.fill_rank(r,res,off,bytes,pattern,w,s)` 在 Queue 0。 |
+| `param.load_slot_async_on(r,ordinal,slot,queue,w,s)` | 单次装载使用指定逻辑队列；`queue` 必须在该 Plan 的 `queue_count` 内，否则拒绝，不回退到 Queue 0/1。与五参版本是不同的授权名；HIM1 签名增加，不改变 HVM1 的 `CALL_IMPORT` 或 C host-call ABI。 |
 | `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
 | `hal.collective_async(group,w,s)` | 只等 `w` 后调用域的通信后端（独立 comm stream 对应第三队列角色），不 drain 无关预取；本版通道在所有 rank 完成后返回，因此 `s` 置空。仅旧 sidecar 域继续提供隐式全局屏障 `hal.collective.<i>`。 |
 

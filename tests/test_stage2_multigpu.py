@@ -152,6 +152,21 @@ def test_prefetch_waits_only_on_the_previous_reader():
     assert ('hal.fence_join', 1, 1, 4) in cmds  # compute waits for both ranks' B load
 
 
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native Stage 1 artifact')
+def test_param_copy_queue_rejects_invalid_targets(tmp_path):
+    from hefra.stage2 import compile_stage2
+    from test_m2_multigpu_golden import _m2_trace
+    s1, out = tmp_path / 'm.s1', tmp_path / 'm.hefra'
+    _m2_trace(s1, U64, overlap=True)
+    for kwargs in (dict(backend='cpu', param_copy_queue=0),
+                   dict(hw_query=_mesh(2, 'p2p'), param_copy_queue=1),
+                   dict(hw_query=TARGET[70], async_queues=False, param_copy_queue=0),
+                   *(dict(hw_query=TARGET[70], param_copy_queue=q) for q in (-1, True, 3))):
+        with pytest.raises(ValueError, match='param_copy_queue'):
+            compile_stage2(s1, out, **kwargs)
+        assert not out.exists()
+
+
 def test_async_builtin_policies():
     from hefra.stage2 import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS
     # These are caller-supplied allowlists. In particular a single-rank
@@ -302,7 +317,8 @@ def _audit(path, fmt, sm, ranks, transport, *, small=True):
         _check_small_sites(hds, count, fmt, ranks)
     insns, calls = _vm_counts(section('vm_code_id'), section('imports_id'))
     assert 0 < insns <= 8192
-    assert calls['hal.dispatch_range_async'] and calls['param.load_slot_async']
+    load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
+    assert calls['hal.dispatch_range_async'] and calls[load]
     assert calls['hal.upload_rank'] == calls['hal.download_like_rank'] == ranks
     if ranks == 1:
         assert calls.keys() <= set(CUDA_ASYNC_BUILTINS)
@@ -457,7 +473,8 @@ def _run_gpu(w, reference, root, cache, sm, ranks, transport, uuids=None, *, fus
     assert words == reference == w.expected  # exact residue, limb, component and coefficient order
     assert stats.device_kind == 2 and stats.invocations_completed == 1
     assert (stats.rank_count, stats.transport) == (ranks, {None: 0, 'host_staged': 1, 'p2p': 2}[transport])
-    assert (stats.dispatch_submissions, stats.parameter_loads) == (sites, calls['param.load_slot_async'])
+    load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
+    assert (stats.dispatch_submissions, stats.parameter_loads) == (sites, calls[load])
     assert min(stats.reserved_vram_bytes, stats.h2d_bytes, stats.d2h_bytes, stats.file_bytes_read) > 0
     assert stats.current_vram_bytes == stats.live_allocations == stats.validation_bytes_read == 0
     assert stats.collective_cpu_copy_bytes == 0

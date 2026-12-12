@@ -78,7 +78,7 @@ struct KernelContract {
   std::vector<uint32_t> alignment;
   std::vector<LengthRule> lengths;
   std::vector<std::pair<uint16_t,uint16_t>> in_place;
-  uint32_t constants = 0, max_shared = 0;
+  uint32_t constants = 0, max_shared = 0, cpu_local_scratch_bytes = 0;
   Dim3 fixed_block{};
 };
 struct Launch {

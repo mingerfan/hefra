@@ -17,28 +17,28 @@ import unittest
 from unittest import mock
 
 import hefra
-from hefra import build
+from hefra._native import loader
 
 
 class PythonAPITest(unittest.TestCase):
     def test_package_import_is_lazy(self):
         self.enterContext(mock.patch.dict(sys.modules))
+        self.enterContext(mock.patch.object(sys, "meta_path", list(sys.meta_path)))
         for name in list(sys.modules):
             if name == "hefra" or name.startswith("hefra."):
                 del sys.modules[name]
-        # Block these imports so a regression fails without starting a build.
-        for name in ("hefra.build", "hefra.mlir", "hefra._mlir"):
+        # Bare import must not pull in the loader, build tools, or MLIR bindings.
+        for name in ("hefra._native.loader", "hefra._build", "hefra.mlir", "hefra._mlir"):
             sys.modules[name] = None
 
         package = import_module("hefra")
+        errors = import_module("hefra._native.errors")
         self.assertEqual(package.__version__, hefra.__version__)
-        self.assertIs(package.UnsupportedComponentError,
-                      import_module("hefra.components").UnsupportedComponentError)
-        self.assertIs(package.UnsupportedExtensionError,
-                      import_module("hefra.extensions").UnsupportedExtensionError)
+        self.assertIs(package.UnsupportedComponentError, errors.UnsupportedComponentError)
+        self.assertIs(package.UnsupportedExtensionError, errors.UnsupportedExtensionError)
 
     def test_mlir_version_is_lazy(self):
-        load_native = self.enterContext(mock.patch.object(build, "load_native"))
+        load_native = self.enterContext(mock.patch.object(loader, "load_native"))
         load_native.return_value.mlir_version = "test-version"
         with self.assertRaises(AttributeError):
             getattr(hefra, "not_a_public_attribute")
@@ -59,7 +59,7 @@ class PythonAPITest(unittest.TestCase):
         self.enterContext(mock.patch.dict(sys.modules, {"hefra._mlir": bindings}))
         self.enterContext(mock.patch.dict(vars(hefra)))
         sys.modules.pop("hefra.mlir", None)
-        load_native = self.enterContext(mock.patch.object(build, "load_native"))
+        load_native = self.enterContext(mock.patch.object(loader, "load_native"))
         native = load_native.return_value
 
         mlir = import_module("hefra.mlir")
@@ -75,7 +75,7 @@ class PythonAPITest(unittest.TestCase):
         context_a.load_all_available_dialects.assert_called_once_with()
         context_b.append_dialect_registry.assert_called_once_with(registry_b)
         context_b.load_all_available_dialects.assert_called_once_with()
-        # Upstream pass registration happens in build.load_native(), not again in mlir.py.
+        # Upstream pass registration happens in loader.load_native(), not again in mlir.py.
         native.register_passes.assert_not_called()
 
 
@@ -86,7 +86,7 @@ class BuiltNativeTest(unittest.TestCase):
         from hefra import mlir
 
         cls.mlir = mlir
-        cls.components = build.selected_components()
+        cls.components = loader.selected_components()
 
     def test_expected_profile_selection(self):
         expected = os.environ.get("HEFRA_EXPECT_PROFILE")
@@ -94,7 +94,7 @@ class BuiltNativeTest(unittest.TestCase):
             return
         dialects = set(self.components["dialects"])
         passes = set(self.components["passes"])
-        extensions = set(build.selected_extensions())
+        extensions = set(loader.selected_extensions())
         if expected == "default":
             self.assertEqual(dialects, {"arith", "func"})
             self.assertEqual(passes, {"canonicalize", "cse"})
@@ -154,7 +154,7 @@ class BuiltNativeTest(unittest.TestCase):
             self.assertNotIn("arith.addi", lowered)
 
     def test_repeated_native_pass_registration_is_idempotent(self):
-        registration = build.load_native()
+        registration = loader.load_native()
         registration.register_passes()
         with self.mlir.create_context():
             module = self.mlir.ir.Module.parse("module {}")
@@ -180,7 +180,7 @@ class BuiltNativeTest(unittest.TestCase):
     def test_cse_demo_extension_requires_explicit_registration(self):
         from hefra.mlir import create_context, ir, passmanager
 
-        selected = build.selected_extensions()
+        selected = loader.selected_extensions()
         pipeline = "builtin.module(cse-demo-mark)"
         parse = passmanager.PassManager.parse
         with create_context():

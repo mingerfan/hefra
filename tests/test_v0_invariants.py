@@ -8,8 +8,8 @@ import tomllib
 
 import pytest
 
-from hefra.check_extension import check_extension_sources, strip_cpp_comments
-from hefra.extensions import resolve_and_load_extensions
+from hefra._build.check_extension import check_extension_sources, strip_cpp_comments
+from hefra._build.extensions import resolve_and_load_extensions
 from hefra.hw import load_query
 from hefra.layers import _RESERVED_HEFRA_PACKAGES
 from hefra.stage2._inspect import HEADER, TOC_ENTRY
