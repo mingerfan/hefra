@@ -280,7 +280,8 @@ std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, u
  *     site (<14I): exec_meta_id, kernel_ordinal, rank, queue, grid[3],
  *                  block[3], shared_bytes, constant_count, binding_count, site_flags
  *     bindings and length-prefixed entry_name exactly as in HCL1.
- * v1/v2: single device (rank=0), no explicit domain, 1..16384 sites, <=16 MiB.
+ * v1/v2: single device (rank=0), no explicit domain. v1: 1..262144 sites,
+ * <=64 MiB. v2: 1..16384 sites, <=16 MiB.
  * v1: CPU only, site_flags=0. v2+: CPU or exact-SM CUDA (cpu_target_hash=0),
  * flag INIT_ONLY permitted. v3: 1..262144 sites, <=64 MiB, rank is the ordinal
  * in logical_ranks (0 without explicit ranks). If STATIC_CONSTANTS is set,

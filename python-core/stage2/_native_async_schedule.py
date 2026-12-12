@@ -97,9 +97,9 @@ def _order(windows, groups, staged):
     ranks = len(windows[0])
     tails = [(None,)] * ranks
     order = []
-    # A fork per rank can exceed HVM1's 8192 instructions (two ranges,
-    # their immediates and two joins per rank, plus the collective). Under
-    # pressure share the A and U frontiers, but never serialize U with C.
+    # Keep 8192 as a soft compaction threshold, independent of HVM1 capacity.
+    # Approximate two ranges, their immediates and two joins per rank, plus
+    # the collective. Share the A and U frontiers, never serialize U with C.
     compact = len(groups) * (6*ranks + 2) > 8192
 
     def issue(rank, work):

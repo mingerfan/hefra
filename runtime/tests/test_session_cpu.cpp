@@ -313,15 +313,21 @@ HefraSessionStats stats(const Session &s) {
   return st;
 }
 void test_many_sites(const Bytes &elf) {
-  constexpr int64_t count = 129;
+  // The range after the first site must itself exceed v2's 16384 limit.
+  constexpr int64_t count = 16386;
   std::vector<Site> sites;
   for (int64_t i = 0; i < count; ++i) {
-    // Distinct destination lengths carry expected results 1..129. The addend
+    // Distinct destination lengths carry expected results 1..count. The addend
     // is the zero word immediately beyond the longest span; queues alternate.
     sites.push_back(advance(0, 8 * (i + 1), 0, 8 * count));
     sites.back().queue = uint32_t(i % 2);
   }
   ScheduledBundle bundle{elf, {single, range}, schedule(sites)};
+  bundle.plan.replace(bundle.plan.find("2048"), 4, "262144");
+  bundle.wire[4] = 2;
+  Bytes rejected;
+  check(bundle.encode(rejected).code, "accepted oversized HDS1 v2 schedule");
+  bundle.wire[4] = 1;
   Approved a(bundle);
   a.opts.bundle_sha256 = nullptr;
   a.reject("opened HDS1 without trusted digest");
@@ -344,7 +350,7 @@ void test_many_sites(const Bytes &elf) {
   auto st = stats(s);
   check(st.dispatch_submissions == count && st.invocations_completed == 2 && !st.quarantined,
         "incorrect HDS1 range accounting");
-  // The final site expects exactly 129, not 130. This negative control also
+  // The final site expects exactly count, not count+1. This negative control also
   // catches a no-op dispatcher that only updates the submission counter.
   check(invoke(s, 0, {count - 1}).code, "replayed final step without detecting wrong result");
   // A range that starts at site 1 on a fresh (zero) accumulator fails on

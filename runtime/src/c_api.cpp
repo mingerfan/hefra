@@ -306,7 +306,8 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
   *out = guard([&] {
     auto &s = *static_cast<State *>(data);
     const uint64_t start = a->i64_args[0], count = a->i64_args[1];
-    require(start < s.sites.size() && count && count <= (async ? 262144 : 16384) && count <= s.sites.size() - start,
+    // The verified site table already enforces the HDS1 version's capacity.
+    require(start < s.sites.size() && count && count <= s.sites.size() - start,
             "invalid dispatch site range");
     for (uint64_t i = start; i < start + count; ++i) {
       const auto &op = s.sites[i];

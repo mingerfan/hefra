@@ -71,7 +71,7 @@ namespace {
 using View = std::string_view;
 constexpr uint32_t kMaxSections = 65536;
 constexpr size_t kMaxMetadataBytes = 16 * 1024 * 1024;
-constexpr size_t kMaxDispatchV3Bytes = 64 * 1024 * 1024;
+constexpr size_t kMaxDispatchBytes = 64 * 1024 * 1024;
 constexpr uint64_t kMaxBytes = UINT64_MAX / 8; // SHA-256's 64-bit bit length
 constexpr size_t kHeader = 64, kEntry = 64;
 
@@ -637,13 +637,13 @@ void check_resource_span(const Metadata &m, const std::vector<HefraParamRequirem
 void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, OwnedDispatchTable &out) {
   const auto &p = plan.fields;
   const auto &wire = target(v, plan.dispatch_table_id);
-  LaunchReader in(wire, kMaxDispatchV3Bytes);
+  LaunchReader in(wire, kMaxDispatchBytes);
   const auto *header = in.take(24);
   const uint32_t version = le32(header + 4);
   const bool cuda = p.resources.device_kind == HEFRA_PLAN_CUDA;
   check(!std::memcmp(header, "HDS1", 4) && version >= 1 && version <= 3 && !le32(header + 8),
         "invalid HDS1 magic/version/flags");
-  check(version == 3 || wire.length <= kMaxMetadataBytes, "legacy HDS1 section too large");
+  check(version != 2 || wire.length <= kMaxMetadataBytes, "HDS1 v2 section too large");
   check((!cuda || version >= 2) && (plan.ranks.empty() || version == 3),
         "unsupported HDS1 device or collective domain");
   out.table.version = version;
@@ -660,7 +660,7 @@ void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, Ow
   uint32_t count = le32(header + 12);
   out.table.cpu_target_hash = cuda ? le64(header + 16) : cpu_profile(header + 16);
   check(!cuda || !out.table.cpu_target_hash, "nonzero CUDA schedule CPU hash");
-  check(count && count <= (version == 3 ? 262144u : 16384u) && count <= in.left / 58,
+  check(count && count <= (version == 2 ? 16384u : 262144u) && count <= in.left / 58,
         "invalid HDS1 site count");
   out.table.sites.resize(count);
   out.bindings.resize(count);

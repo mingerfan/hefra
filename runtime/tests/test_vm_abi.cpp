@@ -430,6 +430,32 @@ void cfg_and_limits() {
   reject(module({f}));
 }
 
+void large_module_limits() {
+  // A straight-line export larger than both former limits (8K / 1 MiB).
+  Fn f{1, 1, {}, {0, {}, 1, {}}, {}};
+  constexpr unsigned count = 1u << 18;
+  f.body.reserve(count * 10);
+  for (unsigned i = 0; i < count - 1; ++i) constant(f.body, 0, i);
+  append(f.body, {HEFRA_VM_RETURN, 0});
+  int64_t out = -1;
+  HefraHostCallArgs args{};
+  args.num_i64_rets = 1;
+  args.i64_rets = &out;
+  {
+    auto m = load(module({f}));
+    OK(hefra_vm_execute(m.get(), 0, &args));
+    CHECK(out == count - 2);
+  }
+  // Instruction budget applies across functions, including uncalled ones.
+  reject(module({f, {0, 0, {}, {}, {HEFRA_VM_RETURN}}}));
+  // Reject excessive section lengths before inspecting any of their bytes.
+  const auto code = module({{1, 0, {}, {}, {HEFRA_VM_RETURN}}});
+  HefraVmModule* m = nullptr;
+  auto st = hefra_vm_load(code.data(), code.size(), nullptr, 0, code.data(),
+                          (64u << 20) + 8, nullptr, 0, &m);
+  CHECK(st.code && !m && std::strstr(st.message, "section exceeds"));
+}
+
 void globals_lists_and_parallel_edges() {
   // An initializer stores rodata into global 0. Branch arguments swap two refs
   // and two integers; sequential copies would duplicate one of each pair.
@@ -1073,6 +1099,7 @@ int main() {
   registry_and_calls();
   builtin_alias_and_ordered_signature();
   cfg_and_limits();
+  large_module_limits();
   globals_lists_and_parallel_edges();
   arithmetic();
   atomic_lifetime_and_alloc();

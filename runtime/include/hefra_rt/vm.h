@@ -85,9 +85,9 @@ void hefra_vm_destroy(HefraVmModule*);
  * falls through. Every instruction must be reachable without taking a backedge.
  * Only i64 (public, not ciphertext) controls COND_BR.
  *
- * Bounds: 1 MiB per section, 32 functions, 64 regs/globals per bank, 64
- * imports, 64 args/results per bank, 8192 instructions/module, repeat limit
- * 1..1024. A shared invocation budget of 65536 instructions (including calls)
+ * Bounds: 64 MiB per section, 32 functions, 64 regs/globals per bank, 64
+ * imports, 64 args/results per bank, 262144 instructions/module, repeat limit
+ * 1..1024. A shared invocation budget of 2097152 instructions (including calls)
  * and 64 MiB of cumulative list/view payload allocation traps on exhaustion.
  * Shapes: rank 0..8, nonnegative extents, max 64 MiB/view. No nested lists.
  */

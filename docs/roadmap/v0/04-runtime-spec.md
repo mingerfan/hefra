@@ -45,10 +45,10 @@ typedef struct HefraTocEntry {
   - `HDS1` v2 头 `<4sIIIQ>` = `HDS1,2,0,site_count,cpu_target_hash`（1..16384 点；CPU 为宿主基线，CUDA 为 0）。每点 `<14I>` = `exec_meta_id,kernel_ordinal,rank=0,queue,grid[3],block[3],shared_bytes,constant_count,binding_count,site_flags`，后接与 v1 相同的绑定和入口名。仅定义 `site_flags & 1` (`init_only`)，拒绝未知位；v1 仍仅支持 CPU 且该字段必须为零。
   - `resources.persistent_bytes` 为可选十进制 u64 字符串，默认 `"0"`。正值预留独立清零的根，资源号 `HEFRA_RESOURCE_PERSISTENT=0xFFFFFFFF`。打开时按实际核契约拒绝非 `init_only` 点的 RW 绑定；运行时只允许在 `vm.initializer` 中提交 `init_only` 点。推理只能通过 RO 调度绑定读取常驻表；传输类 builtin 不可寻址该根。
   - `resources.slot_bytes` 可选（1..4096 个正 u64 十进制字符串）；声明时，`2+s` 是容量固定、可按子跨度定型的物理参数槽。受 allowlist 控制的 `param.load_slot(i64 ordinal,i64 slot_idx) -> ()` 检查挂载描述符、槽容量及目标跨度后按序装载。`param.load(i)` 等价于选槽 `i`；未声明数组时保留每个参数一个定型槽。
-- S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（v1/v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
+- S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（CPU v1 同此上限；v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
 - 多卡 Plan 可通过 `PLAN_META.collective_table_id`（规范 JSON 中在 `dispatch_table_id` 之前）独占一个 `HCG1` RODATA；不可复用为 VM 常量或其他 launch 元数据。仅限有 `logical_ranks` 和 `transport` 的显式域。部署方提供 `(logical_rank, uuid)` 映射，`collective_count=0, collectives=NULL`；不允许覆盖内嵌组。`p2p` 不会静默回退为 `host_staged`，`nccl` 拒载。
   - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,1,0,group_count`（1..16384）。按 group ID 顺序，每组 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)，仅广播可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^30/2^60）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
-- 同步 `hal.dispatch(site_id)`、`hal.dispatch_range(start,count)` 接受零常量或内嵌静态常量点；区间最多 16384 点，逐点提交并等待，遇错即停。`hal.dispatch_c1..c4(site_id,常量...)` 只用于动态常量。
+- 同步 `hal.dispatch(site_id)`、`hal.dispatch_range(start,count)` 接受零常量或内嵌静态常量点；区间不得越过已验证站点表（v1/v3 最多 262144 点，v2 最多 16384 点），逐点提交并等待，遇错即停。`hal.dispatch_c1..c4(site_id,常量...)` 只用于动态常量。
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
 - 安全信任提示：SHA-256 负责完整性校验；因离线包可含原生 CPU/CUDA 代码，生产部署应确保包来自可信构建链（按需配合部署 allowlist）。
 
@@ -257,6 +257,7 @@ public:
 ## 五、极简 2 槽 VM 解释器
 
 - **帧结构**：定长 `int64_t i64_regs[N_i64]` + `HefraVmRef* ref_regs[N_ref]`；
+- **HVM1 资源上限**：每个模块至多 262144 条静态指令（合计所有函数，含初始化器及释放指令），每次调用共享 2097152 条动态指令预算，`VM_CODE`、`IMPORTS` 和 VM 自用 `RODATA` 各 ≤64 MiB。专属调度表不计入 VM 自用 `RODATA`。每类寄存器 64 个、64 个 import、32 个函数、单循环至多 1024 次和调用累计 64 MiB 的 list/view 载荷预算不变。前端 FHE 操作数与 HDS1 站点数均不是 HVM1 指令数。
 - **加载期安全**：加载 `VM_CODE` 时一次性验证所有跳转目标、寄存器索引边界、def-before-use、以及 `IMPORTS` 表与 `HefraHostFnRegistry` 签名严格匹配；
 - **所有权与退栈**：
   - 赋值/覆盖目标 ref 槽前先 retain 新值（或 move 接管）再 release 旧值；分支块参数采用并行赋值语义；

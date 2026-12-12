@@ -90,8 +90,10 @@ def inspect_bundle(path):
                 if len(table) < 24:
                     raise ValueError('truncated HDS1 dispatch table')
                 magic, version, flags, sites = TABLE_HEADER.unpack_from(table)
-                site_limit = 262144 if version == 3 else 16384
-                if magic != b'HDS1' or version not in (1, 2, 3) or flags or not 0 < sites <= site_limit:
+                site_limit = 16384 if version == 2 else 262144
+                size_limit = (16 if version == 2 else 64) << 20
+                if (magic != b'HDS1' or version not in (1, 2, 3) or flags or
+                        not 0 < sites <= site_limit or len(table) > size_limit):
                     raise ValueError('invalid HDS1 dispatch header')
                 report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites)
             if 'collective_table_id' in plan:

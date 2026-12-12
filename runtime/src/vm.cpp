@@ -17,8 +17,8 @@
 
 namespace {
 constexpr unsigned kRegs = 64, kFunctions = 32, kImports = 64;
-constexpr unsigned kInstructions = 8192, kFuel = 65536;
-constexpr size_t kSection = 1 << 20, kPayload = 64 << 20;
+constexpr unsigned kInstructions = 1u << 18, kFuel = 1u << 21;
+constexpr size_t kSection = 64u << 20, kPayload = 64u << 20;
 std::atomic<uint64_t> live{0};
 
 HefraStatus error(HefraStatusCode code, const char* message) noexcept {

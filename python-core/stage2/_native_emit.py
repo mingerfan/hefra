@@ -16,6 +16,8 @@ from . import _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
 
 # runtime/include/hefra_rt/{runtime.h,vm.h}
+_VM_MAX_INSTRUCTIONS = 1 << 18
+_VM_MAX_SECTION = 64 << 20
 _HOST_VIEW = 8
 _CONST, _RELEASE, _CALL_IMPORT, _RETURN = 1, 9, 15, 16
 _DTYPES = {'i64': (1, 8), 'ui64': (2, 8), 'f64': (3, 8), 'i32': (4, 4),
@@ -141,10 +143,10 @@ def emit_vm(vm) -> tuple[bytes, bytes]:
     initializers = [v for v in decls if v.name == 'vm.initializer']
     imports, table = _emit_imports(mod)
     functions = [_emit_function(f, imports, f == func) for f in (*initializers, func)]
-    _require(sum(n for _, _, n in functions) <= 8192, 'HVM1 module instruction budget exceeded')
+    _require(sum(n for _, _, n in functions) <= _VM_MAX_INSTRUCTIONS, 'HVM1 module instruction budget exceeded')
     code = (b'HVM1' + bytes((len(functions), 0 if initializers else 255, 0, 0))
             + b''.join(h for h, _, _ in functions) + b''.join(body for _, body, _ in functions))
-    _require(max(len(code), len(table)) <= 1 << 20, 'VM section exceeds 1 MiB')
+    _require(max(len(code), len(table)) <= _VM_MAX_SECTION, 'VM section exceeds 64 MiB')
     return code, table
 
 
@@ -155,7 +157,8 @@ def _emit_function(func, imports, exported):
     signature = _signature(sig)
     block = _block(func)
     ops = [v.operation for v in block.operations]
-    _require(0 < len(ops) <= 8192 and ops[-1].name == 'vm.return', 'expected a bounded, terminated VM block')
+    _require(0 < len(ops) <= _VM_MAX_INSTRUCTIONS and ops[-1].name == 'vm.return',
+             'expected a bounded, terminated VM block')
     # Closed live intervals: a call's operands remain valid through the call.
     # Never clobber a borrowed argument with a result of the same instruction.
     last_use = {v: pc for pc, op in enumerate(ops) for v in op.operands}
@@ -168,7 +171,7 @@ def _emit_function(func, imports, exported):
     def instruction(record):
         nonlocal insns
         insns += 1
-        _require(insns <= 8192, 'HVM1 instruction limit exceeded (including releases)')
+        _require(insns <= _VM_MAX_INSTRUCTIONS, 'HVM1 instruction limit exceeded (including releases)')
         body.extend(record)
 
     def allocate(v):
@@ -226,7 +229,7 @@ def _emit_function(func, imports, exported):
 
 def _cpu_images(elf, site_images, count):
     """Assign one EXEC_META/CPU_ELF pair per image, in first-site order."""
-    _require(0 < count <= 16384, 'expected 1..16384 HDS1 dispatch sites')
+    _require(0 < count <= 262144, 'expected 1..262144 HDS1 dispatch sites')
     if site_images is None:
         site_images = (elf,) * count
     else:
@@ -257,7 +260,7 @@ def _dispatch_table(sites, target_hash, site_exec_ids):
             out.extend(struct.pack('<IIQQQQII', _uint(resource, 32), _uint(fmt, 32), _uint(offset, 64),
                                    _uint(length, 64), length, 0, 0, 0))
         out.extend(bytes([len(name)]) + name.encode('ascii'))
-        _require(len(out) <= 16 << 20, 'HDS1 table exceeds 16 MiB')
+        _require(len(out) <= 64 << 20, 'HDS1 table exceeds 64 MiB')
     return bytes(out)
 
 
