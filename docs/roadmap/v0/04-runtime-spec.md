@@ -70,7 +70,7 @@ typedef struct HefraTocEntry {
 | `param.load_slot_async(r,ordinal,slot,w,s)` / `hal.copy_rank(r,src,src_off,dst,dst_off,bytes,w,s)` | 在 Queue 1 预取/复制（仅有一条队列时用 0），可与 Queue 0 计算重叠。`hal.fill_rank(r,res,off,bytes,pattern,w,s)` 在 Queue 0。 |
 | `param.load_slot_async_on(r,ordinal,slot,queue,w,s)` | 单次装载使用指定逻辑队列；`queue` 必须在该 Plan 的 `queue_count` 内，否则拒绝，不回退到 Queue 0/1。与五参版本是不同的授权名；HIM1 签名增加，不改变 HVM1 的 `CALL_IMPORT` 或 C host-call ABI。 |
 | `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
-| `hal.collective_async(group,w,s)` | 只等 `w` 后调用域的通信后端（独立 comm stream 对应第三队列角色），不 drain 无关预取；本版通道在所有 rank 完成后返回，因此 `s` 置空。仅旧 sidecar 域继续提供隐式全局屏障 `hal.collective.<i>`。 |
+| `hal.collective_async(group,w,s)` | Session P2P 把 `w` 与域上一组完成点合并，在各卡私有通信队列挂等待并成组入队；返回时 `s` 覆盖所有 rank 的完成点，无需宿主等通信结束。CPU 和 `host_staged` 仍等 `w`，同步完成后发布空信号。均不 drain 无关预取。旧 sidecar 的 `hal.collective.<i>` 仍是全局屏障。 |
 
 1. **单 Session 严格单在途调用（Single In-Flight Invocation）**：
    - 每个 `Session` 独占一套可写根 Arena、预取槽、库 workspace 与 pinned staging 池；v0 规定同 `Session` 同一时刻**只允许 1 个在途调用**（由内部互斥门闩强制串行化，不采用“仅串接 `end_fence` 允许宿主提前提交下次调用”的松弛做法，防止提前覆写 staging）；
@@ -174,7 +174,15 @@ public:
 
 ---
 
-## 三、单进程多卡 NCCL `HefraChannel` 与成组提交协议
+## 三、单进程多卡 `HefraChannel` 与成组提交协议
+
+**当前实现：Session P2P**。仅当 P2P Plan 链接了 `hal.collective_async` 时，才在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时要求事件池至少容纳一个整组。公开 C API `hefra_channel_collective` 仍是同步接口。
+
+1. **先等生产者，再发整组**：`queue_execute_group` 在每条目标流插入全域依赖。远端读取由目标卡发起，不能只等本卡生产者。广播、拼接与精确模加复用已有 P2P 拷贝和模加核；归约的暂存分块与后继模加在同一目标流内 FIFO。
+2. **完成点覆盖远端读者**：所有操作入流且各卡事件都 record 后，才能发布所有完成点的 join。即使 `s=0`，域也保存该 join 供下组使用。提交不要求等待 GPU 完成，但事件池背压、宿主中转和调用末尾 drain 仍可能阻塞。
+3. **保活及故障**：在途组共同持有域、通道、描述符和收发缓冲。部分提交失败不发布完成点；通道标记失败，HAL 排空或隔离未确认停止的工作，不复用可能仍被 DMA 读取的存储。调用结束 drain 后重置 Fence 槽和域尾，序号仍按通道递增。
+
+下面的 NCCL / SPMD 接口是规划，不是当前可选 transport。
 
 ### 3.1 内部通道接口（同时适配单进程多卡与未来多机 SPMD）
 
