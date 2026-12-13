@@ -125,7 +125,8 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
         ordinal, nargs, degree = 0, None, None
         if backend == 'cuda':
             if not plan.get('dispatch_table_id') and not (
-                    'host_imports' in plan and not plan['exec_meta_ids'] and 'logical_ranks' not in plan['resources']):
+                    'host_imports' in plan and not plan['exec_meta_ids'] and
+                    ('logical_ranks' not in plan['resources'] or plan.get('host_buffer_sites'))):
                 raise ValueError('scheduled CUDA execution requires an embedded HDS1 table')
             vm = section(plan['vm_code_id'], wire.CODE)
             header = ct.string_at(vm.data, min(vm.length, 1024))
@@ -136,11 +137,16 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
             ordinal = int(header[5] == 0)
             # The export may reuse an input as the download shape template.
             nargs = _export_nargs(header, ordinal)
-            if 'logical_ranks' in plan['resources']:
+            if plan.get('host_buffer_sites'):
+                degree = plan['host_buffer_sites'][0]['degree']
+            if 'logical_ranks' in plan['resources'] and 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], wire.DISPATCH_TABLE)
                 # Borrow this already verified section only until handle destroy.
                 data = ct.cast(table.data, _P(ct.c_uint8 * table.length)).contents
-                degree = _scheduled_degree(memoryview(data).cast('B'))
+                compiled = _scheduled_degree(memoryview(data).cast('B'))
+                if degree and compiled and degree != compiled:
+                    raise ValueError('host call degree differs from CUDA modulus initializer')
+                degree = compiled or degree
         return plan, entries, ordinal, nargs, degree
     finally:
         if handle:
@@ -382,8 +388,8 @@ def run_cuda_bundle(path, *ciphertexts, cuda_uuid=None, cuda_uuids=None, runtime
     matching the verified plan's exact SM in CUDA driver enumeration order.
     runtime_lib overrides HEFRA_RUNTIME_LIB; both designate a trusted
     standalone CUDA runtime, not the compiler's CPU-only runtime. Host
-    imports must be allowlisted and registered in that same runtime before
-    session open; registration in the CPU wheel alone is not sufficient.
+    imports must be allowlisted. For non-embedded callbacks, register in
+    that same runtime before session open, not just in the CPU wheel.
     """
     if cuda_uuid is not None:
         if cuda_uuids is not None:
@@ -407,7 +413,8 @@ def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, b
     the padded HIM1 view size happens to match the input.
     cuda_uuids pins full UUIDs in PLAN_META logical_ranks order. Omit to
     discover exact-SM devices, without any transport or backend fallback.
-    poly_degree is N; when omitted, use the compiled modulus initializer.
+    poly_degree is N; when omitted, use a compiled modulus initializer or
+    the verified degree of the borrowed-buffer sites.
     A host pipeline's optional summary view is shared (not sharded); when
     supplied, the host result is returned between the words and inspection.
     """

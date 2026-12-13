@@ -24,12 +24,13 @@ def audit_cpu_image(image: bytes, machine: str) -> None:
     _audit_image(image, machine, 'hefra_cpu_executable_query_v1')
 
 
-def audit_host_image(image: bytes, machine: str) -> None:
-    """Require the synchronous host query. Its live table is checked at open."""
-    _audit_image(image, machine, 'hefra_host_executable_query_v1')
+def audit_host_image(image: bytes, machine: str, *, cuda=False) -> bool:
+    """Identify the single advertised host ABI without executing author code."""
+    return _audit_image(image, machine, 'hefra_host_executable_query_v1',
+                        alternate='hefra_host_executable_query_v2', cuda=cuda)
 
 
-def _audit_image(image: bytes, machine: str, query: str) -> None:
+def _audit_image(image: bytes, machine: str, query: str, *, alternate=None, cuda=False) -> bool:
     if machine not in _MACHINE or type(image) is not bytes or len(image) < _HEADER.size:
         raise ValueError('unsupported CPU target or truncated ELF header')
     ident, kind, arch, version, _, phoff, _, _, ehsize, entsize, count, *_ = _HEADER.unpack_from(image)
@@ -59,20 +60,27 @@ def _audit_image(image: bytes, machine: str, query: str) -> None:
     if report.returncode or report.stderr:
         raise ValueError('invalid CPU ELF (readelf could not inspect dynamic metadata)')
     output = report.stdout.decode('ascii', errors='replace')
-    found = 0
+    found, needed = [], set()
     for line in output.splitlines():
         tag = re.match(r'^\s*0x[0-9a-f]+\s+\((\w+)\)\s+(.*)$', line)
         if tag:
             name, value = tag.groups()
-            if name == 'NEEDED' and value not in {f'Shared library: [{lib}]' for lib in _SYSTEM_LIBS}:
-                raise ValueError(f'private CPU ELF dependency not supported: {value}')
+            if name == 'NEEDED':
+                needed.add(value)
             if name in ('RPATH', 'RUNPATH', 'FILTER', 'AUXILIARY', 'AUDIT', 'DEPAUDIT') or (
                     name == 'FLAGS_1' and 'PIE' in value.split()):
                 raise ValueError(f'unsupported CPU ELF dynamic tag: {name}')
         cols = line.split()
-        if len(cols) == 8 and cols[0].endswith(':') and cols[-1] == query:
+        if len(cols) == 8 and cols[0].endswith(':') and cols[-1] in (query, alternate):
             if cols[3:6] == ['FUNC', 'GLOBAL', 'DEFAULT'] and cols[6].isdigit():
                 address = int(cols[1], 16)
-                found += any(lo <= address < hi for lo, hi in text)
-    if found != 1:
-        raise ValueError(f'ELF image must export one defined function {query}')
+                if any(lo <= address < hi for lo, hi in text):
+                    found.append(cols[-1])
+    if len(found) != 1:
+        raise ValueError(f'ELF image must export one defined function {query}' + (f' or {alternate}' if alternate else ''))
+    buffers = found[0] == alternate
+    allowed = _SYSTEM_LIBS | ({'libcuda.so.1'} if cuda and buffers else set())
+    unexpected = needed - {f'Shared library: [{lib}]' for lib in allowed}
+    if unexpected:
+        raise ValueError(f'private CPU ELF dependency not supported: {min(unexpected)}')
+    return buffers

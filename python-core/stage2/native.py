@@ -106,15 +106,34 @@ def _host_images(externals):
     return {e.symbol: (e.image, e.entry) for e in entries if e.image} if entries else None
 
 
-def _link_async_schedule(hal, launches, params, queues):
-    """Link the schedule's ordinal references to the immutable HDS/parameter tables."""
+def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
+    """Link the schedule's ordinal references to immutable dispatch, parameter and host tables."""
+    from ._native_async_hal import _span
     from ._native_cuda_kernels import _PERSISTENT
     from ._native_math import require
     next_site = sum(initial for initial, *_ in launches)
+    devices, calls = [], 0
     for view in _block(_host(hal)).operations:
         op = view.operation
         a = op.attributes
-        if op.name == 'hal.device_queue_param_load':
+        if op.name == 'hal.device_get':
+            devices.append(op.result)
+        elif op.name == 'hal.sync_buffer_call':
+            require(int(a['site_id']) == calls < len(buffer_sites), 'unresolved physical buffer call')
+            site = buffer_sites[calls]
+            # Recheck every physical operand against the cyclic descriptor
+            # serialized in PLAN_META, not just the host import name.
+            ncomp, limbs, _ = site.impl.shape
+            row = site.size // (ncomp * limbs)
+            ranks = len(devices)
+            for r, device in enumerate(devices):
+                local = len(range(r, limbs, ranks))
+                for idx, off, pad in ((r, site.src, site.src_padded), (r+ranks, site.dst, site.dst_padded)):
+                    rows = (limbs + ranks - 1) // ranks if pad and local else local
+                    require(_span(op.operands[idx], device) == (0, 0, off, rows * row * ncomp),
+                            'physical buffer call disagrees with host site layout')
+            calls += 1
+        elif op.name == 'hal.device_queue_param_load':
             p = int(a['hefra.param'])
             require(0 <= p < len(params), 'invalid physical parameter ordinal')
             record = params[p]
@@ -129,6 +148,7 @@ def _link_async_schedule(hal, launches, params, queues):
             require(slots == set(a['hefra.read_slots']), 'schedule read set disagrees with HDS range')
             next_site += count
     require(next_site == len(launches), 'unsubmitted HDS inference sites')
+    require(calls == len(buffer_sites), 'unsubmitted buffer call sites')
     return [(initial, site, rank, q if initial else queues[i])
             for i, (initial, site, rank, q) in enumerate(launches)]
 
@@ -140,7 +160,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
     from ._external_cuda import LinkedCudaEntry
-    order, result, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True, externals=externals)
+    order, result, kernels, sites, roots, _, buffers = _resolve(
+        hal, ctx, params.parameters, reusable_slots=True, externals=externals)
     try:
         from .. import mlir as mlir_mod
         fused = fuse and getattr(mlir_mod, 'has_nvptx_codegen', lambda: False)()
@@ -166,7 +187,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     use_async = (ranks > 1 or async_queues is True or pack_slabs is True or params.needs_slab
                  or (async_queues is None and plain > 8))
     plan = None
-    if use_async and externals and ranks == 1:
+    if use_async and externals and not buffers and ranks == 1:
         raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
@@ -204,14 +225,15 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                                                      launches=launches, hcg=hcg, target=target)
         if dump_dir is not None:
             (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
-        launches = _link_async_schedule(physical_hal, launches, params.parameters, queues)
+        launches = _link_async_schedule(physical_hal, launches, params.parameters, queues, buffers)
 
         def shard_size(ty):
             ct = _info(ty)
             rows = (len(ct['basis']) + ranks - 1) // ranks
             return ct['ncomp'] * rows * ctx.N * width
 
-        vm_options.update(rank_count=ranks, async_mode=True, input_lengths=[shard_size(v.type) for v in fn.arguments],
+        vm_options.update(rank_count=ranks, async_mode=True, buffer_sites=buffers,
+                          input_lengths=[shard_size(v.type) for v in fn.arguments],
                           output_length=shard_size(fn.operations[-1].operands[0].type))
         wire_options.update(target=target, collective_groups=hcg)
     else:
@@ -255,7 +277,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
                             persistent_bytes=persistent, workspace_bytes=workspace,
                             slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals),
-                            host_images=_host_images(externals), **wire_options)
+                            host_images=_host_images(externals), buffer_sites=buffers, **wire_options)
 
 
 def _plaintext_count(flow):
@@ -326,7 +348,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if artifact.manifest['imports']:
             externals = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings,
                                             allow_research=allow_research, single_workgroup=force_single_workgroup)
-            if externals and cuda and len(target.devices) == 1:
+            if cuda and any(isinstance(e, LinkedHostEntry) and e.buffers for e in externals.values()):
+                if async_queues is False:
+                    raise ValueError('borrowed buffer calls require scheduled CUDA execution')
+                async_queues = True
+            elif externals and cuda and len(target.devices) == 1:
                 if async_queues or pack_slabs:
                     raise ValueError('external CUDA kernels currently require a single queue without slab packing')
                 async_queues = pack_slabs = False
@@ -362,8 +388,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             if sys.platform != 'linux' or platform.machine() not in targets:
                 raise ValueError('M0 ELF requires a baseline Linux x86_64/aarch64 compiler')
             target_hash = targets[platform.machine()]
-            vm, kernels, sites, roots, loads = to_vm(hal, ctx, width, params.parameters, pipeline,
-                                                     include_host_summary, host_view_contracts, externals=externals)
+            vm, kernels, sites, roots, loads, buffers = to_vm(
+                hal, ctx, width, params.parameters, pipeline, include_host_summary, host_view_contracts, externals=externals)
             caps = [roots[i+2] for i in range(len(params.parameters))]
             local = [k for k in kernels if not isinstance(k, LinkedCpuEntry)] if externals else kernels
             scratch_peak = max((g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in local), default=0)
@@ -379,7 +405,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                                  parameters=params.parameters, loads=loads, numerical_status=status,
                                  site_images=site_images, research=bool(externals),
                                  research_images={e.image for e in externals.values() if isinstance(e, LinkedCpuEntry)},
-                                 host_images=_host_images(externals))
+                                 host_images=_host_images(externals), buffer_sites=buffers)
     params.publish()
     out = Path(out_hefra_path)
     out.write_bytes(bundle)

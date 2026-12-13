@@ -97,6 +97,13 @@ def inspect_bundle(path):
                     section(image, 'HOST_ELF')
                     hosts[symbol] = dict(entry=entry, image_id=image)
                 report.update(host_imports=hosts, dispatch_sites=0)
+                if 'host_buffer_sites' in plan:
+                    sites = plan['host_buffer_sites']
+                    if not isinstance(sites, list) or not 1 <= len(sites) <= 8192 or not all(
+                            isinstance(s, dict) and s.get('version') == 2 and isinstance(s.get('import'), str)
+                            for s in sites):
+                        raise ValueError('invalid buffer call sites')
+                    report['buffer_calls'] = [s['import'] for s in sites]
             if 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], 'RODATA')
                 if len(table) < 24:

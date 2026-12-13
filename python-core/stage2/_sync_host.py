@@ -1,22 +1,23 @@
 """Contracts for explicit, synchronous, whole-ciphertext host imports."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 import platform
 import re
 
-from ._native_math import require
+from ._native_math import require, validate_basis
 
 
 @dataclass(frozen=True, slots=True)
 class SyncHostFunction:
     """A synchronous HefraHostFn, NOT a Python callback or a CPU dispatch export.
 
-    Both HOST_VIEWs have the declared unsigned dtype and dense C-order shape
-    [component][ordered basis][coefficient]. `basis` contains the ordered IDs
-    from the call port. Omit both image and entry for a pre-registered import.
-    With a DSO, `entry` is an export in its host query table; `symbol` is the
-    separately authorized import name in this Plan.
+    The query exported by the DSO identifies its contract. New functions
+    borrow two rank-ordered lists of buffers (input, preallocated output);
+    the author manages all transfers. Shape and basis describe the logical
+    ciphertext, NOT the padded physical layout. Use registered() when the
+    new function is supplied by the serving runtime instead of a DSO.
+    Existing v1 HOST_VIEW images and image-less v1 bindings are unchanged.
     """
     symbol: str
     residue_format: str
@@ -24,6 +25,14 @@ class SyncHostFunction:
     shape: tuple[int, int, int]
     image: str | Path | None = None
     entry: str | None = None
+    _registered_buffers: bool = field(default=False, init=False, repr=False)
+
+    @classmethod
+    def registered(cls, *, symbol, residue_format, basis, shape):
+        """Bind a hefra_register_buffer_fn declaration without embedding code."""
+        binding = cls(symbol, residue_format, basis, shape)
+        object.__setattr__(binding, '_registered_buffers', True)
+        return binding
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,18 +42,32 @@ class LinkedHostEntry:
     basis: tuple[int, ...]
     image: bytes | None
     entry: str | None
+    buffers: bool
+    port_type: object
 
 
 @dataclass(slots=True)
 class HostSite:
     """Logical schedule marker. Never assigned an HDS1 site or image ID."""
     impl: LinkedHostEntry
-    src: int  # byte offsets in the rank-zero transient arena
+    src: int  # byte offsets in each rank's transient arena 0
     dst: int
     size: int
     index: int
     source_site: int | None = None
     upload: bool = False
+    src_padded: bool = False
+    dst_padded: bool = False
+    name = 'sync.host_call'
+
+    def record(self):
+        # Compact cyclic layout: rank r owns basis positions r::rank_count.
+        # Arena-0 offsets are common to all ranks; padding belongs to the
+        # reaching definition, so source and destination can differ.
+        return {'version': 2, 'import': self.impl.symbol,
+                'basis': list(map(str, self.impl.basis)), 'degree': self.impl.shape[2],
+                'ncomp': self.impl.shape[0], 'src': str(self.src), 'dst': str(self.dst),
+                'src_padded': int(self.src_padded), 'dst_padded': int(self.dst_padded)}
 
 
 def schedule_host_views(order, accesses, result):
@@ -83,8 +106,7 @@ def schedule_host_views(order, accesses, result):
         order.append(('sync.host_result', final))
 
 
-def resolve_host(desc, port, ctx, target, fmt, paths):
-    require(len(target.devices) == 1, 'sync host function requires one device: sharded ports are not supported')
+def resolve_host(desc, port, ctx, target, fmt, paths, port_type):
     require(type(desc.symbol) is str and re.fullmatch(r'(ext|bench|example)_[A-Za-z0-9_]{1,247}', desc.symbol),
             'invalid synchronous host import symbol')
     require(desc.residue_format == fmt, 'sync host residue format mismatch')
@@ -93,8 +115,8 @@ def resolve_host(desc, port, ctx, target, fmt, paths):
             'sync host ordered basis mismatch')
     shape = (port['ncomp'], len(basis), ctx.N)
     require(type(desc.shape) is tuple and all(type(n) is int for n in desc.shape) and desc.shape == shape and
-            0 < prod(shape) * target.width <= 64 << 20, 'sync host shape mismatch or HOST_VIEW exceeds 64 MiB')
-    image = None
+            prod(shape) > 0, 'sync host shape mismatch')
+    image, buffers = None, desc._registered_buffers
     if desc.image is None:
         require(desc.entry is None, 'registered host import cannot specify an image entry')
     else:
@@ -105,7 +127,12 @@ def resolve_host(desc, port, ctx, target, fmt, paths):
         if path not in paths:
             require(path.is_file(), 'expected a regular host image file')
             image = path.read_bytes()
-            audit_host_image(image, platform.machine())
-            paths[path] = image
-        image = paths[path]
-    return LinkedHostEntry(desc.symbol, shape, basis, image, desc.entry)
+            paths[path] = image, audit_host_image(image, platform.machine(), cuda=target.backend == 'cuda')
+        image, buffers = paths[path]
+    if buffers:
+        validate_basis(ctx.N, basis, target.width)
+        require(set(basis).issubset(ctx.working_prime_universe), 'buffer calls require unreplicated working limbs')
+    else:
+        require(len(target.devices) == 1, 'v1 host views require a single device: sharded ports are not supported')
+        require(prod(shape) * target.width <= 64 << 20, 'HOST_VIEW exceeds 64 MiB')
+    return LinkedHostEntry(desc.symbol, shape, basis, image, desc.entry, buffers, port_type)

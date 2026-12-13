@@ -14,8 +14,8 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
     host = _host(hal)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
-    has_host = any(isinstance(v, LinkedHostEntry) for v in (externals or {}).values())
-    accesses, num_host_sites = [], 0
+    has_views = any(isinstance(v, LinkedHostEntry) and not v.buffers for v in (externals or {}).values())
+    accesses, host_sites = [], []
     previous = None
     loaded = {}
     identities = {(p['scope'], p['key']): i for i, p in enumerate(parameters)}
@@ -53,8 +53,16 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             require(isinstance(entry, LinkedHostEntry) and args[2] == previous and
                     src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
                     'invalid sync host call dependency or arena ports')
-            order.append(('sync.host_call', HostSite(entry, src[1], dst[1], src[2], num_host_sites)))
-            num_host_sites += 1
+            site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
+            host_sites.append(site)
+            if entry.buffers and reusable_slots:
+                # Keep the logical boundary through physical rank planning, without an HDS ordinal.
+                order.append(('sync.buffers', len(sites)))
+                sites.append(site)
+            elif entry.buffers:
+                order.append((entry.symbol, site.index, 0, 0))  # CPU uses the implicit fence chain
+            else:
+                order.append(('sync.host_call', site))
             previous = op.result
         elif op.name == 'hal.command_buffer_dispatch':
             ordinal, ref = int(a['entry_ordinal']), a['hefra.entry']
@@ -79,14 +87,14 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
                 bindings.append((r, fmt, off, n))
             site = (ordinal, f'k{ordinal}', *launch, bindings)
             uses = [(r, off, n, bool(w)) for (r, _, off, n), w in
-                    zip(bindings, a['hefra.access'], strict=True)] if has_host else ()
+                    zip(bindings, a['hefra.access'], strict=True)] if has_views else ()
             pending[args[0]] = site, uses
         elif op.name == 'hal.device_queue_execute':
             require(args[1] == previous and int(a['queue']) == 0, 'nonlinear or nonlocal HAL submit')
             order.append(('hal.dispatch', len(sites)))
             site, uses = pending.pop(args[2])
             sites.append(site)
-            if has_host:
+            if has_views:
                 accesses.append(uses)
             previous = op.result
         elif op.name == 'hal.fence_await':
@@ -97,19 +105,21 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             require(op.name in ('arith.constant', 'hal.device_get', 'hal.command_buffer_create',
                                 'hal.command_buffer_finalize'), f'unsupported HAL op {op.name}')
     require(not pending and result[0] == 0, 'incomplete HAL plan')
-    if has_host:
+    if has_views:
         schedule_host_views(order, accesses, result)
-    return order, result, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads
+    buffers = [s for s in host_sites if s.impl.buffers]
+    return order, result, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads, buffers
 
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
-    order, result, kernels, sites, roots, loads = _resolve(hal, ctx, params, externals=externals)
+    order, result, kernels, sites, roots, loads, buffers = _resolve(hal, ctx, params, externals=externals)
+    require(all(site.size == prod(site.impl.shape) * width for site in buffers), 'invalid CPU buffer call extent')
     vm = build_vm(hal, width, result, order, pipeline, summary, host_view_contracts)
-    return vm, kernels, sites, roots, loads
+    return vm, kernels, sites, roots, loads, buffers
 
 
 def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, *, init_order=(),
-             rank_count=1, async_mode=False, input_lengths=None, output_length=None):
+             rank_count=1, async_mode=False, input_lengths=None, output_length=None, buffer_sites=()):
     """Expand each ciphertext port into rank-ordered HOST_VIEWs, argument first.
 
     Length overrides are padded bytes *on one rank*, one size per logical port.
@@ -183,6 +193,9 @@ def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, 
         host_values, host_result = {}, None
         while i < len(commands):
             symbol, index, *args = commands[i]
+            if symbol == 'sync.buffers':
+                require(async_mode and 0 <= index < len(buffer_sites), 'invalid scheduled buffer call')
+                symbol = buffer_sites[index].impl.symbol
             if symbol in ('sync.host_call', 'sync.host_result'):
                 site = index
                 shape = site.impl.shape
