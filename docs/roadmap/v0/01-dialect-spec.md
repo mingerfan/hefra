@@ -166,7 +166,7 @@
 | 显式目标槽预取 | `stream.param.load(%dst_slot, %await_tp) {scope, key, spans, copy_affinity} -> !stream.timepoint` | **显式接收目标槽 `%dst_slot` 与 `%await_tp`**（必须 join 该槽上一轮所有读者完成点才允许覆写！）；支持多 Span 搬运 |
 | 跨卡传输 | `stream.resource.transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | `host_staged` 路线明确降为 `D2H -> host_chunk_ready -> H2D` 两段异步拷贝，并保活 staging chunk 至 H2D 完成 |
 | 异步命令区域 | `stream.cmd.execute on(#affinity) await(%tp) with(...) { ... } -> !stream.timepoint` | 含 `stream.cmd.dispatch`（带完整 `grid/block/smem` 与只读/读写权限）、`copy`、`fill` |
-| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | **单进程多卡统一视图**：同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点，确保集中提交器按同一顺序成组 `ncclGroupStart/End` 发射 |
+| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | 同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点。物理 Stream/HAL 另支持 `gather_limbs`：只向指定 root 收集一个密文分量的有效行，按全局 limb 顺序重排。非根接收及空发送为零长度；不改变逻辑 `rns.ct` 类型。 |
 | 同步宿主外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
 | 时间点同步 | `stream.timepoint.immediate` / `join` / `await` | `join` 表示等待所有输入时间点全部完成（不同流各自保留项，不乱合并成一个标量） |
 

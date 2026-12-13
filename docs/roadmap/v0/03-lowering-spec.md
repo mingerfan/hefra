@@ -116,6 +116,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **验证后的 RNS 化简**：仅在 Gate 1A 和重载 Gate 1B 之后、Flow 融合之前处理纯 SSA；不能提前删除配方的数值分析锚点。CPU 和 CUDA 共用已选的 `canonicalize` / `cse` 和死代码清理，保留外部调用。`x-x` 以及实际所选 `pt` / `coeff` 表示全零的编码可传播精确零；`raw` 路线只识别紧凑载荷全零的摘要，不读载荷猜测量化结果。不得按浮点幅度阈值剪枝，同一常量须按各自 Scale 判定。
 - **零值及挂载**：在相同多项式类型上化简加、减、乘、旋转及零输入的 KeySwitch；需要返回的零仍物化所有密文分量。精确零的 `INTT → rescale → NTT` 可改为目标基投影，保留 `ct_pack` 的输出类型和 Scale。仅为仍活跃的参数分配挂载；不同描述符共享物理内容的正确性不得依赖本化简。
 - **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；核对 `u32` 后端支持范围时必须逐个校验素数实值，严禁凭“约 30-bit”口头放行。
+- **函数返回边界**：复用 Stage 1 `interface.outputs` 与 `rns.ct`。函数可按声明顺序返回一个或多个完整密文，各项独立保留分量数、有序基、Scale 和 Keyset。Stream/HAL 对每个返回位置传递逻辑长度，将对应底层 SSA（含别名及透传输入）保活到末尾；重复位置不能因 CSE 或相同跨度而被删去。显式 host pipeline 只调用一次 FHE 入口，按原顺序返回全部密文，最后可附一个独立宿主扩展结果。
 - **三种一等公民多卡放置（规则式默认放置器 + `placement.toml` 覆盖）**：
   1. **按 Limb 切分**：把当前有序工作基 $B$ 划分为 $G$ 个互不相交的有序 `Q_slice` 分给 `@gpu0..@gpu_{G-1}`；
      - `poly_* / ntt / intt / automorphism / drop_limbs` 全本地零通信；
@@ -160,6 +161,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 **当前 CUDA 异步实现（单卡可选，多卡必经）**：`compile_stage2(..., ir_dump_dir=...)` 在异步路径输出 `logical.stream.mlir`（逻辑绑定）、`scheduled.stream.mlir`（打包、物理 kernel 展开和调度后的提交）和 `scheduled.hal.mlir`。后两者是生成 VM 推理提交的依据，不是事后打印的模拟图。初始化和宿主 I/O 仍按 Session ABI 处理；物理 Stream 的 `!stream.timepoint` 入参代表输入上传完成，`timepoint_immediate` 用于不依赖上传的首次装载。单卡可用 `async_queues=True` 开启，或用 `param_copy_queue=q` 同时开启并指定支持的复制队列。
 
+- **多卡密文输出**：循环分片只是内部布局。当前将第 `i` 项（从零计）放在 `i % G`，按分量用 `gather_limbs` 将有效行重排到该设备的连续 `[ncomp,L,N]` 区间。仅 `L=1` 且所有者为 rank 0 时可直接使用已完整的结果。新空间在原 Arena 尾部按 64 字节对齐，同设备不重叠，跨设备可复用偏移；把每卡最大所需容量计入预算。收集操作在物理 Stream/HAL 上与其他操作共用依赖、通信组序号及最终 Fence；只读有效行，空发送和非根接收没有读写依赖。完成信号必须覆盖所有输出，不能靠调用方下载分片或拼接补全结果。
 - **先调度，再合批**：语义融合在物理展开之前。对每个通信组 C，按 `(rank, 根分配, 字节区间, RO/RW)` 检查实际 HDS 绑定和 HCG 收发范围。非根广播不读发送区；AllGather 写整个拼接区。扫描 C 前可独立的连续后缀和每卡 C 后至多 32 个 launch；跨过其他计算还须与其无 RAW、WAR、WAW 及槽版本冲突。遇到 fill 或下一组停止。直接复用原布局，scratch 别名不能靠改名消除。
 - **例**：A 生产发送区，U 也读该区但另写结果，B 消费接收区。P2P 提交 `A → C → U → B`，`host_staged` 提交 `A → U → C → B`。两者中 C 都只等生产前沿和上组完成，不等 U；B 等 C 及本卡计算前沿。若 U 覆盖哪怕部分发送区，则必须等 C 的**整组**完成。每个 `(rank, slot)` 的新装载等旧版本的最后实际读者，消费者等正确版本；最终 join 覆盖全部 rank、装载和通信。
 - **编码边界**：同卡仅合并没有额外 wait 且中间信号无其他用户的连续 launch。相同 SSA wait 的相邻分派若仅供同一个 join 使用，可折成一个跨 rank 的 `hal.dispatch_range_async`。预计指令压力大时共享各卡生产前沿和独立计算前沿，不把 C 与 U 串起来。HAL 按 SSA 生存期复用 Fence 槽，检查物理冲突、槽版本、通信顺序及终点覆盖；HVM1 仍为每类 64 个寄存器，8192 仅作调度压缩的启发式阈值；最终按整模块 262144 条实际指令验收。

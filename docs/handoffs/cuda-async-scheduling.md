@@ -2,12 +2,14 @@
 
 实现契约见 [Stage 2 §3.4](../roadmap/v0/03-lowering-spec.md) 和 [Runtime §1.3、§三](../roadmap/v0/04-runtime-spec.md)。下面区分三个问题：编译器是否允许重叠，通信是否真的异步，最终是否更快。
 
+当前多卡包在设备端完成密文归集，`steady_exec_ms` 包含归集与等待，不含最终下载；`steady_end_to_end_ms` 保留含下载的口径。下文历史测量基于当时的分片返回 ABI 和 `invocation_wall_ns`，不可直接与新主指标比较。新接口与验收见 [arranger 接入记录](arranger-compat.md)。
+
 ## 复测
 
 ```bash
 # 编译机：使用目标 SM 的工具链。输出目录须为空，跨编译器版本不要共用缓存。
 uv run --locked python tests/test_m2_multigpu_golden.py --export-multigpu wide \
-  --target-sm 80 --wrong-sm 70 --m2-ranks 4 8 --m2-compute --no-fuse
+  --target-sm 80 --wrong-sm 70 --m2-ranks 4 8 --m2-compute --m2-outputs --no-fuse
 uv run --locked python tests/test_m2_multigpu_golden.py --export-multigpu b1 \
   --target-sm 70 --targets 2x_v100_pcie --suite b1 --catalogs single --no-fuse
 
