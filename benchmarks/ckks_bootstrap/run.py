@@ -1,7 +1,6 @@
-"""B4.5.1: measure the key switches used by a full-slot CKKS bootstrap.
+"""B4.5: rotations, transforms and an opt-in experimental full-slot refresh.
 
-This is a rotation microbenchmark, not an identity-refresh benchmark. Run the
-same Stage 1 graph on CPU first, then optionally publish CUDA HVM1 goldens.
+Run the Stage 1 graph on CPU first, then optionally publish CUDA HVM1 goldens.
 """
 import argparse
 from array import array
@@ -24,7 +23,8 @@ from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS, empty_export_
 from benchmarks.ckks_bootstrap.parameters import DEGREES, context, layout
 
 FMT = FORMATS['single']
-CASES = ('rotate', 'reuse', 'conjugate', 'bank', 'grouped')
+ROTATIONS = ('rotate', 'reuse', 'conjugate', 'bank', 'grouped')
+TRANSFORMS = ('c2s', 's2c', 'refresh', 'twice')
 REUSE = 8
 
 
@@ -140,17 +140,18 @@ def export(root, cache, name, target, fixture):
     case_dir = root/name/target.stem
     case_dir.mkdir(parents=True)
     store = case_dir/'params'
-    evalmod = record['case'] == 'evalmod'
+    case = record['case']
+    suite = 'b45_rotation' if case in ROTATIONS else 'b45_evalmod' if case == 'evalmod' else 'b45_fft'
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
                                  evk_content_ids=ids, param_store_dir=store, async_queues=True,
-                                 encode_route='coeff' if evalmod else 'auto', cache_dir=cache/'cubins')
+                                 encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins')
     plan, = inspect_bundle(bundle)['plans'].values()
     status = {'Verified': 'Proven Safe', 'Unknown': 'Unknown'}[record['numerical_status']]
     assert plan['vm_format'] == 'HVM1' and plan['metadata']['numerical_status'] == status
     scopes = {p['scope'] for p in plan['param_index']['entries']}
-    assert scopes == ({'evk', 'raw'} if evalmod else {'evk'})
+    assert scopes == ({'evk'} if case in ROTATIONS else {'evk', 'raw'})
     row = publish_wire(root, bundle, store, mounts, FMT)
-    row.update(record, suite='b45_evalmod' if evalmod else 'b45_rotation',
+    row.update(record, suite=suite,
                name=f'{name}_{target.stem}', residue_format=FMT,
                collective_groups=plan['collective_groups'], target=target.stem)
 
@@ -175,10 +176,10 @@ def publish(root, rows):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--n', type=int, choices=DEGREES, nargs='+', default=[65536])
-    parser.add_argument('--cases', nargs='+', choices=CASES, default=['rotate'])
+    parser.add_argument('--cases', nargs='+', choices=ROTATIONS+TRANSFORMS, default=['rotate'])
     parser.add_argument('--profile', choices=('rotation', 'candidate'), default='rotation',
                         help='rotation-only comparison or proposed N=65536 refresh prime ladder')
-    parser.add_argument('--level', type=int, help='active level (default: full Q)')
+    parser.add_argument('--level', type=int, help='rotation input level (default: full Q)')
     parser.add_argument('--cache-dir', type=Path, help='trusted EVK and cubin cache')
     parser.add_argument('--export-dir', type=Path, help='empty destination for standalone CUDA verification')
     parser.add_argument('--targets', type=Path, nargs='+', help='one or more hardware TOMLs for export')
@@ -189,6 +190,8 @@ def main(argv=None):
         parser.error('specify both --export-dir and --targets, or neither')
     if args.profile == 'candidate' and 32768 in args.n:
         parser.error('candidate Q||P exceeds the N=32768 security budget')
+    if set(TRANSFORMS).intersection(args.cases) and (args.profile != 'candidate' or args.level is not None):
+        parser.error('transform and refresh probes require --profile candidate and fixed levels (omit --level)')
     if args.level is not None and not all(0 <= args.level < len(layout(n, args.profile)[0]) for n in args.n):
         parser.error('requested level is outside the selected Q ladder')
     for items in (args.n, args.cases, [t.stem for t in args.targets or ()]):
@@ -199,6 +202,8 @@ def main(argv=None):
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         cache = args.cache_dir.resolve() if args.cache_dir else work
+        if root and cache.is_relative_to(root):
+            parser.error('keep the compiler cache outside the export directory')
         for n in args.n:
             ctx = context(n, args.profile)
             level = len(ctx.basis_at_level)-1 if args.level is None else args.level
@@ -207,6 +212,11 @@ def main(argv=None):
             rng = Random(41)
             values = [complex(rng.uniform(-.5, .5), rng.uniform(-.5, .5)) for _ in range(n//2)]
             for case in args.cases:
+                if case in TRANSFORMS:
+                    from benchmarks.ckks_bootstrap.encrypted_fft import run
+                    with tempfile.TemporaryDirectory(dir=work) as tmp:
+                        rows.extend(run(Path(tmp), cache, case, root, args.targets))
+                    continue
                 name = f'n{n}_l{level}_{case}'
                 fixture = cpu_fixture(work/name, cache, ctx, case, level, client, values, args.profile)
                 if root:

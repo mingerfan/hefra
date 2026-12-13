@@ -1,8 +1,43 @@
-# B4.5：大环 Bootstrap 子电路
+# B4.5：大环 CKKS 刷新实验
 
-`run.py` 实际编译和执行 **Rotate / Conjugate（含 KeySwitch）**，`encrypted_evalmod.py` 单独执行 **密文 EvalMod**。两者都不是完整刷新计时。`fft.py` 和 `evalmod.py` 是独立的明文电路设计实验；没有修改 Stage 1 对 `fhe.bootstrap` 的准入，也没有将样本误差当成证书。
+`run.py --profile candidate --cases refresh` 执行 **N=65536、32768 个复数槽、非交互式完整刷新**。`twice` 在同一次调用内刷新、计算四次方、再次刷新。两个图均为 Benchmark 私有实验，不是已注册的 `BootstrapProfile`。普通 `fhe.bootstrap` 的准入未改，数值与条件状态均为 `Unknown`。本页的误差、资源和计时来自固定样本，不是证书。
 
-## 复现密文测试
+## 25 层完整电路
+
+```sh
+# 临时目录和可信缓存宜放在本地磁盘，预留至少 25 GiB 磁盘空间。
+mkdir -p build/b45/tmp
+export TMPDIR="$PWD/build/b45/tmp" OPENBLAS_NUM_THREADS=1
+uv run --locked python benchmarks/ckks_bootstrap/run.py --profile candidate \
+    --cache-dir build/b45/cache --cases c2s s2c refresh twice
+# 只导出单次刷新图（应使用支持 SM70 的编译工具链）
+uv run --locked python benchmarks/ckks_bootstrap/run.py --profile candidate \
+    --cache-dir build/b45/cache --cases refresh --export-dir /tmp/b45-refresh \
+    --targets targets/1x_v100_pcie.toml
+# 在部署机上先通过完整 UUID 限定空闲的获准设备。分阶段计时需 BUILD_TESTING=ON。
+python3 -IS /tmp/b45-refresh/verify.py --runtime-lib "$HEFRA_RUNTIME_LIB" \
+    --repeat 3 --phase-timing --report-json refresh.json
+```
+
+`encrypted_fft.py` 在原生 MLIR 上构造带类型的 FHE SSA，执行 Gate 1A 和普通 FHE→RNS 转换。用现有 CPU `ONLINE_ENCODE` 在**编译期**将复数对角线和多项式常量编码为 NTT `rns.pt_ref`，不接触私钥。用现有 `rns.mod_raise` 将两个中心化分量从底层提升到顶层。重新验证、序列化、通过 Gate 1B 独立重载。只有一个 level 0 密文输入；无黑盒、无 Bootstrap VM 指令、无中间客户端调用。这里生成的是显式算术电路，并未让公共编译器接受大环刷新请求。
+
+1. `0 → 27 → 24`：ModRaise 后，三组各五层的逆蝶形使用串行 BSGS，38 次旋转、158 项 PT；分摊归一化和真实 scale 切换到 `2^59`。
+2. `24 → 5`：共轭分离两个实通道。每通道直接用一个**复数**密文求 63 次 Chebyshev–Bessel 近似（6 层）和 13 次平方，再取正弦。`−i` 是 scale 1 的精确单项式 `−X^(N/2)`，两个因子 1/2 分别合入 C2S 和 S2C。不同于下文将正余弦分开计算的诊断图。
+3. `5 → 2`：合并双通道，正蝶形再用 38 次旋转和 158 项 PT，输出 `2^50`。共 177 次 KeySwitch（76 旋转、3 共轭、98 重线性化），10 把 EVK。
+4. `twice`：用两次平方、重线性化和 rescale 回到 level 0，第二次提升直接消费四次方的两分量和真实漂移 scale；同时返回三个检查点。共 356 次 KeySwitch，复用这 10 把 EVK。CPU 明确选择 12 GiB 计划上限，默认 8 GiB 离线目标装不下该图；没有改动运行时或 Q‖P 预算。
+
+输入为 `default_rng(41)` 生成的满槽复数，实部与虚部独立均匀采样于 `[-0.5,0.5]`，密钥种子 17，nonce 82（独立 S2C 用 81）。`c2s` 单测从真实底层密文开始；客户端用两素数基重建精确相位，对比位逆序配对系数，观测到最大绝对进位 258。`s2c` 单测输入由独立 NumPy 逆嵌入计算并加密，**不是**对 `c2s` 输出进行客户端转换。完整图与原始输入、理想四次方比较。样本拒绝阈值：C2S 归一化相位 `1e-11`、独立 S2C 槽 `1e-6`、完整图各输出槽 `1e-2`。完整图尚未达到 `1e-5`；尤其不能把归一化系数误差当成解码槽误差。
+
+| CPU HVM1 | 最大绝对误差 | PT 去重后 MiB | 单次验收调用 s |
+| --- | --- | ---: | ---: |
+| C2S 含 ModRaise | `1.42e-13`（归一化相位；折回系数约 `4.76e-6`） | 2117.5 | 8.76 |
+| S2C | `5.13e-9` | 410.5 | 1.61 |
+| refresh | `2.315e-3`，RMS `7.33e-4` | 3437.5 | 27.66 |
+| twice：刷新 / 四次方 / 再刷新 | `2.315e-3` / `2.195e-3` / `2.860e-3` | 4768.5 | 56.10 |
+
+**V100 单卡完整刷新**：物理卡 3，1 次预热 + 3 次稳态，另开相同次数的诊断 Session，8 次均与已解密检查的 CPU 密文逐余数一致，关闭后零残留分配。执行中位数 **2286.16 ms**，含下载 **2289.03 ms**（按延迟倒数约 0.437 次刷新/s，14315 槽/s，非并发吞吐）。每次 H2D 包含 1 MiB 输入、3100 MiB EVK 和 3437.5 MiB PT，D2H 为 3 MiB；预留显存 5130.16 MiB。独立分阶段上传/计算/下载中位数为 1.37 / 2209.56 / 1.34 ms，计算仍含参数传输。该图不含四次方，不等于纯 GPU 算术时间。尚未在多卡或 A800 上验证本图。
+
+## 复现密文旋转测试
 
 在仓库根目录执行。默认跑 N=65536、最高层的单步左旋；所有用例先验证 `.s1` 独立重载、MLIR verifier、密钥种类和原始 digit、实际输入输出层与 scale，再执行 CPU HVM1。输入为 `Random(41)` 产生的满槽复数（各坐标均匀采样于 `[-0.5,0.5]`），用公共测试种子 17 和 nonce=level 生成带噪密文。所有输出在客户端解密，对比循环切片或复共轭，要求最大复数槽绝对误差 `<1e-7`。确定性测试密钥和噪声**不可用于部署**。
 
@@ -80,7 +115,7 @@ uv run --locked python benchmarks/ckks_bootstrap/encrypted_evalmod.py --cache-di
 
 实部、虚部分开求值，共享 `2T_m` 幂树，采用 `2T_{2m}=(2T_m)^2−2`。每个合并点把低支乘以与 `2T_m` 同 scale 的明文 1，与高支的密文乘积相加后共用一次 rescale。两路经过 13 次复数平方后都在 level 5 返回。`.s1` 重载验证两路真实 scale bits；没有额外投影或通过改标签对齐。返回后，客户端分别检查余弦、正弦及 `R·sin(2πx/R)/(2π)` 对 x 的误差。最后一个因子只用于外部误差测量，未在图中实现 S2C。
 
-固定样本上，普通 `T_m` 递推的系数最大误差为 `3.22e-5`；改成 `2T_m` 后为 `9.77e-6`（RMS `2.50e-6`），正余弦最大误差 `6.91e-8`。这已接近探针的 `1e-5` 系数阈值，**不能推断完整刷新后的槽误差**。容量分析仍报 `Unknown`。还需验证加密的两次线性变换、真实进位、误差合成和连续刷新。
+固定样本上，普通 `T_m` 递推的系数最大误差为 `3.22e-5`；改成 `2T_m` 后为 `9.77e-6`（RMS `2.50e-6`），正余弦最大误差 `6.91e-8`。这已接近探针的 `1e-5` 系数阈值，**不能推断完整刷新后的槽误差**。容量分析仍报 `Unknown`。两次线性变换、真实进位、误差合成和连续刷新的独立实验见页首。
 
 V100 同上 5 种拓扑，**5/5 通过**，20 次正常调用和 20 次分阶段调用，两路输出均与 CPU 逐余数一致，关闭后零残留分配。下表只计一个实通道，106 次 KeySwitch 共用一把 310 MiB 的 EVK；每卡每次另上传 36 MiB 系数。多卡计划均有 427 组集合通信。`compute_ms` 来自独立诊断调用，不能从正常调用中直接相减。
 
