@@ -85,6 +85,9 @@ def _check_session_import(name, signature, decl):
     # The linker still checks every name against the caller's trusted allowlist and registry.
     if not name.startswith(('hal.', 'param.')):
         return
+    if name == 'hal.download_results':
+        _require(tuple(signature[:3]) == (1, 0, 0) and signature[3] > 0, 'invalid ciphertext download signature')
+        return
     _require(tuple(signature[:4]) == _SESSION_SIGNATURES.get(name),
              f'unsupported session builtin or signature: {name}')
     if name == 'hal.download_like':
@@ -282,8 +285,14 @@ def _param_entries(parameters, slot_bytes, loads):
     return entries
 
 
+def _output_spans(spans):
+    return [dict(rank=_uint(rank, 32), offset=str(_uint(off, 64)), byte_length=str(_uint(n, 64)))
+            for rank, off, n in spans]
+
+
 def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, workspace_bytes, slot_bytes,
-                parameters, loads, numerical_status, site_images=None, research=False, research_images=None) -> bytes:
+                parameters, loads, numerical_status, site_images=None, research=False, research_images=None,
+                output_spans=()) -> bytes:
     """Serialize a single-plan CPU bundle using the runtime's validating writer.
 
     Pass one ELF containing all entries, or elf=None and an ordered list or
@@ -307,6 +316,8 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
     resources = dict(device_kind='cpu', target_sm=0, arena_alignment=64, arena_bytes=str(_uint(arena_bytes, 64)),
                      workspace_bytes=str(_uint(workspace_bytes, 64)), queue_count=1, event_capacity=8,
                      staging_chunk_bytes=str(chunk), staging_chunks=int(bool(entries)))
+    if output_spans:
+        resources['output_spans'] = _output_spans(output_spans)
     plan = dict(common, numerical_status=numerical_status, resources=resources, vm_code_id=wire.CODE,
                 imports_id=wire.IMPORTS, exec_meta_ids=[exe for exe, _ in images.values()],
                 dispatch_table_id=wire.DISPATCH_TABLE)
@@ -402,7 +413,7 @@ def _collective_table(groups, rank_count):
     _require(0 < len(groups) <= 16384, 'invalid HCG1 group count')
     table = bytearray(struct.pack('<4sIII', b'HCG1', 1, 0, len(groups)))
     for op, root, limbs, coeffs, moduli, bindings in groups:
-        _require(op in (1, 2, 3) and 0 <= root < rank_count and (op == 1 or root == 0), 'invalid HCG1 op/root')
+        _require(op in (1, 2, 3, 4) and 0 <= root < rank_count and (op in (1, 4) or root == 0), 'invalid HCG1 op/root')
         _require(limbs > 0 and coeffs > 0 and len(bindings) == rank_count, 'invalid HCG1 shape')
         _require(len(moduli) == (limbs if op == 3 else 0), 'incorrect HCG1 modulus count')
         _require(len(table) + 24 + 8*len(moduli) + 24*rank_count <= 16 << 20, 'HCG1 table too large')
@@ -416,7 +427,8 @@ def _collective_table(groups, rank_count):
 
 
 def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
-                     slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False):
+                     slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False,
+                     output_spans=()):
     """Use the target's queue budget and rank order for async HDS1 v3 plans."""
     sections = _cuda_tables(sm, images, sites, v3=target is not None)
     code, imports = emit_vm(vm)
@@ -435,6 +447,8 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
                      staging_chunk_bytes=str(min(chunk_limit, max(slot_bytes, default=0)) if entries else 0))
     if rank_count > 1:
         resources.update(logical_ranks=list(range(rank_count)), transport=target.transport)
+    if output_spans:
+        resources['output_spans'] = _output_spans(output_spans)
     if numerical_status == 'Verified':
         numerical_status = 'Unknown' if bits else 'Proven Safe'
     _require(not research or numerical_status == 'Unknown', 'research plans require Unknown numerical status')

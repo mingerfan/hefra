@@ -13,7 +13,9 @@ def to_hal(stream):
     host = _host(stream)
     dev, buf, exe, cb, fence = map(ir.Type.parse, ('!hal.device', '!hal.buffer', '!hal.executable',
                                                      '!hal.command_buffer', '!hal.fence'))
-    module, dst = _new_host_stage(stream, [exe], [buf])
+    nresults = len(host.attributes['function_type'].value.results)
+    require(nresults > 0, 'expected at least one Stream result')
+    module, dst = _new_host_stage(stream, [exe], [buf] * nresults)
     for key in _IO:
         dst.owner.attributes[key] = host.attributes[key]
     env = {}

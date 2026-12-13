@@ -22,7 +22,7 @@ from ._native_hw import cuda_queue_count, select_target
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
-from ._native_simplify import simplify_rns
+from ._native_simplify import materialize_passthrough, simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
 from ._native_vm import _resolve, build_vm, to_vm
@@ -129,11 +129,11 @@ def _link_async_schedule(hal, launches, params, queues):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir):
     from ._native_kernels import _info
-    from ._native_multigpu import bind_parameters, plan_rank_sites
+    from ._native_multigpu import bind_parameters, gather_results, plan_rank_sites
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
     from ._external_cuda import LinkedCudaEntry
-    order, result, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True, externals=externals)
+    order, results, kernels, sites, roots, _ = _resolve(hal, ctx, params.parameters, reusable_slots=True, externals=externals)
     try:
         from .. import mlir as mlir_mod
         fused = fuse and getattr(mlir_mod, 'has_nvptx_codegen', lambda: False)()
@@ -182,8 +182,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
-            result, names, tile_mappings=mappings if packed and plain > 32 else None,
+            results, names, tile_mappings=mappings if packed and plain > 32 else None,
             external_images=external_indices)
+        if ranks > 1:
+            results, roots[0] = gather_results(groups, hcg, ranks, results,
+                                               [v.type for v in fn.operations[-1].operands], roots[0], ctx.N, width)
         # The first HAL supplies logical bindings/geometry. Only the scheduled
         # Stream determines inference submissions, for one or many ranks.
         from ._native_async_stream import scheduled_stream
@@ -203,8 +206,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             rows = (len(ct['basis']) + ranks - 1) // ranks
             return ct['ncomp'] * rows * ctx.N * width
 
-        vm_options.update(rank_count=ranks, async_mode=True, input_lengths=[shard_size(v.type) for v in fn.arguments],
-                          output_length=shard_size(fn.operations[-1].operands[0].type))
+        vm_options.update(rank_count=ranks, async_mode=True, input_lengths=[shard_size(v.type) for v in fn.arguments])
         wire_options.update(target=target, collective_groups=hcg)
     else:
         for site in plan.init:
@@ -219,7 +221,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
     if roots[0] + workspace + persistent + sum(caps) > target.limits.memory_bytes:
         raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
-    vm = build_vm(hal, width, result, infer, pipeline, summary, host_views, init_order=init, **vm_options)
+    vm, output_spans = build_vm(hal, width, results, infer, pipeline, summary, host_views, init_order=init, **vm_options)
     used = sorted({row[1].image for row in launches})
     sources = dict(provider_images)
     if 0 in used:
@@ -245,7 +247,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     if any(key != value for key, value in indexes.items()):
         launches = [(init_only, replace(site, image=indexes[site.image]), *rest) for init_only, site, *rest in launches]
     return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
-                            persistent_bytes=persistent, workspace_bytes=workspace,
+                            persistent_bytes=persistent, workspace_bytes=workspace, output_spans=output_spans,
                             slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals), **wire_options)
 
 
@@ -327,6 +329,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
                               evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
         simplify_rns(flow, params)
+        materialize_passthrough(flow)
         if len(target.devices) > 1:
             from ._native_multigpu import contract_multiply_add
             contract_multiply_add(flow)
@@ -353,8 +356,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             if sys.platform != 'linux' or platform.machine() not in targets:
                 raise ValueError('M0 ELF requires a baseline Linux x86_64/aarch64 compiler')
             target_hash = targets[platform.machine()]
-            vm, kernels, sites, roots, loads = to_vm(hal, ctx, width, params.parameters, pipeline,
-                                                     include_host_summary, host_view_contracts, externals=externals)
+            vm, kernels, sites, roots, loads, outputs = to_vm(
+                hal, ctx, width, params.parameters, pipeline, include_host_summary, host_view_contracts, externals=externals)
             caps = [roots[i+2] for i in range(len(params.parameters))]
             local = [k for k in kernels if not isinstance(k, LinkedCpuEntry)] if externals else kernels
             scratch_peak = max((g.local_scratch_bytes * min(prod(g.grid), CPU_WORKERS_MAX) for *_, g in local), default=0)
@@ -368,7 +371,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
                                  parameters=params.parameters, loads=loads, numerical_status=status,
-                                 site_images=site_images, research=bool(externals),
+                                 site_images=site_images, output_spans=outputs, research=bool(externals),
                                  research_images={e.image for e in externals.values()})
     params.publish()
     out = Path(out_hefra_path)

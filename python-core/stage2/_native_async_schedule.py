@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from ._native_cuda_kernels import _PERSISTENT, _overlap
 from ._native_math import require
-from ._native_multigpu import _BROADCAST, _GATHER, _REDUCE
+from ._native_multigpu import _BROADCAST, _GATHER, _GATHER_LIMBS, _REDUCE
 
 
 @dataclass(eq=False, slots=True)
@@ -33,22 +33,29 @@ class Collective:
         send = self.sends[rank]
         if send[3]:
             yield send, False
-        yield self.recvs[rank], True
+        if self.recvs[rank][3]:
+            yield self.recvs[rank], True
 
 
 def collective(index, record, ranks, width):
     """Expand HCG1's implicit byte counts, including the full gathered output."""
     op, root, limbs, n, _, bindings = record
-    names = {_BROADCAST: 'broadcast', _GATHER: 'all_gather', _REDUCE: 'all_reduce_mod'}
+    names = {_BROADCAST: 'broadcast', _GATHER: 'all_gather', _REDUCE: 'all_reduce_mod',
+             _GATHER_LIMBS: 'gather_limbs'}
     require(op in names and len(bindings) == ranks and 0 <= root < ranks and limbs > 0 and n > 0,
             'invalid physical collective')
     size = limbs * n * width
     sends, recvs = [], []
     for rank, (src, dst, soff, doff) in enumerate(bindings):
-        used = op != _BROADCAST or rank == root
-        require(src in (0, 1) and dst in (0, 1) and (used or src == soff == 0), 'invalid collective binding')
-        sends.append((src, 0, soff, size if used else 0))
-        recvs.append((dst, 0, doff, size * ranks if op == _GATHER else size))
+        send = size if op != _BROADCAST or rank == root else 0
+        recv = size * ranks if op == _GATHER else size
+        if op == _GATHER_LIMBS:
+            send = len(range(rank, limbs, ranks)) * n * width
+            recv = size if rank == root else 0
+        require(src in (0, 1) and dst in (0, 1) and (send or src == soff == 0) and
+                (recv or dst == doff == 0), 'invalid collective binding')
+        sends.append((src, 0, soff, send))
+        recvs.append((dst, 0, doff, recv))
     return Collective(index, names[op], root, tuple(sends), tuple(recvs))
 
 

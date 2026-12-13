@@ -108,3 +108,24 @@ def simplify_rns(module, params):
                     not any(list(v.uses) for v in op.results)):
                 op.erase()
     module.operation.verify()
+
+
+def materialize_passthrough(module):
+    """Even a pure passthrough must supply a nonempty HDS1 schedule."""
+    block = _block(_host(module))
+    if len(block.operations) != 1:
+        return
+    ret = block.operations[-1].operation
+    if ret.name != 'func.return' or not len(ret.operands):
+        return
+    # Only one identity is needed; retain other inputs in their original spans.
+    x = ret.operands[0]
+    t = inspect_type(x.type)
+    if t['kind'] != 'rns.ct':
+        return
+    with ret.location, ir.InsertionPoint(ret):
+        poly = ir.Type.parse(f"!rns.poly<ctx={ir.FlatSymbolRefAttr.get(t['ctx'])}, "
+                             f"basis={_basis_attr(t['basis'])}, domain={t['domain']}>")
+        parts = _op('rns.ct_unpack', [x], [poly]*t['ncomp']).results
+        ret.operands[0] = _op('rns.ct_pack', parts, [x.type]).result
+    module.operation.verify()

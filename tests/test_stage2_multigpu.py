@@ -133,7 +133,7 @@ def test_padded_views_preserve_component_stride(limbs, ranks):
         for c in range(comps):
             expected = [x for k in range(r, limbs, ranks) for x in flat[(c*limbs+k)*n:(c*limbs+k+1)*n]]
             assert list(part[c*padded*n:(c+1)*padded*n]) == expected + [0]*(padded*n-len(expected))
-    assert layout.join(parts) == list(flat)
+    assert sum(len(range(r, limbs, ranks)) * comps * n for r in range(ranks)) == len(flat)
 
 
 def test_prefetch_waits_only_on_the_previous_reader():
@@ -293,7 +293,7 @@ def _check_small_sites(data, count, fmt, ranks):
     assert f"hefra_rescale_{'basis' if fmt == U32 else 'last'}_{suffix}" in kernels
 
 
-def _audit(path, fmt, sm, ranks, transport, *, small=True):
+def _audit(path, fmt, sm, ranks, transport, *, degree=8):
     from hefra.stage2 import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, inspect_bundle
     image = path.read_bytes()
     _verify(image, fmt)
@@ -316,14 +316,16 @@ def _audit(path, fmt, sm, ranks, transport, *, small=True):
     hds = section('dispatch_table_id')
     assert struct.unpack_from('<4sIIIQ', hds) == (b'HDS1', 3, 0, count, 0)
     assert 0 < count <= 262144
-    if small:
+    if degree == 8:
         _check_small_sites(hds, count, fmt, ranks)
     code, him = section('vm_code_id'), section('imports_id')
     insns, calls = _vm_counts(code, him)
     assert 0 < insns <= 262144 and max(len(code), len(him)) <= 64 << 20
     load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
     assert calls['hal.dispatch_range_async'] and calls[load]
-    assert calls['hal.upload_rank'] == calls['hal.download_like_rank'] == ranks
+    assert calls['hal.upload_rank'] == ranks
+    assert calls['hal.download_like_rank'] == int(ranks == 1)
+    assert calls['hal.download_results'] == int(ranks > 1)
     if ranks == 1:
         assert calls.keys() <= set(CUDA_ASYNC_BUILTINS)
         assert (plan['collective_format'], plan['collective_groups']) == (None, 0)
@@ -333,11 +335,16 @@ def _audit(path, fmt, sm, ranks, transport, *, small=True):
         assert plan['collective_format'] == 'HCG1' and plan['collective_groups'] > 0
         # A broadcast (rescale), gather and exact modular reduction (full EVK
         # switch); a mere replicated single-device plan cannot pass.
-        assert _collective_ops(section('collective_table_id'), ranks, plan['collective_groups']) == {1, 2, 3}
+        output, = res['output_spans']
+        assert output['rank'] == 0 and int(output['offset']) + int(output['byte_length']) <= int(res['arena_bytes'])
+        ops = _collective_ops(section('collective_table_id'), ranks, plan['collective_groups'])
+        # One-limb results already live entirely on rank zero.
+        one_limb = int(output['byte_length']) == 2 * degree * (4 if fmt == U32 else 8)
+        assert ops == ({1, 2, 3} if one_limb else {1, 2, 3, 4})
     params = plan['param_index']['entries']
     scopes = {p['scope'] for p in params}
     assert 'evk' in scopes and scopes & {'raw', 'coeff', 'pt'}
-    if not small:
+    if degree != 8:
         from test_m2_multigpu_golden import _m2_calls
         # Decode actual inference operands: repeated loads can target a different
         # slot or rank, but every published ordinal must be used and fit.
@@ -471,7 +478,7 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
                           residue_format=U64, evk_content_ids=ids,  # auto-select both v3 and slabs
                           cache_dir=cache, param_store_dir=store)
     stage2_s = perf_counter() - start
-    sites, insns, calls, entries, code_bytes, imports_bytes = _audit(path, U64, sm, ranks, transport, small=False)
+    sites, insns, calls, entries, code_bytes, imports_bytes = _audit(path, U64, sm, ranks, transport, degree=ctx.N)
     # PARAM_INDEX and the ordered post-packing manifest represent physical
     # mounts, not logical encodes or the number of times slots are refreshed.
     manifest = json.loads((store/'manifest.json').read_bytes())

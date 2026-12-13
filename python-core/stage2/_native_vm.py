@@ -73,29 +73,30 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
         elif op.name == 'hal.fence_await':
             require(args == [previous], 'incorrect final CPU fence')
         elif op.name == 'func.return':
-            result, = (spans[v] for v in args)
+            results = [spans[v] for v in args]
         else:
             require(op.name in ('arith.constant', 'hal.device_get', 'hal.command_buffer_create',
                                 'hal.command_buffer_finalize'), f'unsupported HAL op {op.name}')
-    require(not pending and result[0] == 0, 'incomplete HAL plan')
-    return order, result, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads
+    require(not pending and results and all(r == 0 for r, _, _ in results), 'incomplete HAL plan')
+    return order, results, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads
 
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
-    order, result, kernels, sites, roots, loads = _resolve(hal, ctx, params, externals=externals)
-    vm = build_vm(hal, width, result, order, pipeline, summary, host_view_contracts)
-    return vm, kernels, sites, roots, loads
+    order, results, kernels, sites, roots, loads = _resolve(hal, ctx, params, externals=externals)
+    vm, spans = build_vm(hal, width, results, order, pipeline, summary, host_view_contracts)
+    return vm, kernels, sites, roots, loads, spans
 
 
-def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, *, init_order=(),
-             rank_count=1, async_mode=False, input_lengths=None, output_length=None):
-    """Expand each ciphertext port into rank-ordered HOST_VIEWs, argument first.
+def build_vm(hal, width, results, order, pipeline, summary, host_view_contracts, *, init_order=(),
+             rank_count=1, async_mode=False, input_lengths=None):
+    """Inputs may be striped. Each return is one complete, unpadded HOST_VIEW.
 
-    Length overrides are padded bytes *on one rank*, one size per logical port.
-    The HAL offsets remain relative to each rank's own arena. A template (if
-    needed) and the optional host extension operand are shared, not sharded.
+    Results are (owner rank, arena offset, bytes); before rank placement all
+    resolved HAL results are in resource 0, the sole device's arena. Keep the
+    old one-device, one-result download_like ABI and its optional template.
     """
-    r, off, length = result
+    nresults = len(results)
+    complete = rank_count > 1 or nresults > 1
     fn = _host(hal)
     name = fn.attributes['sym_name'].value
     lengths, offsets = (list(fn.attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
@@ -104,23 +105,25 @@ def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, 
             'multiple ranks require the async VM ABI (up to 64 ranks)')
     if input_lengths is not None:
         lengths = list(input_lengths)
-    if output_length is not None:
-        length = output_length
-    require(len(lengths) == nct and width in (4, 8) and
-            all(type(n) is int and n > 0 and n % width == 0 for n in (*lengths, length)),
-            'expected whole residue words in each padded host view')
-    pipeline, contracts, has_summary = host_abi(pipeline, name, nct, summary, host_view_contracts)
+    sizes = [size for _, _, size in results]
+    require(nresults and len(lengths) == nct and width in (4, 8) and
+            all(type(n) is int and n > 0 and n % width == 0 for n in (*lengths, *sizes)) and
+            all(0 <= rank < rank_count and off >= 0 and off % width == 0 for rank, off, _ in results),
+            'invalid ciphertext host view')
+    pipeline, contracts, has_summary = host_abi(pipeline, name, nct, summary, host_view_contracts, nresults=nresults)
+    # The VM charges all allocations, including intermediate extension results.
+    host_bytes = sum(8 * contracts[op['callee']][1] for op in pipeline['ops'] if op['op'] == 'ext_call')
+    require(sum(sizes) + host_bytes <= 64 << 20, 'host results exceed the VM 64 MiB allocation budget')
     require(len(set(lengths)) == 1, 'HIM1 hal.upload requires a uniform input HOST_VIEW contract')
     view = ir.Type.parse('!vm.ref<8>')
     i64 = ir.IntegerType.get_signless(64)
-    template = rank_count * (lengths.index(length) if length in lengths else nct)
-    nargs = nct * rank_count + (length not in lengths) + has_summary
-    require(max(nargs, rank_count + has_summary) <= 64, 'ranked host signature exceeds HVM1 register bank')
+    nargs = nct * rank_count + (not complete and sizes[0] not in lengths) + has_summary
+    require(max(nargs, nresults + has_summary) <= 64, 'ranked host signature exceeds HVM1 register bank')
     module = ir.Module.create()
     with ir.InsertionPoint(module.body):
         mod = _op('vm.module', regions=1, sym_name=ir.StringAttr.get('m0'))
     with ir.InsertionPoint(ir.Block.create_at_start(mod.regions[0])):
-        ty = ir.FunctionType.get([view]*nargs, [view]*(rank_count+has_summary))
+        ty = ir.FunctionType.get([view]*nargs, [view]*(nresults+has_summary))
         init = _op('vm.initializer', regions=1) if init_order else None
         func = _op('vm.func', regions=1, sym_name=ir.StringAttr.get(name), function_type=ir.TypeAttr.get(ty))
         _op('vm.export', entry=ir.FlatSymbolRefAttr.get(name))
@@ -183,8 +186,8 @@ def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, 
             values[nct] = [ports[-1]]
         for step in pipeline['ops']:
             args = [values[arg['value']] for arg in step['operands']]
-            dest, = step['results']
             if step['op'] == 'ext_call':
+                dest, = step['results']
                 symbol = step['callee']
                 views = [ir.TypeAttr.get(ir.RankedTensorType.get([n], ir.F64Type.get())) for n in contracts[symbol]]
                 src, = args  # unary host operand, never a sharded ciphertext
@@ -199,13 +202,19 @@ def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, 
                     else:
                         call('hal.upload', [imm(0), imm(start), arg], views=[contract(n)])
             submit(order)
-            result_views = [contract(length)]*2
-            if async_mode:
-                values[dest] = [call('hal.download_like_rank', [*map(imm, (rank, r, off, 1)), ports[template]],
-                                     [view], result_views).result for rank in range(rank_count)]
+            if complete:
+                # One statically typed import handles heterogeneous lengths;
+                # no output-shaped dummy arguments or per-shard return slots.
+                outputs = call('hal.download_results', [imm(int(async_mode))], [view]*nresults,
+                               [contract(n) for n in sizes]).results
             else:
-                values[dest] = [call('hal.download_like', [imm(r), imm(off), ports[template]], [view],
-                                     result_views).result]
+                (_, off, length), = results
+                template = ports[lengths.index(length) if length in lengths else nct]
+                symbol = 'hal.download_like_rank' if async_mode else 'hal.download_like'
+                loc = (0, 0, off, 1) if async_mode else (0, off)
+                outputs = call(symbol, [*map(imm, loc), template], [view], [contract(length)]*2).results
+            for dest, output in zip(step['results'], outputs, strict=True):
+                values[dest] = [output]
         _op('vm.return', [v for x in pipeline['returns'] for v in values[x['value']]])
     module.operation.verify()
-    return module
+    return module, results if complete else ()

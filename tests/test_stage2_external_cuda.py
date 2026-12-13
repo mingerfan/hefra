@@ -328,8 +328,9 @@ def _check_rank_local_bundle(bundle, image, words):
 
     calls = _vm_calls(section(meta['vm_code_id'], 'VM_CODE'), section(meta['imports_id'], 'IMPORTS'))
     assert not {'hal.collective_async', 'hal.copy_rank', 'hal.copy'} & {name for name, _ in calls}
-    for op in ('hal.upload_rank', 'hal.download_like_rank'):
-        assert sorted(args[0] for name, args in calls if name == op) == [0, 1]
+    assert sorted(args[0] for name, args in calls if name == 'hal.upload_rank') == [0, 1]
+    assert [name for name, _ in calls if name.startswith('hal.download')] == ['hal.download_results']
+    assert meta['resources']['output_spans'] == [dict(rank=0, offset=str(previous_result), byte_length=str(size))]
     sites = []
     for name, args in calls:
         if name == 'hal.dispatch_range_async':

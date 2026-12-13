@@ -84,9 +84,12 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         impl = op
         args, outputs = tuple(op.operands), tuple(op.results)
         if op.name == 'func.return':
-            require(len(args) == 1 and _info(args[0].type)['kind'] == 'rns.ct', 'expected one returned ciphertext')
-            result = aliases.get(args[0], args[0])
-            ends[result] = len(sites)
+            require(args and all((_info(v.type) or {}).get('kind') == 'rns.ct' for v in args),
+                    'expected one or more returned ciphertexts')
+            # Keep every ABI position, even when several resolve to the same live value.
+            returned = [aliases.get(v, v) for v in args]
+            for v in returned:
+                ends[v] = len(sites)
             continue
         if op.name in ('arith.constant', 'rns.raw_ref'):
             continue
@@ -180,7 +183,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     offsets, arena = pack(sizes, starts, ends)
     res, slot, tp = map(ir.Type.parse, ('!stream.resource<transient>', '!stream.resource<slot>', '!stream.timepoint'))
     with ir.InsertionPoint(module.body):
-        host = _function(fn.attributes['sym_name'].value, [], [res])
+        host = _function(fn.attributes['sym_name'].value, [], [res] * len(returned))
     host.attributes['hefra.input_offsets'] = ir.DenseI64ArrayAttr.get([offsets[v] for v in inputs])
     host.attributes['hefra.input_lengths'] = ir.DenseI64ArrayAttr.get([sizes[v] for v in inputs])
     host.attributes['hefra.naive_arena_bytes'] = _integer(sum(sizes.values()))
@@ -246,6 +249,6 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                     **{'hefra.ordinal': _integer(ordinal, 32), 'hefra.formats': ir.DenseI8ArrayAttr.get(formats)})
             done = execute.result
         _op('stream.timepoint_await', [done])
-        _op('func.return', [resource(0, offsets[result], sizes[result])])
+        _op('func.return', [resource(0, offsets[v], sizes[v]) for v in returned])
     module.operation.verify()
     return module
