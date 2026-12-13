@@ -108,6 +108,8 @@ struct NativeStream {
 struct Backend {
   virtual ~Backend() = default;
   virtual bool cuda() const noexcept = 0;
+  // Borrowed while the device (and hence its primary-context retain) is live.
+  virtual void *cuda_context() const noexcept { return nullptr; }
   virtual HefraStatus allocate(uint64_t bytes, uint32_t alignment, void *&ptr) = 0;
   virtual void free(void *ptr) noexcept = 0;
   virtual HefraStatus copy(void *stream, void *dst, const void *src, uint64_t bytes) = 0;

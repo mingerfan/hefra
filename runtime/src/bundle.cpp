@@ -54,6 +54,7 @@ struct Metadata {
   std::vector<uint64_t> slots; // empty = legacy one-to-one typed slots
   bool has_host_imports = false;
   std::vector<hefra::rt::HostImport> host_imports;
+  std::vector<hefra::rt::BufferCallSite> buffer_sites;
   std::vector<uint32_t> executables, ranks;
   uint32_t transport = HEFRA_PLAN_TRANSPORT_NONE;
 };
@@ -437,6 +438,59 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
         "invalid Plan resources");
   return r;
 }
+// The only v2 layout is cyclic sharding of a whole, non-aliased arena CT.
+// Derive per-rank extents from this definition, never trust pointer capacities.
+void buffer_calls(Json &j, Metadata &m) {
+  j.array([&] {
+    check(m.buffer_sites.size() < 8192, "too many buffer calls");
+    auto &s = m.buffer_sites.emplace_back();
+    Fields h(j);
+    h.key("basis");
+    std::set<uint64_t> seen;
+    j.array([&] {
+      auto q = j.u64();
+      check(s.basis.size() < 4096 && seen.insert(q).second, "invalid buffer call basis");
+      s.basis.push_back(q);
+    });
+    h.key("degree"); s.degree = j.u32();
+    h.key("dst"); s.dst = j.u64();
+    h.key("dst_padded"); s.dst_padded = j.u32();
+    h.key("import"); s.symbol = name(j);
+    h.key("ncomp"); s.ncomp = j.u32();
+    h.key("src"); s.src = j.u64();
+    h.key("src_padded"); s.src_padded = j.u32();
+    h.key("version");
+    check(j.u32() == 2 && !s.basis.empty() && s.degree >= 2 && !(s.degree & (s.degree - 1)) &&
+              s.degree == m.buffer_sites.front().degree && s.ncomp && s.ncomp <= 16 &&
+              s.src_padded <= 1 && s.dst_padded <= 1 && s.symbol.find_first_of(".-") == View::npos &&
+              ((s.symbol.size() > 4 && s.symbol.substr(0, 4) == "ext_") ||
+               (s.symbol.size() > 6 && s.symbol.substr(0, 6) == "bench_") ||
+               (s.symbol.size() > 8 && s.symbol.substr(0, 8) == "example_")), "invalid buffer call contract");
+    h.end();
+  });
+  check(!m.buffer_sites.empty(), "empty buffer call table");
+}
+void validate_buffer_calls(const Metadata &m) {
+  const auto &r = m.fields.resources;
+  check(m.has_host_imports && m.fields.vm_code_id && m.fields.imports_id &&
+            (r.device_kind == HEFRA_PLAN_CUDA || m.ranks.empty()), "missing buffer call imports or invalid domain");
+  const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+  std::set<View> names;
+  for (const auto &s : m.buffer_sites) {
+    names.insert(s.symbol);
+    for (auto q : s.basis)
+      check(q > 2 && q < (uint64_t(1) << (width == 4 ? 30 : 60)) && q % (2ull * s.degree) == 1,
+            "invalid buffer call modulus");
+    // ncomp <= 16, limbs <= 4096 and degree is u32, so all products fit u64.
+    uint64_t size = width * s.degree * s.basis.size() * s.ncomp;
+    check(size <= r.arena_bytes && std::max(s.src, s.dst) <= r.arena_bytes - size &&
+              !(s.src % width || s.dst % width) && std::min(s.src, s.dst) + size <= std::max(s.src, s.dst),
+          "overlapping, misaligned or out-of-bounds buffer call");
+  }
+  check(names.size() <= 64, "too many buffer call symbols");
+  for (const auto &h : m.host_imports)
+    check(names.count(h.symbol), "embedded buffer import has no call site");
+}
 void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t enabled, Metadata &m) {
   if (f.opt("collective_table_id")) m.collective_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   if (f.opt("dispatch_table_id")) m.dispatch_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
@@ -449,6 +503,7 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
     });
   }
   feature_bits(j, f, enabled, m);
+  if (f.opt("host_buffer_sites")) buffer_calls(j, m);
   if (f.opt("host_imports")) {
     m.has_host_imports = true;
     check(m.fields.feature_bits & HEFRA_FEATURE_OPAQUE_CALL_RESEARCH, "host imports require research opt-in");
@@ -478,12 +533,13 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
   if (f.opt("param_index_id")) m.fields.param_index_id = link(v, j.u32(), HEFRA_SECTION_PARAM_INDEX);
   residue_format(j, f, m);
   m.fields.resources = resources(j, f, m);
-  check(!m.has_host_imports || (m.ranks.size() <= 1 && m.fields.imports_id),
+  check(!m.has_host_imports || !m.buffer_sites.empty() || (m.ranks.size() <= 1 && m.fields.imports_id),
         "host imports require a single device and HIM1 imports");
   if (f.opt("rodata_id")) m.fields.rodata_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   f.key("version");
   check(j.u32() == 1, "unsupported JSON version");
   if (f.opt("vm_code_id")) m.fields.vm_code_id = link(v, j.u32(), HEFRA_SECTION_VM_CODE);
+  if (!m.buffer_sites.empty()) validate_buffer_calls(m);
 }
 
 // Launch metadata is independent of native struct layout and section alignment.
@@ -1039,6 +1095,9 @@ extern "C" HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, 
 const std::vector<hefra::rt::HostImport> *hefra::rt::host_imports(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.meta.find(id);
   return it == v.meta.end() || !it->second.has_host_imports ? nullptr : &it->second.host_imports;
+}
+const std::vector<hefra::rt::BufferCallSite> &hefra::rt::buffer_call_sites(const HefraVerifiedBundle &v, uint32_t id) {
+  return v.meta.at(id).buffer_sites;
 }
 const hefra::rt::CudaMetaTable *hefra::rt::cuda_meta_table(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.cuda_meta.find(id);

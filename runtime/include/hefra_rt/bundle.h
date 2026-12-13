@@ -207,8 +207,14 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * Optional PLAN_META host_imports:[{entry:name,image_id:u32,import:name},...]
  * binds distinct non-builtin HIM1 imports (at most 64) to HOST_ELF query-table
  * entries for this session only. Empty array: preregistered callbacks only.
- * Requires OPAQUE_CALL_RESEARCH, Unknown status and a single device. No image
- * or entry is inferred from an import name. HOST_ELF is not a CPU_ELF and
+ * Requires OPAQUE_CALL_RESEARCH and Unknown status. Without host_buffer_sites
+ * these are v1 HOST_VIEW calls on a single device. If present, host_buffer_sites
+ * records v2 sites in invocation order (1..8192): {basis:[u64,...], degree:u32,
+ * dst:u64, dst_padded:0|1, import:name, ncomp:u32, src:u64, src_padded:0|1,
+ * version:2}. Offsets are bytes in each rank's arena 0; rank index r owns
+ * ordered basis positions r::rank_count. Padded components stride over
+ * ceil(basis_count/rank_count) rows, others over the local row count.
+ * No image or entry is inferred from an import name. HOST_ELF is not a CPU_ELF and
  * may never be referenced by EXEC_META. A host-only plan needs no HDS1.
  * Optional PLAN_META `resources` has required keys:
  * arena_alignment:u32, arena_bytes:u64, device_kind:"cpu"|"cuda", event_capacity:u32,
@@ -283,6 +289,13 @@ struct HostImport {
   uint32_t image_id;
 };
 const std::vector<HostImport> *host_imports(const HefraVerifiedBundle &, uint32_t plan_id);
+struct BufferCallSite {
+  std::string_view symbol;
+  std::vector<uint64_t> basis; // ordered prime IDs are the actual moduli in the native catalog
+  uint64_t src, dst;
+  uint32_t degree, ncomp, src_padded, dst_padded;
+};
+const std::vector<BufferCallSite> &buffer_call_sites(const HefraVerifiedBundle &, uint32_t plan_id);
 
 // Borrowed entry name; empty for legacy external deployments.
 std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);

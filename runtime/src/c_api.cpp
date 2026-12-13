@@ -134,17 +134,18 @@ struct HostExecutable {
   ~HostExecutable() { if (handle) dlclose(handle); }
 #endif
   std::map<std::string_view, const HefraHostExport*> exports;
-  void load(HefraBundleSection image) {
+  void load(HefraBundleSection image, bool buffers) {
 #ifdef __linux__
     auto path = file.materialize(image);
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     require(handle, "cannot load bundled host DSO");
-    auto *query = dlsym(handle, HEFRA_HOST_DSO_QUERY_SYMBOL);
+    auto *query = dlsym(handle, buffers ? HEFRA_BUFFER_DSO_QUERY_SYMBOL : HEFRA_HOST_DSO_QUERY_SYMBOL);
     Dl_info origin{};
     require(query && dladdr(query, &origin) && origin.dli_fname && path == origin.dli_fname,
             "missing host query in bundled host DSO");
     const auto *t = reinterpret_cast<HefraHostQueryLibraryFn>(query)();
-    require(t && t->abi_version == HEFRA_HOST_CALL_ABI_VERSION && t->struct_size == sizeof(*t) &&
+    const auto abi = buffers ? HEFRA_BUFFER_CALL_ABI_VERSION : HEFRA_HOST_CALL_ABI_VERSION;
+    require(t && t->abi_version == abi && t->struct_size == sizeof(*t) &&
                 !t->reserved && t->exports && t->export_count && t->export_count <= 64,
             "invalid host export table");
     for (uint32_t i = 0; i < t->export_count; ++i) {
@@ -155,13 +156,17 @@ struct HostExecutable {
                   name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == name.npos &&
                   exports.emplace(name, &e).second, "invalid or duplicate host export name");
       const auto &s = e.signature;
-      require(!s.num_i64_args && !s.num_i64_rets && s.num_ref_args == 1 && s.num_ref_rets == 1 &&
-                  s.ref_arg_types && s.ref_ret_types && *s.ref_arg_types == HEFRA_REF_HOST_VIEW &&
-                  *s.ref_ret_types == HEFRA_REF_HOST_VIEW && (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64),
-              "wrong unary RNS host export signature");
+      const bool valid_refs = buffers
+          ? s.num_ref_args == 2 && !s.num_ref_rets && s.ref_arg_types &&
+                s.ref_arg_types[0] == HEFRA_REF_LIST && s.ref_arg_types[1] == HEFRA_REF_LIST
+          : s.num_ref_args == 1 && s.num_ref_rets == 1 && s.ref_arg_types && s.ref_ret_types &&
+                *s.ref_arg_types == HEFRA_REF_HOST_VIEW && *s.ref_ret_types == HEFRA_REF_HOST_VIEW;
+      require(!s.num_i64_args && !s.num_i64_rets && valid_refs &&
+                  (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64), "wrong unary RNS host export signature");
     }
 #else
     (void)image;
+    (void)buffers;
     throw status(HEFRA_STATUS_UNSUPPORTED, "host ELF needs Linux");
 #endif
   }
@@ -237,8 +242,24 @@ struct Domain {
     if (!d->channel) delete d;
   }
 };
+struct BufferImport {
+  State *session;
+  HefraHostFn fn = nullptr;
+  void *user_data = nullptr;
+};
+struct BoundBufferCall {
+  BufferImport *binding = nullptr;
+  HefraBufferCallContext layout{};
+  std::vector<uint64_t> basis;
+  std::vector<uint32_t> indices;
+  std::vector<Buffer> pins;
+  std::vector<HefraBufferShard> inputs, outputs;
+};
 struct State {
   std::unique_ptr<HalRuntime> hal;
+  std::map<std::string, BufferImport> buffer_imports;
+  std::vector<BoundBufferCall> buffer_calls;
+  size_t next_buffer_call = 0; // straight-line Stage 2 export, reset on admission
   std::vector<std::unique_ptr<ImageFile>> files;
   std::map<uint32_t, std::unique_ptr<HostExecutable>> host_executables;
   std::vector<HefraHostFn> host_functions; // stable slots pinned by the VM, filled before initialization
@@ -631,6 +652,35 @@ void collective_async(const HefraHostCallContext *, const HefraHostCallArgs *a, 
 void call_host(const HefraHostCallContext *ctx, const HefraHostCallArgs *args, void *slot, HefraStatus *out) {
   (*static_cast<HefraHostFn*>(slot))(ctx, args, nullptr, out);
 }
+// Only the trusted session adapter receives site/wait/signal integers. Author
+// code cannot obtain an arbitrary arena subspan by manufacturing a VM List.
+void call_buffers(const HefraHostCallContext *, const HefraHostCallArgs *args, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto *binding = static_cast<BufferImport *>(data);
+    auto &s = *binding->session;
+    const auto *i = args->i64_args;
+    require(!s.initializing && uint64_t(i[0]) == s.next_buffer_call && s.next_buffer_call < s.buffer_calls.size(),
+            "invalid buffer call site, order or phase");
+    const auto &call = s.buffer_calls[i[0]];
+    require(call.binding == binding && binding->fn, "wrong import for buffer call site");
+    const bool cuda = s.stats.device_kind == HEFRA_PLAN_CUDA;
+    require(cuda ? (i[1] && i[2]) : (!i[1] && !i[2]), "invalid buffer call fence convention");
+    auto edge = cuda ? FenceEdge(s, i[1], i[2]) : FenceEdge(s);
+    must(s.hal->await(edge.wait));
+#if HEFRA_ENABLE_CUDA
+    CUcontext saved{};
+    if (cuda) require(cuCtxGetCurrent(&saved) == CUDA_SUCCESS, "cannot save CUDA context", HEFRA_STATUS_DEVICE_ERROR);
+#endif
+    auto result = invoke_buffer_fn(binding->fn, binding->user_data, call.layout, call.inputs.data(), call.outputs.data());
+#if HEFRA_ENABLE_CUDA
+    if (cuda) require(cuCtxSetCurrent(saved) == CUDA_SUCCESS, "cannot restore CUDA context", HEFRA_STATUS_DEVICE_ERROR);
+#endif
+    must(result);
+    ++s.next_buffer_call;
+    edge.publish({}); // synchronous success: no outstanding access to any borrowed buffer
+  });
+}
+
 void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
                 const HefraSessionOptions &o, bool scheduled, bool embedded_hcg) {
   std::vector<VmBuiltin> local;
@@ -650,7 +700,8 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     }
   }
   const auto *hosts = host_imports(*v, s.stats.plan_id);
-  if (hosts && s.ranks.size() == 1) {
+  const auto &buffers = buffer_call_sites(*v, s.stats.plan_id);
+  if (hosts && buffers.empty() && s.ranks.size() == 1) {
     // HIM1 has one static view signature per import. Contract ordinals allow
     // two different levels/shapes in one Plan without weakening that check.
     for (unsigned i = 0; i < 64; ++i) {
@@ -693,16 +744,78 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   if (hosts) {
     const uint32_t dtype = p.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
     require(o.bundle_sha256, "synchronous host plan requires a trusted bundle SHA-256");
-    s.host_functions.resize(hosts->size());
-    for (size_t i = 0; i < hosts->size(); ++i)
-      local.push_back({names.emplace_back((*hosts)[i].symbol).c_str(), 0, 0, call_host, &s.host_functions[i],
-                       1, 1, dtype});
+    if (!buffers.empty()) {
+      for (const auto &site : buffers)
+        s.buffer_imports.try_emplace(std::string(site.symbol), BufferImport{&s});
+      for (auto &[symbol, binding] : s.buffer_imports)
+        local.push_back({symbol.c_str(), 3, 0, call_buffers, &binding, 0, 0, 0, true});
+    } else {
+      s.host_functions.resize(hosts->size());
+      for (size_t i = 0; i < hosts->size(); ++i)
+        local.push_back({names.emplace_back((*hosts)[i].symbol).c_str(), 0, 0, call_host, &s.host_functions[i],
+                         1, 1, dtype});
+    }
   }
   auto code = section(v, p.vm_code_id), imports = section(v, p.imports_id), ro = section(v, p.rodata_id);
   HefraVmModule *m;
   must(vm_prepare(code.data, code.length, imports.data, imports.length, ro.data, ro.length, o.allowlist,
                   o.allow_count, local.data(), local.size(), &m));
   s.vm.reset(m);
+}
+// Bind resources after UUID resolution and arena reservation. The compact
+// layout is tied to the cyclic CT planner, not to the arena's capacity.
+void bind_buffer_calls(State &s, const Verified &v, const HefraPlanDomain &domain,
+                       const std::vector<int32_t> &ordinals, HefraBindingFormat format) {
+  const auto &sites = buffer_call_sites(*v, s.stats.plan_id);
+  const bool cuda = !ordinals.empty();
+  const uint32_t count = domain.rank_count;
+  s.buffer_calls.resize(sites.size());
+  for (size_t j = 0; j < sites.size(); ++j) {
+    const auto &spec = sites[j];
+    auto &call = s.buffer_calls[j];
+    call.binding = &s.buffer_imports.at(std::string(spec.symbol));
+    call.basis = spec.basis;
+    auto &layout = call.layout;
+    layout.ncomp = spec.ncomp;
+    layout.ring_degree = spec.degree;
+    layout.basis_count = uint32_t(call.basis.size());
+    layout.dtype = format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+    layout.rank_count = count;
+    layout.basis = call.basis.data();
+    layout.moduli = call.basis.data();
+    const uint64_t row = uint64_t(spec.degree) * (layout.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
+    const auto padded = (layout.basis_count + count - 1) / count;
+    call.indices.reserve(layout.basis_count);
+    for (uint32_t r = 0; r < count; ++r) {
+      auto &rank = s.ranks[r];
+      const size_t start = call.indices.size();
+      for (auto pos = r; pos < layout.basis_count; pos += count) call.indices.push_back(pos);
+      const auto limbs = uint32_t(call.indices.size() - start);
+      auto shard = [&](bool write, uint64_t offset, bool pad) {
+        HefraBufferShard view{};
+        view.logical_rank = domain.logical_ranks ? domain.logical_ranks[r] : 0;
+        view.device_kind = cuda ? HEFRA_BUFFER_CUDA : HEFRA_BUFFER_CPU;
+        view.device_ordinal = cuda ? ordinals[r] : -1;
+        view.context = rank.device->backend()->cuda_context();
+        require(!cuda || view.context, "missing CUDA buffer context");
+        view.is_writable = write;
+        if (!limbs) return view;
+        view.limb_indices = call.indices.data() + start;
+        view.limb_count = limbs;
+        view.component_stride_bytes = row * (pad ? padded : limbs);
+        view.limb_stride_bytes = row;
+        view.span_bytes = (spec.ncomp - 1) * view.component_stride_bytes + limbs * row;
+        Buffer sub;
+        must(rank.root(0)->subspan(offset, view.span_bytes, format, sub));
+        view.buffer = sub.get();
+        view.data = sub->device_ptr; // already offset, no address ever serialized
+        call.pins.push_back(std::move(sub));
+        return view;
+      };
+      call.inputs.push_back(shard(false, spec.src, spec.src_padded));
+      call.outputs.push_back(shard(true, spec.dst, spec.dst_padded));
+    }
+  }
 }
 void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   // No host constructors or queries until the independent approvals, HIM1
@@ -711,17 +824,29 @@ void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   const auto *hosts = host_imports(*v, s.stats.plan_id);
   if (!hosts) return;
   const uint32_t dtype = residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+  const bool buffers = !s.buffer_imports.empty();
+  for (auto &[name, binding] : s.buffer_imports) {
+    const bool embedded = std::any_of(hosts->begin(), hosts->end(), [&](const auto &h) { return h.symbol == name; });
+    auto result = lookup_buffer_fn(name.c_str(), dtype, binding.fn, binding.user_data);
+    if (embedded)
+      require(result.code == HEFRA_STATUS_NOT_FOUND, "ambiguous registered and embedded buffer import");
+    else
+      must(result);
+  }
   for (size_t i = 0; i < hosts->size(); ++i) {
     const auto &h = (*hosts)[i];
     auto &exe = s.host_executables[h.image_id];
     if (!exe) {
       exe = std::make_unique<HostExecutable>();
-      exe->load(section(v, h.image_id));
+      exe->load(section(v, h.image_id), buffers);
     }
     auto it = exe->exports.find(h.entry);
     require(it != exe->exports.end(), "missing bundled host export entry");
     require(it->second->dtype == dtype, "host export residue dtype mismatch");
-    s.host_functions[i] = it->second->fn;
+    if (buffers)
+      s.buffer_imports.at(std::string(h.symbol)).fn = it->second->fn;
+    else
+      s.host_functions[i] = it->second->fn;
   }
 }
 void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
@@ -1068,6 +1193,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     for (size_t i = 0; i < s->domain->groups.size(); ++i)
       link_group(*s, s->domain->groups[i], groups[i], HefraBindingFormat(p.residue_format));
   }
+  bind_buffer_calls(*s, v, topology, ordinals, HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
   load_host_code(*s, v, p.residue_format);
   {
@@ -1179,7 +1305,9 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
       auto args = *a;
       args.i64_rets = ii.data();
       args.ref_rets = rr.data();
+      st.next_buffer_call = 0;
       must(hefra_vm_execute(st.vm.get(), ordinal, &args));
+      require(st.next_buffer_call == st.buffer_calls.size(), "missing buffer call in Stage 2 export");
     });
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
