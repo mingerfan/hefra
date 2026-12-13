@@ -155,6 +155,8 @@ def _check_bundle(bundle, sm, fmt, nwords, images):
 
     hds = section(meta['dispatch_table_id'], 'RODATA')
     assert struct.unpack_from('<4sIIIQ', hds) == (b'HDS1', 2, 0, len(IMAGE), 0)
+    assert (plan['dispatch_version'], plan['dispatch_sites'], plan['dispatch_descriptors'],
+            plan['dispatch_bytes']) == (2, len(IMAGE), len(IMAGE), len(hds))
     pos, size = 24, nwords * width
     for i, idx in enumerate(IMAGE):
         eid, ordinal, rank, queue, gx, gy, gz, bx, by, bz, shared, nc, nb, flags = struct.unpack_from('<14I', hds, pos)
@@ -301,7 +303,10 @@ def _check_rank_local_bundle(bundle, image, words):
     assert (k['name'], k['access'], k['formats'], k['constants'], k['aliases']) == (ENTRY, (0, 1), (2, 2), 2, [])
 
     hds = section(meta['dispatch_table_id'], 'RODATA')
+    # The two launches have distinct bindings and static deltas. Indexing cannot save bytes.
     assert struct.unpack_from('<4sIIIQ', hds) == (b'HDS1', 3, 0, 2, 0)
+    assert (plan['dispatch_version'], plan['dispatch_sites'], plan['dispatch_descriptors'],
+            plan['dispatch_bytes']) == (3, 2, 2, len(hds))
     pos, previous_result = 24, None
     size = words * 8
     for delta in (1, 2):

@@ -360,6 +360,65 @@ void test_many_sites(const Bytes &elf) {
   check(invoke(s, 1, {1, count - 1}).code && stats(s).dispatch_submissions == 1,
         "dispatch_range did not stop at the first failed kernel");
 }
+void test_indexed_sites(const Bytes &elf) {
+  // Each advance checks the *new* accumulator against its span length / 8.
+  // ABCABC therefore admits C,A,B from zero, not A,B,C or a sorted batch.
+  const auto records = schedule({advance(0, 16, 0, 64), advance(0, 24, 0, 64),
+                                 advance(0, 8, 0, 64), writer(0, 0)}, baseline, 3);
+  constexpr int64_t n = 300000;
+  std::vector<uint32_t> ids{0, 1, 2, 0, 1, 2, 3, 3};
+  ids.resize(n, 2);
+  ids[n - 2] = 0;
+  ids.back() = 1; // another C,A,B at the very end
+  ScheduledBundle bundle{elf, {single, range, c1, read, {"hal.dispatch_range_async", 4, 0},
+                               {"hal.dispatch_async_c1", 4, 0}}, text("HDS1")};
+  auto &wire = bundle.wire;
+  wire.reserve(32 + records.size() - 24 + 4 * ids.size());
+  le(wire, 4, 4);
+  le(wire, 0, 4);
+  le(wire, n, 4);
+  le(wire, baseline, 8);
+  le(wire, 4, 4);
+  le(wire, records.size() - 24, 4);
+  wire.insert(wire.end(), records.begin() + 24, records.end());
+  for (auto id : ids) le(wire, id, 4);
+  Approved a(bundle);
+  HefraVerifiedBundle *v;
+  must(hefra_bundle_verify(a.file.data(), a.file.size(), 0, &v));
+  auto table = hefra::rt::dispatch_table(*v, 2);
+  check(table && table->version == 4 && table->sites.size() == 4 && table->schedule == ids,
+        "HDS1 v4 lost or expanded its dictionary");
+  hefra_bundle_destroy(v);
+
+  auto reject = [&](unsigned fn, std::initializer_list<int64_t> args, const char *why) {
+    auto s = a.open();
+    check(invoke(s, fn, args).code == HEFRA_STATUS_VERIFICATION_FAILED && !stats(s).dispatch_submissions, why);
+  };
+  reject(1, {5, 2}, "submitted prefix before dynamic site in indexed range");
+  reject(1, {8, 16385}, "accepted oversized indexed sync range");
+  reject(4, {8, 262145, 0, 1}, "accepted oversized indexed async range");
+  reject(4, {n - 1, 2, 0, 1}, "indexed range overran schedule");
+
+  auto s = a.open();
+  Bytes{}.swap(a.file); // neither descriptors nor indices may borrow the bundle
+  auto check_result = [&](uint64_t submissions) {
+    int64_t result = -1;
+    must(invoke(s, 3, {0, 0}, &result));
+    check(result == 3 && stats(s).dispatch_submissions == submissions, "wrong indexed dispatch result/count");
+  };
+  must(invoke(s, 1, {2, 3}));
+  check_result(3);
+  must(invoke(s, 2, {7, 1})); // reset to 1, then A,B as individual calls
+  must(invoke(s, 0, {3}));
+  must(invoke(s, 0, {4}));
+  must(invoke(s, 2, {7, 0})); // same descriptor, different dynamic value
+  must(invoke(s, 1, {n - 3, 3}));
+  must(invoke(s, 5, {6, 0, 0, 1}));
+  must(invoke(s, 4, {n - 3, 3, 0, 1}));
+  check_result(14);
+  check(invoke(s, 2, {7, 3}).code && stats(s).dispatch_submissions == 14,
+        "reused descriptor bypassed dynamic length check");
+}
 void test_site_contracts(const Bytes &elf) {
   // Two distinct sites of ordinal 0: identical native ABI, different spans
   // and different maximum c0 (2 vs 1). Site 2 consumes site 0's result.
@@ -424,7 +483,7 @@ void test_bad_schedules(const Bytes &elf) {
   };
   constexpr size_t site = 24, span = site + 56;
   corrupt(0, 'X', "accepted wrong HDS1 magic");
-  corrupt(4, 4, "accepted unknown HDS1 version");
+  corrupt(4, 5, "accepted unknown HDS1 version");
   corrupt(8, 1, "accepted HDS1 flags");
   corrupt(12, 0, "accepted empty HDS1");
   corrupt(16, wire[16] ^ 1, "accepted unknown HDS1 CPU profile");
@@ -775,6 +834,7 @@ int main(int argc, char **argv) {
     test_hcl1(elf);
     test_hck1();
     test_many_sites(elf);
+    test_indexed_sites(elf);
     test_site_contracts(elf);
     test_bad_schedules(elf);
     test_native_link(elf);

@@ -3,6 +3,7 @@ from collections import defaultdict
 import heapq
 
 from ..mlir import inspect_attr, ir
+from . import _hds
 from ._native_async_schedule import Collective, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
@@ -30,7 +31,7 @@ def _command_buffer(execute, device, cb_type, slots, env, scalar):
                                        for k in ('dst_offset', 'length', 'pattern'))])
         return cb
     first, count = (_nat(a, k) for k in ('hefra.first', 'hefra.count'))
-    require(0 < count <= 262144 - first, 'invalid HDS1 site range')
+    require(0 < count <= min(_hds.MAX_ASYNC_RANGE, _hds.MAX_SCHEDULE_SITES - first), 'invalid HDS1 site range')
     require(len(body.operations) == count, 'site range does not match dispatch count')
     reads = set()
     for view in body.operations:
@@ -262,13 +263,16 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             # Match SSA producers AND waits, not recycled integer fence slots.
             x, y = op.operands
             if x in ranges and y in ranges:
-                i, wait = ranges[x]
-                if (i == len(commands)-2 and ranges[y] == (i+1, wait) and
+                i, wait, left_size = ranges[x]
+                j, other_wait, right_size = ranges[y]
+                if (i == len(commands)-2 and j == i+1 and wait == other_wait and
+                        commands[i][2] + commands[j][2] <= _hds.MAX_ASYNC_RANGE and
+                        left_size + right_size <= _hds.MAX_BYTES and
                         all(sum(1 for _ in value.uses) == 1 for value in (x, y))):
                     left_cmd, right_cmd = commands[-2:]
                     commands[-2:] = [('hal.dispatch_range_async', left_cmd[1], left_cmd[2] + right_cmd[2],
                                       left_cmd[-2], signal)]
-                    ranges[op.result] = i, wait
+                    ranges[op.result] = i, wait, left_size + right_size
                     continue
             commands.append(('hal.fence_join', signal, lhs, rhs))
         elif op.name == 'hal.device_queue_param_load':
@@ -319,13 +323,17 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                 require(next_site is None or next_site == first, 'noncontiguous physical dispatch ranges')
                 next_site = first + count
                 site_queues.update(dict.fromkeys(range(first, next_site), int(a['queue'])))
+                size = 0
                 if launches is not None:
+                    require(next_site <= len(launches), 'incomplete HDS1 site range')
                     for _, site, rank, _ in launches[first:next_site]:
                         require(r == rank, 'dispatch affinity disagrees with HDS rank')
+                        size += _hds.record_bytes(site)
                         if hcg:
                             access.extend(zip(site.bindings, site.access, strict=True))
+                require(size <= _hds.MAX_BYTES, 'expanded dispatch range too large')
                 cmd = ('hal.dispatch_range_async', first, count)
-                ranges[op.result] = len(commands), wait
+                ranges[op.result] = len(commands), wait, size
             if seq > deps.get(-2, 0):
                 require(deps.get(-2, 0) == seq-1, 'compute bypassed multiple collective groups')
                 check_overlap(previous, r, access)

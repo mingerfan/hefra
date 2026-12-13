@@ -12,7 +12,7 @@ import struct
 from .._native.ffi import serialize_sections
 from ._native_hw import cuda_queue_count
 from ._native_math import require as _require
-from . import _native_wire as wire
+from . import _hds, _native_wire as wire
 from ._native_wire import canonical_json as _json, uint as _uint
 
 # runtime/include/hefra_rt/{runtime.h,vm.h}
@@ -357,7 +357,7 @@ def _cuda_tables(sm, images, sites, *, v3=False):
     columns = len(sites[0])
     _require(columns in (2, 4) and all(len(row) == columns for row in sites), 'inconsistent CUDA site layout')
     v3 = v3 or columns == 4
-    _require(len(sites) <= (262144 if v3 else 16384), 'too many HDS1 sites')
+    _require(len(sites) <= (_hds.MAX_SCHEDULE_SITES if v3 else 16384), 'too many HDS1 sites')
     used_exports = [{} for _ in images]
     for row in sites:
         s = row[1]
@@ -383,9 +383,8 @@ def _cuda_tables(sm, images, sites, *, v3=False):
             table.extend(bytes([len(name)]) + name.encode('ascii'))
             ordinals[image_idx, name] = i
         sections.append((5, _cuda_ids(image_idx)[2], bytes(table)))
-    table = bytearray(struct.pack('<4sIIIQ', b'HDS1', 3 if v3 else 2, 0, len(sites), 0))
-    limit = (64 if v3 else 16) << 20
-    for row in sites:
+
+    def encode(row):
         init, s = row[:2]
         rank, queue = row[2:] if columns == 4 else (0, 0)
         _require(type(init) is bool, 'expected boolean init_only flag')
@@ -395,16 +394,25 @@ def _cuda_tables(sm, images, sites, *, v3=False):
                  k['constant_count'] == len(s.constants) and tuple(k['fixed_block_dim']) == s.block and
                  s.shared <= k['max_dynamic_shared_bytes'], f'CUDA launch disagrees with contract: {s.name}')
         flags = int(init) | (2 if v3 else 0)  # INIT_ONLY | STATIC_CONSTANTS
-        table.extend(struct.pack('<14I', _cuda_ids(s.image)[0], ordinals[s.image, s.name],
-                                 _uint(rank, 32), _uint(queue, 32), *s.grid, *s.block, s.shared,
-                                 len(s.constants), len(s.bindings), flags))
+        record = bytearray(struct.pack('<14I', _cuda_ids(s.image)[0], ordinals[s.image, s.name],
+                                       _uint(rank, 32), _uint(queue, 32), *s.grid, *s.block, s.shared,
+                                       len(s.constants), len(s.bindings), flags))
         for resource, fmt, offset, length in s.bindings:
-            table.extend(struct.pack('<IIQQQQII', resource, fmt, offset, length, length, 0, 0, 0))
-        table.extend(bytes([len(s.name)]) + s.name.encode('ascii'))
+            record.extend(struct.pack('<IIQQQQII', resource, fmt, offset, length, length, 0, 0, 0))
+        record.extend(bytes([len(s.name)]) + s.name.encode('ascii'))
         if v3:
-            table.extend(struct.pack(f'<{len(s.constants)}Q', *s.constants))
-        _require(len(table) <= limit, 'HDS1 table too large')
-    sections.append((5, wire.DISPATCH_TABLE, bytes(table)))
+            record.extend(struct.pack(f'<{len(s.constants)}Q', *s.constants))
+        return bytes(record)
+
+    if v3:
+        dispatch = _hds.encode_static(map(encode, sites), len(sites))
+    else:
+        table = bytearray(_hds.HEADER.pack(b'HDS1', 2, 0, len(sites), 0))
+        for row in sites:
+            table.extend(encode(row))
+            _require(len(table) <= 16 << 20, 'HDS1 table too large')
+        dispatch = bytes(table)
+    sections.append((5, wire.DISPATCH_TABLE, dispatch))
     return sections
 
 
@@ -429,7 +437,7 @@ def _collective_table(groups, rank_count):
 def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, persistent_bytes, workspace_bytes,
                      slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False,
                      output_spans=()):
-    """Use the target's queue budget and rank order for async HDS1 v3 plans."""
+    """Use the target's queue budget and rank order for static HDS1 v3/v4 plans."""
     sections = _cuda_tables(sm, images, sites, v3=target is not None)
     code, imports = emit_vm(vm)
     bits = wire.features(residue_format, research=research)

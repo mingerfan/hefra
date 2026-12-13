@@ -195,7 +195,7 @@ def _options(root, row, uuids, digest, allow, mount_paths):
                     enabled_features=int(row['residue_format'] == U32), bundle_sha256=_ptr(digest),
                     allow_count=len(allow), allowlist=(ct.c_char_p * len(allow))(*(s.encode('ascii') for s in allow)))
     if len(uuids) == 1:
-        # The single-rank HDS1 v3 emitter has no explicit plan domain.
+        # The single-rank async emitter has no explicit plan domain.
         assert row['transport'] == 0
         dep.cuda_uuid[:] = uuids[0]
     else:
@@ -1014,21 +1014,65 @@ def _m2_calls(code, him, *, outputs=None, input_count=None):
     raise AssertionError('unterminated inference export')
 
 
+@dataclass(frozen=True, slots=True)
+class _AsyncDescriptor:
+    record: memoryview
+    rank: int
+    name: str
+    nconst: int
+    nbind: int
+    flags: int
+
+
+def _async_hds(hds, ranks):
+    """Independent CUDA HDS1 decoder. Keep the v4 dictionary separate from logical site IDs."""
+    data = memoryview(hds)
+    assert 24 <= len(data) <= 64 << 20
+    magic, version, flags, count, cpu_hash = struct.unpack_from('<4sIIIQ', data)
+    assert (magic, flags, cpu_hash) == (b'HDS1', 0, 0) and version in (3, 4)
+    assert 0 < count <= 1 << 21
+    if version == 4:
+        assert len(data) >= 32
+        ndesc, size = struct.unpack_from('<II', data, 24)
+        assert len(data) == 32 + size + 4*count
+        records = data[32:32+size]  # a malformed record must not consume schedule bytes
+    else:
+        ndesc, records = count, data[24:]
+    assert 0 < ndesc <= min(count, 262144) and 58*ndesc <= len(records)
+    pos, descriptors = 0, []
+    for _ in range(ndesc):
+        start = pos
+        assert pos + 56 <= len(records)
+        _, _, rank, queue, *_, nconst, nbind, flags = struct.unpack_from('<14I', records, pos)
+        assert rank < ranks and queue == 0 and not flags & ~3
+        pos += 56 + 48*nbind
+        assert pos < len(records) and records[pos]
+        name_start, name_end = pos + 1, pos + 1 + records[pos]
+        pos = name_end + (8*nconst if flags & 2 else 0)
+        assert pos <= len(records)
+        name = bytes(records[name_start:name_end]).decode('ascii')
+        descriptors.append(_AsyncDescriptor(records[start:pos], rank, name, nconst, nbind, flags))
+    assert pos == len(records)
+    if version == 3:
+        return version, descriptors, range(count)
+    order, next_id = array('I'), 0
+    for index, in struct.iter_unpack('<I', data[32+size:]):
+        assert index < ndesc and index <= next_id
+        if index == next_id:
+            next_id += 1
+        order.append(index)
+    assert next_id == ndesc
+    return version, descriptors, order
+
+
 def _m2_sites(hds, ranks):
-    magic, version, _, count, _ = struct.unpack_from('<4sIIIQ', hds)
-    assert (magic, version) == (b'HDS1', 3)
-    pos, sites = 24, []
-    for _ in range(count):
-        _, _, rank, queue, *_, nconst, nbind, flags = struct.unpack_from('<14I', hds, pos)
-        assert queue == 0 and 0 <= rank < ranks
-        pos += 56
-        roots = [struct.unpack_from('<I', hds, pos+48*j)[0] for j in range(nbind)]
-        pos += 48 * nbind
-        name = hds[pos+1:pos+1+hds[pos]].decode('ascii')
-        sites.append((rank, [r-2 for r in roots if 2 <= r < 0xffffffff], name))
-        pos += 1 + hds[pos] + (8*nconst if flags & 2 else 0)
-    assert pos == len(hds)
-    return sites
+    version, descriptors, order = _async_hds(hds, ranks)
+    sites = []
+    for d in descriptors:
+        roots = (struct.unpack_from('<I', d.record, 56+48*j)[0] for j in range(d.nbind))
+        sites.append((d.rank, [r-2 for r in roots if 2 <= r < 0xffffffff], d.name))
+    # HVM1 range starts include initializer positions. Repeat references, not decoded bindings.
+    return sites if version == 3 else [sites[i] for i in order]
 
 
 def _m2_compute_windows(calls, sites, ranks, transport, broadcasts):
@@ -1208,6 +1252,7 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
         assert count == 0 and 'collective_table_id' not in meta
         ops = []
     sites = _m2_sites(sections[meta['dispatch_table_id']], ranks)
+    assert len(sites) == plan['dispatch_sites']
     if overlap:
         record['slab_count'] = _m2_overlap_proof(plan, calls, sites, ranks, 1 if copy_queue is None else copy_queue)
     else:

@@ -1,5 +1,6 @@
 """Materialize the physical CUDA schedule as ranked Stream SSA."""
 from ..mlir import ir
+from . import _hds
 from ._native_async_schedule import schedule
 from ._native_cuda_kernels import _PERSISTENT
 from ._native_hw import cuda_queue_count
@@ -94,6 +95,20 @@ def _collective(group, operands, target, wait):
     return call.results[0]
 
 
+def _init_ranges(init):
+    # Slot 1 is private to the initializer; each subsequent chunk waits
+    # for the entire previous submission before replacing its signal.
+    first = size = 0
+    for i, (_, _, site) in enumerate(init):
+        cost = _hds.record_bytes(site)
+        if i - first == _hds.MAX_ASYNC_RANGE or size + cost > _hds.MAX_BYTES:
+            yield ('hal.dispatch_range_async', first, i-first, int(first != 0), 1)
+            first, size = i, 0
+        size += cost
+    if first < len(init):
+        yield ('hal.dispatch_range_async', first, len(init)-first, int(first != 0), 1)
+
+
 def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=()):
     """Emit the actual, post-packing inference program, plus HDS and initializer."""
     require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
@@ -102,7 +117,8 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
         copy_queue = int(queues > 1)
     require(type(copy_queue) is int and 0 <= copy_queue < queues, 'unavailable CUDA copy queue')
     batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg)
-    init_order = [('hal.dispatch_range_async', 0, len(init), 0, 1)] if init else []
+    require(len(sites) <= _hds.MAX_SCHEDULE_SITES, 'too many HDS1 schedule sites')
+    init_order = list(_init_ranges(init))
     module = ir.Module.create()
     tp = ir.Type.parse('!stream.timepoint')
     owners = [ir.FlatSymbolRefAttr.get(name) for name in target.devices]

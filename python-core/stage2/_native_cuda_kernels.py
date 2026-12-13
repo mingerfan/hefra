@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from math import prod
 import re
 
+from . import _hds
 from ._external_cuda import LinkedCudaEntry
 from ._native_geometry import CRT
 from ._native_kernels import _catalog, _crt_indices, _get, _info, _unbox, _unwrap
@@ -129,7 +130,7 @@ def _flow_body(op, inputs, outputs):
 
 class _Planner:
     def __init__(self, ctx, width, *, v3=False):
-        self.site_limit = 262144 if v3 else 16384
+        self.site_limit = _hds.MAX_SCHEDULE_SITES if v3 else 16384
         self.ctx, self.width, self.n = ctx, width, degree(ctx)
         self.catalog = _catalog(ctx)
         validate_basis(self.n, tuple(self.catalog.values()), width)

@@ -139,9 +139,11 @@ def test_padded_views_preserve_component_stride(limbs, ranks):
 def test_prefetch_waits_only_on_the_previous_reader():
     from types import SimpleNamespace
     from hefra.stage2._native_async_schedule import schedule
+    from hefra.stage2._native_cuda_kernels import Launch
     t = SimpleNamespace(devices=('gpu0', 'gpu1'), limits=SimpleNamespace(shared_mem_per_block=0))
     def reads(slot):
-        return [('launch', r, SimpleNamespace(bindings=[(2+slot, 2, 0, 64)], shared=0)) for r in (0, 1)]
+        read = Launch(0, 'read', (1, 1, 1), (32, 1, 1), 0, ((2+slot, 2, 0, 64),), (0,), (8,), ())
+        return [('launch', r, read) for r in (0, 1)]
     # Read A in slot 0; load B into free slot 1; read A again; only now
     # may the copy queue overwrite slot 0 with C. Both ranks must signal.
     tasks, terminal, _, _ = schedule([reads(0), reads(1), reads(0), reads(0)], [],
@@ -273,24 +275,41 @@ def _collective_ops(data, ranks, groups):
     return ops
 
 
-def _check_small_sites(data, count, fmt, ranks):
-    off, compute_ranks, kernels = 24, set(), set()
-    for _ in range(count):
-        rank, queue = struct.unpack_from('<II', data, off + 8)
-        constants, bindings, flags = struct.unpack_from('<III', data, off + 44)
-        assert rank < ranks and queue == 0
-        assert not constants or flags & 2  # no HVM1 dynamic constant traffic
-        off += 56 + 48*bindings
-        length = data[off]
-        if not flags & 1:  # inference, not just an initializer replicated to idle ranks
-            kernels.add(data[off+1:off+1+length].decode('ascii'))
-            compute_ranks.add(rank)
-        off += 1 + length + (8*constants if flags & 2 else 0)
-    assert off == len(data) and compute_ranks == set(range(ranks))
+def _check_small_sites(sites, fmt, ranks):
+    compute_ranks, kernels = set(), set()
+    for site in sites:
+        assert not site.nconst or site.flags & 2  # no HVM1 dynamic constant traffic
+        if not site.flags & 1:  # inference, not just an initializer replicated to idle ranks
+            kernels.add(site.name)
+            compute_ranks.add(site.rank)
+    assert compute_ranks == set(range(ranks))
     suffix = 'u32' if fmt == U32 else 'u64'
     assert {f'hefra_{name}_{suffix}' for name in ('key_switch_inner', 'mod_up', 'intt_rows', 'ntt_rows')} <= kernels
     assert any('mod_down' in name for name in kernels)
     assert f"hefra_rescale_{'basis' if fmt == U32 else 'last'}_{suffix}" in kernels
+
+
+def _check_dispatch(hds, plan, fmt, ranks, *, small):
+    from test_m2_multigpu_golden import _async_hds
+    version, descriptors, order = _async_hds(hds, ranks)
+    count = len(order)
+    assert (plan['dispatch_version'], plan['dispatch_sites'], plan['dispatch_descriptors'],
+            plan['dispatch_bytes']) == (version, count, len(descriptors), len(hds))
+    if small:
+        _check_small_sites((descriptors[i] for i in order), fmt, ranks)
+
+    # Compare layouts for this exact physical schedule without materializing a flat copy.
+    unique = {d.record for d in descriptors}
+    indexed = 32 + sum(map(len, unique)) + 4*count
+    if version == 4:
+        flat = 24 + sum(len(descriptors[i].record) for i in order)
+        assert len(unique) == len(descriptors) and indexed == len(hds)
+        assert indexed < flat or count > 262144
+    else:
+        flat = len(hds)
+        assert flat <= indexed
+    return dict(hds1_version=version, hds1_sites=count, hds1_descriptors=len(descriptors),
+                hds1_bytes=len(hds), hds1_v3_bytes=flat, hds1_savings_pct=round(100*(flat-len(hds))/flat, 2))
 
 
 def _audit(path, fmt, sm, ranks, transport, *, degree=8):
@@ -310,14 +329,9 @@ def _audit(path, fmt, sm, ranks, transport, *, degree=8):
     assert (res['device_kind'], res['target_sm'], res['queue_count'], meta['residue_format']) == ('cuda', sm, 3, fmt)
     kinds = {s['kind'] for s in sections.values()}
     assert 'CUDA_CUBIN' in kinds and 'CPU_ELF' not in kinds
-    assert (plan['vm_format'], plan['dispatch_format'], plan['dispatch_version']) == ('HVM1', 'HDS1', 3)
+    assert (plan['vm_format'], plan['dispatch_format']) == ('HVM1', 'HDS1')
     assert (plan['logical_ranks'], plan['transport']) == (list(range(ranks)), transport)
-    count = plan['dispatch_sites']
-    hds = section('dispatch_table_id')
-    assert struct.unpack_from('<4sIIIQ', hds) == (b'HDS1', 3, 0, count, 0)
-    assert 0 < count <= 262144
-    if degree == 8:
-        _check_small_sites(hds, count, fmt, ranks)
+    dispatch = _check_dispatch(section('dispatch_table_id'), plan, fmt, ranks, small=degree == 8)
     code, him = section('vm_code_id'), section('imports_id')
     insns, calls = _vm_counts(code, him)
     assert 0 < insns <= 262144 and max(len(code), len(him)) <= 64 << 20
@@ -357,7 +371,7 @@ def _audit(path, fmt, sm, ranks, transport, *, degree=8):
                 assert int(params[ordinal]['byte_length']) <= int(res['slot_bytes'][slot])
                 loaded.add(ordinal)
         assert loaded == set(range(len(params)))
-    return count, insns, calls, params, len(code), len(him)
+    return dispatch, insns, calls, params, len(code), len(him)
 
 
 @dataclass
@@ -475,10 +489,10 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
     sm, transport = (80, None) if ranks == 1 else (70, 'p2p')
     start = perf_counter()
     path = compile_stage2(s1, tmp_path/'full.hefra', hw_query=TARGET[sm] if ranks == 1 else _mesh(ranks, transport),
-                          residue_format=U64, evk_content_ids=ids,  # auto-select both v3 and slabs
+                          residue_format=U64, evk_content_ids=ids,  # auto-select async dispatch and slabs
                           cache_dir=cache, param_store_dir=store)
     stage2_s = perf_counter() - start
-    sites, insns, calls, entries, code_bytes, imports_bytes = _audit(path, U64, sm, ranks, transport, degree=ctx.N)
+    dispatch, insns, calls, entries, code_bytes, imports_bytes = _audit(path, U64, sm, ranks, transport, degree=ctx.N)
     # PARAM_INDEX and the ordered post-packing manifest represent physical
     # mounts, not logical encodes or the number of times slots are refreshed.
     manifest = json.loads((store/'manifest.json').read_bytes())
@@ -486,7 +500,7 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
     params = manifest['parameters']
     assert entries == [parameter_entry(p, p['byte_length']) for p in params]
     slabs = [p for p in params if p['scope'] != 'evk']
-    assert slabs and calls['hal.dispatch_range_async'] < sites
+    assert slabs and calls['hal.dispatch_range_async'] < dispatch['hds1_sites']
     for p in params:
         blob = store/p['scope']/(p['key']+'.bin')
         if p['scope'] == 'evk':
@@ -498,7 +512,7 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
                 assert file_digest(f, 'sha256').hexdigest() == p['key']
     metrics = dict(name=name, N=ctx.N, ranks=ranks, fhe_ops=fhe.total(), fhe_arithmetic_ops=arithmetic,
                    plaintext_uses=trace['plaintext_count'], unique_raw_blobs=trace['unique_raw_blobs'],
-                   rns_ops=rns.total(), logical_encodes=rns['rns.encode_ckks'], hds1_sites=sites,
+                   rns_ops=rns.total(), logical_encodes=rns['rns.encode_ckks'], **dispatch,
                    dispatch_range_calls=calls['hal.dispatch_range_async'], collective_calls=calls['hal.collective_async'],
                    hvm1_instructions=insns, vm_code_bytes=code_bytes, imports_bytes=imports_bytes,
                    code_plus_imports_bytes=code_bytes + imports_bytes, param_store_entries=len(params),
@@ -524,6 +538,9 @@ def test_full_n32768_scaling(tmp_path, cubin_cache, name, ranks):
     assert m['plaintext_slabs'] <= (4 if name == 'b1' else 64)
     assert (1000 if name == 'b1' else 16384) < m['hds1_sites'] < 65536
     assert m['hvm1_instructions'] < 6500
+    if name == 'stage3b':
+        assert m['hds1_version'] == 4 and m['hds1_descriptors'] < m['hds1_sites']
+        assert m['hds1_bytes'] < m['hds1_v3_bytes']
 
 
 @OFFLINE
@@ -577,7 +594,7 @@ def cpu_words(weighted, tmp_path_factory):
 def _run_gpu(w, reference, root, cache, sm, ranks, transport, uuids=None, *, fuse=True):
     from hefra.stage2 import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_multigpu_bundle
     path = _compile_weighted(w, root, cache, sm, ranks, transport, fuse=fuse)
-    sites, _, calls, *_ = _audit(path, w.fmt, sm, ranks, transport)
+    dispatch, _, calls, *_ = _audit(path, w.fmt, sm, ranks, transport)
     words, stats = run_multigpu_bundle(path, *w.inputs, cuda_uuids=uuids, residue_format=w.fmt,
                                        allowlist=CUDA_ASYNC_BUILTINS if ranks == 1 else MULTIGPU_BUILTINS,
                                        bundle_sha256=sha256(path.read_bytes()).digest(), output_words=len(w.expected),
@@ -586,7 +603,7 @@ def _run_gpu(w, reference, root, cache, sm, ranks, transport, uuids=None, *, fus
     assert stats.device_kind == 2 and stats.invocations_completed == 1
     assert (stats.rank_count, stats.transport) == (ranks, {None: 0, 'host_staged': 1, 'p2p': 2}[transport])
     load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
-    assert (stats.dispatch_submissions, stats.parameter_loads) == (sites, calls[load])
+    assert (stats.dispatch_submissions, stats.parameter_loads) == (dispatch['hds1_sites'], calls[load])
     assert min(stats.reserved_vram_bytes, stats.h2d_bytes, stats.d2h_bytes, stats.file_bytes_read) > 0
     assert stats.current_vram_bytes == stats.live_allocations == stats.validation_bytes_read == 0
     assert stats.collective_cpu_copy_bytes == 0

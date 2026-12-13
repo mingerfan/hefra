@@ -8,9 +8,11 @@ import json
 from pathlib import Path
 from struct import Struct, iter_unpack
 
+from . import _hds
+
 HEADER = Struct('<4sHHQQII32s')
 TOC_ENTRY = Struct('<IIQQII32s')
-TABLE_HEADER = Struct('<4sIII')  # common HDS1/HCG1 prefix
+TABLE_HEADER = Struct('<4sIII')  # HCG1 header
 _KINDS = ('', 'PLAN_INDEX', 'PLAN_META', 'VM_CODE', 'IMPORTS', 'RODATA', 'EXEC_META',
           'CPU_ELF', 'CUDA_CUBIN', 'PARAM_INDEX')
 
@@ -87,15 +89,9 @@ def inspect_bundle(path):
                           dispatch_version=None, collective_format=None, collective_groups=0)
             if 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], 'RODATA')
-                if len(table) < 24:
-                    raise ValueError('truncated HDS1 dispatch table')
-                magic, version, flags, sites = TABLE_HEADER.unpack_from(table)
-                site_limit = 16384 if version == 2 else 262144
-                size_limit = (16 if version == 2 else 64) << 20
-                if (magic != b'HDS1' or version not in (1, 2, 3) or flags or
-                        not 0 < sites <= site_limit or len(table) > size_limit):
-                    raise ValueError('invalid HDS1 dispatch header')
-                report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites)
+                version, sites, descriptors, _ = _hds.layout(table)
+                report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites,
+                              dispatch_descriptors=descriptors, dispatch_bytes=len(table))
             if 'collective_table_id' in plan:
                 table = section(plan['collective_table_id'], 'RODATA')
                 if len(table) < TABLE_HEADER.size:

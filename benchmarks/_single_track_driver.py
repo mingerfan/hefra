@@ -124,9 +124,8 @@ def _stage2(cache, s1, root_digest, ctx, backend, query, fmt, ids, fuse, options
         # An installed compiler wheel need not have a checkout next to stage2/native.py.
         sdk = options.get('kernel_dir') or os.getenv('HEFRA_CUDA_KERNEL_DIR') or DEFAULT_CUDA_TARGET.parents[1] / 'runtime/cuda'
         options = dict(options, kernel_dir=Path(sdk).resolve())
-    # The wire ABI didn't change, but an old CUDA cache hit would silently
-    # bypass physical Stream scheduling and replay the serialized VM program.
-    schema = 'benchmark-stage2-cuda-v2' if backend == 'cuda' else 'benchmark-stage2-v1'
+    # Re-emit cached CUDA plans with the indexed HDS1 writer.
+    schema = 'benchmark-stage2-cuda-v3' if backend == 'cuda' else 'benchmark-stage2-v1'
     key = _key(schema, root_digest, backend, query.fingerprint if query else None,
                fmt, ids, fuse, options, platform.machine(), os.getenv('HEFRA_PROFILE'),
                backend == 'cuda' and mlir.has_nvptx_codegen())

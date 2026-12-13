@@ -7,6 +7,7 @@ neighbourhood: no global all-pairs graph or assumption of fresh scratch.
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+from . import _hds
 from ._native_cuda_kernels import _PERSISTENT, _overlap
 from ._native_math import require
 from ._native_multigpu import _BROADCAST, _GATHER, _GATHER_LIMBS, _REDUCE
@@ -231,18 +232,25 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
     uses = Counter(dep for task in order for dep in task.waits)
     uses.update(terminal)
     batches = []
+    batch_bytes = 0
     for task in order:
         if task.kind == 'launch':
             first = len(sites)
             sites.append((False, task.args[0], task.rank, 0))
+            size = _hds.record_bytes(task.args[0])
             if batches:
                 prev = batches[-1]
+                # At either recording limit leave the FIFO edge in SSA, so
+                # the next batch waits on the preceding batch's completion.
                 if (prev.kind == 'dispatch' and task.rank == prev.rank and task.waits == (prev,)
-                        and uses[prev] == 1):
+                        and uses[prev] == 1 and prev.args[1] < _hds.MAX_ASYNC_RANGE
+                        and batch_bytes + size <= _hds.MAX_BYTES):
                     first = prev.args[0]
+                    size += batch_bytes
                     task.waits = prev.waits
                     task.slots.update(prev.slots)
                     batches.pop()
+            batch_bytes = size
             task.kind, task.args = 'dispatch', (first, len(sites)-first)
         batches.append(task)
     return batches, terminal, sites, sizes

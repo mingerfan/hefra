@@ -277,7 +277,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
-    Multi-rank CUDA always uses static HDS1 v3. Small single-device models
+    Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 

@@ -275,8 +275,9 @@ std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, u
 
 /* HDS1: packed little-endian RODATA dedicated to exactly one PLAN_META;
  * cannot also be VM constants, HCL1, HCK1 or HCG1. No trailing bytes.
- *   header (<4sIIIQ): "HDS1", version=1|2|3, flags=0, site_count, cpu_target_hash
- *   repeat site_count times in site_id order:
+ *   header (<4sIIIQ): "HDS1", version=1|2|3|4, flags=0, site_count N, cpu_target_hash
+ *   v4 only: <II> descriptor_count U, descriptor_bytes D
+ *   repeat N times in site_id order (v4: U times in first-use order):
  *     site (<14I): exec_meta_id, kernel_ordinal, rank, queue, grid[3],
  *                  block[3], shared_bytes, constant_count, binding_count, site_flags
  *     bindings and length-prefixed entry_name exactly as in HCL1.
@@ -287,6 +288,11 @@ std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, u
  * in logical_ranks (0 without explicit ranks). If STATIC_CONSTANTS is set,
  * entry_name is followed by constant_count little-endian u64 words. These must
  * satisfy every binding length rule. Without the flag no words follow.
+ * v4: D bytes of v3 records followed by N little-endian u32 descriptor IDs.
+ *   1 <= N <= 2097152, 1 <= U <= min(N,262144), total <=64 MiB. First
+ *   occurrences must be 0..U-1 in order. VM site IDs index this sequence,
+ *   not the dictionary. One range covers <=16384 sync or <=262144 async
+ *   sites, and <=64 MiB of records counted with multiplicity.
  * Persistent-root writes need INIT_ONLY. CPU profile/launch obey HCL1 rules.
  * An HDS1 native export table has 1..16384 kernels. exec_meta_id must occur
  * in the plan's exec_meta_ids; distinct sites may call the same export. Every
@@ -299,12 +305,20 @@ struct DispatchSite {
   bool init_only;
   uint32_t rank = 0;
   bool has_static_constants = false;
+  uint32_t record_bytes = 0; // cost per occurrence, excluding the schedule index
   std::vector<uint64_t> static_constants;
 };
 struct DispatchTable {
+  static constexpr uint32_t max_bytes = 64u << 20;
+  static constexpr uint32_t max_descriptors = 1u << 18;
+  static constexpr uint32_t max_schedule_sites = 1u << 21;
+  static constexpr uint32_t max_async_range = 1u << 18;
+  static constexpr uint32_t max_sync_range = 1u << 14;
+
   uint64_t cpu_target_hash;
-  std::vector<DispatchSite> sites;
+  std::vector<DispatchSite> sites; // stored descriptors, not expanded occurrences
   uint32_t version = 1;
+  std::vector<uint32_t> schedule; // empty = identity (v1-v3)
 };
 // Null if plan_id has no table. The table, bindings and names are borrowed
 // views valid until the verified bundle is destroyed.

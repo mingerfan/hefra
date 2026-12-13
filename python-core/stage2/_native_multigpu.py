@@ -1,4 +1,4 @@
-"""Physical CUDA lowering of a resolved, arena-packed HAL program (HDS1 v3).
+"""Physical CUDA lowering of a resolved, arena-packed HAL program (HDS1 v3/v4).
 
 Each rank retains the *original* arena allocation/offsets. Ordinary values
 occupy a compact prefix of their logical span. Only uploaded/downloaded CTs
@@ -447,7 +447,7 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     require(type(G) is int and 1 <= G <= 64, 'expected 1..64 CUDA ranks')
     if G == 1:
         # Same specialized NVPTX/static kernel selection as the v2 planner,
-        # but with rank-0 slab subviews and the v3 dispatch table capacity.
+        # but with rank-0 slab subviews and the static schedule capacity.
         rebased = []
         for i, (*prefix, bindings) in enumerate(sites):
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span

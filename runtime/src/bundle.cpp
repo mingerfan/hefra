@@ -72,7 +72,6 @@ namespace {
 using View = std::string_view;
 constexpr uint32_t kMaxSections = 65536;
 constexpr size_t kMaxMetadataBytes = 16 * 1024 * 1024;
-constexpr size_t kMaxDispatchBytes = 64 * 1024 * 1024;
 constexpr uint64_t kMaxBytes = UINT64_MAX / 8; // SHA-256's 64-bit bit length
 constexpr size_t kHeader = 64, kEntry = 64;
 
@@ -666,19 +665,20 @@ void check_resource_span(const Metadata &m, const std::vector<HefraParamRequirem
 void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, OwnedDispatchTable &out) {
   const auto &p = plan.fields;
   const auto &wire = target(v, plan.dispatch_table_id);
-  LaunchReader in(wire, kMaxDispatchBytes);
+  using hefra::rt::DispatchTable;
+  LaunchReader in(wire, DispatchTable::max_bytes);
   const auto *header = in.take(24);
   const uint32_t version = le32(header + 4);
   const bool cuda = p.resources.device_kind == HEFRA_PLAN_CUDA;
-  check(!std::memcmp(header, "HDS1", 4) && version >= 1 && version <= 3 && !le32(header + 8),
+  check(!std::memcmp(header, "HDS1", 4) && version >= 1 && version <= 4 && !le32(header + 8),
         "invalid HDS1 magic/version/flags");
   check(version != 2 || wire.length <= kMaxMetadataBytes, "HDS1 v2 section too large");
-  check((!cuda || version >= 2) && (plan.ranks.empty() || version == 3),
+  check((!cuda || version >= 2) && (plan.ranks.empty() || version >= 3),
         "unsupported HDS1 device or collective domain");
   out.table.version = version;
   const uint32_t rank_count = plan.ranks.empty() ? 1 : uint32_t(plan.ranks.size());
   const uint32_t allowed_flags = (version >= 2 ? HEFRA_SITE_FLAG_INIT_ONLY : 0u) |
-                                 (version == 3 ? HEFRA_SITE_FLAG_STATIC_CONSTANTS : 0u);
+                                 (version >= 3 ? HEFRA_SITE_FLAG_STATIC_CONSTANTS : 0u);
   std::set<uint32_t> authorized(plan.executables.begin(), plan.executables.end());
   for (uint32_t id : authorized) {
     check(!v.cpu_launches.count(id), "HDS1 plan also references HCL1");
@@ -686,11 +686,33 @@ void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, Ow
     check(!cuda || v.cuda_meta.count(id), "missing HCK1 for scheduled CUBIN");
   }
   const auto *params = p.param_index_id ? &v.params.at(p.param_index_id) : nullptr;
-  uint32_t count = le32(header + 12);
+  const uint32_t n = le32(header + 12);
   out.table.cpu_target_hash = cuda ? le64(header + 16) : cpu_profile(header + 16);
   check(!cuda || !out.table.cpu_target_hash, "nonzero CUDA schedule CPU hash");
-  check(count && count <= (version == 2 ? 16384u : 262144u) && count <= in.left / 58,
-        "invalid HDS1 site count");
+  uint32_t count = n;
+  if (version == 4) {
+    const auto *ext = in.take(8);
+    count = le32(ext);
+    const uint32_t bytes = le32(ext + 4);
+    check(n && n <= DispatchTable::max_schedule_sites && count && count <= n &&
+              count <= DispatchTable::max_descriptors && count <= bytes / 58 &&
+              uint64_t(bytes) + 4ull * n == in.left, "invalid HDS1 dictionary size");
+    // Limit the record reader before parsing any variable-length kernel.
+    const auto *ids = in.p + bytes;
+    in.left = bytes;
+    out.table.schedule.reserve(n);
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t id = le32(ids + 4 * i);
+      check(id < count && id <= next, "invalid HDS1 descriptor reference or first-use order");
+      if (id == next) ++next;
+      out.table.schedule.push_back(id);
+    }
+    check(next == count, "unused HDS1 descriptor");
+  } else {
+    check(count && count <= (version == 2 ? 16384u : DispatchTable::max_descriptors) && count <= in.left / 58,
+          "invalid HDS1 site count");
+  }
   out.table.sites.resize(count);
   out.bindings.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
@@ -714,6 +736,7 @@ void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, Ow
       for (uint32_t j = 0; j < launch.constant_count; ++j)
         site.static_constants[j] = le64(words + 8 * j);
     }
+    site.record_bytes = uint32_t(in.p - s);
     if (cuda) {
       const auto &kernels = v.cuda_meta.at(site.exec_meta_id).table.kernels;
       check(site.kernel_ordinal < kernels.size(), "invalid HDS1 CUDA ordinal");

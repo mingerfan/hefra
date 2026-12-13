@@ -136,6 +136,7 @@ struct Dispatch {
   std::vector<LengthRule> site_rules; // HDS1 only; never shared by kernel ordinal
   bool init_only = false;
   bool has_static_constants = false;
+  uint32_t record_bytes = 0;
   std::vector<uint64_t> static_constants;
   void check_phase() const;
 
@@ -205,7 +206,12 @@ struct State {
   std::vector<Rank> ranks;
   std::shared_ptr<Domain> domain; // every in-flight HAL group also owns this domain
   std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
-  std::vector<Dispatch> sites; // HDS1 global site IDs, independent of logical rank names
+  std::vector<Dispatch> descriptors;
+  std::vector<uint32_t> schedule; // owned after the verified bundle is destroyed
+  size_t site_count() const { return schedule.empty() ? descriptors.size() : schedule.size(); }
+  const Dispatch &site_at(size_t i) const {
+    return descriptors[schedule.empty() ? i : schedule[i]];
+  }
   uint32_t queue_count = 1;
   std::array<HefraFence, HEFRA_SESSION_FENCE_SLOTS> fences{};
   HefraFence last; // implicit chain used by legacy builtins only
@@ -287,8 +293,8 @@ void dispatch_site(const HefraHostCallContext *, const HefraHostCallArgs *a, voi
   *out = guard([&] {
     auto &s = *static_cast<State *>(data);
     const auto *i = a->i64_args;
-    require(uint64_t(i[0]) < s.sites.size(), "dispatch site out of range");
-    const auto &op = s.sites[i[0]];
+    require(uint64_t(i[0]) < s.site_count(), "dispatch site out of range");
+    const auto &op = s.site_at(i[0]);
     const auto end = a->num_i64_args - (async ? 2 : 0);
     require(end == 1 || !op.has_static_constants, "cannot override static site constants");
     std::vector<uint64_t> dynamic(i + 1, i + end);
@@ -310,11 +316,16 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
   *out = guard([&] {
     auto &s = *static_cast<State *>(data);
     const uint64_t start = a->i64_args[0], count = a->i64_args[1];
-    // The verified site table already enforces the HDS1 version's capacity.
-    require(start < s.sites.size() && count && count <= s.sites.size() - start,
-            "invalid dispatch site range");
+    const auto limit = async ? DispatchTable::max_async_range : DispatchTable::max_sync_range;
+    require(start < s.site_count() && count && count <= s.site_count() - start &&
+                (s.schedule.empty() || count <= limit), "invalid dispatch site range");
+    // The flat formats already bound the cost of recording any subrange.
+    // With a dictionary, charge each referenced descriptor on every use.
+    uint64_t bytes = 0;
     for (uint64_t i = start; i < start + count; ++i) {
-      const auto &op = s.sites[i];
+      const auto &op = s.site_at(i);
+      bytes += op.record_bytes;
+      require(bytes <= DispatchTable::max_bytes, "expanded dispatch range too large");
       op.check_phase(); // reject the entire range before submitting its prefix
       require(!op.constant_count || op.has_static_constants, "dispatch_range site requires constants");
     }
@@ -325,7 +336,7 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
       std::vector<Batch> batches; // submit in first-use order, NOT key order
       std::map<std::pair<Rank *, uint32_t>, size_t> indices;
       for (uint64_t i = start; i < start + count; ++i) {
-        const auto &op = s.sites[i];
+        const auto &op = s.site_at(i);
         auto [it, fresh] = indices.try_emplace({op.rank, op.queue}, batches.size());
         if (fresh) batches.push_back({op.rank, op.queue, op.rank->begin()});
         op.record(batches[it->second].cb, op.static_constants);
@@ -339,7 +350,7 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
       s.stats.dispatch_submissions += count;
     } else {
       for (uint64_t i = start; i < start + count; ++i) {
-        const auto &op = s.sites[i];
+        const auto &op = s.site_at(i);
         submit_dispatch(op, op.static_constants);
         // Surface even a workgroup failure before admitting the next legacy site.
         must(s.hal->await(s.last));
@@ -750,13 +761,15 @@ void load_schedule(State &s, const Verified &v, const HefraBundleMetadata &p, co
         must(load_scheduled_cpu_dso(s.ranks[r].device, path.c_str(), table.cpu_target_hash, images[r][id]));
     }
   }
-  s.sites.reserve(table.sites.size());
+  s.schedule = table.schedule;
+  s.descriptors.reserve(table.sites.size());
   for (const auto &site : table.sites) {
     auto &rank = s.rank_at(site.rank);
     auto op = make_dispatch(rank, site.launch, site.kernel_ordinal);
     op.init_only = site.init_only;
     op.has_static_constants = site.has_static_constants;
     op.static_constants = site.static_constants;
+    op.record_bytes = site.record_bytes;
     op.exe = images[site.rank].at(site.exec_meta_id);
     require(op.ordinal < op.exe->kernels.size() && site.entry_name == op.exe->kernels[op.ordinal].name,
             "scheduled export ordinal/entry_name mismatch");
@@ -776,7 +789,7 @@ void load_schedule(State &s, const Verified &v, const HefraBundleMetadata &p, co
     // deferred to invoke. No probe or borrowed bundle view survives open.
     if (op.has_static_constants) op.record(rank.begin(), op.static_constants);
     else op.record(rank.begin(), std::vector<uint64_t>(op.constant_count));
-    s.sites.push_back(std::move(op));
+    s.descriptors.push_back(std::move(op));
   }
 }
 void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d) {
@@ -913,7 +926,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   if (cg) require(mapping && !mapping->collective_count && !mapping->collectives,
                   "embedded collective table requires rank mapping without collective overrides");
   if (schedule) {
-    require(!mapping || schedule->version == 3, "HDS1 v1/v2 require a single device");
+    require(!mapping || schedule->version >= 3, "HDS1 v1/v2 require a single device");
     if (p.resources.device_kind == HEFRA_PLAN_CUDA) {
       require(o.bundle_sha256 && !d.exec_count && !d.executables, "CUDA schedule requires trusted digest and no overrides");
       if (!mapping)

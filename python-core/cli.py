@@ -229,7 +229,8 @@ def _inspect(path, as_json):
         meta = plan["metadata"]
         print(f"Plan {name}: {meta['residue_format']}, {meta['numerical_status']}, {plan['vm_format']}")
         if 'dispatch_format' in plan:
-            print(f"  {plan['dispatch_format']} v{plan['dispatch_version']}: {plan['dispatch_sites']} dispatch sites")
+            print(f"  {plan['dispatch_format']} v{plan['dispatch_version']}: {plan['dispatch_sites']} dispatch sites, "
+                  f"{plan['dispatch_descriptors']} descriptors, {plan['dispatch_bytes']} bytes")
         print(f"  logical_ranks: {plan['logical_ranks']}, transport: {plan['transport'] or 'none'}")
         if plan['collective_format']:
             print(f"  {plan['collective_format']}: {plan['collective_groups']} collective groups")

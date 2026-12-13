@@ -18,7 +18,7 @@ from .._native.ffi import (
     _Section, _Status, _U32, _U64, _View, _byte_ptr, _check, _check_view,
     _options, _read_result, _runtime, _session,
 )
-from . import _native_wire as wire
+from . import _hds, _native_wire as wire
 
 
 # Convenience policies, never implicit grants. User extensions require a
@@ -164,12 +164,12 @@ def _export_nargs(code, ordinal):
 
 def _scheduled_degree(table):
     # In the S3c static CUDA library init_mod(N,q) binds the ring degree.
-    # Read only verified v3 records. Never guess N from the flat word count:
-    # this is ambiguous and can silently exchange coefficients between limbs.
-    if unpack_from('<4sI', table) != (b'HDS1', 3):
-        raise ValueError('explicit CUDA domains require HDS1 v3')
-    off = 24
-    for _ in range(unpack_from('<I', table, 12)[0]):
+    # Runtime verified first-use order: scanning the v4 dictionary finds the
+    # same first initializer as the flat schedule, without expanding it.
+    version, _, descriptors, off = _hds.layout(table)
+    if version not in (3, 4):
+        raise ValueError('explicit CUDA domains require HDS1 v3 or v4')
+    for _ in range(descriptors):
         constants, bindings, flags = unpack_from('<III', table, off + 44)
         off += 56 + 48 * bindings
         length = table[off]
