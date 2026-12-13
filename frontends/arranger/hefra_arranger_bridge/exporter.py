@@ -15,7 +15,7 @@ from .backend import HefraBackend, HefraConst, HefraOp
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HVM1_MAX_REGS = 64
-_HVM1_MAX_INSTR = 8192
+_LEGACY_HVM1_MAX_INSTR = 8192
 
 
 @dataclass(frozen=True)
@@ -238,7 +238,14 @@ def _export_recorded(
                 "hvm1_checks": {
                     "single_output": len(fn.output_indices) == 1,
                     "args_within_64": len(fn.input_indices) <= _HVM1_MAX_REGS,
-                    "ops_within_8192": len(fn.ops) <= _HVM1_MAX_INSTR,
+                    "ops_within_8192": len(fn.ops) <= _LEGACY_HVM1_MAX_INSTR,
+                },
+                "hvm1_limits": {
+                    "multi_output": len(fn.output_indices) > 1,
+                    "args_within_64": len(fn.input_indices) <= _HVM1_MAX_REGS,
+                    "outputs_within_64": len(fn.output_indices) <= _HVM1_MAX_REGS,
+                    "source_ops": len(fn.ops),
+                    "legacy_ops_within_8192": len(fn.ops) <= _LEGACY_HVM1_MAX_INSTR,
                 },
             }
         )

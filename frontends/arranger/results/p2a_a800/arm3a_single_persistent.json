@@ -1,0 +1,121 @@
+{
+  "export_dir": "/tmp/hefra-p2a-6902463-4mw510h7/fixtures/bert_base_l0_linear768_dense3",
+  "ring_degree": 65536,
+  "backend": "cuda",
+  "residue_format": "canonical_u64_le",
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "bert_base_l0_linear768_dense3": {
+      "depth": 2,
+      "stage1_s": 42.430352963041514,
+      "stage2_s": 202.31022961600684,
+      "evk_count": 30,
+      "source_ops": 4698,
+      "live_allocations": 0,
+      "current_vram_bytes": 0,
+      "validation_bytes_read": 0,
+      "exec_ms_runs": [
+        673.67414,
+        671.951322,
+        672.653283,
+        671.937912,
+        671.567071
+      ],
+      "exec_ms_median": 671.951322,
+      "steady_exec_ms_runs": [
+        672.056916,
+        670.286919,
+        670.778809,
+        670.245769,
+        670.084128
+      ],
+      "steady_exec_ms_median": 670.286919,
+      "steady_end_to_end_ms_runs": [
+        673.67414,
+        671.951322,
+        672.653283,
+        671.937912,
+        671.567071
+      ],
+      "steady_end_to_end_ms_median": 671.951322,
+      "reserved_vram_bytes": 824706136,
+      "h2d_bytes": 1533542400,
+      "d2h_bytes": 6291456,
+      "h2d_bytes_runs": [
+        1533542400,
+        1533542400,
+        1533542400,
+        1533542400,
+        1533542400
+      ],
+      "d2h_bytes_runs": [
+        6291456,
+        6291456,
+        6291456,
+        6291456,
+        6291456
+      ],
+      "per_output": [
+        {
+          "output_index": 0,
+          "words": 262144,
+          "max_abs_err": 3.916162208406071e-8,
+          "max_imag": 4.302212471851576e-8,
+          "rel_l2_err": 5.5111738221304364e-8,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 1,
+          "words": 262144,
+          "max_abs_err": 4.01071863498359e-8,
+          "max_imag": 4.4141904158727795e-8,
+          "rel_l2_err": 5.457608456569699e-8,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 2,
+          "words": 262144,
+          "max_abs_err": 4.2394308834292627e-8,
+          "max_imag": 3.8135394940163284e-8,
+          "rel_l2_err": 5.4676647232423945e-8,
+          "original_ckks_tol_pass": true
+        }
+      ],
+      "max_abs_err": 4.2394308834292627e-8,
+      "max_imag": 4.4141904158727795e-8,
+      "rel_l2_err": 5.47881034066661e-8,
+      "original_ckks_tol_pass": true
+    }
+  },
+  "encode_route": "auto",
+  "extra_depth": 1,
+  "seed": 0,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "session_mode": "persistent",
+  "warmup": 1,
+  "runs": 5,
+  "total_exec_ms_median": 671.951322,
+  "max_reserved_vram_bytes": 824706136,
+  "tensor_check": {
+    "tensor_max_abs_err_vs_approx": 4.239430893143714e-8,
+    "tensor_rel_l2_vs_exact": 5.478810340555581e-8,
+    "tensor_original_ckks_tol_pass_vs_approx": true
+  },
+  "job_id": "6902463",
+  "node": "gpu9",
+  "partition": "dzagexclu12",
+  "bundle_count": 1,
+  "stage1_context": {
+    "N": 65536,
+    "catalog": "single",
+    "security_profile": "128-bit-ternary",
+    "qp_bits": 255,
+    "budget_bits": 1770,
+    "numerical_status": "Unknown",
+    "inputs": 3,
+    "outputs": 3
+  }
+}

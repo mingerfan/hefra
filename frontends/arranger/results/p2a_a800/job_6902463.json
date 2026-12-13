@@ -1,0 +1,115 @@
+{
+  "start": "2026-12-13T20:56:05+08:00",
+  "job_id": "6902463",
+  "node": "gpu9",
+  "partition": "dzagexclu12",
+  "cpus": "8",
+  "gpu_request": 1,
+  "gpu": "NVIDIA A800 80GB PCIe LC, 81920 MiB, 535.154.05",
+  "ctest": "Internal ctest changing into directory: /work/home/lihaoyu26/hefra-tier1/p2a-561ee35/runtime-cuda\nTest project /work/home/lihaoyu26/hefra-tier1/p2a-561ee35/runtime-cuda\n    Start  9: test_session_cuda\n1/2 Test  #9: test_session_cuda ................   Passed    1.06 sec\n    Start 10: test_rns_cuda\n2/2 Test #10: test_rns_cuda ....................   Passed    1.69 sec\n\n100% tests passed, 0 tests failed out of 2\n\nTotal Test time (real) =   2.81 sec",
+  "abi": 1,
+  "inspect_timing": true,
+  "download_results": true,
+  "revision": "11d6647",
+  "branch_base": "561ee35",
+  "cases": {
+    "arm2_single_persistent": {
+      "started": "2026-12-13T20:56:25+08:00",
+      "arm": "2",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T20:56:57+08:00"
+    },
+    "arm2_single_reopen": {
+      "started": "2026-12-13T20:56:57+08:00",
+      "arm": "2",
+      "catalog": "single",
+      "session_mode": "reopen",
+      "success": true,
+      "finished": "2026-12-13T20:57:26+08:00"
+    },
+    "arm3b_single_persistent": {
+      "started": "2026-12-13T20:57:26+08:00",
+      "arm": "3b",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T20:57:41+08:00"
+    },
+    "arm2_dual_persistent": {
+      "started": "2026-12-13T20:57:41+08:00",
+      "arm": "2",
+      "catalog": "dual",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T20:58:05+08:00"
+    },
+    "arm3b_dual_persistent": {
+      "started": "2026-12-13T20:58:05+08:00",
+      "arm": "3b",
+      "catalog": "dual",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T20:58:25+08:00"
+    },
+    "arm1_single_persistent": {
+      "started": "2026-12-13T20:58:25+08:00",
+      "arm": "1",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T21:07:48+08:00"
+    },
+    "arm1_single_reopen": {
+      "started": "2026-12-13T21:07:48+08:00",
+      "arm": "1",
+      "catalog": "single",
+      "session_mode": "reopen",
+      "success": true,
+      "finished": "2026-12-13T21:17:14+08:00"
+    },
+    "arm3a_single_persistent": {
+      "started": "2026-12-13T21:17:14+08:00",
+      "arm": "3a",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T21:21:32+08:00"
+    },
+    "arm4_single_persistent": {
+      "started": "2026-12-13T21:21:32+08:00",
+      "arm": "4",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T21:35:42+08:00"
+    },
+    "arm3a_dual_persistent": {
+      "started": "2026-12-13T21:35:42+08:00",
+      "arm": "3a",
+      "catalog": "dual",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T21:39:50+08:00"
+    },
+    "arm1_dual_persistent": {
+      "started": "2026-12-13T21:39:50+08:00",
+      "arm": "1",
+      "catalog": "dual",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T21:48:59+08:00"
+    },
+    "arm4_dual_persistent": {
+      "started": "2026-12-13T21:48:59+08:00",
+      "arm": "4",
+      "catalog": "dual",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:02:49+08:00"
+    }
+  },
+  "passed": 12,
+  "finished": "2026-12-13T22:02:50+08:00"
+}

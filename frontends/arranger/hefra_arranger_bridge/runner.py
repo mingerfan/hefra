@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from array import array
+import ctypes as ct
 from hashlib import sha256
 import importlib.util
 import json
@@ -24,7 +26,6 @@ def _load_exported_module(export_dir: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod, manifest
-
 
 
 def _load_inputs(export_dir, slots, total_inputs, seed):
@@ -65,6 +66,7 @@ def _tensor_check(path, outputs):
         "tensor_rel_l2_vs_exact": float(np.linalg.norm(tensor - exact) / max(np.linalg.norm(exact), 1e-12)),
         "tensor_original_ckks_tol_pass_vs_approx": bool(np.all(err <= 1e-5 + 1e-4 * np.abs(approx))),
     }
+
 
 def compile_exported_stage1(
     export_dir: str | Path,
@@ -113,6 +115,154 @@ def compile_exported_stage1(
     return {"export_dir": str(root), "ring_degree": N, "functions": results}
 
 
+def _check_outputs(client, indices, ports, words, references, decoded_outputs):
+    from hefra.stage1.native import scale_from_bits
+
+    vectors = (words,) if len(ports) == 1 else words
+    details = []
+    error_sq = reference_sq = 0.0
+    for index, port, vector in zip(indices, ports, vectors, strict=True):
+        output = np.asarray(client.decrypt(
+            vector, tuple(port["basis"]), scale_from_bits(port["scale_bits"]), ncomp=port["ncomp"],
+        ), dtype=np.complex128)
+        ref = references[index]
+        if output.shape != ref.shape or not np.isfinite(output).all():
+            raise ValueError(f"invalid decryption for output {index}")
+        decoded_outputs[index] = output.real
+        err = np.abs(output.real - ref)
+        norm_err, norm_ref = float(np.linalg.norm(err)), float(np.linalg.norm(ref))
+        error_sq += norm_err ** 2
+        reference_sq += norm_ref ** 2
+        details.append({
+            "output_index": index, "words": len(vector), "max_abs_err": float(err.max()),
+            "max_imag": float(np.abs(output.imag).max()), "rel_l2_err": norm_err / max(norm_ref, 1e-12),
+            "original_ckks_tol_pass": bool(np.all(err <= 1e-5 + 1e-4 * np.abs(ref))),
+        })
+    return {
+        "per_output": details,
+        "max_abs_err": max(row["max_abs_err"] for row in details),
+        "max_imag": max(row["max_imag"] for row in details),
+        "rel_l2_err": error_sq ** 0.5 / max(reference_sq ** 0.5, 1e-12),
+        "original_ckks_tol_pass": all(row["original_ckks_tol_pass"] for row in details),
+    }
+
+
+def _invoke_cuda(rt, lib, session, ordinal, vectors, counts, dtype, code):
+    """One synchronous invocation. The standalone DSO owns every HOST_VIEW."""
+    inputs = (rt._Handle * len(vectors))()
+    outputs = (rt._Handle * len(counts))()
+    try:
+        for i, values in enumerate(vectors):
+            view, shape = rt._View(), rt._I64(len(values))
+            inputs[i] = lib.hefra_vm_alloc_host_view(dtype, 1, ct.byref(shape), ct.byref(view))
+            if not inputs[i]:
+                raise RuntimeError(f"hefra_vm_alloc_host_view failed for argument {i}")
+            rt._check_view(view, dtype, len(values), len(values) * values.itemsize)
+            if not view.is_writable:
+                raise RuntimeError("new host view is not writable")
+            ct.memmove(view.data, values.buffer_info()[0], view.byte_length)
+        args = rt._Args(ref_args=inputs, num_ref_args=len(inputs), ref_rets=outputs, num_ref_rets=len(outputs))
+        rt._check(lib.hefra_session_invoke(session, ordinal, ct.byref(args)), "hefra_session_invoke")
+        results = tuple(rt._read_result(lib, outputs[i], dtype, code, n) for i, n in enumerate(counts))
+        return results[0] if len(results) == 1 else results
+    finally:
+        for refs in (outputs, inputs):
+            for ref in refs:
+                if ref:
+                    lib.hefra_vm_ref_release(ref)
+
+
+def _sample(after, before=None):
+    def delta(field):
+        return getattr(after, field) - (getattr(before, field) if before is not None else 0)
+
+    return (delta("execution_ns") / 1e6, delta("end_to_end_ns") / 1e6, delta("h2d_bytes"), delta("d2h_bytes"))
+
+
+def _persistent_cuda(bundle_path, ciphertexts, options, warmup, runs):
+    from hefra.stage2 import _native_runtime as rt
+
+    path = options["runtime_lib"] or os.environ.get("HEFRA_RUNTIME_LIB")
+    if not path:
+        raise ValueError("provide runtime_lib or HEFRA_RUNTIME_LIB for the standalone CUDA runtime")
+    lib = rt._library(str(Path(path).expanduser().resolve(strict=True)))
+    fmt, pin = options["residue_format"], options["bundle_sha256"]
+    opts = rt._options(pin, options["allowlist"])
+    opts.enabled_features = rt.wire.features(fmt)
+    opts.force_plan_id = rt.wire.PLAN
+    bundle = bundle_path.read_bytes()
+    ordinal, roots, ranks, transport, nargs, degree, spans = rt._attach_mounts(
+        opts, lib, bundle, pin, fmt, options["mounts"], options["param_store_dir"], backend="cuda",
+    )
+    if ranks != 1 or degree not in (None, options["poly_degree"]):
+        raise ValueError("persistent mode requires a matching single-device CUDA plan")
+    dtype, code = rt._RESIDUES[fmt]
+    width = array(code).itemsize
+    words = options["output_words"]
+    counts = (words,) if isinstance(words, int) else words
+    if spans and tuple(n * width for n in counts) != spans:
+        raise ValueError("output sizes differ from the CUDA plan")
+    vectors = [array(code, values) for values in ciphertexts]
+    if not spans and len(counts) == 1 and nargs == len(vectors) + 1:
+        # Legacy download_like may take a separate result shape template.
+        vectors.append(array(code, [0]) * counts[0])
+    if (not spans and len(counts) != 1) or nargs != len(vectors) or max(nargs, len(counts)) > 64:
+        raise ValueError("invalid HOST_VIEW signature")
+    if max((*counts, *(len(v) for v in vectors))) * width > 64 << 20:
+        raise ValueError("HOST_VIEW exceeds 64 MiB")
+
+    samples = []
+    with rt._session(lib, bundle, opts) as session:
+        try:
+            rt._check_reservations(rt._inspect(lib, session), roots, ranks, transport)
+            for i in range(warmup + runs):
+                before = rt._inspect(lib, session)
+                result = _invoke_cuda(rt, lib, session, ordinal, vectors, counts, dtype, code)
+                after = rt._inspect(lib, session)
+                rt._check_reservations(after, roots, ranks, transport)
+                if i >= warmup:
+                    samples.append(_sample(after, before))
+        finally:
+            rt._check(lib.hefra_session_close(session), "hefra_session_close")
+            closed = rt._inspect(lib, session)
+            rt._check_reservations(closed, roots, ranks, transport, closed=True)
+    return result, closed, samples
+
+
+def _check_closed(info):
+    if info.live_allocations or info.current_vram_bytes or info.validation_bytes_read:
+        raise RuntimeError(
+            f"live_allocations={info.live_allocations}, current_vram_bytes={info.current_vram_bytes}, "
+            f"validation_bytes_read={info.validation_bytes_read}"
+        )
+
+
+def _measure_cuda(path, inputs, options, session_mode, warmup, runs):
+    from hefra.stage2._native_runtime import run_cuda_bundle
+
+    if session_mode == "persistent":
+        words, info, samples = _persistent_cuda(path, inputs, options, warmup, runs)
+        _check_closed(info)
+        reserved = info.reserved_vram_bytes
+    else:
+        samples = []
+        reserved = 0
+        for i in range(warmup + runs):
+            words, info = run_cuda_bundle(path, *inputs, **options)
+            _check_closed(info)
+            reserved = max(reserved, info.reserved_vram_bytes)
+            if i >= warmup:
+                samples.append(_sample(info))
+    execution, total, h2d, d2h = map(list, zip(*samples, strict=True))
+    return words, info, {
+        "exec_ms_runs": total, "exec_ms_median": median(total),
+        "steady_exec_ms_runs": execution, "steady_exec_ms_median": median(execution),
+        "steady_end_to_end_ms_runs": total, "steady_end_to_end_ms_median": median(total),
+        "reserved_vram_bytes": reserved, "h2d_bytes": h2d[-1], "d2h_bytes": d2h[-1],
+        "h2d_bytes_runs": h2d, "d2h_bytes_runs": d2h,
+    }
+
+
 def run_exported_stage2_cpu(
     export_dir: str | Path,
     artifact_root: str | Path,
@@ -127,114 +277,10 @@ def run_exported_stage2_cpu(
     if sys.platform != "linux":
         raise RuntimeError("Real hefra Stage 2 CPU ELF requires Linux x86_64/aarch64.")
 
-    from benchmarks._ckks_client import CkksClient, context_spec_dict
-    from benchmarks._native_dsl_engine import make_benchmark_context
-    from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS
-    from hefra.stage1.native import compile_stage1, scale_from_bits
-    from hefra.stage2._native_runtime import run_cpu_bundle
-    from hefra.stage2.native import compile_stage2
-    from .sim_hefra import evaluate_exported_module
-
-    root = Path(export_dir)
-    out_root = Path(artifact_root)
-    mod, manifest = _load_exported_module(root)
-    N = manifest["ring_degree"]
-    slots = manifest["slots"]
-    fmt = FORMATS[catalog]
-
-    inputs = _load_inputs(root, slots, manifest["total_inputs"], seed + 17)
-    ref_outputs, _ = evaluate_exported_module(root, inputs)
-
-    results = {}
-    for fn_rec in manifest["functions"]:
-        fn_name = fn_rec["name"]
-        if len(fn_rec["output_indices"]) != 1:
-            results[fn_name] = {"skipped": "Stage 2 HVM1 currently requires single-output functions"}
-            continue
-        fn_obj = getattr(mod, fn_name)
-        depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
-        ctx, profile = make_benchmark_context(
-            N, depth, catalog=catalog, security_profile=security_profile
-        )
-        fn_root = out_root / fn_name
-        s1_dir = fn_root / "s1"
-        t0 = perf_counter()
-        artifact = compile_stage1(fn_obj, s1_dir, context=ctx, profile=profile)
-        s1_s = perf_counter() - t0
-
-        ctx_spec = context_spec_dict(artifact.context)
-        client = CkksClient(ctx_spec, fmt, seed=seed)
-        evk_map = {e["key_name"]: {k: e[k] for k in ("key_name", "kind", "galois_elt")} for e in artifact.manifest["evks"]}
-        evk_ids, mounts = client.provision_evks(list(evk_map.values()), fn_root / "evk")
-
-        bundle_path = fn_root / "model.hefra"
-        store_dir = fn_root / "params"
-        t1 = perf_counter()
-        compile_stage2(
-            s1_dir,
-            bundle_path,
-            backend="cpu",
-            hw_query=None,
-            residue_format=fmt,
-            encode_route=encode_route,
-            evk_content_ids=evk_ids,
-            param_store_dir=store_dir,
-        )
-        s2_s = perf_counter() - t1
-
-        in_ports = artifact.manifest["interface"]["inputs"]
-        out_port, = artifact.manifest["interface"]["outputs"]
-        ct_inputs = []
-        for nonce, (idx, port) in enumerate(zip(fn_rec["input_indices"], in_ports, strict=True)):
-            ct_inputs.append(
-                client.encrypt(
-                    inputs[idx],
-                    tuple(port["basis"]),
-                    scale_from_bits(port["scale_bits"]),
-                    nonce=nonce,
-                )
-            )
-        out_words = N * out_port["ncomp"] * len(out_port["basis"])
-        pin = sha256(bundle_path.read_bytes()).digest()
-
-        res = run_cpu_bundle(
-            bundle_path,
-            *ct_inputs,
-            bundle_sha256=pin,
-            param_store_dir=store_dir,
-            mounts=mounts,
-            residue_format=fmt,
-            allowlist=CPU_BUILTINS,
-            output_words=None if out_words == len(ct_inputs[0]) else out_words,
-        )
-        words, info = res[0], res[-1]
-        decoded_complex = np.asarray(
-            client.decrypt(
-                words,
-                tuple(out_port["basis"]),
-                scale_from_bits(out_port["scale_bits"]),
-                ncomp=out_port["ncomp"],
-            ),
-            dtype=np.complex128,
-        )
-        decoded = decoded_complex.real
-        max_imag = float(np.max(np.abs(decoded_complex.imag)))
-        ref = ref_outputs[fn_rec["output_indices"][0]]
-        abs_err = np.abs(decoded - ref)
-        tol = 1e-5 + 1e-4 * np.abs(ref)
-        results[fn_name] = {
-            "depth": depth,
-            "stage1_s": s1_s,
-            "stage2_s": s2_s,
-            "exec_ms": info.invocation_wall_ns / 1e6,
-            "max_abs_err": float(np.max(abs_err)),
-            "max_imag": max_imag,
-            "rel_l2_err": float(np.linalg.norm(decoded - ref) / max(float(np.linalg.norm(ref)), 1e-12)),
-            "original_ckks_tol_pass": bool(np.all(abs_err <= tol)),
-            "evk_count": len(evk_map),
-        }
-    return {"export_dir": str(root), "ring_degree": N, "catalog": catalog, "security_profile": security_profile, "functions": results}
-
+    return _run_stage2(
+        export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
+        backend="cpu",
+    )
 
 
 def run_exported_stage2_cuda(
@@ -250,23 +296,36 @@ def run_exported_stage2_cuda(
     encode_route: str = "auto",
     warmup: int = 1,
     runs: int = 3,
+    session_mode: str = "reopen",
 ) -> dict:
     """Compile CUDA plans and compare decrypted single-card outputs with their slot references."""
+    if session_mode not in ("reopen", "persistent"):
+        raise ValueError("session_mode must be 'reopen' or 'persistent'")
     if sys.platform != "linux":
         raise RuntimeError("Real hefra Stage 2 CUDA requires Linux.")
     if warmup < 0 or runs < 1:
         raise ValueError("warmup must be nonnegative and runs must be positive")
+    return _run_stage2(
+        export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
+        backend="cuda", target_toml=target_toml, runtime_lib=runtime_lib, session_mode=session_mode,
+        warmup=warmup, runs=runs,
+    )
 
+
+def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
+                *, backend, target_toml=None, runtime_lib=None, session_mode=None, warmup=0, runs=1):
     from benchmarks._ckks_client import CkksClient, context_spec_dict
     from benchmarks._native_dsl_engine import make_benchmark_context
-    from benchmarks._single_track_driver import FORMATS
-    from hefra.hw import load_query
+    from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS
     from hefra.stage1.native import compile_stage1, scale_from_bits
-    from hefra.stage2._native_runtime import CUDA_ASYNC_BUILTINS, run_cuda_bundle
+    from hefra.stage2._native_runtime import CUDA_ASYNC_BUILTINS, run_cpu_bundle
     from hefra.stage2.native import compile_stage2
     from .sim_hefra import evaluate_exported_module
 
-    query = load_query(Path(target_toml))
+    query = None
+    if backend == "cuda":
+        from hefra.hw import load_query
+        query = load_query(Path(target_toml))
     root = Path(export_dir)
     out_root = Path(artifact_root)
     mod, manifest = _load_exported_module(root)
@@ -279,9 +338,6 @@ def run_exported_stage2_cuda(
     decoded_outputs = {}
     for fn_rec in manifest["functions"]:
         name = fn_rec["name"]
-        if len(fn_rec["output_indices"]) != 1:
-            raise ValueError(f"{name}: CUDA HVM1 requires exactly one output")
-        output_index, = fn_rec["output_indices"]
         fn_root = out_root / name
         s1_dir = fn_root / "s1"
         bundle_path = fn_root / "model.hefra"
@@ -294,68 +350,58 @@ def run_exported_stage2_cuda(
         stage1_s = perf_counter() - t0
         client = CkksClient(context_spec_dict(artifact.context), fmt, seed=seed)
         evks = artifact.manifest["evks"]
-        evk_ids, mounts = client.provision_evks(evks, out_root / "evk_cache")
+        evk_dir = out_root / "evk_cache" if backend == "cuda" else fn_root / "evk"
+        workers = int(os.environ.get("SLURM_CPUS_PER_TASK", 8))
+        evk_ids, mounts = client.provision_evks(evks, evk_dir, workers=workers)
         t0 = perf_counter()
         compile_stage2(
-            s1_dir, bundle_path, backend="cuda", hw_query=query, residue_format=fmt,
+            s1_dir, bundle_path, backend=backend, hw_query=query, residue_format=fmt,
             encode_route=encode_route, evk_content_ids=evk_ids, param_store_dir=store_dir,
         )
         stage2_s = perf_counter() - t0
 
         interface = artifact.manifest["interface"]
-        in_ports = interface["inputs"]
-        out_port, = interface["outputs"]
+        in_ports, out_ports = interface["inputs"], interface["outputs"]
         ct_inputs = [
             client.encrypt(inputs[idx], tuple(port["basis"]), scale_from_bits(port["scale_bits"]), nonce=nonce)
             for nonce, (idx, port) in enumerate(zip(fn_rec["input_indices"], in_ports, strict=True))
         ]
-        out_words = N * out_port["ncomp"] * len(out_port["basis"])
-        pin = sha256(bundle_path.read_bytes()).digest()
-        timings = []
-        reserved_vram = 0
-        for i in range(warmup + runs):
-            words, info = run_cuda_bundle(
-                bundle_path, *ct_inputs, runtime_lib=runtime_lib, bundle_sha256=pin, residue_format=fmt,
-                allowlist=CUDA_ASYNC_BUILTINS, mounts=mounts, output_words=out_words,
-                param_store_dir=store_dir, ncomp_in=in_ports[0]["ncomp"], ncomp_out=out_port["ncomp"],
-                poly_degree=N,
-            )
-            if info.live_allocations or info.validation_bytes_read:
-                raise RuntimeError(
-                    f"{name} invocation {i}: live_allocations={info.live_allocations}, "
-                    f"validation_bytes_read={info.validation_bytes_read}"
-                )
-            reserved_vram = max(reserved_vram, info.reserved_vram_bytes)
-            if i >= warmup:
-                timings.append(info.invocation_wall_ns / 1e6)
+        counts = [N * p["ncomp"] * len(p["basis"]) for p in out_ports]
+        output_words = counts[0] if len(counts) == 1 else tuple(counts)
+        options = dict(
+            bundle_sha256=sha256(bundle_path.read_bytes()).digest(), residue_format=fmt, mounts=mounts,
+            output_words=output_words, param_store_dir=store_dir,
+        )
+        if backend == "cuda":
+            options.update(runtime_lib=runtime_lib, allowlist=CUDA_ASYNC_BUILTINS,
+                           ncomp_in=in_ports[0]["ncomp"], ncomp_out=out_ports[0]["ncomp"], poly_degree=N)
+            words, info, timing = _measure_cuda(bundle_path, ct_inputs, options, session_mode, warmup, runs)
+        else:
+            words, _, info = run_cpu_bundle(bundle_path, *ct_inputs, allowlist=CPU_BUILTINS, **options)
+            _check_closed(info)
+            timing = {"exec_ms": info.end_to_end_ns / 1e6, "execution_ms": info.execution_ns / 1e6}
 
-        decoded_complex = np.asarray(client.decrypt(
-            words, tuple(out_port["basis"]), scale_from_bits(out_port["scale_bits"]), ncomp=out_port["ncomp"],
-        ), dtype=np.complex128)
-        decoded = decoded_complex.real
-        decoded_outputs[output_index] = decoded
-        ref = ref_outputs[output_index]
-        err = np.abs(decoded - ref)
         results[name] = {
-            "depth": depth, "stage1_s": stage1_s, "stage2_s": stage2_s,
-            "exec_ms_runs": timings, "exec_ms_median": median(timings),
-            "reserved_vram_bytes": reserved_vram, "h2d_bytes": info.h2d_bytes, "d2h_bytes": info.d2h_bytes,
-            "max_abs_err": float(err.max()), "max_imag": float(np.abs(decoded_complex.imag).max()),
-            "rel_l2_err": float(np.linalg.norm(decoded - ref) / max(np.linalg.norm(ref), 1e-12)),
-            "original_ckks_tol_pass": bool(np.all(err <= 1e-5 + 1e-4 * np.abs(ref))),
-            "evk_count": len(evk_ids), "live_allocations": info.live_allocations,
-            "validation_bytes_read": info.validation_bytes_read,
+            "depth": depth, "stage1_s": stage1_s, "stage2_s": stage2_s, "evk_count": len(evk_ids),
+            "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
+            "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
+            **timing,
+            **_check_outputs(client, fn_rec["output_indices"], out_ports, words, ref_outputs, decoded_outputs),
         }
 
     summary = {
-        "export_dir": str(root), "target_toml": str(target_toml), "ring_degree": N,
+        "export_dir": str(root), "ring_degree": N, "backend": backend, "residue_format": fmt,
         "catalog": catalog, "security_profile": security_profile, "functions": results,
-        "warmup": warmup, "runs": runs,
-        "total_exec_ms_median": sum(item["exec_ms_median"] for item in results.values()),
-        "max_reserved_vram_bytes": max(item["reserved_vram_bytes"] for item in results.values()),
+        "encode_route": encode_route, "extra_depth": extra_depth, "seed": seed,
         "all_original_ckks_tol_pass": all(item["original_ckks_tol_pass"] for item in results.values()),
         "formal_security": "128-bit-ternary" if security_profile == "128-bit-ternary" else "NOT_MET (test-only)",
     }
+    if backend == "cuda":
+        summary.update(
+            target_toml=str(target_toml), session_mode=session_mode, warmup=warmup, runs=runs,
+            total_exec_ms_median=sum(item["exec_ms_median"] for item in results.values()),
+            max_reserved_vram_bytes=max(item["reserved_vram_bytes"] for item in results.values()),
+        )
     fixture = root / "reference_tensor.npz"
     if fixture.exists():
         summary["tensor_check"] = _tensor_check(fixture, [decoded_outputs[i] for i in range(manifest["total_outputs"])])
@@ -376,6 +422,7 @@ def main(argv=None) -> int:
     parser.add_argument("--runtime-lib", default=os.environ.get("HEFRA_RUNTIME_LIB"))
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--session-mode", choices=("reopen", "persistent"), default=None)
     args = parser.parse_args(argv)
     if args.mode == "cuda":
         if args.target_toml is None:
@@ -392,6 +439,7 @@ def main(argv=None) -> int:
             encode_route=args.encode_route,
             warmup=args.warmup,
             runs=args.runs,
+            **({"session_mode": args.session_mode} if args.session_mode is not None else {}),
         )
     elif args.mode == "cpu":
         summary = run_exported_stage2_cpu(
