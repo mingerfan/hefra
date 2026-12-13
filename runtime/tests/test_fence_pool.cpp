@@ -26,6 +26,10 @@ extern "C" __global__ void fence_probe(const uint64_t *input, uint64_t *output, 
 }
 #else
 #include "hefra_rt/hal.h"
+#ifdef HEFRA_ENABLE_PROFILER
+#include "../profiler/store.h"
+#include <filesystem>
+#endif
 
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA && defined(HEFRA_TEST_CUDA_DRIVER) && HEFRA_TEST_CUDA_DRIVER
 #define HEFRA_HAS_DRIVER_TEST 1
@@ -1008,9 +1012,110 @@ void run(const char *name, void (*test)()) {
     fail(__LINE__, name, "timed out (possible scheduler deadlock)");
   done.get();
 }
+#ifdef HEFRA_ENABLE_PROFILER
+// Drive the real Worker/Progress paths with the above deterministic mock
+// backend, including the reversed order of the second group's destinations.
+void trace_workers(const char *mode) {
+  const bool error = !std::strcmp(mode, "failure"), overflow = !std::strcmp(mode, "overflow");
+  profile::Capture capture(false, 1, 0, {0, 1});
+  const auto *store = profile::current.store;
+  CHECK(store);
+  {
+    profile::Import call("hal.dispatch_range", 1, 42);
+    if (error) worker_failure();
+    else parallel_submission();
+  }
+  CHECK(bool(store->dropped) == overflow);
+  if (!overflow) {
+    using profile::Kind;
+    auto count = [&](Kind k) {
+      return std::count_if(store->events.begin(), store->events.end(), [=](const auto &e) {
+        if (!e.id || e.kind != k) return false;
+        CHECK(e.job && e.call && e.end >= e.start);
+        CHECK(store->events[e.job - 1].kind == Kind::Job);
+        CHECK(store->events[e.call - 1].kind == Kind::Import);
+        return true;
+      });
+    };
+    CHECK(count(Kind::Cancel) == (error ? 1 : 0));
+    CHECK(count(Kind::Take) == (error ? 1 : 6));
+    CHECK(count(Kind::Issue) == (error ? 3 : 8));
+    CHECK(count(Kind::Publish) == (error ? 0 : 9));
+    CHECK(count(Kind::Complete) == count(Kind::Publish));
+    CHECK(count(Kind::Retire) == (error ? 2 : 9));
+  }
+  capture.finish(error ? HEFRA_STATUS_DEVICE_ERROR : HEFRA_STATUS_OK);
+  CHECK(!profile::current.store);
+  profile::Capture skipped(false, 2, 0, {});
+  CHECK(!profile::current.store); // one-shot selection remains process-wide
+}
+
+void trace_series() {
+  CHECK(!unsetenv("HEFRA_TRACE_INVOKE"));
+  HalRuntime rt(4);
+  Device a, b;
+  OK(rt.add(std::make_shared<TestBackend>(), 2, a));
+  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.start_cuda_workers({a, b}, true));
+  auto invoke = [&] {
+    profile::Import call("hal.dispatch_range", 1, 42);
+    auto noop = [](void *) { return status(); };
+    auto x = submit(a, 0, {}, command(a, noop));
+    auto y = submit(b, 0, {}, command(b, noop));
+    std::vector<HefraFence> parts;
+    OK(rt.queue_execute_group({{a, 1, x}, {b, 1, y}}, [](const auto &) { return status(); },
+                              [] { CHECK(false); }, parts));
+    OK(rt.drain());
+  };
+  for (unsigned i = 1; i <= 7; ++i) {
+    CHECK(!unsetenv("HEFRA_TRACE_FILE"));
+    {
+      profile::Capture warmup(false, i, 0, {0, 1});
+      CHECK(!profile::current.store);
+      invoke();
+    }
+    auto path = "series-" + std::to_string(i) + ".pftrace";
+    std::filesystem::remove(path);
+    CHECK(!setenv("HEFRA_TRACE_FILE", path.c_str(), 1));
+    profile::Capture capture(false, i, 0, {0, 1});
+    const auto *store = profile::current.store;
+    CHECK(store && store->invocation == i);
+    if (i == 1) {
+      CHECK(!setenv("HEFRA_TRACE_FILE", "series-overlap.pftrace", 1));
+      std::async(std::launch::async, [] {
+        profile::Capture overlap(false, 99, 0, {});
+        CHECK(!profile::current.store);
+      }).get();
+    }
+    invoke();
+    // The VM, both submitters, Comm and Progress each need a fresh block,
+    // even though none exhausted its lease in the preceding segment.
+    CHECK(!store->dropped && store->next == 5 * profile::Store::block);
+    CHECK(store->events.front().id == 1 && store->events.front().kind == profile::Kind::Import);
+    unsigned completed = 0;
+    for (const auto &e : store->events) if (e.id) {
+      CHECK(e.call == 1 && &store->events.at(e.id - 1) == &e);
+      if (e.kind == profile::Kind::Complete) ++completed;
+    }
+    CHECK(completed == 4);
+    capture.finish(HEFRA_STATUS_OK);
+    CHECK(!profile::current.store && std::filesystem::file_size(path) > 0);
+  }
+  CHECK(!setenv("HEFRA_TRACE_FILE", "series-1.pftrace", 1));
+  profile::Capture duplicate(false, 8, 0, {});
+  CHECK(!profile::current.store && std::filesystem::file_size("series-1.pftrace") > 0);
+}
+#endif
 } // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
+#ifdef HEFRA_ENABLE_PROFILER
+  if (argc == 3 && !std::strcmp(argv[1], "--trace")) {
+    if (!std::strcmp(argv[2], "series")) trace_series();
+    else trace_workers(argv[2]);
+    return 0;
+  }
+#endif
   run("parallel_submission", parallel_submission);
   run("worker_fanout", worker_fanout);
   run("worker_backpressure_and_close", worker_backpressure_and_close);
