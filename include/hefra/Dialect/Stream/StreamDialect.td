@@ -148,6 +148,25 @@ def Stream_CmdCollectiveOp : Stream_Op<"cmd_collective", [AttrSizedOperandSegmen
   let hasVerifier = 1;
 }
 
+// A synchronous boundary in the host schedule, never inside cmd_execute.
+// The host sees typed copies, not these arena subviews or the timepoint.
+def Stream_SyncHostCallOp : Stream_Op<"sync_host_call"> {
+  let arguments = (ins Stream_Transient:$src, Stream_Transient:$dst, Stream_Timepoint:$wait,
+      StrAttr:$binding);
+  let results = (outs Stream_Timepoint:$done);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
+// Physical, rank-ordered subviews borrowed for one synchronous invocation.
+// Empty shards keep their position. The single completion covers all ranks.
+def Stream_SyncBufferCallOp : Stream_Op<"sync_buffer_call", [AttrSizedOperandSegments]> {
+  let arguments = (ins Variadic<Stream_Transient>:$reads, Variadic<Stream_Transient>:$writes,
+      Stream_Timepoint:$wait, Stream_Nat:$site_id);
+  let results = (outs Stream_Timepoint:$done);
+  let assemblyFormat = [{ `read` `(` $reads `:` type($reads) `)`
+      `write` `(` $writes `:` type($writes) `)` `await` `(` $wait `)` attr-dict }];
+}
+
 def Stream_CmdExtCallOp : Stream_Op<"cmd_ext_call"> {
   let arguments = (ins FlatSymbolRefAttr:$callee, Variadic<Stream_HostView>:$host_views);
   let results = (outs Variadic<Stream_HostView>:$out_host_views);

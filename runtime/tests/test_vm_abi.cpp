@@ -1,6 +1,7 @@
 #include "hefra_rt/vm.h"
 #include "hefra_rt/bundle.h"
 #include "hefra_rt/channel.h"
+#include "hefra_rt/hal.h"
 
 #include <algorithm>
 #include <array>
@@ -350,6 +351,238 @@ void builtin_alias_and_ordered_signature() {
   device.reset();
   image.reset();
   CHECK(!hefra_vm_live_refs());
+}
+
+void buffer_registry_and_link() {
+  using namespace hefra::rt;
+  static_assert(HEFRA_BUFFER_CALL_ABI_VERSION == 2 && HEFRA_HOST_CALL_ABI_VERSION == 1);
+  CHECK(!std::strcmp(HEFRA_BUFFER_DSO_QUERY_SYMBOL, "hefra_host_executable_query_v2"));
+  constexpr char symbol[] = "ext_vm_buffer";
+  static int user_data;
+  auto author = +[](const HefraHostCallContext*, const HefraHostCallArgs*, void*, HefraStatus*) {
+    CHECK(false); // Arbitrary VM imports must never reach the registered author.
+  };
+  HefraHostFn fn{};
+  void* data{};
+  CHECK(lookup_buffer_fn(symbol, HEFRA_DTYPE_U64, fn, data).code == HEFRA_STATUS_NOT_FOUND);
+  for (auto* bad : {"", "bad-name", "hal.reserved", "param.reserved"})
+    CHECK(hefra_register_buffer_fn(bad, author, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(nullptr, author, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(std::string(256, 'x').c_str(), author, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(symbol, nullptr, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(symbol, author, HEFRA_DTYPE_I64, nullptr));
+  std::string copied = symbol;
+  CHECK(!hefra_register_buffer_fn(copied.c_str(), author, HEFRA_DTYPE_U64, &user_data));
+  copied[0] = 'y';
+  CHECK(!hefra_register_buffer_fn(symbol, author, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(symbol, other, HEFRA_DTYPE_U64, nullptr));
+  CHECK(hefra_register_buffer_fn(symbol, author, HEFRA_DTYPE_U32, nullptr));
+  OK(lookup_buffer_fn(symbol, HEFRA_DTYPE_U64, fn, data));
+  CHECK(fn == author && data == &user_data);
+  CHECK(lookup_buffer_fn(symbol, HEFRA_DTYPE_U32, fn, data).code == HEFRA_STATUS_VERIFICATION_FAILED);
+  CHECK(!fn && !data);
+  const HefraRefTypeId lists[]{L, L};
+  const HefraHostFnSignature two_lists{0, 2, lists, 0, 0, nullptr}, scalar{3, 0, nullptr, 0, 0, nullptr};
+  CHECK(hefra_lookup_host_fn(symbol, &two_lists, &fn, &data));
+  CHECK(hefra_register_host_fn("ext_vm_lists", author, &two_lists, nullptr));
+  CHECK(hefra_register_host_fn(symbol, other, &scalar, nullptr));
+  const char* v1 = "ext_vm_scalar";
+  CHECK(!hefra_register_host_fn(v1, other, &scalar, nullptr));
+  CHECK(hefra_register_buffer_fn(v1, author, HEFRA_DTYPE_U32, nullptr));
+  CHECK(lookup_buffer_fn(v1, HEFRA_DTYPE_U32, fn, data).code == HEFRA_STATUS_VERIFICATION_FAILED);
+
+  const Sig wire{3, {}, 0, {}};
+  // Even unused imports must fail during linkage, not when decoding a call.
+  auto code = module({{1, 0, {}, {}, {HEFRA_VM_RETURN}}});
+  auto table = import(symbol, wire), refs = import(symbol, {0, {L, L}, 0, {}});
+  CHECK(reject(code, table, {symbol}) == HEFRA_STATUS_NOT_FOUND);
+  CHECK(reject(code, refs, {symbol}) == HEFRA_STATUS_NOT_FOUND);
+  unsigned calls = 0;
+  auto adapter = [](const HefraHostCallContext* ctx, const HefraHostCallArgs* args, void* data,
+                    HefraStatus* status) {
+    CHECK(ctx->abi_version == 1 && args->num_i64_args == 3 && !args->num_ref_args &&
+          !args->num_i64_rets && !args->num_ref_rets);
+    CHECK(args->i64_args[0] == 7 && args->i64_args[1] == 1 && args->i64_args[2] == 2);
+    ++*static_cast<unsigned*>(data);
+    *status = {};
+  };
+  VmBuiltin local{symbol, 3, 0, adapter, &calls, 0, 0, 0, true};
+  HefraVmModule* raw{};
+  auto prepare = [&](const B& imports, const Allow& allow, const std::vector<VmBuiltin>& locals) {
+    auto st = vm_prepare(code.data(), code.size(), imports.data(), imports.size(), nullptr, 0,
+                         allow.data(), allow.size(), locals.data(), locals.size(), &raw);
+    CHECK(bool(raw) == !st.code);
+    return st;
+  };
+  CHECK(prepare(table, {}, {local}).code); // neither provider nor adapter grants permission
+  CHECK(prepare({}, {symbol}, {local}).code);
+  CHECK(prepare({'H', 'I', 'M', '1', 0}, {symbol}, {local}).code);
+  CHECK(prepare(table, {symbol}, {local, local}).code);
+  CHECK(prepare(refs, {symbol}, {local}).code);
+  CHECK(prepare(import(symbol, {2, {}, 0, {}}), {symbol}, {local}).code);
+  CHECK(prepare(import(symbol, {3, {}, 1, {}}), {symbol}, {local}).code);
+  auto bad = local;
+  bad.name = v1;
+  CHECK(prepare(import(v1, wire), {v1}, {bad}).code);
+  bad.name = "hal.reserved";
+  CHECK(prepare(import(bad.name, wire), {bad.name}, {bad}).code);
+  bad = local;
+  bad.inputs = 2;
+  CHECK(prepare(import(symbol, {2, {}, 0, {}}), {symbol}, {bad}).code);
+  bad = local;
+  bad.rns_dtype = HEFRA_DTYPE_U32;
+  CHECK(prepare(table, {symbol}, {bad}).code);
+  bad = local;
+  bad.view_inputs = 1;
+  CHECK(prepare(import(symbol, {3, {V}, 0, {}}), {symbol}, {bad}).code);
+  code = module({{1, 3, {}, wire, {HEFRA_VM_CALL_IMPORT, 0, 0, 1, 2, HEFRA_VM_RETURN}}});
+  OK(prepare(table, {symbol}, {local}));
+  Module vm(raw, hefra_vm_destroy);
+  OK(vm_initialize(vm.get()));
+  int64_t values[]{7, 1, 2};
+  HefraHostCallArgs args{values, 3, nullptr, 0, nullptr, 0, nullptr, 0};
+  OK(hefra_vm_execute(vm.get(), 0, &args));
+  CHECK(calls == 1);
+  CHECK(reject(code, table, {symbol}) == HEFRA_STATUS_NOT_FOUND); // adapter is still Session-local
+}
+
+void buffer_lists_and_errors() {
+  using namespace hefra::rt;
+  // A genuine VM-created List<Buffer> is not this call's list. The reverse
+  // direction must fail too, even for an entry that only stores a global.
+  Fn make{1, 1, {L}, {0, {}, 0, {L}}, {}};
+  constant(make.body, 0, 2);
+  append(make.body, {HEFRA_VM_LIST_ALLOC, 0, 0, HEFRA_REF_BUFFER, HEFRA_VM_RETURN, 0});
+  Fn save{1, 0, {L}, {0, {L}, 0, {}}, {HEFRA_VM_RSTORE, 0, 0, HEFRA_VM_RETURN}};
+  auto vm = load(module({make, save}, 255, 0, {L}));
+  HefraVmRef* foreign{};
+  HefraHostCallArgs result{nullptr, 0, nullptr, 0, nullptr, 0, &foreign, 1};
+  OK(hefra_vm_execute(vm.get(), 0, &result));
+  Ref owner(foreign, hefra_vm_ref_release);
+  HalRuntime rt(1);
+  Device dev;
+  OK(rt.cpu_device(1, dev));
+  Buffer arena, input, output;
+  OK(dev->allocate(128, 64, HEFRA_BUFFER_USAGE_HOST_MAP, HEFRA_FORMAT_RAW_BYTES, arena));
+  OK(arena->subspan(8, 24, HEFRA_FORMAT_CANONICAL_U32_LE, input));
+  OK(arena->subspan(64, 16, HEFRA_FORMAT_CANONICAL_U32_LE, output));
+  uint32_t index[]{0};
+  uint64_t basis[]{(UINT64_C(1) << 45) + 9}, moduli[]{257};
+  HefraBufferCallContext layout{{}, 2, 2, 1, HEFRA_DTYPE_U32, 2, basis, moduli, nullptr};
+  HefraBufferShard src[]{{input.get(), input->device_ptr, nullptr, -1, 17, HEFRA_BUFFER_CPU,
+                          0, 1, index, 24, 16, 8},
+                         {nullptr, nullptr, nullptr, -1, 4, HEFRA_BUFFER_CPU, 0, 0, nullptr, 0, 0, 0}};
+  HefraBufferShard dst[]{{output.get(), output->device_ptr, nullptr, -1, 17, HEFRA_BUFFER_CPU,
+                          1, 1, index, 16, 8, 8}, src[1]};
+  dst[1].is_writable = 1;
+  auto* x = static_cast<uint32_t*>(src[0].data);
+  const uint32_t padded[]{3, 5, 999, 999, 7, 11};
+  std::memcpy(x, padded, sizeof(padded));
+  enum Outcome { success, failed, unset, invalid, threw };
+  struct Probe {
+    HefraVmModule* vm;
+    HefraVmRef* foreign;
+    Outcome mode;
+    unsigned calls;
+  } probe{vm.get(), foreign, success, 0};
+  auto author = [](const HefraHostCallContext* base, const HefraHostCallArgs* args, void* data,
+                   HefraStatus* status) {
+    auto& p = *static_cast<Probe*>(data);
+    ++p.calls;
+    CHECK(base->abi_version == 2 && base->struct_size == sizeof(HefraBufferCallContext));
+    CHECK(!base->ref_retain && !base->ref_release && !base->inspect_host_view && !base->alloc_host_view);
+    const auto& ctx = *reinterpret_cast<const HefraBufferCallContext*>(base);
+    CHECK(ctx.ncomp == 2 && ctx.ring_degree == 2 && ctx.basis_count == 1 && ctx.dtype == HEFRA_DTYPE_U32);
+    CHECK(ctx.rank_count == 2 && ctx.basis[0] == (UINT64_C(1) << 45) + 9 && ctx.moduli[0] == 257);
+    CHECK(args->num_ref_args == 2 && args->ref_args[0] != args->ref_args[1] && !args->num_ref_rets &&
+          !args->num_i64_args && !args->num_i64_rets && !args->ref_rets && !args->i64_rets && !args->i64_args);
+    HefraBufferShard active[2]{}, empty{};
+    for (unsigned i = 0; i < 2; ++i) {
+      auto* list = args->ref_args[i];
+      CHECK(base->ref_type_of(list) == L && ctx.get_shard(base, list, 0, active + i) == 1);
+      // Bypassing the absent context callbacks must not grant ownership either.
+      hefra_vm_ref_retain(list);
+      CHECK(list->ref_count == 1);
+      hefra_vm_ref_release(list);
+      CHECK(list->ref_count == 1);
+      const auto& shard = active[i];
+      CHECK(base->ref_type_of(shard.buffer) == HEFRA_REF_BUFFER && shard.buffer->ref_count == 2);
+      CHECK(shard.device_kind == HEFRA_BUFFER_CPU && !shard.context && shard.device_ordinal == -1);
+      CHECK(shard.logical_rank == 17 && shard.is_writable == i && shard.limb_count == 1 &&
+            shard.limb_indices[0] == 0 && shard.limb_stride_bytes == 8);
+      CHECK(ctx.get_shard(base, list, 1, &empty) == 1 && empty.logical_rank == 4 &&
+            !empty.buffer && !empty.data && !empty.limb_count && !empty.span_bytes);
+      auto copy = ctx;
+      CHECK(!ctx.get_shard(&copy.base, list, 0, &empty) && !ctx.get_shard(nullptr, list, 0, &empty));
+      CHECK(!ctx.get_shard(base, list, 2, &empty) && !ctx.get_shard(base, list, 0, nullptr));
+      CHECK(!ctx.get_shard(base, shard.buffer, 0, &empty) && !ctx.get_shard(base, p.foreign, 0, &empty));
+      HefraHostCallArgs attempt{nullptr, 0, &list, 1, nullptr, 0, nullptr, 0};
+      CHECK(hefra_vm_execute(p.vm, 1, &attempt).code == HEFRA_STATUS_INVALID_ARGUMENT);
+    }
+    CHECK(active[0].span_bytes == 24 && active[1].span_bytes == 16);
+    for (unsigned c = 0; c < ctx.ncomp; ++c) {
+      auto* row = static_cast<const uint8_t*>(active[0].data) + c * active[0].component_stride_bytes;
+      auto* out = static_cast<uint8_t*>(active[1].data) + c * active[1].component_stride_bytes;
+      std::memcpy(out, row, ctx.ring_degree * sizeof(uint32_t));
+    }
+    switch (p.mode) {
+    case success: *status = {}; break;
+    case failed: *status = {HEFRA_STATUS_DEVICE_ERROR, "author failed"}; break;
+    case unset: break;
+    case invalid: std::memset(&status->code, 0xff, sizeof(status->code)); break;
+    case threw: throw 1;
+    }
+  };
+  auto baseline = hefra_vm_live_refs();
+  for (auto mode : {success, failed, unset, invalid, threw}) {
+    probe.mode = mode;
+    auto before = probe.calls;
+    auto st = invoke_buffer_fn(author, &probe, layout, src, dst);
+    CHECK(probe.calls == before + 1 && hefra_vm_live_refs() == baseline);
+    CHECK(input->ref_count == 1 && output->ref_count == 1);
+    if (mode == success) {
+      CHECK(!st.code);
+      uint32_t expected[]{3, 5, 7, 11};
+      CHECK(!std::memcmp(dst[0].data, expected, sizeof(expected)) && x[2] == 999);
+    } else if (mode == failed) {
+      CHECK(st.code == HEFRA_STATUS_DEVICE_ERROR && !std::strcmp(st.message, "author failed"));
+    } else {
+      CHECK(st.code == HEFRA_STATUS_INTERNAL);
+    }
+  }
+  const auto before = probe.calls;
+  auto reject_call = [&] {
+    auto st = invoke_buffer_fn(author, &probe, layout, src, dst);
+    CHECK(st.code == HEFRA_STATUS_INVALID_ARGUMENT && probe.calls == before);
+    CHECK(hefra_vm_live_refs() == baseline && input->ref_count == 1 && output->ref_count == 1);
+  };
+  layout.rank_count = 0;
+  reject_call();
+  layout.rank_count = 65;
+  reject_call();
+  layout.rank_count = 2;
+  dst[0].is_writable = 0;
+  reject_call();
+  dst[0].is_writable = 1;
+  dst[0].buffer = foreign;
+  reject_call();
+  dst[0].buffer = nullptr;
+  reject_call();
+  dst[0].buffer = input.get();
+  reject_call();
+  dst[0].buffer = output.get();
+  src[1].buffer = input.get();
+  reject_call();
+  src[1].buffer = nullptr;
+  src[1].data = x;
+  reject_call();
+  src[1].data = nullptr;
+  src[1].span_bytes = 4;
+  reject_call();
+  src[1].span_bytes = 0;
+  src[0] = src[1];
+  dst[0] = dst[1];
+  reject_call();
 }
 
 void cfg_and_limits() {
@@ -1098,6 +1331,9 @@ void initializer_rollback() {
 int main() {
   registry_and_calls();
   builtin_alias_and_ordered_signature();
+  buffer_registry_and_link();
+  buffer_lists_and_errors();
+  CHECK(!hefra_vm_live_refs());
   cfg_and_limits();
   large_module_limits();
   globals_lists_and_parallel_edges();

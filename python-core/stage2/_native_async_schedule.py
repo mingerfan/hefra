@@ -60,6 +60,16 @@ def collective(index, record, ranks, width):
     return Collective(index, names[op], root, tuple(sends), tuple(recvs))
 
 
+def check_buffer_call(reads, writes, ranks):
+    require(len(reads) == len(writes) == ranks, 'buffer call rank count mismatch')
+    for src, dst in zip(reads, writes, strict=True):
+        for resource, _, off, size in (src, dst):
+            require(resource in (0, 1) and off >= 0 and size >= 0 and off + size < 2**63,
+                    'invalid buffer call span')
+        require(bool(src[3]) == bool(dst[3]), 'inconsistent empty buffer call shards')
+        require(not src[3] or not _overlap(src, dst), 'overlapping buffer call input and output')
+
+
 def _crosses(task, accesses, blocked_slots):
     # Called only within one rank. Slot loads can be rescheduled, but a
     # different occupant of the same physical slot is a version boundary.
@@ -100,15 +110,15 @@ def _partition(before, after, group, rank):
     return before[:split], independent, keep
 
 
-def _order(windows, groups, staged):
-    """Construct a fork/join per collective. U never becomes a prerequisite of C."""
+def _order(windows, boundaries, staged):
+    """Fork at collectives and join all rank tails at each synchronous call."""
     ranks = len(windows[0])
     tails = [(None,)] * ranks
     order = []
     # Keep 8192 as a soft compaction threshold, independent of HVM1 capacity.
     # Approximate two ranges, their immediates and two joins per rank, plus
     # the collective. Share the A and U frontiers, never serialize U with C.
-    compact = len(groups) * (6*ranks + 2) > 8192
+    compact = sum(t.kind == 'collective' for t in boundaries) * (6*ranks + 2) > 8192
 
     def issue(rank, work):
         for task in work:
@@ -119,13 +129,25 @@ def _order(windows, groups, staged):
     def frontier():
         return tuple(dict.fromkeys(dep for lane in tails for dep in lane))
 
-    for i, group in enumerate(groups):
+    for i, boundary in enumerate(boundaries):
+        if boundary.kind == 'buffer_call':
+            # Close both sides of every collective fork, including remote
+            # readers of reused arena bytes and fills on empty ranks. Slot
+            # prefetch runs independently and is not part of this frontier.
+            for r, work in enumerate(windows[i]):
+                issue(r, work)
+            boundary.waits = frontier()
+            order.append(boundary)
+            tails = [(boundary,)] * ranks
+            continue
+        comm = boundary
+        group, = comm.args
         independent = []
         for r in range(ranks):
             prior, overlap, windows[i+1][r] = _partition(windows[i][r], windows[i+1][r], group, r)
             issue(r, prior)
             independent.append(overlap)
-        comm = Task('collective', -1, (group,), waits=frontier())
+        comm.waits = frontier()
         # P2P can return before U is submitted. A staged collective blocks
         # the host, so admit U first but retain the very same producer waits.
         if not staged:
@@ -149,7 +171,7 @@ def _prefetch(order):
     """Prefetch immediately after the old version's actual last reader.
 
     First-use staging can block on the pinned ring: admit preceding compute
-    first, but don't leave the load stranded behind a blocking collective.
+    first, but don't strand the load behind a blocking collective or call.
     """
     resident, loads = {}, defaultdict(list)
     for i, task in enumerate(order):
@@ -159,7 +181,7 @@ def _prefetch(order):
             if prev is None or prev[0] != param:
                 pos = i
                 if prev is None:
-                    while pos and order[pos-1].kind == 'collective':
+                    while pos and order[pos-1].kind in ('collective', 'buffer_call'):
                         pos -= 1
                 else:
                     pos = prev[1] + 1
@@ -174,7 +196,8 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
     ranks = len(target.devices)
     sizes = [{s+2: size for s, size in enumerate(caps)} for _ in range(ranks)]
-    sites, windows, collectives = [], [[[] for _ in range(ranks)]], []
+    sites, windows, boundaries = [], [[[] for _ in range(ranks)]], []
+    collectives = calls = 0
 
     def check(rank, site):
         require(0 <= rank < ranks, f'expected CUDA rank 0..{ranks-1}')
@@ -192,15 +215,25 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
         physical = {s: p for p, s in mapping.items()}
         require(len(physical) == len(mapping), 'two parameters assigned to the same slot at one logical site')
         for op, rank, *args in group:
-            require(op == 'launch' or ranks > 1 and op in ('collective', 'fill'), f'unsupported CUDA command: {op}')
-            if op == 'collective':
-                index = rank  # ('collective', HCG ordinal), NOT a rank
-                require(index == len(collectives) < len(hcg), 'missing or out-of-order HCG group')
-                c = collective(index, hcg[index], ranks, target.width)
-                collectives.append(c)
+            require(op in ('launch', 'buffer_call') or ranks > 1 and op in ('collective', 'fill'),
+                    f'unsupported CUDA command: {op}')
+            if op in ('collective', 'buffer_call'):
+                index = rank  # site or HCG ordinal, NOT a rank
+                if op == 'collective':
+                    require(index == collectives < len(hcg), 'missing or out-of-order HCG group')
+                    c = collective(index, hcg[index], ranks, target.width)
+                    collectives += 1
+                    reads, writes = c.sends, c.recvs
+                    boundaries.append(Task(op, -1, (c,)))
+                else:
+                    require(type(index) is int and index == calls, 'missing or out-of-order buffer call site')
+                    reads, writes = args
+                    check_buffer_call(reads, writes, ranks)
+                    calls += 1
+                    boundaries.append(Task(op, -1, (index, reads, writes)))
                 for r in range(ranks):
-                    extent(r, c.sends[r])
-                    extent(r, c.recvs[r])
+                    extent(r, reads[r])
+                    extent(r, writes[r])
                 windows.append([[] for _ in range(ranks)])
                 continue
             task = Task(op, rank, tuple(args))
@@ -223,8 +256,8 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
                     else:
                         extent(rank, binding)
             windows[-1][rank].append(task)
-    require(len(collectives) == len(hcg), 'unsubmitted HCG groups')
-    order, terminal = _order(windows, collectives, bool(hcg) and target.transport == 'host_staged')
+    require(collectives == len(hcg), 'unsubmitted HCG groups')
+    order, terminal = _order(windows, boundaries, bool(hcg) and target.transport == 'host_staged')
     order = _prefetch(order)
 
     # A batch can consume a single-use FIFO edge, never an exported signal

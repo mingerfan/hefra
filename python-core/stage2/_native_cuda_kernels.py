@@ -555,7 +555,8 @@ def slot_schedule(readers, parameters, limit):
     return schedule, mappings, caps
 
 
-def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None):
+def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None,
+                    host_boundaries=False):
     """See the module docstring for the logical input and physical launch ABI."""
     planner = _Planner(context, word_bytes, v3=v3)
     fused = {} if fused_names is None else dict(fused_names)
@@ -573,7 +574,9 @@ def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3
             planner.external_site(kernels[i], bindings, external[i], grid, block, shared)
         else:
             planner.site(kernels[i], bindings, fused.get(i))
-            planner.fuse_down_add(groups)
+            # Logical device sites need not be adjacent in a mixed host/device program.
+            if not host_boundaries:
+                planner.fuse_down_add(groups)
         groups.append(tuple(planner.group))
-    require(groups, 'empty CUDA plan')
+    require(groups or host_boundaries, 'empty CUDA plan')
     return CudaPlan(tuple(planner.init), tuple(groups), planner.persist.peak, planner.scratch.peak)

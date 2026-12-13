@@ -81,10 +81,14 @@ def _fill(task, operands, affinity, wait):
     return execute.result
 
 
+def _ranked_views(operands, reads, writes):
+    return [operands[i].view(r, off, size) for spans in (reads, writes)
+            for i, (r, _, off, size) in enumerate(spans)]
+
+
 def _collective(group, operands, target, wait):
     n = len(operands)
-    views = [operands[i].view(r, off, size) for spans in (group.sends, group.recvs)
-             for i, (r, _, off, size) in enumerate(spans)]
+    views = _ranked_views(operands, group.sends, group.recvs)
     # HCG/HVM1's group completion covers every sender and receiver. Any
     # result is therefore sufficient, including for reuse of a remote send.
     call = _op('stream.cmd_collective', [*views, *([wait]*n)], [wait.type]*n,
@@ -158,6 +162,11 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
                                  spans=ir.ArrayAttr.get([span]), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
             elif task.kind == 'collective':
                 done[task] = _collective(task.args[0], operands, target, wait)
+            elif task.kind == 'buffer_call':
+                index, reads, writes = task.args
+                views = _ranked_views(operands, reads, writes)
+                done[task] = _op('stream.sync_buffer_call', [*views, wait], [tp], site_id=_integer(index),
+                                 operandSegmentSizes=ir.DenseI32ArrayAttr.get([len(reads), len(writes), 1])).result
             elif task.kind == 'fill':
                 done[task] = _fill(task, operands[r], compute[r], wait)
             else:

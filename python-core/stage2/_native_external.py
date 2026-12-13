@@ -18,6 +18,7 @@ from ..stage1._native_mlir import unpack
 from ._native_geometry import LaunchGeometry
 from ._native_math import require
 from ._native_wire import canonical_json
+from ._sync_host import SyncHostFunction, resolve_host
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
     if selectors is not None and not isinstance(selectors, Mapping):
         raise TypeError('kernel_bindings must map (semantic_id, contract_sha256) to selectors')
     externals, paths, images, names, ordinals, cuda_cache = {}, {}, {}, {}, {}, {}
+    host_paths, host_bindings = {}, {}
     affinity = flow.operation.attributes['flow.affinity']
     for view in list(_block(_host(flow)).operations):
         op = view.operation
@@ -107,6 +109,18 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
                           context.N, context.context_id, tuple(inspect_type(v.type) for v in inputs),
                           tuple(inspect_type(v.type) for v in outputs))
         kernel = select(call, target)
+        if type(kernel) is SyncHostFunction:
+            # Keep the SSA boundary opaque to device fusion. Never infer a host
+            # call from an incompatible device implementation or failed placement.
+            impl = resolve_host(kernel, inspect_type(inputs[0].type), context, target, fmt, host_paths, inputs[0].type)
+            binding = (impl.buffers, impl.image, impl.entry)
+            require(host_bindings.setdefault(impl.symbol, binding) == binding,
+                    f'{name}: conflicting host binding for {impl.symbol}')
+            # One implementation may serve different layouts/levels at distinct v2 sites.
+            key = f'host_site_{len(externals)}' if impl.buffers else 'host_' + impl.symbol
+            require(externals.setdefault(key, impl) == impl, f'{name}: conflicting host binding for {impl.symbol}')
+            op.attributes['hefra.host_binding'] = ir.StringAttr.get(key)
+            continue
         launch_affinity = affinity
         if target.backend == 'cuda':
             from ._external_cuda import CudaKernel, LocalCudaCall, resolve_cuda
@@ -139,6 +153,8 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
             value = _op('builtin.unrealized_conversion_cast', launch.results, [outputs[0].type]).result
             outputs[0].replace_all_uses_with(value)
         op.erase()
+    require(len({b[0] for b in host_bindings.values()}) <= 1,
+            'cannot mix legacy HOST_VIEW and borrowed buffer calls in one plan')
     return externals
 
 
