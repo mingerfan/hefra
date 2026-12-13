@@ -42,7 +42,7 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 
 ### 将手写核链接进 `.hefra`
 
-研究态 `fhe.custom_call` 可以在 Stage 2 通过 Python `kernel_bindings` 选择作者预编译的 CPU `.so` 或单卡 CUDA `.cubin`。不需要改 CMake；部署时加载包内的核，不读取作者目录。支持范围、ABI 和示例见[外部核链接指南](docs/external-kernels.md)。
+研究态 `fhe.custom_call` 可以在 Stage 2 通过 Python `kernel_bindings` 逐调用点选择 `CpuKernel`、`CudaKernel` 或单设备完整密文的 `SyncHostFunction`。无需修改 CMake；设备放置错误不会回退到宿主，部署包内镜像时也不读取作者目录。支持范围、ABI 和示例见[外部核链接指南](docs/external-kernels.md)。
 
 ## 选择 MLIR 组件
 
@@ -148,11 +148,13 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 
 `hefra.dsl` 直接追踪原生 MLIR。`hefra compile model.py --stage1-only -o model.s1` 生成 `program.rns.mlirbc`；
 `hefra compile model.s1 --target cpu --param-store params -o model.hefra` 生成内嵌 CPU ELF 的 HDS1/HVM1 包；
-传入 `--plan targets/<1x_a800_pcie|1x_v100_pcie|2x_v100_pcie|3x_v100_pcie>.toml` 可离线编译单卡或多卡自描述 CUDA `.hefra`（内嵌 `HCK1` + `HDS1` v3 + `HCG1` 集合通信表与异步三队列调度；不会把 CUDA 或多设备请求静默回退到 CPU，也不将 `p2p` 降级为 `host_staged`）。含 KeySwitch 的模型须用 `--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
-`hefra inspect model.hefra --json` 可在不加载 ELF / cubin 的情况下查看包目录与元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
+传入 `--plan targets/<1x_a800_pcie|1x_v100_pcie|2x_v100_pcie|3x_v100_pcie>.toml` 可离线编译单卡或多卡自描述 CUDA `.hefra`。不会把 CUDA 或多设备请求静默回退到 CPU，也不将 `p2p` 降级为 `host_staged`。含 KeySwitch 的模型须用 `--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
+异步 CUDA 计划内嵌 `HCK1` 和 `HDS1`，多卡按需带 `HCG1` 集合通信表。调度描述去重能节省空间或原表超过 v3 容量时，编译器会选择 HDS1 v4；部署 v4 包前须先更新 Runtime。`hefra inspect model.hefra --json` 无需加载 ELF / cubin，即可查看逻辑调度点数、存储的描述数及表大小等元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
 旧的 `hefra.single_track` S0 Python demo 已退役；新编译请走 `hefra.stage1` / `hefra.stage2` 或上述 CLI。本次清理不改变 C++ runtime 的旧包读取支持。
 
 B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`）全部走单轨原生 MLIR → `.hefra` → C++ HVM1（`--backend plain|cpu|cuda --target targets/... --cache-dir ...`），并支持经由 `tests/test_m2_multigpu_golden.py --export-multigpu / --verify-exported` 在离线无编译器、无 `numpy` 的多卡主机上以纯系统 `python3 -IS` + 独立 CUDA `libhefra_runtime.so` 验证。
+
+单卡异步和多卡 CUDA 共用[物理 Stream → HAL → VM 调度](docs/roadmap/v0/03-lowering-spec.md)（§3.4）。`compile_stage2(..., ir_dump_dir=...)` 可查看实际提交依赖。Session 的 P2P 集合通信可在 GPU 完成前返回；`host_staged` 仍阻塞提交线程，编译器会先提交安全的独立计算。多卡验收可用 `--m2-ranks 4 8 --m2-compute` 导出独立计算与广播案例，验证时加 `--repeat 7 --report-json results.json` 记录预热后的样本和中位数。静态依赖允许并行不代表真机必然重叠，见[复测命令、时间线和新旧对照](docs/handoffs/cuda-async-scheduling.md)。
 
 - **无 MLIR 层**：不设置 `HEFRA_TEST_NATIVE`。Oracle、硬件配置、缓存、CLI 参数/路径、打包及单轨静态守卫无需构建 LLVM。
 - **原生编译器层**：初始化后运行默认 Profile，设置 `HEFRA_TEST_NATIVE=1`；验证真实 Dialect/Pass、Stage 1 字节码、CPU/CUDA/多卡离线 AOT 和原生 VM 结果。

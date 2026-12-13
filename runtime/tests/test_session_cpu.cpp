@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -312,15 +313,21 @@ HefraSessionStats stats(const Session &s) {
   return st;
 }
 void test_many_sites(const Bytes &elf) {
-  constexpr int64_t count = 129;
+  // The range after the first site must itself exceed v2's 16384 limit.
+  constexpr int64_t count = 16386;
   std::vector<Site> sites;
   for (int64_t i = 0; i < count; ++i) {
-    // Distinct destination lengths carry expected results 1..129. The addend
+    // Distinct destination lengths carry expected results 1..count. The addend
     // is the zero word immediately beyond the longest span; queues alternate.
     sites.push_back(advance(0, 8 * (i + 1), 0, 8 * count));
     sites.back().queue = uint32_t(i % 2);
   }
   ScheduledBundle bundle{elf, {single, range}, schedule(sites)};
+  bundle.plan.replace(bundle.plan.find("2048"), 4, "262144");
+  bundle.wire[4] = 2;
+  Bytes rejected;
+  check(bundle.encode(rejected).code, "accepted oversized HDS1 v2 schedule");
+  bundle.wire[4] = 1;
   Approved a(bundle);
   a.opts.bundle_sha256 = nullptr;
   a.reject("opened HDS1 without trusted digest");
@@ -343,7 +350,7 @@ void test_many_sites(const Bytes &elf) {
   auto st = stats(s);
   check(st.dispatch_submissions == count && st.invocations_completed == 2 && !st.quarantined,
         "incorrect HDS1 range accounting");
-  // The final site expects exactly 129, not 130. This negative control also
+  // The final site expects exactly count, not count+1. This negative control also
   // catches a no-op dispatcher that only updates the submission counter.
   check(invoke(s, 0, {count - 1}).code, "replayed final step without detecting wrong result");
   // A range that starts at site 1 on a fresh (zero) accumulator fails on
@@ -352,6 +359,65 @@ void test_many_sites(const Bytes &elf) {
   s = fresh.open();
   check(invoke(s, 1, {1, count - 1}).code && stats(s).dispatch_submissions == 1,
         "dispatch_range did not stop at the first failed kernel");
+}
+void test_indexed_sites(const Bytes &elf) {
+  // Each advance checks the *new* accumulator against its span length / 8.
+  // ABCABC therefore admits C,A,B from zero, not A,B,C or a sorted batch.
+  const auto records = schedule({advance(0, 16, 0, 64), advance(0, 24, 0, 64),
+                                 advance(0, 8, 0, 64), writer(0, 0)}, baseline, 3);
+  constexpr int64_t n = 300000;
+  std::vector<uint32_t> ids{0, 1, 2, 0, 1, 2, 3, 3};
+  ids.resize(n, 2);
+  ids[n - 2] = 0;
+  ids.back() = 1; // another C,A,B at the very end
+  ScheduledBundle bundle{elf, {single, range, c1, read, {"hal.dispatch_range_async", 4, 0},
+                               {"hal.dispatch_async_c1", 4, 0}}, text("HDS1")};
+  auto &wire = bundle.wire;
+  wire.reserve(32 + records.size() - 24 + 4 * ids.size());
+  le(wire, 4, 4);
+  le(wire, 0, 4);
+  le(wire, n, 4);
+  le(wire, baseline, 8);
+  le(wire, 4, 4);
+  le(wire, records.size() - 24, 4);
+  wire.insert(wire.end(), records.begin() + 24, records.end());
+  for (auto id : ids) le(wire, id, 4);
+  Approved a(bundle);
+  HefraVerifiedBundle *v;
+  must(hefra_bundle_verify(a.file.data(), a.file.size(), 0, &v));
+  auto table = hefra::rt::dispatch_table(*v, 2);
+  check(table && table->version == 4 && table->sites.size() == 4 && table->schedule == ids,
+        "HDS1 v4 lost or expanded its dictionary");
+  hefra_bundle_destroy(v);
+
+  auto reject = [&](unsigned fn, std::initializer_list<int64_t> args, const char *why) {
+    auto s = a.open();
+    check(invoke(s, fn, args).code == HEFRA_STATUS_VERIFICATION_FAILED && !stats(s).dispatch_submissions, why);
+  };
+  reject(1, {5, 2}, "submitted prefix before dynamic site in indexed range");
+  reject(1, {8, 16385}, "accepted oversized indexed sync range");
+  reject(4, {8, 262145, 0, 1}, "accepted oversized indexed async range");
+  reject(4, {n - 1, 2, 0, 1}, "indexed range overran schedule");
+
+  auto s = a.open();
+  Bytes{}.swap(a.file); // neither descriptors nor indices may borrow the bundle
+  auto check_result = [&](uint64_t submissions) {
+    int64_t result = -1;
+    must(invoke(s, 3, {0, 0}, &result));
+    check(result == 3 && stats(s).dispatch_submissions == submissions, "wrong indexed dispatch result/count");
+  };
+  must(invoke(s, 1, {2, 3}));
+  check_result(3);
+  must(invoke(s, 2, {7, 1})); // reset to 1, then A,B as individual calls
+  must(invoke(s, 0, {3}));
+  must(invoke(s, 0, {4}));
+  must(invoke(s, 2, {7, 0})); // same descriptor, different dynamic value
+  must(invoke(s, 1, {n - 3, 3}));
+  must(invoke(s, 5, {6, 0, 0, 1}));
+  must(invoke(s, 4, {n - 3, 3, 0, 1}));
+  check_result(14);
+  check(invoke(s, 2, {7, 3}).code && stats(s).dispatch_submissions == 14,
+        "reused descriptor bypassed dynamic length check");
 }
 void test_site_contracts(const Bytes &elf) {
   // Two distinct sites of ordinal 0: identical native ABI, different spans
@@ -417,7 +483,7 @@ void test_bad_schedules(const Bytes &elf) {
   };
   constexpr size_t site = 24, span = site + 56;
   corrupt(0, 'X', "accepted wrong HDS1 magic");
-  corrupt(4, 4, "accepted unknown HDS1 version");
+  corrupt(4, 5, "accepted unknown HDS1 version");
   corrupt(8, 1, "accepted HDS1 flags");
   corrupt(12, 0, "accepted empty HDS1");
   corrupt(16, wire[16] ^ 1, "accepted unknown HDS1 CPU profile");
@@ -539,6 +605,74 @@ void test_mounts_only(const Bytes &elf) {
   auto st = stats(s);
   check(result == 4 && st.file_bytes_read == 8 && st.parameter_loads == 1 && st.dispatch_submissions == 1,
         "HDS1 dispatch did not consume mounted parameter");
+}
+void test_typed_aliases(const Bytes &elf) {
+  ScheduledBundle b{elf, {load, read}, schedule({writer(0, 0)})};
+  replace_field(b.plan, "\"residue_format\"", "\"param_index_id\":9,\"residue_format\"");
+  replace_field(b.plan, "\"staging_chunk_bytes\":\"0\",\"staging_chunks\":0",
+                "\"staging_chunk_bytes\":\"8\",\"staging_chunks\":1");
+  // 0.5 at scale 2^40 and 0.25 at scale 2^41 have the same nonzero DC coefficient.
+  constexpr int64_t coeff = INT64_C(1) << 39;
+  const std::string first =
+      R"({"byte_length":"8","content_id":"22f23252fcd4f43ed48d75ca5e7323df657fbff031410740d914a01433e7580f",)"
+      R"("context_id":"ctx","encoder_convention":"enc","scale_bits":"4270000000000000","scope":"coeff",)"
+      R"("slot_bytes":"8","slot_order":"natural","spans":[{"byte_length":"8","dst_byte_offset":"0","src_byte_offset":"0"}]})";
+  auto second = first;
+  replace_field(second, "4270000000000000", "4280000000000000");
+  auto placed = second;
+  replace_field(placed, "\"slot_bytes\":\"8\"", "\"slot_bytes\":\"16\"");
+  replace_field(placed, "\"dst_byte_offset\":\"0\"", "\"dst_byte_offset\":\"8\"");
+  auto index = [](const std::string &entries) {
+    return text("{\"entries\":[" + entries + R"(],"feature_bits":"0","residue_format":"canonical_u64_le","version":1})");
+  };
+  auto plan = index(first + "," + placed);
+  auto catalog = index(second + "," + first); // independent order and destination layout
+  Bytes manifest;
+  must(serialize({section(9, 25, catalog)}, manifest));
+  auto close_file = [](FILE *f) { std::fclose(f); };
+  std::unique_ptr<FILE, decltype(close_file)> tmp(std::tmpfile(), close_file);
+  check(tmp && std::fwrite(&coeff, sizeof(coeff), 1, tmp.get()) == 1 && !std::fflush(tmp.get()),
+        "cannot create shared parameter fixture");
+  auto path = "/proc/self/fd/" + std::to_string(fileno(tmp.get()));
+  HefraSessionMount mounts[]{{path.c_str(), 1, HEFRA_FORMAT_I64_LE}, {path.c_str(), 0, HEFRA_FORMAT_I64_LE}};
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, manifest.data(), manifest.size(), 25, 2, mounts};
+  Approved a(b, {section(9, 9, plan)});
+  a.opts.deployments = &d;
+  a.opts.deployment_count = 1;
+  std::swap(mounts[0], mounts[1]);
+  a.reject("accepted swapped trusted scales");
+  std::swap(mounts[0], mounts[1]);
+  mounts[1].manifest_entry = 1;
+  HefraSession *invalid;
+  check(a.open(&invalid).code == HEFRA_STATUS_VERIFICATION_FAILED && !invalid,
+        "did not check the second trusted descriptor against its plan entry");
+  mounts[1].manifest_entry = 0;
+  mounts[1].binding_format = HEFRA_FORMAT_RAW_BYTES;
+  a.reject("accepted wrong binding format for shared content");
+  mounts[1].binding_format = HEFRA_FORMAT_I64_LE;
+  mounts[1].immutable_path = "/proc/self/fd/-1";
+  a.reject("shared content bypassed the second trusted path");
+  mounts[1].immutable_path = path.c_str();
+  auto s = a.open();
+  unsigned handles = 0;
+  for (const auto &fd : std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(fd.path(), path, ec)) ++handles;
+  }
+  check(handles == 2, "expected one fixture fd and one shared read-only fd");
+  tmp.reset();
+  HefraSessionInspection info{};
+  must(hefra_session_inspect_full(s.get(), &info));
+  check(!info.validation_bytes_read && !info.stats.file_bytes_read && info.stats.slot_bytes == 24,
+        "shared mount read payload or used catalog slot layout");
+  for (int64_t i : {0, 1}) {
+    must(invoke(s, 0, {i}));
+    int64_t result = -1;
+    must(invoke(s, 1, {2 + i, 8 * i}, &result));
+    check(result == coeff, "incorrect shared coefficient or destination span");
+  }
+  auto st = stats(s);
+  check(st.file_bytes_read == 16 && st.parameter_loads == 2, "wrong shared transfer accounting");
 }
 // No GPU, driver or native code needed to check the packed HCK1 reader.
 void test_hck1() {
@@ -700,10 +834,12 @@ int main(int argc, char **argv) {
     test_hcl1(elf);
     test_hck1();
     test_many_sites(elf);
+    test_indexed_sites(elf);
     test_site_contracts(elf);
     test_bad_schedules(elf);
     test_native_link(elf);
     test_mounts_only(elf);
+    test_typed_aliases(elf);
     test_persistent(elf);
     test_physical_slots(elf);
     return 0;

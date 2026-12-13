@@ -1,81 +1,16 @@
-"""Schedule single-rank physical CUDA launches and parameter loads in Stream SSA."""
-from dataclasses import dataclass, field
-
+"""Materialize the physical CUDA schedule as ranked Stream SSA."""
 from ..mlir import ir
+from . import _hds
+from ._native_async_schedule import schedule
 from ._native_cuda_kernels import _PERSISTENT
 from ._native_hw import cuda_queue_count
 from ._native_math import require
-from ._native_mlir import _constant, _integer, _op
-from ._native_stream import _function
-
-
-@dataclass(slots=True)
-class _Batch:
-    first: int                       # global HDS site index (after the init prefix)
-    count: int = 0
-    read_slots: set = field(default_factory=set)
-    loads: list = field(default_factory=list)     # (slot, parameter, replacing) to submit before compute
-    waits: list = field(default_factory=list)     # freshly required slots at this compute batch
-
-
-def _launch(command, target):
-    # plan_rank_sites(G=1) expands even ModUp into launches. Fills and
-    # collectives in the ranked planner are not dispatches and cannot be elided.
-    require(command and command[0] == 'launch', f'unsupported single-rank CUDA command: {command[:1]}')
-    _, rank, site = command
-    require(rank == 0, 'single-rank Stream schedule requires CUDA rank 0')
-    require(site.shared <= target.limits.shared_mem_per_block, 'CUDA launch exceeds shared memory capacity')
-    return site
-
-
-def _batches(groups, init, mappings, target, parameters, caps):
-    sites = [(True, _launch(cmd, target), 0, 0) for cmd in init]
-    init_order = [('hal.dispatch_range_async', 0, len(sites), 0, 1)] if sites else []
-    sizes = {2 + slot: n for slot, n in enumerate(caps)}
-    batches, resident = [], {}  # slot -> (parameter, batch containing its last actual read)
-    for group, mapping in zip(groups, mappings, strict=True):
-        physical = {s: p for p, s in mapping.items()}
-        require(len(physical) == len(mapping), 'two parameters assigned to the same slot at one logical site')
-        for cmd in group:
-            site = _launch(cmd, target)
-            slots = set()
-            for r, _, off, n in site.bindings:
-                if 2 <= r < _PERSISTENT:
-                    s = r - 2
-                    require(s < len(caps) and s in physical, f'missing CUDA parameter mapping or allocation for slot {s}')
-                    p = physical[s]
-                    require(0 <= p < len(parameters) and off + n <= parameters[p]['byte_length'] <= caps[s],
-                            f'parameter or CUDA binding exceeds slot {s} extent')
-                    slots.add(s)
-                else:
-                    # Only the inference footprint is needed to describe these
-                    # views; allocation at runtime uses the actual HDS capacities.
-                    sizes[r] = max(sizes.get(r, 0), off + n)
-
-            fresh = sorted(s for s in slots if s not in resident or resident[s][0] != physical[s])
-            if fresh or not batches:
-                batches.append(_Batch(len(sites)))
-            i = len(batches) - 1
-            batch = batches[i]
-            batch.count += 1
-            batch.read_slots.update(slots)
-            batch.waits.extend(fresh)
-            for s in fresh:
-                # As in schedule_async: submit a replacement right after the
-                # former occupant's LAST reader, not at the next reader. A free
-                # slot can be loaded immediately before its first reader with
-                # no compute dependency at all.
-                prev = resident.get(s)
-                submit = i if prev is None else prev[1] + 1
-                batches[submit].loads.append((s, physical[s], prev is not None))
-            for s in slots:
-                resident[s] = (physical[s], i)
-            sites.append((False, site, 0, 0))
-    return sites, batches, sizes, init_order
+from ._native_mlir import _block, _constant, _host, _integer, _op
+from ._native_stream import _function, lower_tensor_transfer
 
 
 class _Operands:
-    """Share physical views and scalar constants across all launches in the host."""
+    """Share physical views and scalar constants across launches on one rank."""
     def __init__(self, owner, sizes):
         self.owner = owner
         self.index, self.i64 = ir.IndexType.get(), ir.IntegerType.get_signless(64)
@@ -113,14 +48,17 @@ def _execute(batch, sites, operands, affinity, wait):
     # Populate constants/views in the host and capture each distinct value
     # just once per isolated region, regardless of the number of dispatches.
     calls, captures = [], {}
-    for j in range(batch.first, batch.first + batch.count):
+    first, count = batch.args
+    for j in range(first, first + count):
         site = sites[j][1]
         args = operands.dispatch(site)
         captures.update(dict.fromkeys(args))
         calls.append((site, args))
+    slots = sorted(batch.slots)
     execute = _op('stream.cmd_execute', [wait, *captures], [wait.type], regions=1, affinity=affinity,
-                  **{'hefra.first': _integer(batch.first, 32), 'hefra.count': _integer(batch.count, 32),
-                     'hefra.read_slots': ir.DenseI32ArrayAttr.get(sorted(batch.read_slots))})
+                  **{'hefra.first': _integer(first, 32), 'hefra.count': _integer(count, 32),
+                     'hefra.read_slots': ir.DenseI32ArrayAttr.get(slots),
+                     'hefra.read_params': ir.DenseI32ArrayAttr.get([batch.slots[s] for s in slots])})
     block = ir.Block.create_at_start(execute.regions[0], [v.type for v in captures])
     local = dict(zip(captures, block.arguments, strict=True))
     with ir.InsertionPoint(block):
@@ -133,42 +71,129 @@ def _execute(batch, sites, operands, affinity, wait):
     return execute.result
 
 
-def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None):
-    """Return the scheduled inference module, global HDS sites, and initializer order.
+def _fill(task, operands, affinity, wait):
+    r, off, size, value = task.args
+    dst = operands.roots[r]
+    execute = _op('stream.cmd_execute', [wait, dst], [wait.type], regions=1, affinity=affinity)
+    body = ir.Block.create_at_start(execute.regions[0], [dst.type])
+    with ir.InsertionPoint(body):
+        _op('stream.cmd_fill', [body.arguments[0]], dst_offset=_integer(off), length=_integer(size), pattern=_integer(value))
+    return execute.result
 
-    Called in the active MLIR context/location after rank and slab binding. Only
-    the actual launches read slots; a logical group's mapping is not a read set.
+
+def _ranked_views(operands, reads, writes):
+    return [operands[i].view(r, off, size) for spans in (reads, writes)
+            for i, (r, _, off, size) in enumerate(spans)]
+
+
+def _collective(group, operands, target, wait):
+    n = len(operands)
+    views = _ranked_views(operands, group.sends, group.recvs)
+    # HCG/HVM1's group completion covers every sender and receiver. Any
+    # result is therefore sufficient, including for reuse of a remote send.
+    call = _op('stream.cmd_collective', [*views, *([wait]*n)], [wait.type]*n,
+               operandSegmentSizes=ir.DenseI32ArrayAttr.get([n, n, n]),
+               op=ir.StringAttr.get(group.name), domain=ir.FlatSymbolRefAttr.get(target.domain_id),
+               seq_id=_integer(group.index), **{'hefra.root': _integer(group.root),
+               'hefra.elem_format': ir.StringAttr.get(f'canonical_u{8*target.width}_le')})
+    return call.results[0]
+
+
+def _init_ranges(init):
+    # Slot 1 is private to the initializer; each subsequent chunk waits
+    # for the entire previous submission before replacing its signal.
+    first = size = 0
+    for i, (_, _, site) in enumerate(init):
+        cost = _hds.record_bytes(site)
+        if i - first == _hds.MAX_ASYNC_RANGE or size + cost > _hds.MAX_BYTES:
+            yield ('hal.dispatch_range_async', first, i-first, int(first != 0), 1)
+            first, size = i, 0
+        size += cost
+    if first < len(init):
+        yield ('hal.dispatch_range_async', first, len(init)-first, int(first != 0), 1)
+
+
+def placed_transfer_stream(flow, placements, target):
+    """Lower a verified transfer-only Flow region after rank-local allocation.
+
+    This is a physical lowering entry, not the logical RNS planner: callers
+    supply the allocated SSA views. Never skip an unsupported producer.
     """
-    require(target.backend == 'cuda' and target.devices == (target.device,), 'expected a single-rank CUDA target')
+    flow.operation.verify()
+    ops = [v.operation for v in _block(_host(flow)).operations]
+    require(len(ops) >= 2 and ops[-1].name == 'func.return', 'expected a nonempty Flow transfer program')
+    group, records = [], []
+    for op in ops[:-1]:
+        lower_tensor_transfer(op, placements, target, group, records)
+    stream, _, _ = scheduled_stream([group], [], [{}], target, [], [], hcg=records)
+    return stream, records
+
+
+def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=()):
+    """Emit the actual, post-packing inference program, plus HDS and initializer."""
+    require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
     queues = cuda_queue_count(target)
     if copy_queue is None:
         copy_queue = int(queues > 1)
     require(type(copy_queue) is int and 0 <= copy_queue < queues, 'unavailable CUDA copy queue')
-    sites, batches, sizes, init_order = _batches(groups, init, mappings, target, parameters, caps)
-
+    batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg)
+    require(len(sites) <= _hds.MAX_SCHEDULE_SITES, 'too many HDS1 schedule sites')
+    init_order = list(_init_ranges(init))
     module = ir.Module.create()
-    with ir.InsertionPoint(module.body):
-        host = _function('infer', [], [])
-    owner = ir.FlatSymbolRefAttr.get(target.device)
-    compute, copy = (ir.Attribute.parse(f'#flow.device_affinity<{owner}, [{q}]>') for q in (0, copy_queue))
     tp = ir.Type.parse('!stream.timepoint')
-    with ir.InsertionPoint(ir.Block.create_at_start(host.regions[0])):
-        operands = _Operands(owner, sizes)
-        start = done = _op('stream.timepoint_immediate', results=[tp]).result
-        ready = {}
-        for batch in batches:
-            for s, p, replacing in batch.loads:
+    owners = [ir.FlatSymbolRefAttr.get(name) for name in target.devices]
+    # Host input uploads are a real dependency, unlike the immediate
+    # timepoint for loading a free slot. Never infer this edge in HAL.
+    inputs = [tp]
+    with ir.InsertionPoint(module.body):
+        host = _function('infer', inputs, [])
+    host.attributes['hefra.devices'] = ir.ArrayAttr.get(owners)
+    compute, copy = ([ir.Attribute.parse(f'#flow.device_affinity<{owner}, [{q}]>') for owner in owners]
+                     for q in (0, copy_queue))
+    body = ir.Block.create_at_start(host.regions[0], inputs)
+    with ir.InsertionPoint(body):
+        operands = [_Operands(owner, size) for owner, size in zip(owners, sizes, strict=True)]
+        start = _op('stream.timepoint_immediate', results=[tp]).result
+        done = {None: body.arguments[0]}
+        joins = {}
+
+        def join(deps):
+            waits = tuple(done[d] for d in deps)
+            if not waits:
+                return start
+            if len(waits) == 1:
+                return waits[0]
+            if waits not in joins:
+                joins[waits] = _op('stream.timepoint_join', waits, [tp]).result
+            return joins[waits]
+
+        for task in batches:
+            r, wait = task.rank, join(task.waits)
+            if task.kind == 'load':
+                s, p = task.args
                 param = parameters[p]
                 span = ir.ArrayAttr.get([_integer(n) for n in (0, param['byte_length'], 0)])
-                ready[s] = _op('stream.param_load', [operands.roots[2 + s], done if replacing else start], [tp],
-                               scope=ir.StringAttr.get(param['scope']), key=ir.StringAttr.get(param['key']),
-                               spans=ir.ArrayAttr.get([span]), copy_affinity=copy, **{'hefra.param': _integer(p, 32)}).result
-            waits = [ready[s] for s in batch.waits]
-            if done != start or not waits:
-                waits.insert(0, done)
-            wait = waits[0] if len(waits) == 1 else _op('stream.timepoint_join', waits, [tp]).result
-            done = _execute(batch, sites, operands, compute, wait)
-        _op('stream.timepoint_await', [done])
+                done[task] = _op('stream.param_load', [operands[r].roots[2 + s], wait], [tp],
+                                 scope=ir.StringAttr.get(param['scope']), key=ir.StringAttr.get(param['key']),
+                                 spans=ir.ArrayAttr.get([span]), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
+            elif task.kind == 'transfer':
+                index, t = task.args
+                views = [operands[rank].view(root, off, size) for rank, (root, _, off, size), _ in t.accesses()]
+                done[task] = _op('stream.resource_transfer', [*views, wait], [tp], src_affinity=compute[t.src],
+                                 dst_affinity=compute[t.dst], route=ir.StringAttr.get(target.transport),
+                                 **{'hefra.transfer_id': _integer(index)}).result
+            elif task.kind == 'collective':
+                done[task] = _collective(task.args[0], operands, target, wait)
+            elif task.kind == 'buffer_call':
+                index, reads, writes = task.args
+                views = _ranked_views(operands, reads, writes)
+                done[task] = _op('stream.sync_buffer_call', [*views, wait], [tp], site_id=_integer(index),
+                                 operandSegmentSizes=ir.DenseI32ArrayAttr.get([len(reads), len(writes), 1])).result
+            elif task.kind == 'fill':
+                done[task] = _fill(task, operands[r], compute[r], wait)
+            else:
+                done[task] = _execute(task, sites, operands[r], compute[r], wait)
+        _op('stream.timepoint_await', [join(terminal)])
         _op('func.return')
     module.operation.verify()
     return module, sites, init_order

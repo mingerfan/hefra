@@ -56,7 +56,7 @@
 | :--- | :--- | :--- |
 | `fhe.const_raw` | `() {raw_id: StringAttr, sha256: StringAttr, shape: ...} -> tensor<Sxf64>` | 离线大型明文权重声明（携带内容摘要；仅存在于 Stage 1 前半段，在 `convert-fhe-to-rns` 时转为 `rns.raw_ref` 后彻底消失） |
 | `fhe.encode` | `(%raw: tensor<Sxf64>) {level: i32?, scale: f64?} -> !fhe.pt` | 显式明文编码。规划前 `level/scale` 可留空由规划器按确定性 `RN64` 反解；共享 `encode` 按消费点克隆去重 |
-| `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 多项式求值原语（v0 展开为带精确系数表的明文加乘序列） |
+| `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 按次数升序给出非空有限 `f64` 系数，直接求 $\sum_i c_i T_i(x)$ 或 $\sum_i c_i x^i$。`domain` 为有限严格递增的区间标注，不隐式换元或裁剪输入 |
 | `fhe.nonlinear` | `(%x: !fhe.ct) {fn: StringAttr, profile: StringAttr, params: DictionaryAttr?, domain: [f64, f64]?} -> !fhe.ct` | **唯一规范非线性原语**（统一取代硬编码 `relu/gelu/exp/inv_sqrt`，Python DSL 仍保留 `fhe.relu(x)` 等语法糖；`fn` 标识数学目标，`profile` 绑定不可变注册配方，Pass 1.1 可展开为多段 `poly_eval` + 受检基础 `fhe` 算术子图并保留区间/误差分析记录，未知配方或未展开即拒编） |
 | `fhe.relin` | `(%in: !fhe.ct) -> !fhe.ct` | 重线性化（`ncomp: 3 -> 2`，`s² → s`） |
 | `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
@@ -65,6 +65,11 @@
 | `fhe.bootstrap` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | v0 预留 Op；无已验证分解时 Gate 1A 直接拒编 |
 | `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写任意 `bridge_to_rns`**） |
 | `fhe.custom_call` | `(%args: variadic<!fhe.ct\|!fhe.pt>) {callee: SymbolRefAttr, params: DictionaryAttr?} -> (!fhe.ct...)` | **FHE 层受契约黑盒调用**（供 Agent 隔离迭代自定义算法；FHE 源码不绑任何后端实现或设备；规划前须解析出完整 `#fhe.custom_contract`，规划后在 Pass 1.3 支持**路线 A：展开为标准 `rns.*`**，或**研究态 opt-in 路线 B：保留为逻辑占位 `rns.opaque_call`**） |
+
+**Python DSL 语法糖（不新增 IR 属性或 Op）**：
+
+- `fhe.poly_eval(x, coeffs, basis='chebyshev', domain=(lo, hi), normalize_domain=True)` 在求值前将 `[lo, hi]` 仿射映射到 `[-1, 1]`；`monomial` 同样支持。系数必须对应换元后的自变量。缺省 `normalize_domain=False`，即使传了自定义 `domain` 也仍在原输入上求值；省略 `domain` 或传 `None` 等价于 `(-1., 1.)`。
+- `fhe.exp(x, profile=...)` 与 `fhe.inv_sqrt(x, profile=...)` 分别生成 `fn="hefra.exp@1"` 与 `fn="hefra.inv_sqrt@1"` 的 `fhe.nonlinear`。两者都必须显式指定 `profile` 并由调用方通过 `compile_stage1(..., recipes=RecipeRegistry(...))` 提供配方，不提供默认拟合。
 
 ---
 
@@ -103,7 +108,7 @@
 | `rns.encode_ckks` | `(%raw: tensor<...>) -> !rns.pt<ctx, basis, ntt, scale>` | 统一表达**常量（源为 `rns.raw_ref`）与动态入参明文**的精确数学编码（`basis` 与正有限 `f64` `scale` 直接承载于返回类型）；Stage 1 仅冻结数学语义，不提前膨胀为 RNS 文件 |
 | `rns.pt_ref` | `() {pt_id: StringAttr, sha256: StringAttr, byte_len: i64} -> !rns.pt` | 仅用于确有的外部预编码明文输入（不再是离线常量的必经形态） |
 | `rns.evk_ref` | `() {key_name: StringAttr, kind, dir, galois_elt?, active_digits, basis} -> !rns.evk` | 声明引用外部 `@evk` 密钥在当前层的合法逻辑视图（Stage 2 按布局展开为多 Span 切片） |
-| `rns.opaque_call` | `(%args: variadic<!rns.ct\|!rns.pt\|!rns.evk>) {callee: StringAttr, contract_sha256: StringAttr, params: DictionaryAttr?} -> (!rns.ct...)` | **研究态 opt-in 逻辑黑盒导入**（`fhe.custom_call` 路线 B 在 Stage 1 落盘的唯一形态：全部端口已冻结具体有序 `#rns.basis`、`domain`、`ncomp`、精确 `scale_bits` 及显式 `%evk`，**零 `flow.*`/路径/SM/设备信息**；Gate 1B 核验契约摘要与授权，Stage 2 链接至 `flow.extern_kernel`；缺失 provider 或非研究态 fail-closed 拒编） |
+| `rns.opaque_call` | `(%args: variadic<!rns.ct\|!rns.pt\|!rns.evk>) {callee: StringAttr, contract_sha256: StringAttr, params: DictionaryAttr?} -> (!rns.ct...)` | **研究态 opt-in 逻辑黑盒导入**（`fhe.custom_call` 路线 B 在 Stage 1 落盘的唯一形态：全部端口已冻结具体有序 `#rns.basis`、`domain`、`ncomp`、精确 `scale_bits` 及显式 `%evk`，**零 `flow.*`/路径/SM/设备信息**；Gate 1B 核验契约摘要与授权，Stage 2 按调用点选择 `flow.extern_kernel` 或显式同步宿主实现；缺失 provider 或非研究态 fail-closed 拒编） |
 
 ---
 
@@ -134,7 +139,7 @@
 | `flow.param.ref` | `() {scope: "raw"\|"coeff"\|"pt"\|"evk", key, format?, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**、显式物理格式与 4 类参数 scope：按活动坐标 `(digit_id, target_prime_id, comp)` 生成并合并连续 Span（传统“Q 前缀 + P 尾部”为其特例快路，同时天然兼容双素数与非嵌套基） |
 | `flow.encode_plain` | `(%raw: tensor<...>) {basis: #rns.basis, scale: f64, dist_layout: Attr?, is_const: bool} -> tensor<...>` | 纯值语义逻辑编码节点：结果携带多卡 `dist_layout`（标记各卡负责的 `Q_slice`），延迟至 `stream` 层决定具体物化路线（`offline_rns / coeff_gpu / online_gpu`）；动态输入（`is_const=false`）只能走在线编码 |
 | `flow.ext_call` | `flow.ext_call @bench_foo(%args...) {side_effect: "none"\|"io"} -> (%outs...)` | **v0 仅同步宿主 C++ 外调**（由独立宿主编排层引入，收发普通主机标量/张量） |
-| `flow.tensor.transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 显式跨卡/主机搬运（含已规划的传输路线） |
+| `flow.tensor_transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 两个不同设备间的等类型搬运；可知的生产者放置必须与源设备一致 |
 | `flow.dist.split` / `gather` / `reshard` | `(%in) {src_layout, dst_layout} -> tensor<...>` | 在多卡分布布局间做显式切分/拼装/重分布（Verifier 检查下标覆盖且不交叠） |
 | `flow.collective` | `(%in) {op: "broadcast"\|"all_gather"\|"p2p"\|"all_reduce_mod"\|"reduce_scatter_mod", domain, seq_id, basis?, elem_format, acc_width: i32?} -> tensor<...>` | **严格逻辑坐标对齐的带类型多卡通信**：`all_reduce_mod` 仅在 Verifier 按所选归约位宽 $W$ 与实际素数（含 $P$）重算证明 $\sum_r (m-1) \le 2^W-1$ 时下沉为对应位宽的 `ncclSum` + 本地 `mod_reduce`（`u32` 存 30-bit 超过 4 卡时可扩宽到 `u64` 归约再回窄），否则下沉为分块 `all_gather` + 本地模加 |
 
@@ -159,10 +164,11 @@
 | :--- | :--- | :--- |
 | 显存与静态打包 | `stream.resource.alloc` / `dealloc` / `pack` / `subview` | 每个资源带 `owner_device`、`alloc_id`、`checked_abs_offset`、`length`；Arena 物理区间复用必须证明所有旧读/写 happens-before 新写（或显式插依赖边）；打包后仅消除 Arena `subview` 的物理释放（根 Arena/槽随 Session 生命周期管理，见 `03` 与 `04`） |
 | 显式目标槽预取 | `stream.param.load(%dst_slot, %await_tp) {scope, key, spans, copy_affinity} -> !stream.timepoint` | **显式接收目标槽 `%dst_slot` 与 `%await_tp`**（必须 join 该槽上一轮所有读者完成点才允许覆写！）；支持多 Span 搬运 |
-| 跨卡传输 | `stream.resource.transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | `host_staged` 路线明确降为 `D2H -> host_chunk_ready -> H2D` 两段异步拷贝，并保活 staging chunk 至 H2D 完成 |
+| 跨卡传输 | `stream.resource_transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | 两端为不同设备上等长非空的精确字节视图，owner 与 affinity 一致。`host_staged` 显式分块中转，H2D 完成后才能复用 pinned chunk |
 | 异步命令区域 | `stream.cmd.execute on(#affinity) await(%tp) with(...) { ... } -> !stream.timepoint` | 含 `stream.cmd.dispatch`（带完整 `grid/block/smem` 与只读/读写权限）、`copy`、`fill` |
-| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | **单进程多卡统一视图**：同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点，确保集中提交器按同一顺序成组 `ncclGroupStart/End` 发射 |
-| 同步宿主外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
+| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | 同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点。物理 Stream/HAL 另支持 `gather_limbs`：只向指定 root 收集一个密文分量的有效行，按全局 limb 顺序重排。非根接收及空发送为零长度。物理 `reduce_scatter_mod` 只从贡献者读取，在非空 Q 消费者上输出两个分量的本地 Q 和完整 P（逐项模加，不使用 NCCL）；不改变逻辑 `rns.ct` 类型。 |
+| 同步密文 Buffer 借用 | `stream.sync_buffer_call` → `hal.sync_buffer_call` | 物理 CUDA 调度中一次跨 rank 调用：各 rank 源、目的子区间与一个汇合时间点，返回一个完成时间点。`site_id` 指向 v2 布局；不引入黑盒内部传输。 |
+| 同步宿主视图外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
 | 时间点同步 | `stream.timepoint.immediate` / `join` / `await` | `join` 表示等待所有输入时间点全部完成（不同流各自保留项，不乱合并成一个标量） |
 
 ---
@@ -170,9 +176,9 @@
 ## 七、`hal` 与 `vm` Dialect（硬件抽象与极简 2 槽主控层）
 
 ### 7.1 `hal` Dialect（6 个核心对象 + ~20 个 Op）
-- **6 个核心对象**：`!hal.device`、`!hal.buffer`（含 `COLLECTIVE` 用途位）、`!hal.executable`、`!hal.command_buffer`（v0 明确为 one-shot 录制提交）、`!hal.fence`（独占事件池实现的单机本地向量时钟）、`!hal.channel`（单进程多卡 NCCL / 未来多机 SPMD 通道）。
+- **6 个核心对象**：`!hal.device`、`!hal.buffer`（含 `COLLECTIVE` 用途位）、`!hal.executable`、`!hal.command_buffer`（v0 明确为 one-shot 录制提交）、`!hal.fence`（独占事件池实现的单机本地向量时钟）、`!hal.channel`（单进程多卡 P2P 或显式 Host Staged；NCCL / 多机 SPMD 为未来路线）。
 - **Kernel 侧 4 个接口 Op**（在 `hal.executable.variant` 内供 Native Codegen 使用）：`hal.interface.binding.subspan`、`hal.interface.constant.load`（全 `uint64_t`）、`hal.interface.workgroup.{id,count,size}`。
-- **宿主编排 Op**：设备/通道查找、Buffer 分配/subspan、CommandBuffer 录制（`dispatch` 显式带 `grid/block/smem`、`copy`、`fill`）、`hal.device.queue.execute`、`hal.device.queue.param_load`、`hal.channel.collective_group`（成组提交多卡 NCCL）、`hal.fence.{create,join,await}`。
+- **宿主编排 Op**：设备/通道查找、Buffer 分配/subspan、CommandBuffer 录制（`dispatch` 显式带 `grid/block/smem`、`copy`、`fill`）、`hal.device.queue.execute`、`hal.device.queue.param_load`、`hal.channel_collective_group`（成组提交）、`hal.device_queue_transfer(%src, %dst, %wait) {route, transfer_id} -> !hal.fence`（`transfer_id` 是 HCG 表内的非负 i64 序号，源与目的必须是异卡等长视图）、`hal.fence.{create,join,await}`。
 
 ### 7.2 `vm` Dialect（仅 2 槽：`i64` + `!vm.ref<T>`，~25 个 Op）
 - **仅保留 2 种寄存器槽**：`i64`（所有整型、64 位素数、偏移、长度）和 `!vm.ref<T>`（带真正原子引用计数的对象句柄）。

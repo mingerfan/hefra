@@ -18,15 +18,15 @@ from .._native.ffi import (
     _Section, _Status, _U32, _U64, _View, _byte_ptr, _check, _check_view,
     _options, _read_result, _runtime, _session,
 )
-from . import _native_wire as wire
+from . import _hds, _native_wire as wire
 
 
 # Convenience policies, never implicit grants. User extensions require a
 # separate, explicit allowlist entry even when a plan imports them.
-CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.fill_rank', 'hal.copy_rank',
+CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.download_results', 'hal.fill_rank', 'hal.copy_rank',
                        'hal.fence_join', 'hal.fence_await', 'param.load_slot_async', 'hal.dispatch_async',
                        'hal.dispatch_range_async', 'param.load_slot_async_on')
-MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async')
+MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async', 'hal.transfer_async')
 
 
 class _SessionRank(ct.Structure):
@@ -90,6 +90,7 @@ def _library(runtime_lib=None):
     bind('hefra_session_invoke', _Status, _Handle, _U32, _P(_Args))
     bind('hefra_session_close', _Status, _Handle)
     bind('hefra_session_inspect_full', _Status, _Handle, _P(HefraSessionInspection))
+    bind('hefra_session_inspect_timing', _Status, _Handle, _P(_U64), _P(_U64))
     bind('hefra_session_destroy', None, _Handle)
     bind('hefra_vm_alloc_host_view', _Handle, _U32, _U32, _P(_I64), _P(_View))
     bind('hefra_vm_inspect_host_view', ct.c_int32, _Handle, _P(_View))
@@ -123,9 +124,13 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
         index = plan.get('param_index_id')
         entries = record(index, wire.PARAM_INDEX)['entries'] if index else []
         ordinal, nargs, degree = 0, None, None
-        if backend == 'cuda':
-            if not plan.get('dispatch_table_id'):
-                raise ValueError('scheduled CUDA execution requires an embedded HDS1 table')
+        if backend == 'cuda' or 'output_spans' in plan['resources']:
+            host_only = 'host_imports' in plan and (
+                'logical_ranks' not in plan['resources'] or plan.get('host_buffer_sites'))
+            communication_only = plan.get('collective_table_id') and plan['resources'].get('output_spans')
+            if not plan.get('dispatch_table_id') and not (
+                    not plan['exec_meta_ids'] and (host_only or communication_only)):
+                raise ValueError('scheduled execution requires an embedded HDS1 table')
             vm = section(plan['vm_code_id'], wire.CODE)
             header = ct.string_at(vm.data, min(vm.length, 1024))
             if len(header) < 8 or not header.startswith(b'HVM1'):
@@ -135,11 +140,16 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
             ordinal = int(header[5] == 0)
             # The export may reuse an input as the download shape template.
             nargs = _export_nargs(header, ordinal)
-            if 'logical_ranks' in plan['resources']:
+            if plan.get('host_buffer_sites'):
+                degree = plan['host_buffer_sites'][0]['degree']
+            if 'logical_ranks' in plan['resources'] and 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], wire.DISPATCH_TABLE)
                 # Borrow this already verified section only until handle destroy.
                 data = ct.cast(table.data, _P(ct.c_uint8 * table.length)).contents
-                degree = _scheduled_degree(memoryview(data).cast('B'))
+                compiled = _scheduled_degree(memoryview(data).cast('B'))
+                if degree and compiled and degree != compiled:
+                    raise ValueError('host call degree differs from CUDA modulus initializer')
+                degree = compiled or degree
         return plan, entries, ordinal, nargs, degree
     finally:
         if handle:
@@ -163,12 +173,12 @@ def _export_nargs(code, ordinal):
 
 def _scheduled_degree(table):
     # In the S3c static CUDA library init_mod(N,q) binds the ring degree.
-    # Read only verified v3 records. Never guess N from the flat word count:
-    # this is ambiguous and can silently exchange coefficients between limbs.
-    if unpack_from('<4sI', table) != (b'HDS1', 3):
-        raise ValueError('explicit CUDA domains require HDS1 v3')
-    off = 24
-    for _ in range(unpack_from('<I', table, 12)[0]):
+    # Runtime verified first-use order: scanning the v4 dictionary finds the
+    # same first initializer as the flat schedule, without expanding it.
+    version, _, descriptors, off = _hds.layout(table)
+    if version not in (3, 4):
+        raise ValueError('explicit CUDA domains require HDS1 v3 or v4')
+    for _ in range(descriptors):
         constants, bindings, flags = unpack_from('<III', table, off + 44)
         off += 56 + 48 * bindings
         length = table[off]
@@ -210,7 +220,13 @@ def _catalog(lib, directory, bundle, entries, index, residue_format):
         finally:
             if data_ptr:
                 lib.hefra_bundle_free(data_ptr)
-    return data, {(e['scope'], e['content_id']): i for i, e in enumerate(catalog)}
+    by_descriptor = {wire.parameter_identity(e): i for i, e in enumerate(catalog)}
+    if len(by_descriptor) != len(catalog):
+        raise ValueError('duplicate parameter descriptor in trusted manifest')
+    try:
+        return data, [by_descriptor[wire.parameter_identity(e)] for e in entries]
+    except KeyError as error:
+        raise RuntimeError('parameter descriptor missing from trusted manifest') from error
 
 
 def _attach_mounts(options, lib, bundle, digest, residue_format, mounts, directory, *, backend='cpu', cuda_uuids=None):
@@ -258,17 +274,21 @@ def _attach_mounts(options, lib, bundle, digest, residue_format, mounts, directo
     if entries or backend == 'cuda':
         options.deployment_count = 1
         options.deployments = ct.cast(ct.pointer(deployment), ct.c_void_p)  # keeps backing objects alive
-    return ordinal, roots, rank_count, transport, nargs, degree
+    output_bytes = tuple(int(v['byte_length']) for v in plan['resources'].get('output_spans', ()))
+    return ordinal, roots, rank_count, transport, nargs, degree, output_bytes
 
 
 def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, index, entries):
     explicit = dict(mounts) if mounts is not None else {}
     manifest, ordinals = _catalog(lib, directory, bundle, entries, index, residue_format)
     records = (_Mount * len(entries))()
+    unused = set(explicit)
     for i, e in enumerate(entries):
+        # Paths identify physical files; multiple logical entries may share one.
         identity = (e['scope'], e['content_id'])
         if identity in explicit:
-            path = explicit.pop(identity)
+            path = explicit[identity]
+            unused.discard(identity)
         elif directory is not None:
             # Scope and lowercase SHA are schema-validated. ContentStore only
             # stats the file: it never hashes/faults parameter payloads here.
@@ -278,11 +298,9 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
         path = os.fsencode(path)
         if not path or b'\0' in path:
             raise ValueError('mount path must be nonempty and NUL-free')
-        if identity not in ordinals:
-            raise ValueError(f'parameter missing from trusted manifest: {identity}')
-        records[i] = _Mount(path, ordinals[identity], wire.binding_format(e, residue_format))
-    if explicit:
-        raise ValueError(f'unused parameter mounts: {tuple(explicit)!r}')
+        records[i] = _Mount(path, ordinals[i], wire.binding_format(e, residue_format))
+    if unused:
+        raise ValueError(f'unused parameter mounts: {tuple(unused)!r}')
     deployment.manifest_bytes, deployment.manifest_size = _byte_ptr(manifest), len(manifest)
     deployment.manifest_id, deployment.mount_count, deployment.mounts = index, len(records), records
 
@@ -291,10 +309,12 @@ def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_form
                    mounts=None, output_words=None, param_store_dir=None, allow_research=False):
     """Invoke export zero with flat residue vectors and optional f64 summary input.
 
-    If output_words is supplied, append a fresh residue shape template of
-    that length between ciphertext arguments and the optional summary view.
-    Otherwise read the result using the first ciphertext's length. Return
-    (residue words, optional f64 host result, HefraSessionInspection).
+    Return (residue words, optional f64 host result, HefraSessionInspection).
+    Multiple ciphertexts return a tuple of independent vectors in declaration
+    order. Their sizes come from the verified plan; output_words may be a
+    list/tuple of expected word counts. Allowlist hal.download_results for
+    these plans. A legacy single result still uses output_words to supply a
+    shape template if its length differs from the first input's.
 
     Research plans additionally require allow_research=True; this does not
     replace digest, import or parameter approvals. Mounts
@@ -381,8 +401,8 @@ def run_cuda_bundle(path, *ciphertexts, cuda_uuid=None, cuda_uuids=None, runtime
     matching the verified plan's exact SM in CUDA driver enumeration order.
     runtime_lib overrides HEFRA_RUNTIME_LIB; both designate a trusted
     standalone CUDA runtime, not the compiler's CPU-only runtime. Host
-    imports must be allowlisted and registered in that same runtime before
-    session open; registration in the CPU wheel alone is not sufficient.
+    imports must be allowlisted. For non-embedded callbacks, register in
+    that same runtime before session open, not just in the CPU wheel.
     """
     if cuda_uuid is not None:
         if cuda_uuids is not None:
@@ -400,13 +420,16 @@ def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, b
                         poly_degree=None, summary=None, allow_research=False):
     """Invoke a 1..64-rank CUDA plan and return (flat residue words, post-close inspection).
 
-    Inputs and output are logical [component][limb][coefficient] vectors;
-    output_words (default: first input length) is unpadded, across ALL ranks.
-    Supply it whenever the output level or component count changes, even if
-    the padded HIM1 view size happens to match the input.
+    Each output is one complete [component][limb][coefficient] vector.
+    Multiple outputs return a tuple of vectors. For plans with output_spans,
+    output_words is an optional assertion (one count or a sequence in order).
+    For single-device legacy plans provide the logical count when it differs
+    from the input. Recompile older multi-device plans with sharded returns.
     cuda_uuids pins full UUIDs in PLAN_META logical_ranks order. Omit to
     discover exact-SM devices, without any transport or backend fallback.
-    poly_degree is N; when omitted, use the compiled modulus initializer.
+    poly_degree is N; when omitted, use a compiled modulus initializer or
+    the verified degree of the borrowed-buffer sites. A communication-only
+    plan has neither; pass poly_degree explicitly (byte ranges do not encode N).
     A host pipeline's optional summary view is shared (not sharded); when
     supplied, the host result is returned between the words and inspection.
     """
@@ -430,6 +453,9 @@ def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, b
 def _inspect(lib, session):
     snapshot = HefraSessionInspection()
     _check(lib.hefra_session_inspect_full(session, ct.byref(snapshot)), 'hefra_session_inspect_full')
+    execution, total = _U64(), _U64()
+    _check(lib.hefra_session_inspect_timing(session, ct.byref(execution), ct.byref(total)), 'inspect_timing')
+    snapshot.execution_ns, snapshot.end_to_end_ns = execution.value, total.value
     return snapshot
 
 
@@ -483,12 +509,6 @@ class _ShardLayout:
             parts[rank][shard] = words[whole]
         return parts
 
-    def join(self, parts):
-        words = [0] * self.words
-        for rank, whole, shard in self.rows():
-            words[whole] = parts[rank][shard]
-        return words
-
 
 def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allowlist,
                 mounts, output_words, param_store_dir, *, cuda_uuids, runtime_lib, ncomp_in=2, ncomp_out=2,
@@ -501,20 +521,34 @@ def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allow
         raise ValueError('component counts must be positive integers')
     if poly_degree is not None and (type(poly_degree) is not int or poly_degree < 2 or poly_degree & (poly_degree-1)):
         raise ValueError('poly_degree must be a power of two >= 2')
-    if output_words is not None and (type(output_words) is not int or output_words < 0):
-        raise ValueError('output_words must be a nonnegative integer')
+    expected = None
+    if output_words is not None:
+        expected = tuple(output_words) if isinstance(output_words, (tuple, list)) else (output_words,)
+        if not expected or any(type(n) is not int or n < 0 for n in expected):
+            raise ValueError('output_words must be a nonnegative integer or an ordered sequence of counts')
     lib = _library(runtime_lib) if runtime_lib is not None else _library()
     bundle = Path(path).read_bytes()
     backend = 'cuda' if runtime_lib is not None else 'cpu'
-    ordinal, roots, ranks, transport, nargs, degree = _attach_mounts(
+    ordinal, roots, ranks, transport, nargs, degree, output_bytes = _attach_mounts(
         opts, lib, bundle, bundle_sha256, residue_format, mounts, param_store_dir, backend=backend, cuda_uuids=cuda_uuids)
+    width = array(code).itemsize
+    counts = tuple(n // width for n in output_bytes)
+    if counts:
+        if expected is not None and expected != counts:
+            raise ValueError('output_words differs from the ordered ciphertext results in the plan')
+    elif ranks > 1:
+        raise ValueError('recompile this multi-device plan: sharded ciphertext returns are not supported')
+    elif expected is not None and len(expected) != 1:
+        raise ValueError('expected a single output_words count for a legacy plan')
     base_args = ranks * len(ciphertexts) + (summary is not None)
-    template = int(output_words is not None) if nargs is None else nargs - base_args
-    if template not in (0, 1) or base_args + template > 64 or ranks + (summary is not None) > 64:
+    template = int(expected is not None) if nargs is None else nargs - base_args
+    nrets = len(counts) or 1
+    if (template not in (0, 1) or (counts and template) or base_args + template > 64 or
+            nrets + (summary is not None) > 64):
         raise ValueError('inputs do not match the bounded HOST_VIEW export signature')
     if template and output_words is None:
         raise ValueError('output_words is required for the result shape template')
-    if not ciphertexts and output_words is None:
+    if not ciphertexts and not counts and output_words is None:
         raise ValueError('a result-shape template or ciphertext is required')
     max_words = (64 << 20) // array(code).itemsize  # bound each actual HOST_VIEW, not the logical tensor
     if ranks > 1:
@@ -524,7 +558,7 @@ def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allow
         if degree is None:
             raise ValueError('provide poly_degree to shard the ciphertext into whole limbs')
     vectors = []
-    count = output_words
+    count = expected[0] if expected else None
     for values in ciphertexts:
         words = array(code, iter(values))
         if count is None:
@@ -533,16 +567,16 @@ def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allow
         if (layout.shard_words if layout else len(words)) > max_words:
             raise ValueError('input exceeds the per-rank HOST_VIEW size limit')
         vectors.extend((dtype, shard) for shard in (layout.split(words) if layout else (words,)))
-    out_layout = _ShardLayout(count, ncomp_out, degree, ranks) if ranks > 1 else None
-    shard_words = out_layout.shard_words if out_layout else count
-    if shard_words > max_words:
-        raise ValueError('output_words exceeds the per-rank HOST_VIEW size limit')
+    if not counts:
+        counts = (count,)  # legacy single-device result
+    if max(counts) > max_words:
+        raise ValueError('output_words exceeds the HOST_VIEW size limit')
     if template:
-        vectors.append((dtype, array(code, [0]) * shard_words))
+        vectors.append((dtype, array(code, [0]) * counts[0]))
     if summary is not None:
         vectors.append((_F64, array('d', iter(summary))))
     inputs = (_Handle * len(vectors))()
-    outputs = (_Handle * (ranks + (summary is not None)))()  # +1 ref result slots must start NULL
+    outputs = (_Handle * (nrets + (summary is not None)))()  # +1 ref result slots must start NULL
     with _session(lib, bundle, opts) as session:
         if backend == 'cuda':
             _check_reservations(_inspect(lib, session), roots, ranks, transport)
@@ -559,15 +593,15 @@ def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allow
                     ct.memmove(view.data, values.buffer_info()[0], view.byte_length)
             args = _Args(ref_args=inputs, num_ref_args=len(inputs), ref_rets=outputs, num_ref_rets=len(outputs))
             _check(lib.hefra_session_invoke(session, ordinal, ct.byref(args)), 'hefra_session_invoke')
-            parts = [_read_result(lib, outputs[i], dtype, code, shard_words) for i in range(ranks)]
-            result = out_layout.join(parts) if out_layout else parts[0]
+            results = tuple(_read_result(lib, outputs[i], dtype, code, size) for i, size in enumerate(counts))
+            result = results[0] if nrets == 1 else results
             stats_vector = None
             if summary is not None:
                 host_view = _View()
-                if (not lib.hefra_vm_inspect_host_view(outputs[ranks], ct.byref(host_view)) or host_view.rank != 1
+                if (not lib.hefra_vm_inspect_host_view(outputs[nrets], ct.byref(host_view)) or host_view.rank != 1
                         or not 0 < host_view.shape[0] <= (64 << 20)//8):
                     raise RuntimeError('invalid host pipeline result')
-                stats_vector = _read_result(lib, outputs[ranks], _F64, 'd', host_view.shape[0])
+                stats_vector = _read_result(lib, outputs[nrets], _F64, 'd', host_view.shape[0])
         finally:
             for slots in (outputs, inputs):
                 for ref in slots:

@@ -37,7 +37,7 @@ CASES = {'x4-u32': U32, 'x4-u64': U64, **{'weighted-' + r: U64 for r in ROUTES},
 WEIGHTS = (.5, -.25, .375, .75)
 SLOTS = (-.25, .125, .1875, -.0625)
 ROTATIONS = 16
-BUILTINS = ('hal.upload', 'hal.download_like', 'hal.copy', 'param.load', 'hal.dispatch',
+BUILTINS = ('hal.upload', 'hal.download_like', 'hal.download_results', 'hal.copy', 'param.load', 'hal.dispatch',
             'hal.dispatch_c1', 'hal.dispatch_c2', 'hal.dispatch_c3', 'hal.dispatch_c4', 'hal.dispatch_range')
 LEGACY = {'hefra.dsl._reference', 'hefra.stage1.ir', 'hefra.stage1.evaluator', 'hefra.stage1.passes',
           'hefra.stage2.ir', 'hefra.stage2.pipeline', 'hefra.stage2.bundle_emit', 'hefra.stage2.sharding',
@@ -133,6 +133,21 @@ def _stage1():
                        extra_passes=(FOLD,) if name == 'activation' else ())
     source.unlink()  # Stage 2 gets only the saved handoff.
 
+    from hefra.dsl.native import fhe, fhe_func, host, host_pipeline
+
+    @fhe_func(logN=3, input_bounds={'x': .5})
+    def outputs(x: fhe.Ciphertext):
+        return x, x + x, x
+
+    @host_pipeline
+    def multi_hybrid(x, summary):
+        return *outputs(x), host.ext_call(SUMMARY, summary, side_effect='io')
+
+    fields = _catalog(U64)
+    ctx = CryptoContext(*fields, 'single', 'test-only-ternary')
+    compile_stage1(outputs, _s1('outputs'), context=ctx, profile=Profile(bottom_scale=_bottom('outputs', fields[3])),
+                   host_pipeline=multi_hybrid)
+
 
 def _reload_ops(name):
     from hefra.stage1.native import verify_rns_artifact
@@ -169,6 +184,17 @@ def _stage2(keysets):
                                     param_store_dir=None if name == 'unmounted' else STORE / name,
                                     evk_content_ids=keysets[name], num_slots=1 if name.startswith('x4') else None)
         assert isinstance(result, Path) and result.samefile(path)
+
+    # Reopen the explicit multi-return host pipeline from a separate process.
+    from hefra.ext.hefra_host_summary import register_ext_funcs
+    from hefra.stage2 import run_cpu_bundle
+    register_ext_funcs()
+    multi = compile_stage2_cpu(_s1('outputs'), COMPILER/'outputs.hefra')
+    fields = _catalog(U64)
+    x = list(range(2 * fields[0] * len(fields[1])))
+    results, summary, _ = run_cpu_bundle(multi, x, summary=[-7.25, 3., .75], allowlist=(*BUILTINS, SUMMARY),
+                                         bundle_sha256=sha256(multi.read_bytes()).digest(), residue_format=U64)
+    assert results == (x, [2*k for k in x], x) and summary == [3., -3.5, 7.25]
 
     case = unittest.TestCase()
     bad = Path('invalid.hefra')

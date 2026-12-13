@@ -176,6 +176,7 @@ public:
     }));
   }
   bool cuda() const noexcept override { return true; }
+  void *cuda_context() const noexcept override { return c->ctx; }
   HefraStatus allocate(uint64_t bytes, uint32_t align, void *&out) override {
     if (!bytes || !align || (align & (align - 1))) return invalid("invalid CUDA size or alignment");
     const uint64_t mask = align - 1;

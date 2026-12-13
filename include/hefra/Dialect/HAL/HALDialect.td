@@ -65,13 +65,22 @@ def HAL_CommandBufferDispatchOp : HAL_Op<"command_buffer_dispatch",
   let hasVerifier = 1;
 }
 def HAL_CommandBufferCopyOp : HAL_Op<"command_buffer_copy", (ins HAL_CommandBuffer:$command_buffer,
-    HAL_Buffer:$src, I64:$src_offset, HAL_Buffer:$dst, I64:$dst_offset, I64:$length)>;
+    HAL_Buffer:$src, I64:$src_offset, HAL_Buffer:$dst, I64:$dst_offset, I64:$length)> {
+  let hasVerifier = 1;
+}
 def HAL_CommandBufferFillOp : HAL_Op<"command_buffer_fill", (ins HAL_CommandBuffer:$command_buffer,
     HAL_Buffer:$dst, I64:$dst_offset, I64:$length, I64:$pattern)>;
 def HAL_CommandBufferFinalizeOp : HAL_Op<"command_buffer_finalize", (ins HAL_CommandBuffer:$command_buffer)>;
 
 def HAL_DeviceQueueExecuteOp : HAL_Op<"device_queue_execute", (ins HAL_Device:$device,
     HAL_Ordinal:$queue, HAL_Fence:$wait, HAL_CommandBuffer:$command_buffer), (outs HAL_Fence:$signal)>;
+// A transfer copies the exact buffer views across devices. transfer_id indexes
+// the shared HCG record table, not a per-transfer sequence or a device rank.
+def HAL_DeviceQueueTransferOp : HAL_Op<"device_queue_transfer", (ins HAL_Buffer:$src,
+    HAL_Buffer:$dst, HAL_Fence:$wait, StrAttr:$route,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$transfer_id), (outs HAL_Fence:$signal)> {
+  let hasVerifier = 1;
+}
 def HAL_Span : ConfinedAttr<I64ArrayAttr, [ArrayCount<3>]>;
 def HAL_DeviceQueueParamLoadOp : HAL_Op<"device_queue_param_load", (ins HAL_Device:$device,
     HAL_Ordinal:$queue, HAL_Buffer:$dst, HAL_Fence:$wait, StrAttr:$scope, StrAttr:$key,
@@ -86,6 +95,15 @@ def HAL_ChannelCollectiveGroupOp : HAL_Op<"channel_collective_group", (ins HAL_C
   let assemblyFormat = [{ $channel `send` `(` $sends `)` `recv` `(` $recvs `)`
     `await` `(` $waits `)` attr-dict `->` type($signals) }];
   let hasVerifier = 1;
+}
+def HAL_SyncHostCallOp : HAL_Op<"sync_host_call", (ins HAL_Buffer:$src, HAL_Buffer:$dst,
+    HAL_Fence:$wait, StrAttr:$binding), (outs HAL_Fence:$signal)>;
+// Await one frontier, borrow both rank-ordered lists, signal on success.
+def HAL_SyncBufferCallOp : HAL_Op<"sync_buffer_call", (ins Variadic<HAL_Buffer>:$reads,
+    Variadic<HAL_Buffer>:$writes, HAL_Fence:$wait, ConfinedAttr<I64Attr, [IntNonNegative]>:$site_id),
+    (outs HAL_Fence:$signal), [AttrSizedOperandSegments]> {
+  let assemblyFormat = [{ `read` `(` $reads `)` `write` `(` $writes `)`
+      `await` `(` $wait `)` attr-dict }];
 }
 def HAL_FenceCreateOp : HAL_Op<"fence_create", (ins), (outs HAL_Fence:$fence)>;
 def HAL_FenceJoinOp : HAL_Op<"fence_join", (ins Variadic<HAL_Fence>:$waits), (outs HAL_Fence:$joined)>;

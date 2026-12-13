@@ -73,6 +73,9 @@ sharding).
 `async_queues=True` / `pack_slabs=True` are now accepted with external kernels
 on a single GPU: the G=1 ranked planner hands external sites to the same site
 planner as the single-queue path. The default for imports stays single-queue.
+This covers CUDA kernels. A v1 host view function (`SyncHostFunction` without
+borrowed buffers) still needs the single queue: the scheduled path has no
+boundary for it, so Stage 2 rejects the combination.
 
 ## Merge gate: `--role arthas --target <name>`
 

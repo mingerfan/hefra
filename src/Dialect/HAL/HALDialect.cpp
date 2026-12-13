@@ -3,9 +3,11 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <limits>
+#include <optional>
 
 using namespace mlir;
 
@@ -71,6 +73,94 @@ LogicalResult CommandBufferDispatchOp::verify() {
   return success();
 }
 
+namespace {
+// A common device SSA value proves equal ownership, even if it is an argument.
+// For opaque buffers keep the root itself as the key: two views of the same
+// argument cannot be a cross-device transfer. Different keys alone prove
+// nothing; only distinct device_get symbols prove different devices.
+Value ownerKey(Value handle) {
+  llvm::SmallPtrSet<Operation *, 4> seen;
+  while (auto span = handle.getDefiningOp<BufferSubspanOp>()) {
+    // Producers in other blocks may not have been verified yet.
+    if (span->getNumOperands() != 3 || !seen.insert(span).second)
+      break;
+    handle = span.getSource();
+  }
+  Operation *def = handle.getDefiningOp();
+  if (isa_and_nonnull<AllocatorAllocateOp, CommandBufferCreateOp>(def) &&
+      def->getNumOperands())
+    return def->getOperand(0);
+  return handle;
+}
+
+FlatSymbolRefAttr deviceId(Value key) {
+  auto device = key.getDefiningOp<DeviceGetOp>();
+  return device ? device->getAttrOfType<FlatSymbolRefAttr>("device_id")
+                : nullptr;
+}
+
+std::optional<int64_t> constantBytes(Value value) {
+  APInt bytes;
+  if (matchPattern(value, m_ConstantInt(&bytes)) && bytes.isSignedIntN(64))
+    return bytes.getSExtValue();
+  return std::nullopt;
+}
+
+std::optional<int64_t> knownLength(Value buffer) {
+  // Do not fall back to the allocation size for a dynamically sized subspan.
+  if (auto span = buffer.getDefiningOp<BufferSubspanOp>();
+      span && span->getNumOperands() == 3)
+    return constantBytes(span.getLength());
+  if (auto alloc = buffer.getDefiningOp<AllocatorAllocateOp>();
+      alloc && alloc->getNumOperands() == 2)
+    return constantBytes(alloc.getLength());
+  return std::nullopt;
+}
+
+bool canFitTransfer(Value buffer, int64_t bytes) {
+  auto span = buffer.getDefiningOp<BufferSubspanOp>();
+  if (!span || span->getNumOperands() != 3)
+    return true;
+  // Use the most permissive bounds for dynamic values. Only reject a range
+  // when no legal offset or capacity could accommodate the transfer.
+  auto offset = constantBytes(span.getOffset()).value_or(0);
+  auto limit = knownLength(span.getSource())
+                   .value_or(std::numeric_limits<int64_t>::max());
+  return offset >= 0 && offset <= limit && bytes <= limit - offset;
+}
+} // namespace
+
+LogicalResult CommandBufferCopyOp::verify() {
+  auto local = deviceId(ownerKey(getCommandBuffer()));
+  for (Value buffer : {getSrc(), getDst()}) {
+    auto owner = deviceId(ownerKey(buffer));
+    if (!owner)
+      continue;
+    if (local && owner != local)
+      return emitOpError("copy must be local to the command buffer device");
+    local = owner;
+  }
+  return success();
+}
+
+LogicalResult DeviceQueueTransferOp::verify() {
+  if (getRoute() != "p2p" && getRoute() != "host_staged")
+    return emitOpError("route must be p2p or host_staged");
+  auto src = ownerKey(getSrc()), dst = ownerKey(getDst());
+  auto srcId = deviceId(src);
+  if (src == dst || (srcId && srcId == deviceId(dst)))
+    return emitOpError("requires distinct source and destination devices");
+  auto srcLen = knownLength(getSrc()), dstLen = knownLength(getDst());
+  if ((srcLen && *srcLen <= 0) || (dstLen && *dstLen <= 0))
+    return emitOpError("transfer ranges must have positive byte lengths");
+  if (srcLen && dstLen && srcLen != dstLen)
+    return emitOpError("transfer ranges must have equal byte lengths");
+  int64_t bytes = srcLen.value_or(dstLen.value_or(1));
+  if (!canFitTransfer(getSrc(), bytes) || !canFitTransfer(getDst(), bytes))
+    return emitOpError("transfer subspan exceeds its source buffer");
+  return success();
+}
+
 LogicalResult DeviceQueueParamLoadOp::verify() {
   if (!llvm::is_contained({"raw", "coeff", "pt", "evk"}, getScope()) ||
       getKey().empty() || getSpans().empty())
@@ -100,7 +190,7 @@ LogicalResult ChannelCollectiveGroupOp::verify() {
       getSends().size() != n || getRecvs().size() != n ||
       getWaits().size() != n)
     return emitOpError("expected one send, receive, wait and signal per rank");
-  if (!llvm::is_contained({"all_gather", "broadcast", "p2p", "all_reduce_mod",
+  if (!llvm::is_contained({"all_gather", "gather_limbs", "broadcast", "p2p", "all_reduce_mod",
                            "reduce_scatter_mod"},
                           getOp()) ||
       getElemFormat().empty())
