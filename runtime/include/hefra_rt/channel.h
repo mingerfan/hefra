@@ -17,7 +17,8 @@ typedef enum HefraChannelBackend {
 typedef enum HefraCollectiveOp {
   HEFRA_COLLECTIVE_BROADCAST = 1,
   HEFRA_COLLECTIVE_ALL_GATHER,
-  HEFRA_COLLECTIVE_ALL_REDUCE_MOD
+  HEFRA_COLLECTIVE_ALL_REDUCE_MOD,
+  HEFRA_COLLECTIVE_GATHER_LIMBS = 4
 } HefraCollectiveOp;
 
 /* All descriptors and moduli live on the host. CPU_SIM requires ordinary
@@ -42,7 +43,7 @@ typedef struct HefraChannelRank {
   void *ready_event;
 } HefraChannelRank;
 
-/* Every call supplies all ranks together in logical rank order. One send
+/* Every call supplies all ranks together in logical rank order. One full
  * payload is a contiguous limb-major [limbs][coeffs] array of canonical LE
  * residues in the channel format. Dimensions must both be nonzero.
  * BROADCAST: only root.send is used; every recv gets one payload.
@@ -51,7 +52,12 @@ typedef struct HefraChannelRank {
  * modulo moduli[limb]. Caller supplies canonical inputs (< that modulus)
  * and an already verified ordered context basis: odd primes < 2^30 for u32,
  * < 2^60 for u64. We check the width profile, not primality or payloads.
- * root is zero for both all-* ops; moduli is null except for reduce.
+ * GATHER_LIMBS: one component per call. Rank r sends consecutive local rows j
+ * for global limbs j*rank_count+r < limbs (no padding). Only root receives
+ * the full payload in global limb order, even if root has no rows to send.
+ * Unused gather sends/receives have null pointers, zero bytes and format
+ * zero or the channel format. root is a rank ordinal for both rooted ops,
+ * zero for both all-* ops; moduli is null except for reduce.
  * seq_id starts at zero per channel; successful groups advance it by one.
  * UINT64_MAX is reserved (no wrap). Bad descriptors/seq do not advance it. */
 typedef struct HefraCollective {
@@ -91,10 +97,17 @@ HefraStatus hefra_channel_destroy(HefraChannel **channel);
 
 #ifdef __cplusplus
 }
+namespace hefra::rt::channel {
+// Shared by HCG1 span validation and the channel. rank_count must be nonzero.
+constexpr uint32_t gather_limb_rows(uint32_t limbs, uint32_t rank_count, uint32_t rank) {
+  return rank < limbs ? 1 + (limbs - 1 - rank) / rank_count : 0;
+}
+} // namespace hefra::rt::channel
 #endif
 
-/* Private to the two channel translation units. No CUDA headers in the C API. */
+/* Private channel/Session implementation. No CUDA headers in the C API. */
 #ifdef HEFRA_RT_CHANNEL_IMPL
+#include "hefra_rt/hal.h"
 #include <cstdio>
 namespace hefra::rt::channel {
 inline HefraStatus result(HefraStatusCode code = HEFRA_STATUS_OK, const char *message = "") noexcept {
@@ -102,6 +115,25 @@ inline HefraStatus result(HefraStatusCode code = HEFRA_STATUS_OK, const char *me
   s.code = code;
   std::snprintf(s.message, sizeof(s.message), "%s", message);
   return s;
+}
+inline uint32_t send_rows(const HefraCollective &c, uint32_t rank) {
+  if (c.op == HEFRA_COLLECTIVE_GATHER_LIMBS)
+    return gather_limb_rows(c.limbs, c.rank_count, rank);
+  return c.op == HEFRA_COLLECTIVE_BROADCAST && rank != c.root ? 0 : c.limbs;
+}
+inline bool receives(const HefraCollective &c, uint32_t rank) {
+  return c.op != HEFRA_COLLECTIVE_GATHER_LIMBS || rank == c.root;
+}
+struct GatherRow {
+  uint32_t rank;
+  const unsigned char *src;
+  unsigned char *dst;
+};
+// Iterate over global limbs, so no backend can accidentally copy a padding row.
+inline GatherRow gather_row(const HefraCollective &c, uint32_t limb, size_t row_bytes) {
+  uint32_t rank = limb % c.rank_count;
+  return {rank, static_cast<const unsigned char *>(c.ranks[rank].send) + (limb / c.rank_count) * row_bytes,
+          static_cast<unsigned char *>(c.ranks[c.root].recv) + limb * row_bytes};
 }
 // a,b < q. Neither branch overflows, including for full-width moduli.
 #ifdef __CUDACC__
@@ -118,8 +150,17 @@ template <class T> inline void accumulate(void *dst, const void *src, size_t cou
 }
 struct CudaChannel;
 HefraStatus create_cuda(uint32_t backend, uint32_t count, const int32_t *ordinals, CudaChannel *&out);
-HefraStatus run_cuda(CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &, bool &poisoned);
+HefraStatus run_cuda(CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &,
+                     std::atomic<bool> &poisoned);
 HefraStatus destroy_cuda(CudaChannel *&);
+// Session-only P2P path. The aliasing channel owner also pins every operand
+// and descriptor, including the running byte totals (not a stack output).
+// HAL retains it until the last rank retires (or quarantines).
+HefraStatus queue_p2p(HalRuntime &, const std::shared_ptr<HefraChannel> &, const HefraCollective &,
+                      const std::vector<QueueTarget> &, std::vector<HefraFence> &, HefraChannelBytes &totals);
+HefraStatus validate_cuda(const CudaChannel &, const HefraCollective &);
+HefraStatus enqueue_cuda(const CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &,
+                         const std::vector<detail::NativeStream *> &);
 } // namespace hefra::rt::channel
 #endif
 #endif

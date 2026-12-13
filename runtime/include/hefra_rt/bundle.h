@@ -38,7 +38,8 @@ typedef enum HefraTocKind {
   HEFRA_TOC_EXEC_META,
   HEFRA_TOC_CPU_ELF,
   HEFRA_TOC_CUDA_CUBIN,
-  HEFRA_TOC_PARAM_INDEX
+  HEFRA_TOC_PARAM_INDEX,
+  HEFRA_TOC_HOST_ELF
 } HefraTocKind;
 #define HEFRA_FEATURE_ROUTE_B_DUAL_PRIME (UINT64_C(1) << 0)
 #define HEFRA_FEATURE_RATIONAL_RESCALE (UINT64_C(1) << 1)
@@ -73,7 +74,8 @@ typedef enum HefraSectionKind {
   HEFRA_SECTION_EXEC_META,
   HEFRA_SECTION_CPU_ELF,
   HEFRA_SECTION_CUDA_CUBIN,
-  HEFRA_SECTION_PARAM_INDEX
+  HEFRA_SECTION_PARAM_INDEX,
+  HEFRA_SECTION_HOST_ELF
 } HefraSectionKind;
 
 #define HEFRA_FEATURE_RNS_OPAQUE_CALL HEFRA_FEATURE_OPAQUE_CALL_RESEARCH
@@ -202,6 +204,18 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * "exec_meta_ids":[u32,...], "imports_id", "param_index_id", "rodata_id",
  * "vm_code_id" (u32, reference of the named kind). Example:
  * {"feature_bits":"0","numerical_status":"Unknown","residue_format":"canonical_u64_le","version":1}
+ * Optional PLAN_META host_imports:[{entry:name,image_id:u32,import:name},...]
+ * binds distinct non-builtin HIM1 imports (at most 64) to HOST_ELF query-table
+ * entries for this session only. Empty array: preregistered callbacks only.
+ * Requires OPAQUE_CALL_RESEARCH and Unknown status. Without host_buffer_sites
+ * these are v1 HOST_VIEW calls on a single device. If present, host_buffer_sites
+ * records v2 sites in invocation order (1..8192): {basis:[u64,...], degree:u32,
+ * dst:u64, dst_padded:0|1, import:name, ncomp:u32, src:u64, src_padded:0|1,
+ * version:2}. Offsets are bytes in each rank's arena 0; rank index r owns
+ * ordered basis positions r::rank_count. Padded components stride over
+ * ceil(basis_count/rank_count) rows, others over the local row count.
+ * No image or entry is inferred from an import name. HOST_ELF is not a CPU_ELF and
+ * may never be referenced by EXEC_META. A host-only plan needs no HDS1.
  * Optional PLAN_META `resources` has required keys:
  * arena_alignment:u32, arena_bytes:u64, device_kind:"cpu"|"cuda", event_capacity:u32,
  * queue_count:u32, staging_chunk_bytes:u64, staging_chunks:u32, target_sm:u32,
@@ -244,9 +258,11 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * A name is 1..255 ASCII letters/digits/_/./- with no leading dot. ids is
  * an ordered array of distinct u32. Hex strings are fixed width, lowercase.
  * content_id is the SHA-256 of the externally supplied content, not a path;
- * the verifier never reads that content. Each (scope,content_id) is unique
- * within an index. scale_bits denotes a positive finite IEEE binary64 bit
- * pattern (including subnormals), never a rounded JSON floating-point value.
+ * the verifier never reads that content. An index may contain the same
+ * (scope,content_id) with distinct typed descriptors (e.g. different scales).
+ * Each complete decoded descriptor must be unique; slot_bytes and spans are
+ * transfer details, not identity. scale_bits denotes a positive finite IEEE
+ * binary64 bit pattern (including subnormals), never a rounded JSON value.
  * Spans must be nonempty, positive length, within both byte_length (source)
  * and slot_bytes (destination); destination spans must not overlap.
  * Span offsets/lengths, slot_bytes and byte_length are whole physical elements.
@@ -268,22 +284,44 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 #include <string_view>
 #include <vector>
 namespace hefra::rt {
+// Borrowed from PLAN_META for the lifetime of the verified bundle. Null for
+// legacy plans, non-null (possibly empty) for explicit synchronous host plans.
+struct HostImport {
+  std::string_view symbol, entry;
+  uint32_t image_id;
+};
+const std::vector<HostImport> *host_imports(const HefraVerifiedBundle &, uint32_t plan_id);
+struct BufferCallSite {
+  std::string_view symbol;
+  std::vector<uint64_t> basis; // ordered prime IDs are the actual moduli in the native catalog
+  uint64_t src, dst;
+  uint32_t degree, ncomp, src_padded, dst_padded;
+};
+const std::vector<BufferCallSite> &buffer_call_sites(const HefraVerifiedBundle &, uint32_t plan_id);
+
 // Borrowed entry name; empty for legacy external deployments.
 std::string_view cpu_entry_name(const HefraVerifiedBundle &, uint32_t exec_id, uint32_t ordinal);
 
 /* HDS1: packed little-endian RODATA dedicated to exactly one PLAN_META;
  * cannot also be VM constants, HCL1, HCK1 or HCG1. No trailing bytes.
- *   header (<4sIIIQ): "HDS1", version=1|2|3, flags=0, site_count, cpu_target_hash
- *   repeat site_count times in site_id order:
+ *   header (<4sIIIQ): "HDS1", version=1|2|3|4, flags=0, site_count N, cpu_target_hash
+ *   v4 only: <II> descriptor_count U, descriptor_bytes D
+ *   repeat N times in site_id order (v4: U times in first-use order):
  *     site (<14I): exec_meta_id, kernel_ordinal, rank, queue, grid[3],
  *                  block[3], shared_bytes, constant_count, binding_count, site_flags
  *     bindings and length-prefixed entry_name exactly as in HCL1.
- * v1/v2: single device (rank=0), no explicit domain, 1..16384 sites, <=16 MiB.
+ * v1/v2: single device (rank=0), no explicit domain. v1: 1..262144 sites,
+ * <=64 MiB. v2: 1..16384 sites, <=16 MiB.
  * v1: CPU only, site_flags=0. v2+: CPU or exact-SM CUDA (cpu_target_hash=0),
  * flag INIT_ONLY permitted. v3: 1..262144 sites, <=64 MiB, rank is the ordinal
  * in logical_ranks (0 without explicit ranks). If STATIC_CONSTANTS is set,
  * entry_name is followed by constant_count little-endian u64 words. These must
  * satisfy every binding length rule. Without the flag no words follow.
+ * v4: D bytes of v3 records followed by N little-endian u32 descriptor IDs.
+ *   1 <= N <= 2097152, 1 <= U <= min(N,262144), total <=64 MiB. First
+ *   occurrences must be 0..U-1 in order. VM site IDs index this sequence,
+ *   not the dictionary. One range covers <=16384 sync or <=262144 async
+ *   sites, and <=64 MiB of records counted with multiplicity.
  * Persistent-root writes need INIT_ONLY. CPU profile/launch obey HCL1 rules.
  * An HDS1 native export table has 1..16384 kernels. exec_meta_id must occur
  * in the plan's exec_meta_ids; distinct sites may call the same export. Every
@@ -296,12 +334,20 @@ struct DispatchSite {
   bool init_only;
   uint32_t rank = 0;
   bool has_static_constants = false;
+  uint32_t record_bytes = 0; // cost per occurrence, excluding the schedule index
   std::vector<uint64_t> static_constants;
 };
 struct DispatchTable {
+  static constexpr uint32_t max_bytes = 64u << 20;
+  static constexpr uint32_t max_descriptors = 1u << 18;
+  static constexpr uint32_t max_schedule_sites = 1u << 21;
+  static constexpr uint32_t max_async_range = 1u << 18;
+  static constexpr uint32_t max_sync_range = 1u << 14;
+
   uint64_t cpu_target_hash;
-  std::vector<DispatchSite> sites;
+  std::vector<DispatchSite> sites; // stored descriptors, not expanded occurrences
   uint32_t version = 1;
+  std::vector<uint32_t> schedule; // empty = identity (v1-v3)
 };
 // Null if plan_id has no table. The table, bindings and names are borrowed
 // views valid until the verified bundle is destroyed.
@@ -309,15 +355,19 @@ const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_i
 
 /* HCG1: dedicated RODATA of one explicit-rank plan; <=16 MiB, no padding
  * or trailing bytes. Header (<4sIII>): "HCG1", 1, 0, group_count (1..16384).
- * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod), root
- * ordinal (zero unless broadcast), limbs, reserved=0, coeffs. Reduce adds one
- * LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
+ * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod,
+ * 4=gather-limbs), root ordinal (zero for 2 and 3), limbs, reserved=0, coeffs.
+ * Reduce adds one LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
  * Then one operand (<IIQQ>) per logical rank in order: send_resource,
  * recv_resource, send_offset, recv_offset. One payload is limbs*coeffs residue
- * elements (both dimensions nonzero); gather outputs contain one payload per
- * rank. Used spans are element-aligned, bounded and disjoint within the rank.
- * Resources are arena/workspace, a plan-format parameter slot, or a reusable
- * raw slot, never persistent. Non-root broadcast sends are encoded as (0,0).
+ * elements (both dimensions nonzero); all-gather outputs contain one payload
+ * per rank. Gather-limbs encodes one component: rank r sends contiguous rows
+ * j for j*rank_count+r < limbs, and only root receives the full [limbs,coeffs]
+ * payload in global limb order, without padding. Unused resource/offset pairs
+ * are (0,0): non-root broadcast sends, gather-limbs sends for r >= limbs and
+ * non-root gather-limbs receives. Used spans are element-aligned, bounded and
+ * disjoint within the rank. Resources are arena/workspace, a plan-format
+ * parameter slot, or a reusable raw slot, never persistent.
  * The table and all its host-order arrays are borrowed until bundle destroy.
  */
 struct CollectiveTable { std::vector<HefraSessionCollective> groups; };
@@ -333,6 +383,10 @@ struct CudaMetaTable { std::vector<HefraCudaKernelMeta> kernels; };
 const CudaMetaTable *cuda_meta_table(const HefraVerifiedBundle &, uint32_t exec_meta_id);
 uint64_t persistent_bytes(const HefraVerifiedBundle &, uint32_t plan_id);
 const std::vector<uint64_t> *physical_slot_bytes(const HefraVerifiedBundle &, uint32_t plan_id);
+// Optional resources.output_spans in declaration order. Each result is a
+// complete, contiguous ciphertext on one rank's arena, never a partial shard.
+struct OutputSpan { uint32_t rank; uint64_t offset, byte_length; };
+const std::vector<OutputSpan> *output_spans(const HefraVerifiedBundle &, uint32_t plan_id);
 
 // Session linker for HDS1. Load only the image's invariant export contracts:
 // span/constant length rules belong to individual sites, not to this DSO.
@@ -354,8 +408,9 @@ struct HefraParamRequirement; // include hefra_rt/param_store.h for its definiti
  * and arrays and is independent of the bundle. On error out is unchanged.
  * ParamStore type contract: HefraParamRequirement has descriptor, slot_bytes
  * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length}).
- * descriptor has the other fields above with their wire names; scale_bits is
- * a decoded uint64_t. No pointers into source JSON or parameter payloads. */
+ * The logical mount key is the complete descriptor: all remaining fields
+ * with their wire names, including scale_bits decoded to uint64_t. No
+ * pointers into source JSON or parameter payloads. */
 HefraStatus decode_param_index(const HefraVerifiedBundle *bundle, uint32_t section_id,
                                std::vector<HefraParamRequirement> &out);
 } // namespace hefra::rt

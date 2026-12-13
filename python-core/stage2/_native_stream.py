@@ -7,6 +7,7 @@ from ._native_geometry import plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
 from ._native_schedule import pack, prefetch
+from ._sync_host import LinkedHostEntry
 
 
 def _attrs(op):
@@ -84,9 +85,12 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         impl = op
         args, outputs = tuple(op.operands), tuple(op.results)
         if op.name == 'func.return':
-            require(len(args) == 1 and _info(args[0].type)['kind'] == 'rns.ct', 'expected one returned ciphertext')
-            result = aliases.get(args[0], args[0])
-            ends[result] = len(sites)
+            require(args and all((_info(v.type) or {}).get('kind') == 'rns.ct' for v in args),
+                    'expected one or more returned ciphertexts')
+            # Keep every ABI position, even when several resolve to the same live value.
+            returned = [aliases.get(v, v) for v in args]
+            for v in returned:
+                ends[v] = len(sites)
             continue
         if op.name in ('arith.constant', 'rns.raw_ref'):
             continue
@@ -111,6 +115,20 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             require(entry == 'entry', 'unknown pointwise export')
             impl = ir.SymbolTable(flow.operation)[symbol].operation
             args = args[7:]
+        elif op.name == 'rns.opaque_call':
+            binding = op.attributes['hefra.host_binding'].value
+            require(isinstance((externals or {}).get(binding), LinkedHostEntry), 'unresolved sync host binding')
+            src_value, = args
+            src_value = aliases.get(src_value, src_value)
+            dst_value, = outputs
+            t = len(sites)
+            ends[src_value] = starts[dst_value] = ends[dst_value] = t
+            sizes[dst_value] = _size(dst_value, ctx, width)
+            # Include the host boundary in the same liveness/slot schedule as
+            # dispatches, but never give it an executable or launch ordinal.
+            readers.append(())
+            sites.append((None, binding, None, [(0, fmt, src_value)], [(0, fmt, dst_value)]))
+            continue
         elif op.name == 'flow.extern_kernel':
             key = op.attributes['manifest_ref'].value
             entry = (externals or {}).get(key)
@@ -180,7 +198,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     offsets, arena = pack(sizes, starts, ends)
     res, slot, tp = map(ir.Type.parse, ('!stream.resource<transient>', '!stream.resource<slot>', '!stream.timepoint'))
     with ir.InsertionPoint(module.body):
-        host = _function(fn.attributes['sym_name'].value, [], [res])
+        host = _function(fn.attributes['sym_name'].value, [], [res] * len(returned))
     host.attributes['hefra.input_offsets'] = ir.DenseI64ArrayAttr.get([offsets[v] for v in inputs])
     host.attributes['hefra.input_lengths'] = ir.DenseI64ArrayAttr.get([sizes[v] for v in inputs])
     host.attributes['hefra.naive_arena_bytes'] = _integer(sum(sizes.values()))
@@ -218,7 +236,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 p = params.parameters[i]
                 span = ir.ArrayAttr.get([_integer(n) for n in (0, p['byte_length'], 0)])
                 done = _op('stream.param_load', [roots[2+physical_slot], done], [tp], scope=ir.StringAttr.get(p['scope']),
-                           key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity).result
+                           key=ir.StringAttr.get(p['key']), spans=ir.ArrayAttr.get([span]), copy_affinity=affinity,
+                           **{'hefra.param': _integer(i, 32)}).result
                 continue
             ordinal, ref, geometry, reads, writes = sites[i]
             ports, formats, spans = [], [], []
@@ -232,6 +251,9 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 spans.append((r, off, off+n))
                 ports.append(resource(r, off, n))
                 formats.append(form)
+            if ordinal is None:
+                done = _op('stream.sync_host_call', [*ports, done], [tp], binding=ir.StringAttr.get(ref)).result
+                continue
             geom = (*geometry.grid, *geometry.block, geometry.shared_bytes)
             operands = [index_constant(n) for n in geom] + ports
             captures = list(dict.fromkeys(operands))
@@ -245,6 +267,6 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                     **{'hefra.ordinal': _integer(ordinal, 32), 'hefra.formats': ir.DenseI8ArrayAttr.get(formats)})
             done = execute.result
         _op('stream.timepoint_await', [done])
-        _op('func.return', [resource(0, offsets[result], sizes[result])])
+        _op('func.return', [resource(0, offsets[v], sizes[v]) for v in returned])
     module.operation.verify()
     return module

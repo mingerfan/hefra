@@ -480,11 +480,11 @@ def _record_catalog(root, path, store, fmt, entries):
     file = store / 'catalog.hfr'  # native PARAM_INDEX serialized from publisher's manifest.json
     file.write_bytes(manifest)
     mounts = []
-    for e in entries:
+    for e, ordinal in zip(entries, ordinals, strict=True):
         scope, key = e['scope'], e['content_id']
         p = store / scope / (key + '.bin')
         assert p.stat().st_size == int(e['byte_length']) and sha256(p.read_bytes()).hexdigest() == key
-        mounts.append([str(p.relative_to(root)), ordinals[scope, key], rt.wire.binding_format(e, fmt)])
+        mounts.append([str(p.relative_to(root)), ordinal, rt.wire.binding_format(e, fmt)])
     assert len(mounts) == len(ordinals)
     return str(file.relative_to(root)), mounts
 

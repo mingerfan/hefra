@@ -299,10 +299,13 @@ def _binary(name, lhs, rhs):
 
 
 def _domain(domain):
-    lo, hi = map(float, domain)
+    try:
+        lo, hi = map(float, domain)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('domain needs two finite increasing endpoints') from None
     if not math.isfinite(lo) or not math.isfinite(hi) or not lo < hi:
         raise ValueError('domain needs two finite increasing endpoints')
-    return _attr((lo, hi))
+    return lo, hi
 
 
 def _params(params):
@@ -468,11 +471,35 @@ class _Fhe:
         return _pack(type(x)(v) for x, v in zip(outputs, op.results, strict=True))
 
     @staticmethod
-    def poly_eval(x, coeffs, *, basis='monomial', domain=(-1., 1.)):
-        coeffs = np.asarray(tuple(map(float, coeffs)), dtype=np.float64)
+    def poly_eval(x, coeffs, *, basis='monomial', domain=(-1., 1.), normalize_domain=False):
+        """Evaluate ascending coefficients on x, or map domain to [-1, 1] first."""
+        if type(normalize_domain) is not bool:
+            raise TypeError('normalize_domain must be a bool')
+        domain = _domain((-1., 1.) if domain is None else domain)
+        try:
+            coeffs = np.asarray(tuple(map(float, coeffs)), dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError('expected finite polynomial coefficients') from None
+        if not coeffs.size or not np.isfinite(coeffs).all():
+            raise ValueError('expected nonempty finite polynomial coefficients')
+        x = _ct2(x)
+        if normalize_domain:
+            lo, hi = domain
+            width = hi - lo
+            alpha, beta = 2. / width, -(hi + lo) / width
+            if not (0. < alpha < math.inf and math.isfinite(beta)):
+                raise ValueError('unrepresentable domain normalization coefficients')
+            # A constant has no use for the transformed input. Otherwise expose
+            # the actual level and encoding costs via ordinary plaintext ops.
+            if coeffs[1:].any():
+                if alpha != 1.:
+                    x = fhe.mul_plain(x, alpha)
+                if beta != 0.:
+                    x = fhe.add_plain(x, beta)
+                domain = (-1., 1.)
         attrs = dict(coeffs=ir.DenseElementsAttr.get(coeffs), basis=ir.StringAttr.get(basis),
-                     domain=_domain((-1., 1.) if domain is None else domain))
-        return _math('poly_eval', _ct2(x), ncomp=2, attrs=attrs)
+                     domain=_attr(domain))
+        return _math('poly_eval', x, ncomp=2, attrs=attrs)
 
     @staticmethod
     def nonlinear(x, *, fn, profile, params=None, domain=None):
@@ -480,7 +507,7 @@ class _Fhe:
             raise ValueError('expected logical nonlinear recipe identifiers')
         attrs = dict(fn=ir.StringAttr.get(fn), profile=ir.StringAttr.get(profile), **_params(params))
         if domain is not None:
-            attrs['domain'] = _domain(domain)
+            attrs['domain'] = _attr(_domain(domain))
         return _math('nonlinear', _ct2(x), ncomp=2, attrs=attrs)
 
     @staticmethod

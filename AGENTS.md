@@ -1,5 +1,7 @@
 # AGENTS.md — Hefra 多 Agent 开发与扩展规范
 
+**编写或评审 FHE 黑盒时**，先读 [黑盒作者契约](docs/black-box-author.md) 和 [Stage 2 绑定示例](docs/external-kernels.md)。`SyncHostFunction` 每个调用点只执行一次；借用设备 Buffer 时，作者负责内部传输和返回前同步，包括出错路径。契约不扩大下述写权限。
+
 本仓库采用 **三层单向架构 + 自动发现构建**，支持多个 Agent 在不同分支/Workspace 并行优化 Benchmark，并定期串行沉淀（Hoist）公共优化。
 
 ```text

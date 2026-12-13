@@ -13,7 +13,9 @@ def to_hal(stream):
     host = _host(stream)
     dev, buf, exe, cb, fence = map(ir.Type.parse, ('!hal.device', '!hal.buffer', '!hal.executable',
                                                      '!hal.command_buffer', '!hal.fence'))
-    module, dst = _new_host_stage(stream, [exe], [buf])
+    nresults = len(host.attributes['function_type'].value.results)
+    require(nresults > 0, 'expected at least one Stream result')
+    module, dst = _new_host_stage(stream, [exe], [buf] * nresults)
     for key in _IO:
         dst.owner.attributes[key] = host.attributes[key]
     env = {}
@@ -43,10 +45,12 @@ def to_hal(stream):
                 value = imm(_number(op.result))
             elif op.name == 'stream.timepoint_immediate':
                 value = _op('hal.fence_create', results=[fence]).result
+            elif op.name == 'stream.sync_host_call':
+                value = _op('hal.sync_host_call', args, [fence], binding=a['binding']).result
             elif op.name == 'stream.param_load':
                 slot, wait = args
                 value = _op('hal.device_queue_param_load', [device, slot, wait], [fence], queue=_integer(0, 32),
-                            **{k: a[k] for k in ('scope', 'key', 'spans')}).result
+                            **{k: a[k] for k in ('scope', 'key', 'spans', 'hefra.param')}).result
             elif op.name == 'stream.cmd_execute':
                 body = _block(op)
                 captures = dict(zip(body.arguments, args[1:], strict=True))

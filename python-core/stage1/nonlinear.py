@@ -1,14 +1,21 @@
 """Immutable declarative nonlinear recipes; no callbacks run during expansion."""
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+from sys import float_info
 from types import MappingProxyType
-import math
 
 from ..cache import canonical_json
 
 
+_SUPPORTED_FUNCTIONS = ('hefra.relu@1', 'hefra.silu@1', 'hefra.gelu@1', 'hefra.exp@1', 'hefra.inv_sqrt@1')
+
+
 def digest(obj):
     return sha256(canonical_json(obj)).hexdigest()
+
+
+def _finite_number(x):
+    return type(x) in (int, float) and -float_info.max <= x <= float_info.max
 
 
 @dataclass(frozen=True)
@@ -29,17 +36,20 @@ class Recipe:
     params: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
-        if (not isinstance(self.fn, str) or self.fn not in ('hefra.relu@1', 'hefra.silu@1', 'hefra.gelu@1')
+        if (type(self.domain) is not tuple or len(self.domain) != 2 or not all(map(_finite_number, self.domain))
+                or float(self.domain[0]) >= float(self.domain[1])):
+            raise ValueError('nonlinear recipe domain needs two finite increasing endpoints')
+        if (not isinstance(self.fn, str) or self.fn not in _SUPPORTED_FUNCTIONS
                 or not isinstance(self.profile, str) or not self.profile
-                or type(self.domain) is not tuple or len(self.domain) != 2
-                or not all(type(x) in (int, float) and math.isfinite(x) for x in self.domain)
-                or self.domain[0] > self.domain[1] or not math.isfinite(self.approx_error)
-                or self.approx_error < 0 or not isinstance(self.evidence, str) or not self.evidence
+                or not _finite_number(self.approx_error) or self.approx_error < 0
+                or not isinstance(self.evidence, str) or not self.evidence
                 or type(self.steps) is not tuple or not self.steps or type(self.params) is not tuple):
             raise ValueError('invalid nonlinear recipe')
+        if self.fn == 'hefra.inv_sqrt@1' and self.domain[0] <= 0:
+            raise ValueError('inv_sqrt recipe domain must be strictly positive')
         keys = set()
         for key, param in self.params:
-            if not isinstance(key, str) or key in keys or type(param) not in (int, float) or not math.isfinite(param):
+            if not isinstance(key, str) or key in keys or not _finite_number(param):
                 raise ValueError('invalid immutable recipe parameter')
             keys.add(key)
         for i, step in enumerate(self.steps, 1):
@@ -51,7 +61,7 @@ class Recipe:
             if step.op == 'poly_eval':
                 if (len(step.data) != 2 or step.data[0] not in ('monomial', 'chebyshev')
                         or type(step.data[1]) is not tuple or not step.data[1]
-                        or not all(type(x) in (int, float) and math.isfinite(x) for x in step.data[1])):
+                        or not all(map(_finite_number, step.data[1]))):
                     raise ValueError('invalid recipe coefficients')
             elif step.data:
                 raise ValueError('unexpected recipe step data')

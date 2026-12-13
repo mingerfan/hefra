@@ -5,6 +5,7 @@ from ..cache import canonical_json
 
 PLAN_INDEX, PLAN, CODE, IMPORTS, DISPATCH_TABLE, EXEC, ELF, PARAM_INDEX = 1, 2, 3, 4, 5, 6, 7, 9
 RESIDUES = {'canonical_u32_le': 1, 'canonical_u64_le': 2}  # HefraBindingFormat
+FENCE_SLOTS = 512  # HEFRA_SESSION_FENCE_SLOTS in hefra_rt/runtime.h, including slot zero
 
 
 # HEFRA_FEATURE_OPAQUE_CALL_RESEARCH in hefra_rt/bundle.h. This policy is
@@ -38,6 +39,15 @@ def parameter_entry(p, capacity):
         desc['shape'] = [str(uint(n, 64)) for n in desc['shape']]
     return dict(desc, scope=p['scope'], content_id=p['key'], byte_length=str(size), slot_bytes=str(capacity),
                 spans=[dict(src_byte_offset='0', dst_byte_offset='0', byte_length=str(size))])
+
+
+def parameter_identity(entry):
+    """Identity of a typed, immutable PARAM_INDEX entry, not a transfer.
+
+    Use the canonical wire representation (including exact scale bits). The
+    ordered catalog supplies compact ordinals; no second digest on the wire.
+    """
+    return canonical_json({k: v for k, v in entry.items() if k not in ('slot_bytes', 'spans')})
 
 
 def binding_format(entry, residue_format):
