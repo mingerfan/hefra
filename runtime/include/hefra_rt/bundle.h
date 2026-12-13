@@ -312,15 +312,19 @@ const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_i
 
 /* HCG1: dedicated RODATA of one explicit-rank plan; <=16 MiB, no padding
  * or trailing bytes. Header (<4sIII>): "HCG1", 1, 0, group_count (1..16384).
- * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod), root
- * ordinal (zero unless broadcast), limbs, reserved=0, coeffs. Reduce adds one
- * LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
+ * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod,
+ * 4=gather-limbs), root ordinal (zero for 2 and 3), limbs, reserved=0, coeffs.
+ * Reduce adds one LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
  * Then one operand (<IIQQ>) per logical rank in order: send_resource,
  * recv_resource, send_offset, recv_offset. One payload is limbs*coeffs residue
- * elements (both dimensions nonzero); gather outputs contain one payload per
- * rank. Used spans are element-aligned, bounded and disjoint within the rank.
- * Resources are arena/workspace, a plan-format parameter slot, or a reusable
- * raw slot, never persistent. Non-root broadcast sends are encoded as (0,0).
+ * elements (both dimensions nonzero); all-gather outputs contain one payload
+ * per rank. Gather-limbs encodes one component: rank r sends contiguous rows
+ * j for j*rank_count+r < limbs, and only root receives the full [limbs,coeffs]
+ * payload in global limb order, without padding. Unused resource/offset pairs
+ * are (0,0): non-root broadcast sends, gather-limbs sends for r >= limbs and
+ * non-root gather-limbs receives. Used spans are element-aligned, bounded and
+ * disjoint within the rank. Resources are arena/workspace, a plan-format
+ * parameter slot, or a reusable raw slot, never persistent.
  * The table and all its host-order arrays are borrowed until bundle destroy.
  */
 struct CollectiveTable { std::vector<HefraSessionCollective> groups; };
@@ -336,6 +340,10 @@ struct CudaMetaTable { std::vector<HefraCudaKernelMeta> kernels; };
 const CudaMetaTable *cuda_meta_table(const HefraVerifiedBundle &, uint32_t exec_meta_id);
 uint64_t persistent_bytes(const HefraVerifiedBundle &, uint32_t plan_id);
 const std::vector<uint64_t> *physical_slot_bytes(const HefraVerifiedBundle &, uint32_t plan_id);
+// Optional resources.output_spans in declaration order. Each result is a
+// complete, contiguous ciphertext on one rank's arena, never a partial shard.
+struct OutputSpan { uint32_t rank; uint64_t offset, byte_length; };
+const std::vector<OutputSpan> *output_spans(const HefraVerifiedBundle &, uint32_t plan_id);
 
 // Session linker for HDS1. Load only the image's invariant export contracts:
 // span/constant length rules belong to individual sites, not to this DSO.

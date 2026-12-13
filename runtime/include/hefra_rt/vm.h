@@ -130,6 +130,9 @@ struct VmBuiltin {
   HefraHostFn fn;
   void *user_data;
   uint32_t view_inputs = 0, view_outputs = 0;
+  // Optional link-time check for the static rank-one result spans of a plan.
+  const uint64_t *view_output_bytes = nullptr;
+  uint32_t view_output_dtype = 0;
 };
 HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imports, size_t imports_size,
                        const uint8_t *rodata, size_t rodata_size, const char *const *allowlist,

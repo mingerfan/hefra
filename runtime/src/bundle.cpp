@@ -53,6 +53,7 @@ struct Metadata {
   uint64_t persistent_bytes = 0;
   std::vector<uint64_t> slots; // empty = legacy one-to-one typed slots
   std::vector<uint32_t> executables, ranks;
+  std::vector<hefra::rt::OutputSpan> outputs;
   uint32_t transport = HEFRA_PLAN_TRANSPORT_NONE;
 };
 } // namespace
@@ -400,6 +401,34 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
     });
     check(!m.ranks.empty(), "empty collective domain");
   }
+  if (f.opt("output_spans")) {
+    check(m.dispatch_table_id && m.fields.imports_id, "output spans require a scheduled plan with imports");
+    const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+    const auto ranks = m.ranks.empty() ? 1 : m.ranks.size();
+    uint64_t remaining = 64u << 20; // cumulative host-view allocation budget, not per result
+    j.array([&] {
+      Fields entry(j);
+      entry.key("byte_length");
+      const auto length = j.u64();
+      entry.key("offset");
+      const auto off = j.u64();
+      entry.key("rank");
+      const auto rank = j.u32();
+      entry.end();
+      check(m.outputs.size() < 64 && rank < ranks && length && length <= remaining &&
+                !(length % width) && !(off % width) && off <= r.arena_bytes && length <= r.arena_bytes - off,
+            "invalid output span or result budget exceeded");
+      // Repeated SSA returns may read the same bytes. Partial overlaps cannot
+      // be distinct, simultaneously live whole ciphertexts.
+      for (const auto &prev : m.outputs)
+        check(rank != prev.rank || (off == prev.offset && length == prev.byte_length) ||
+                  off + length <= prev.offset || prev.offset + prev.byte_length <= off,
+              "partially overlapping output spans");
+      remaining -= length;
+      m.outputs.push_back({rank, off, length});
+    });
+    check(!m.outputs.empty(), "empty output spans");
+  }
   if (f.opt("persistent_bytes")) m.persistent_bytes = j.u64();
   f.key("queue_count");
   r.queue_count = j.u32();
@@ -725,13 +754,15 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
     auto &storage = out.storage[i];
     g = {le32(r), le32(r + 4), le32(r + 8), n, le64(r + 16), nullptr, nullptr};
     const bool broadcast = g.op == HEFRA_COLLECTIVE_BROADCAST;
-    const bool gather = g.op == HEFRA_COLLECTIVE_ALL_GATHER;
+    const bool all_gather = g.op == HEFRA_COLLECTIVE_ALL_GATHER;
     const bool reduce = g.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD;
-    check((broadcast || gather || reduce) && !le32(r + 12) && g.root < n && (broadcast || !g.root),
+    const bool gather_limbs = g.op == HEFRA_COLLECTIVE_GATHER_LIMBS;
+    check((broadcast || all_gather || reduce || gather_limbs) && !le32(r + 12) && g.root < n &&
+              (broadcast || gather_limbs || !g.root),
           "invalid HCG1 operation/root/flags");
     check(g.limbs && g.coeffs && g.coeffs <= uint64_t(PTRDIFF_MAX) / width / g.limbs,
           "invalid HCG1 dimensions");
-    const uint64_t payload = width * g.limbs * g.coeffs, parts = gather ? n : 1;
+    const uint64_t row_bytes = width * g.coeffs, payload = row_bytes * g.limbs, parts = all_gather ? n : 1;
     check(payload <= uint64_t(PTRDIFF_MAX) / parts, "HCG1 output size overflow");
     const uint64_t output = payload * parts;
     if (reduce) {
@@ -755,17 +786,23 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
       const auto *o = ops + 24 * rank;
       auto &operand = storage.operands[rank];
       operand = {le32(o), le32(o + 4), le64(o + 8), le64(o + 16)};
-      check_span(operand.recv_resource, operand.recv_offset, output);
-      if (broadcast && rank != g.root) {
+      const bool receives = !gather_limbs || rank == g.root;
+      uint64_t send = broadcast && rank != g.root ? 0 : payload;
+      if (gather_limbs)
+        send = row_bytes * hefra::rt::channel::gather_limb_rows(g.limbs, n, rank);
+      if (receives)
+        check_span(operand.recv_resource, operand.recv_offset, output);
+      else
+        check(!operand.recv_resource && !operand.recv_offset, "noncanonical unused HCG1 recv");
+      if (send)
+        check_span(operand.send_resource, operand.send_offset, send);
+      else
         check(!operand.send_resource && !operand.send_offset, "noncanonical unused HCG1 send");
-      } else {
-        check_span(operand.send_resource, operand.send_offset, payload);
-        // Different ranks have disjoint allocations, even for the same resource id.
-        check(operand.send_resource != operand.recv_resource ||
-                  operand.send_offset + payload <= operand.recv_offset ||
+      // Different ranks have disjoint allocations, even for the same resource id.
+      if (send && receives && operand.send_resource == operand.recv_resource)
+        check(operand.send_offset + send <= operand.recv_offset ||
                   operand.recv_offset + output <= operand.send_offset,
               "overlapping HCG1 operands");
-      }
     }
     g.operands = storage.operands.data();
   }
@@ -1024,6 +1061,10 @@ uint64_t hefra::rt::persistent_bytes(const HefraVerifiedBundle &v, uint32_t id) 
 const std::vector<uint64_t> *hefra::rt::physical_slot_bytes(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.meta.find(id);
   return it == v.meta.end() || it->second.slots.empty() ? nullptr : &it->second.slots;
+}
+const std::vector<hefra::rt::OutputSpan> *hefra::rt::output_spans(const HefraVerifiedBundle &v, uint32_t id) {
+  auto it = v.meta.find(id);
+  return it == v.meta.end() || it->second.outputs.empty() ? nullptr : &it->second.outputs;
 }
 const hefra::rt::DispatchTable *hefra::rt::dispatch_table(const HefraVerifiedBundle &v, uint32_t plan_id) {
   auto it = v.dispatch_tables.find(plan_id);

@@ -273,9 +273,11 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     verify(valid_name(name) && names.erase(name), "unauthorized or duplicate import");
     auto sig = signature(r);
     Binding host{};
+    const hefra::rt::VmBuiltin *local = nullptr;
     if (locals && builtin(name)) {
       auto it = std::find_if(locals, locals + nlocals, [&](const auto &b){ return name == b.name; });
       if (it == locals + nlocals) throw error(HEFRA_STATUS_NOT_FOUND, "unknown session builtin");
+      local = it;
       host = {{it->inputs, it->outputs, Bytes(it->view_inputs, HEFRA_REF_HOST_VIEW),
                Bytes(it->view_outputs, HEFRA_REF_HOST_VIEW)},
               it->fn,
@@ -287,6 +289,13 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     }
     verify(sig == host.sig, "import signature mismatch");
     out.push_back({std::move(host), !builtin(name), shapes(r, sig.ra), shapes(r, sig.ro)});
+    if (local && local->view_output_bytes) {
+      for (size_t j = 0; j < out.back().out.size(); ++j) {
+        const auto &view = out.back().out[j];
+        verify(view.rank == 1 && view.dtype == local->view_output_dtype && view.bytes == local->view_output_bytes[j],
+               "result view disagrees with plan output span");
+      }
+    }
   }
   r.end();
   return out;

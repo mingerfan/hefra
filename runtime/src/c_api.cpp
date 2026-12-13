@@ -211,6 +211,10 @@ struct State {
   HefraFence last; // implicit chain used by legacy builtins only
   HefraSessionInspection info{};
   HefraSessionStats &stats = info.stats;
+  std::vector<OutputSpan> outputs;
+  uint32_t output_dtype = 0;
+  std::vector<std::shared_ptr<HefraVmRef>> delivered; // pin until the export returns in declaration order
+  uint64_t download_ns = 0;
   uint32_t copy_queue() const { return queue_count > 1 ? 1 : 0; }
   Rank &rank_at(uint64_t i) {
     require(i < ranks.size(), "rank ordinal out of range");
@@ -408,6 +412,38 @@ void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
     a->i64_rets[0] = *word;
   });
 }
+using Clock = std::chrono::steady_clock;
+uint64_t elapsed_ns(Clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
+// All result spans are already complete in their owners' arenas. Wait for
+// computation (especially remote gathers) BEFORE starting transfer accounting.
+void download_results(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<State *>(data);
+    require(!s.initializing && s.delivered.empty() && a->num_ref_rets == s.outputs.size(),
+            "invalid ciphertext download phase or count");
+    const auto slot = uint64_t(a->i64_args[0]);
+    must(s.hal->await(slot ? s.wait_at(slot) : s.last));
+    must(s.hal->drain());
+    const auto start = Clock::now();
+    for (size_t i = 0; i < s.outputs.size(); ++i) {
+      const auto &span = s.outputs[i];
+      auto &rank = s.rank_at(span.rank);
+      int64_t words = span.byte_length / (s.output_dtype == HEFRA_DTYPE_U32 ? 4 : 8);
+      HefraHostBufferView view{};
+      auto *ref = ctx->alloc_host_view(ctx->runtime, s.output_dtype, 1, &words, &view);
+      require(ref, "cannot allocate ciphertext result", HEFRA_STATUS_OUT_OF_MEMORY);
+      a->ref_rets[i] = ref;
+      hefra_vm_ref_retain(ref);
+      s.delivered.emplace_back(ref, hefra_vm_ref_release);
+      auto next = host_copy(rank, rank.root(0), span.offset, std::shared_ptr<void>(s.delivered.back(), view.data),
+                            span.byte_length, false, s.copy_queue(), {});
+      must(s.hal->await(next));
+    }
+    s.download_ns += elapsed_ns(start);
+  });
+}
 template <bool upload, bool ranked = false>
 void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
   *out = guard([&] {
@@ -422,7 +458,10 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     const uint64_t offset = i[1];
     require(offset <= root->byte_length && view.byte_length <= root->byte_length - offset,
             "host view exceeds resource");
+    Clock::time_point start;
     if (!upload) {
+      must(s.hal->await(edge.wait));
+      start = Clock::now();
       const auto shape = view;
       ref = ctx->alloc_host_view(ctx->runtime, shape.dtype, shape.rank, shape.shape, &view);
       require(ref, "cannot allocate host result", HEFRA_STATUS_OUT_OF_MEMORY);
@@ -433,6 +472,7 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     auto next = host_copy(rank, root, offset, std::shared_ptr<void>(lease, view.data), view.byte_length,
                           upload, ranked ? s.copy_queue() : 0, edge.wait);
     if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
+    if (!upload && !s.initializing) s.download_ns += elapsed_ns(start);
     edge.publish(std::move(next));
   });
 }
@@ -565,6 +605,14 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
       for (auto &op : rank.ops) local.push_back({op.name.c_str(), op.constant_count, 0, dispatch, &op});
     }
   }
+  std::vector<uint64_t> result_bytes;
+  if (!s.outputs.empty()) {
+    s.output_dtype = p.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+    for (const auto &span : s.outputs) result_bytes.push_back(span.byte_length);
+    s.delivered.reserve(s.outputs.size());
+    local.push_back({"hal.download_results", 1, 0, download_results, &s, 0, uint32_t(result_bytes.size()),
+                     result_bytes.data(), s.output_dtype});
+  }
   local.push_back({"hal.fence_join", 3, 0, join_slots, &s});
   local.push_back({"hal.fence_await", 1, 0, await_slot, &s});
   local.push_back({"param.load_slot_async", 5, 0, load_param_slot<ParamLoad::Async>, &s});
@@ -599,6 +647,7 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   must(vm_prepare(code.data, code.length, imports.data, imports.length, ro.data, ro.length, o.allowlist,
                   o.allow_count, local.data(), local.size(), &m));
   s.vm.reset(m);
+  require(s.outputs.empty() || vm_uses_builtin(*m, download_results), "plan lacks complete result download");
 }
 void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
                   uint64_t features) {
@@ -771,7 +820,7 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
   uint32_t n = uint32_t(s.ranks.size());
   require(
       c.operands && c.operand_count == n && c.root < n &&
-          (c.op == HEFRA_COLLECTIVE_BROADCAST ||
+          (c.op == HEFRA_COLLECTIVE_BROADCAST || c.op == HEFRA_COLLECTIVE_GATHER_LIMBS ||
            ((c.op == HEFRA_COLLECTIVE_ALL_GATHER || c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD) && !c.root)),
       "invalid collective operation/domain/root");
   require(bool(c.moduli) == (c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD), "invalid collective basis");
@@ -792,16 +841,21 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
       g.pins.push_back(sub);
       return sub;
     };
-    auto recv = span(o.recv_resource, o.recv_offset, output);
-    Buffer send;
-    if (c.op != HEFRA_COLLECTIVE_BROADCAST || c.root == i) {
-      send = span(o.send_resource, o.send_offset, payload);
-      require(send->root_alloc_id != recv->root_alloc_id || o.send_offset + payload <= o.recv_offset ||
-                  o.recv_offset + output <= o.send_offset,
+    const bool gather = c.op == HEFRA_COLLECTIVE_GATHER_LIMBS;
+    const size_t send_bytes = gather ? channel::gather_limb_rows(c.limbs, n, i) * c.coeffs * width
+                                    : c.op == HEFRA_COLLECTIVE_BROADCAST && c.root != i ? 0 : payload;
+    const size_t recv_bytes = gather && i != c.root ? 0 : output;
+    Buffer send, recv;
+    if (recv_bytes) recv = span(o.recv_resource, o.recv_offset, recv_bytes);
+    else require(!o.recv_resource && !o.recv_offset, "noncanonical unused gather receive");
+    if (send_bytes) send = span(o.send_resource, o.send_offset, send_bytes);
+    else if (gather) require(!o.send_resource && !o.send_offset, "noncanonical unused gather send");
+    if (send && recv)
+      require(send->root_alloc_id != recv->root_alloc_id || o.send_offset + send_bytes <= o.recv_offset ||
+                  o.recv_offset + recv_bytes <= o.send_offset,
               "overlapping collective operands");
-    }
-    g.ranks.push_back({send ? send->device_ptr : nullptr, recv->device_ptr, send ? payload : 0, output, fmt,
-                       fmt, nullptr});
+    g.ranks.push_back({send ? send->device_ptr : nullptr, recv ? recv->device_ptr : nullptr,
+                       send_bytes, recv_bytes, fmt, fmt, nullptr});
   }
   if (c.moduli) {
     const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
@@ -875,6 +929,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   const auto &r = p.resources;
   auto s = std::make_unique<State>();
+  if (auto *outputs = output_spans(*v, id)) s->outputs = *outputs;
   s->queue_count = r.queue_count;
   s->stats.plan_id = id;
   s->stats.device_kind = r.device_kind;
@@ -968,6 +1023,7 @@ struct HefraSession {
   std::mutex gate;
   std::unique_ptr<State> state;
   HefraSessionInspection closed_info{};
+  uint64_t closed_download_ns = 0;
 };
 extern "C" uint32_t hefra_runtime_abi_version() { return HEFRA_RUNTIME_ABI_VERSION; }
 extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
@@ -1059,7 +1115,14 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
       args.i64_rets = ii.data();
       args.ref_rets = rr.data();
       must(hefra_vm_execute(st.vm.get(), ordinal, &args));
+      if (!st.outputs.empty()) {
+        require(st.delivered.size() == st.outputs.size() && a->num_ref_rets >= st.outputs.size(),
+                "missing complete ciphertext results");
+        for (size_t i = 0; i < st.outputs.size(); ++i)
+          require(rr[i] == st.delivered[i].get(), "ciphertext results returned out of order");
+      }
     });
+    st.delivered.clear();
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
     st.reset_fences();
@@ -1109,6 +1172,16 @@ extern "C" HefraStatus hefra_session_inspect(HefraSession *s, HefraSessionStats 
   *out = info.stats;
   return st;
 }
+extern "C" HefraStatus hefra_session_inspect_timing(HefraSession *s, uint64_t *execution_ns, uint64_t *end_to_end_ns) {
+  return guard([&] {
+    require(s && execution_ns && end_to_end_ns && execution_ns != end_to_end_ns,
+            "invalid timing arguments", HEFRA_STATUS_INVALID_ARGUMENT);
+    std::lock_guard<std::mutex> lock(s->gate);
+    const auto &info = s->state ? s->state->info : s->closed_info;
+    *end_to_end_ns = info.invocation_wall_ns;
+    *execution_ns = *end_to_end_ns - (s->state ? s->state->download_ns : s->closed_download_ns);
+  });
+}
 extern "C" HefraStatus hefra_session_close(HefraSession *s) {
   return guard([&] {
     require(s, "null session", HEFRA_STATUS_INVALID_ARGUMENT);
@@ -1128,6 +1201,7 @@ extern "C" HefraStatus hefra_session_close(HefraSession *s) {
       std::array<Device, 64> devices;
       for (size_t i = 0; i < s->state->ranks.size(); ++i) devices[i] = s->state->ranks[i].device;
       s->closed_info = snapshot(*s->state);
+      s->closed_download_ns = s->state->download_ns;
       s->state.reset();
       auto &info = s->closed_info;
       info.stats.live_allocations = 0;

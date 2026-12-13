@@ -265,6 +265,9 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * param.load_slot_async(rank,entry,slot,wait,signal) uses the copy queue (1
  * when available, else 0); param.load_slot_async_on(rank,entry,slot,queue,wait,signal)
  * uses the specified rank-local queue (0 <= queue < plan.resources.queue_count).
+ * hal.download_results(wait) materializes the ordered, complete ciphertexts
+ * in resources.output_spans as independent HOST_VIEWs. One rank owns each
+ * complete result. No output is published unless all transfers succeed.
  * See the runtime spec for signatures and range grouping semantics.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);
@@ -272,6 +275,10 @@ HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const 
  * reservation sizes are retained, live_allocations is sampled after teardown. */
 HefraStatus hefra_session_inspect(HefraSession *, HefraSessionStats *out);
 HefraStatus hefra_session_inspect_full(HefraSession *, HefraSessionInspection *out);
+/* Cumulative nanoseconds. End-to-end is invocation_wall_ns. Execution excludes
+ * terminal host downloads only, after readiness (including gathers) is observed.
+ * Separate API preserves the v1 inspection layout. Also valid after close. */
+HefraStatus hefra_session_inspect_timing(HefraSession *, uint64_t *execution_ns, uint64_t *end_to_end_ns);
 /* Close may race with invoke; rejects new calls, waits for admission holder,
  * drains and disposes resources. Idempotent. Destroy must not race with any
  * caller. Callbacks must not reenter their session or close/destroy it. */
