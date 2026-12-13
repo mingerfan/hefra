@@ -1,0 +1,68 @@
+"""Run an exported, trusted B4.5 rotation pack with only Python and the Runtime."""
+import argparse
+from array import array
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+
+def vector(api, root, ref):
+    data = api._pack_path(root, ref['path']).read_bytes()
+    if sha256(data).hexdigest() != ref['sha256']:
+        raise ValueError(f'corrupt ciphertext: {ref["path"]}')
+    return array('Q', data)
+
+
+def verify(api, root, row, lib, repeats, phase_timing):
+    assert row['suite'] == 'b45_rotation' and row['residue_format'] == api.U64
+    n, level, case = row['N'], row['level'], row['case']
+    assert n in (32768, 65536) and row['input_limbs'] == [level+1]
+    assert row['security_profile'] == '128-bit-ternary' and row['qp_bits'] <= {32768: 881, 65536: 1770}[n]
+    assert row['max_abs_error'] < 1e-7
+    count = {'rotate': 1, 'reuse': 1, 'conjugate': 1, 'bank': 2*(n.bit_length()-2)-1, 'grouped': 8}[case]
+    assert row['switches'] == (8 if case == 'reuse' else count)
+    assert row['keys'] == count and row['output_limbs'] == ([1]*count if count > 1 else [level+1])
+    x = vector(api, root, row['input'])
+    expected = [vector(api, root, ref) for ref in row['expected']]
+    assert len(expected) == count
+    devices = api._gpus(row['target_sm'], row['ranks'])
+    _, stats = api._run_session(lib, root, row, devices, [x], repeat=repeats, expected=expected,
+                                phase_timing=phase_timing)
+    # Per-call non-collective H2D separates the padded input shards from EVK
+    # copies. HOST_STAGED collectives contribute to both byte counters.
+    b = stats['steady_bytes']
+    input_bytes = api._ShardLayout(level+1, n, row['ranks']).shard_words * 8 * row['ranks']
+    key_bytes = b['h2d_bytes'] - b['collective_h2d_bytes'] - input_bytes
+    assert key_bytes >= 0, 'invalid H2D accounting'
+    api._metrics(row['name'], row, stats)
+    return dict(stats, name=row['name'], N=n, case=case, level=level, switches=row['switches'],
+                keys=count, evk_bytes=row['evk_bytes'], input_h2d_bytes=input_bytes, evk_h2d_bytes=key_bytes,
+                collective_groups=row['collective_groups'], max_abs_error=row['max_abs_error'],
+                context_id=row['context_id'], profile=row['profile'], qp_bits=row['qp_bits'],
+                target=row['target'], device_uuids=[u.hex() for u in devices])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--runtime-lib', type=Path, required=True)
+    parser.add_argument('--repeat', type=int, default=3)
+    parser.add_argument('--report-json', type=Path, required=True)
+    parser.add_argument('--phase-timing', action='store_true', help='additional diagnostic session; BUILD_TESTING only')
+    parser.add_argument('--case', help='only run the named exported case')
+    args = parser.parse_args()
+    if not __debug__ or args.repeat < 1:
+        parser.error('use enabled assertions and at least one steady invocation')
+    root = Path(__file__).resolve().parent
+    sys.path.insert(0, str(root))
+    import test_m2_multigpu_golden as api
+    manifest = json.loads((root/'manifest.json').read_bytes())
+    rows = [r for r in manifest['cases'] if args.case is None or r['name'] == args.case]
+    assert manifest['version'] == 1 and rows and len({r['name'] for r in rows}) == len(rows)
+    lib = api._library(str(args.runtime_lib.resolve(strict=True)))
+    results = [verify(api, root, row, lib, args.repeat, args.phase_timing) for row in rows]
+    args.report_json.write_text(json.dumps(dict(version=1, cases=results), indent=2, allow_nan=False)+'\n')
+
+
+if __name__ == '__main__':
+    main()
