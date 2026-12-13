@@ -80,10 +80,14 @@ def _fill(task, operands, affinity, wait):
     return execute.result
 
 
+def _ranked_views(operands, reads, writes):
+    return [operands[i].view(r, off, size) for spans in (reads, writes)
+            for i, (r, _, off, size) in enumerate(spans)]
+
+
 def _collective(group, operands, target, wait):
     n = len(operands)
-    views = [operands[i].view(r, off, size) for spans in (group.sends, group.recvs)
-             for i, (r, _, off, size) in enumerate(spans)]
+    views = _ranked_views(operands, group.sends, group.recvs)
     # HCG/HVM1's group completion covers every sender and receiver. Any
     # result is therefore sufficient, including for reuse of a remote send.
     call = _op('stream.cmd_collective', [*views, *([wait]*n)], [wait.type]*n,
@@ -119,7 +123,7 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
         operands = [_Operands(owner, size) for owner, size in zip(owners, sizes, strict=True)]
         start = _op('stream.timepoint_immediate', results=[tp]).result
         done = {None: body.arguments[0]}
-        joins = {}
+        joins, positions = {}, {}
 
         def join(deps):
             waits = tuple(done[d] for d in deps)
@@ -128,7 +132,23 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
             if len(waits) == 1:
                 return waits[0]
             if waits not in joins:
-                joins[waits] = _op('stream.timepoint_join', waits, [tp]).result
+                inputs = waits
+                if len(waits) > 32:
+                    # A wide frontier (e.g. fills on 63 empty ranks plus
+                    # uploads) can exhaust the 63 usable VM fences before
+                    # its join. Reduce prefixes as their producers finish,
+                    # without introducing any inter-rank submission waits.
+                    if not positions:
+                        positions.update((task, i) for i, task in enumerate(batches))
+                        positions[None] = -1
+                    ordered = sorted(deps, key=positions.get)
+                    partials = []
+                    while len(ordered) > 32:
+                        with ir.InsertionPoint(done[ordered[32]].owner):
+                            partials.append(join(ordered[:32]))
+                        ordered = ordered[32:]
+                    inputs = (*partials, *(done[d] for d in ordered))
+                joins[waits] = _op('stream.timepoint_join', inputs, [tp]).result
             return joins[waits]
 
         for task in batches:
@@ -142,6 +162,11 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
                                  spans=ir.ArrayAttr.get([span]), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
             elif task.kind == 'collective':
                 done[task] = _collective(task.args[0], operands, target, wait)
+            elif task.kind == 'buffer_call':
+                index, reads, writes = task.args
+                views = _ranked_views(operands, reads, writes)
+                done[task] = _op('stream.sync_buffer_call', [*views, wait], [tp], site_id=_integer(index),
+                                 operandSegmentSizes=ir.DenseI32ArrayAttr.get([len(reads), len(writes), 1])).result
             elif task.kind == 'fill':
                 done[task] = _fill(task, operands[r], compute[r], wait)
             else:

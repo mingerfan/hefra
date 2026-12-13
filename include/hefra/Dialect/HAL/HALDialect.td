@@ -89,6 +89,13 @@ def HAL_ChannelCollectiveGroupOp : HAL_Op<"channel_collective_group", (ins HAL_C
 }
 def HAL_SyncHostCallOp : HAL_Op<"sync_host_call", (ins HAL_Buffer:$src, HAL_Buffer:$dst,
     HAL_Fence:$wait, StrAttr:$binding), (outs HAL_Fence:$signal)>;
+// Await one frontier, borrow both rank-ordered lists, signal on success.
+def HAL_SyncBufferCallOp : HAL_Op<"sync_buffer_call", (ins Variadic<HAL_Buffer>:$reads,
+    Variadic<HAL_Buffer>:$writes, HAL_Fence:$wait, ConfinedAttr<I64Attr, [IntNonNegative]>:$site_id),
+    (outs HAL_Fence:$signal), [AttrSizedOperandSegments]> {
+  let assemblyFormat = [{ `read` `(` $reads `)` `write` `(` $writes `)`
+      `await` `(` $wait `)` attr-dict }];
+}
 def HAL_FenceCreateOp : HAL_Op<"fence_create", (ins), (outs HAL_Fence:$fence)>;
 def HAL_FenceJoinOp : HAL_Op<"fence_join", (ins Variadic<HAL_Fence>:$waits), (outs HAL_Fence:$joined)>;
 def HAL_FenceAwaitOp : HAL_Op<"fence_await", (ins HAL_Fence:$fence)>;
