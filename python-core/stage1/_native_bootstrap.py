@@ -20,27 +20,38 @@ from ._native_ntt import ntt
 from .nonlinear import DEFAULT_RECIPES, digest
 
 
-BOOTSTRAP_RECIPE = 'hefra.bootstrap@1:complex_taylor'
+_DENSE = 'hefra.bootstrap@1:complex_taylor'
+_RADIX2 = 'hefra.bootstrap@1:radix2_taylor'
+BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2))
 _PROFILE = 'hefra.bootstrap_profile_sha256'
 _TARGET = 'hefra.bootstrap_target'
 _COEFFICIENTS = tuple(1j**k / math.factorial(k) for k in range(11))
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _roots(n):
     return tuple(cmath.exp(1j*math.pi*k/n) for k in range(2*n))
 
 
 @dataclass(frozen=True)
 class BootstrapProfile:
-    """Opt-in B4 reference circuit, not a production security or error claim."""
+    """Opt-in B4 circuits, not a production security or error claim.
+
+    ``dense`` is the original reference for N=8/16. ``radix2`` also accepts
+    N=1024/4096 with the 51-bit work / 59-bit refresh test catalog. Both
+    require full packing and a test-only ternary context.
+    """
     slots: int
     evalmod_degree: int = 10
     double_angle: int | None = None
     max_abs_input: float = 1.
+    transform: str = 'dense'
 
     def __post_init__(self):
-        require(type(self.slots) is int and self.slots in (4, 8), 'bootstrap requires 4 or 8 full slots')
+        require(type(self.transform) is str and self.transform in ('dense', 'radix2'),
+                'unsupported bootstrap transform')
+        sizes = (4, 8) if self.transform == 'dense' else (4, 8, 512, 2048)
+        require(type(self.slots) is int and self.slots in sizes, 'unsupported full-slot bootstrap size')
         require(type(self.evalmod_degree) is int and self.evalmod_degree == len(_COEFFICIENTS)-1,
                 'bootstrap reference recipe requires EvalMod degree 10')
         # For a ternary key, |phase/q0| <= (N+1)/2. Keep |Taylor argument| <= 1/2.
@@ -54,14 +65,18 @@ class BootstrapProfile:
 
     @property
     def depth(self):
-        return 2 + self.evalmod_degree + self.double_angle
+        stages = 1 if self.transform == 'dense' else self.slots.bit_length()-1
+        return 2*stages + self.evalmod_degree + self.double_angle
 
     def fingerprint(self):
         # Include the actual binary64 twiddles (libm can differ across hosts).
         values = _COEFFICIENTS + _roots(2*self.slots)
-        return dict(recipe_id=BOOTSTRAP_RECIPE, recipe_sha256=digest([BOOTSTRAP_RECIPE, asdict(self)]),
+        recipe, fft = _DENSE, 'pow5-diagonals'
+        if self.transform == 'radix2':
+            recipe, fft = _RADIX2, 'pow5-radix2/bitrev/51-59-51'
+        return dict(recipe_id=recipe, recipe_sha256=digest([recipe, asdict(self)]),
                     coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in values]),
-                    template_sha256=digest('pow5-diagonals/exp-horner/square/imag/pt-u64-v1'),
+                    template_sha256=digest(fft + '/exp-horner/square/imag/pt-u64-v1'),
                     evidence_sha256=digest('test-only-ternary; no numerical certificate'))
 
     def check(self, ctx, port, target):
@@ -82,9 +97,18 @@ class BootstrapProfile:
         require(scale <= levels[0][0]/256, 'UNSAT: insufficient bootstrap input headroom')
         # Narrow reference parameters: the tiny C2S weights lose precision at
         # low scales, and repeated squaring amplifies even small scale drift.
-        require(levels[0][0].bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
-                all(abs(math.log2(b[-1])-49) < 1e-6 for b in levels[1:]),
-                'UNSAT: bootstrap reference needs a 58-bit bottom, 49-bit drops and working scale')
+        if self.transform == 'dense':
+            require(levels[0][0].bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
+                    all(abs(math.log2(b[-1])-49) < 1e-6 for b in levels[1:]),
+                    'UNSAT: bootstrap reference needs a 58-bit bottom, 49-bit drops and working scale')
+        else:
+            # Only the refresh segment runs at high precision. Lower levels
+            # are reserved for the caller, including any final projection.
+            work = len(levels)-1-self.depth
+            require(levels[0][0].bit_length() == 60 and abs(math.log2(scale)-51) <= .01 and
+                    all(abs(math.log2(b[-1]) - (51 if i <= work else 59)) < 1e-6
+                        for i, b in enumerate(levels[1:], 1)),
+                    'UNSAT: radix2 bootstrap needs 60-bit bottom, 51-bit work and 59-bit refresh primes')
 
 
 @dataclass(frozen=True)
@@ -197,22 +221,58 @@ def _body(site, ctx, numeric, port):
             acc = term if acc is None else plan.emit('add', [acc, term])
         return acc
 
-    roots = _roots(ctx.N)
-    matrix = [[roots[(pow(5, i, 2*ctx.N)*j) % len(roots)] for j in range(bp.slots)] for i in range(bp.slots)]
+    def reduce_real(z):
+        return evalmod(plan.emit('add', [z, plan.emit('conjugate', [z])]))
+
+    def dense(x):
+        roots = _roots(ctx.N)
+        matrix = [[roots[(pow(5, i, 2*ctx.N)*j) % len(roots)] for j in range(bp.slots)] for i in range(bp.slots)]
+        shared = rotations(x)
+        channels = []
+        for unit in (1, 1j):
+            z = transform(shared, lambda i, j: (unit*matrix[j][i]).conjugate()*pre)
+            reduced = reduce_real(z)
+            channels.append(transform(rotations(reduced), lambda i, j: unit*matrix[i][j]*post))
+        return plan.emit('add', channels)
+
+    def butterfly(x, half, factor, inverse, target=None):
+        t = info(x.type)
+        pt_scale = ctx.divisor(t['level'])
+        if target is not None:
+            # Real arithmetic, not a metadata retag: raise precision before
+            # the angle doublings, then return to the caller's scale band.
+            pt_scale = (pt_scale * target) / t['scale']
+        acc = None
+        for step, diagonal in _butterfly_diagonals(bp.slots, half, factor, inverse):
+            v = plan.emit('rotate', [x], step=step) if step else x
+            term = plain('mul_plain', v, diagonal, pt_scale)
+            acc = term if acc is None else plan.emit('add', [acc, term])
+        return plan.emit('rescale_next', [acc])
+
+    def radix2(x):
+        halves = [1 << k for k in range(bp.slots.bit_length()-1)]
+        # Spread the tiny C2S normalization over the inverse butterflies,
+        # using exact powers of two except for a single binary64 mantissa.
+        mant, exponent = math.frexp(pre)
+        shift, extra = divmod(exponent, len(halves))
+        for i, half in enumerate(reversed(halves[1:])):
+            x = butterfly(x, half, 2.**(shift + (i < extra)), True, 2.**59 if not i else None)
+        channels = []
+        for unit in (1, 1j):
+            z = butterfly(x, 1, unit.conjugate()*math.ldexp(mant, shift), True)
+            channels.append(butterfly(reduce_real(z), 1, unit*post, False))
+        # The pointwise periodic circuit commutes with bit reversal. Fuse
+        # both channels after the first forward stage; no explicit shuffle.
+        x = plan.emit('add', channels)
+        for half in halves[1:]:
+            x = butterfly(x, half, 1., False, 2.**51 if 2*half == bp.slots else None)
+        return x
+
     scale, q0 = port['scale'], ctx.basis_at_level[0][0]
     pre = scale*(2*math.pi/(1 << bp.double_angle))/(2*bp.slots*q0)
     post = q0/(4j*math.pi*scale)
     with ir.InsertionPoint(block):
-        # E*/S unpacks real and imaginary halves. Both need reduction even
-        # for real user slots. The two inverse transforms share all rotations.
-        shared = rotations(block.arguments[0])
-        channels = []
-        for unit in (1, 1j):
-            z = transform(shared, lambda i, j: (unit*matrix[j][i]).conjugate()*pre)
-            t = plan.emit('add', [z, plan.emit('conjugate', [z])])
-            reduced = evalmod(t)
-            channels.append(transform(rotations(reduced), lambda i, j: unit*matrix[i][j]*post))
-        result = plan.emit('add', channels)
+        result = (dense if bp.transform == 'dense' else radix2)(block.arguments[0])
         require(info(result.type)['level'] == top-bp.depth, 'bootstrap recipe depth mismatch')
         result = plan.to_level(result, site.target)
         ir.Operation.create('func.return', operands=[result])
@@ -220,6 +280,30 @@ def _body(site, ctx, numeric, port):
     # Verify every internal scale and transition, not just the signature.
     _hard_gate(module, ctx, numeric, DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
     return module, [slots for _, slots in literals]
+
+
+def _butterfly_diagonals(slots, half, factor, inverse):
+    """One pow5 stage as cyclic diagonals. Blocks have size 2*half.
+
+    Roots i and i+half differ by a sign; their squares are the roots of
+    the next smaller transform. Join (a,b) as (a+w*b, a-w*b), or split
+    (u,v) into (u+v, conj(w)*(u-v)). The 1/S normalization lives in pre.
+    """
+    size = 2*half
+    stride = slots // size
+    roots = _roots(2*slots)
+    w = tuple(roots[stride*pow(5, i, 4*size)] for i in range(half))
+    if inverse:
+        w = tuple(z.conjugate() for z in w)
+    ones, zeros = (factor,)*half, (0.,)*half
+    twiddles = tuple(factor*z for z in w)
+    yield 0, (ones + tuple(-z for z in twiddles))*stride
+    right, left = (ones, twiddles) if inverse else (twiddles, ones)
+    if stride == 1:  # +half and -half name the same cyclic rotation.
+        yield half, right + left
+    else:
+        yield half, (right + zeros)*stride
+        yield -half, (zeros + left)*stride
 
 
 def _lift(x, top):
@@ -237,9 +321,9 @@ def _lift(x, top):
 
 
 def _plaintext(ty, slots, ctx, sources):
-    from ._native_analysis import _small_coeffs
+    from ._native_encoding import encode_coeffs
     port = info(ty)
-    coeff = _small_coeffs(slots, port['scale'], ctx.N)
+    coeff = encode_coeffs(slots, port['scale'], ctx.N)
     require(2*max(map(abs, coeff)) < math.prod(port['basis']), 'bootstrap plaintext exceeds centered capacity')
     data = b''.join(struct.pack(f'<{ctx.N}Q', *ntt([v % q for v in coeff], q)) for q in port['basis'])
     h = sha256(data).hexdigest()

@@ -1,10 +1,10 @@
 """Small full-slot CKKS refresh reference. No compiler, server secret or decoding.
 
-This intentionally uses all cyclic diagonals, not a factored/BSGS transform.
-It is an arithmetic test oracle, not a parameter recommendation.
+Dense refresh and a small-ring reference for factored refresh. These are
+arithmetic test oracles, not parameter recommendations.
 """
 from dataclasses import replace
-from math import ceil, factorial, log2, pi
+from math import ceil, factorial, frexp, log2, pi
 import cmath
 
 from . import ckks, rns_math as rns
@@ -106,3 +106,57 @@ def refresh(ct, *, relin, rotations, conj):
         return _linear(reduced, lambda i, j: unit*embedding(i, j)*post, rotations)
 
     return ckks.add(channel(1), channel(1j))
+
+
+def refresh_radix2(ct, *, relin, rotations, conj):
+    """Independent matrix construction: form explicit block transforms,
+    transpose/conjugate for the inverse, and discover nonzero diagonals.
+    Only for small rings; no compiler-side butterfly or encoder is used.
+    """
+    n, q0 = ct.ctx.N, ct.basis[0]
+    if n not in (8, 16):
+        raise ValueError('explicit matrix reference requires N=8 or N=16')
+    size, rounds = n//2, n.bit_length()-2
+    pre = ct.scale*(2*pi/(1 << doublings(n))) / (n*q0)
+    post = q0/(4j*pi*ct.scale)
+    mant, exponent = frexp(pre)
+    shift, extra = divmod(exponent, rounds)
+
+    def layer(x, length, factor, inverse=False, target=None):
+        mat = [[0j]*size for _ in range(size)]
+        for i in range(size):
+            base = i - i % length
+            even = base + i % (length//2)
+            odd = even + length//2
+            root = cmath.exp(1j*pi*pow(5, i % (length//2), 4*length)/(2*length))
+            mat[i][even] = 1
+            mat[i][odd] = -root if i >= base+length//2 else root
+        s = float(x.basis[-1])
+        if target is not None:
+            s = (s*target)/x.scale
+        acc = None
+        for k in range(size):
+            diag = []
+            for i in range(size):
+                j = (i+k) % size
+                diag.append(factor*(mat[j][i].conjugate() if inverse else mat[i][j]))
+            if not any(diag):
+                continue
+            pt = ckks.encode_pt(diag, x.basis, s, ctx=x.ctx)
+            v = ckks.rotate(x, k, rotations[k]) if k else x
+            term = ckks.mul_plain(v, pt, s)
+            acc = term if acc is None else ckks.add(acc, term)
+        return ckks.rescale_next(acc)
+
+    x = raise_components(ct)
+    for i in range(rounds-1):
+        x = layer(x, size >> i, 2.**(shift + int(i < extra)), True, 2.**59 if i == 0 else None)
+    channels = []
+    for u in (1, 1j):
+        z = layer(x, 2, u.conjugate()*mant*2.**shift, True)
+        real = ckks.add(z, ckks.conjugate(z, conj))
+        channels.append(layer(_periodic(real, relin, conj), 2, u*post))
+    x = ckks.add(*channels)
+    for i in range(2, rounds+1):
+        x = layer(x, 1 << i, 1., target=2.**51 if i == rounds else None)
+    return x

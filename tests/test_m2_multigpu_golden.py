@@ -587,6 +587,19 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_ti
 def _m2_expected(root, row):
     code = _WORD[row['residue_format']][0]
     layouts = _output_layouts(row)
+    if row['suite'] == 'bootstrap_fft':
+        # CPU was decrypted against the original complex input by the publisher.
+        # The deployment verifier has neither the secret nor a decryption path.
+        assert row['N'] in (1024, 4096) and row['input_limbs'] == [1]
+        assert row['output_limbs'] == {1: [3, 1], 2: [3, 1, 2]}[row.get('refreshes', 1)]
+        results = []
+        for layout, path, digest in zip(layouts, row['cpu_expected'], row['cpu_sha256'], strict=True):
+            data = _pack_path(root, path).read_bytes()
+            assert sha256(data).hexdigest() == digest
+            words = array(code, data)
+            assert len(words) == layout.words
+            results.append(words)
+        return results
     oracle, cpu = row['expected'], row['cpu_expected']
     if row['suite'] == 'm2_outputs':
         assert len(layouts) == 6
@@ -628,9 +641,11 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
         ckks = None
         for row in rows:
             suite = row['suite']
-            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap', 'mod_raise', 'bootstrap'):
+            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap', 'mod_raise',
+                         'bootstrap', 'bootstrap_fft'):
                 if row['ranks'] == 1:
-                    assert suite in ('async_overlap', 'm2_outputs', 'mod_raise', 'bootstrap') and row['transport'] == 0
+                    assert suite in ('async_overlap', 'm2_outputs', 'mod_raise', 'bootstrap', 'bootstrap_fft')
+                    assert row['transport'] == 0
                 else:
                     assert row['ranks'] in _M2_RANKS and row['transport'] in (1, 2)
                 uuids = _gpus(row['target_sm'], row['ranks'])
@@ -1316,6 +1331,8 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
     image = bundle.read_bytes()
     sections = {r['id']: image[r['offset']:r['offset'] + r['length']] for r in report['toc']}
     meta = plan['metadata']
+    if row['suite'] in ('bootstrap', 'bootstrap_fft'):
+        assert plan['vm_format'] == 'HVM1' and meta['numerical_status'] == 'Unknown'
     assert record['output_spans'] == meta['resources'].get('output_spans', [])
     uploads = ranks * len(row['inputs'])
     views = [(_WORD[row['residue_format']][1], layout.words) for layout in layouts]

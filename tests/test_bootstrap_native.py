@@ -113,7 +113,10 @@ def _export(args):
     import sys
     import tempfile
     from test_m1_gpu_golden import _words
-    from test_m2_multigpu_golden import ROOT, _m2_variant
+    from test_m2_multigpu_golden import ROOT, _m2_expected, _m2_variant
+    from test_stage2_multigpu import _verify as verify_bundle
+    if not __debug__:
+        raise RuntimeError('golden export requires enabled assertions; do not use -O')
     sys.path.insert(0, str(ROOT))
     from benchmarks._single_track_driver import empty_export_dir, finish_pack
     os.environ['CUDA_VISIBLE_DEVICES'] = ''
@@ -121,24 +124,37 @@ def _export(args):
     cases = []
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for n, seed in CASES:
+        for n, seed in ([(n, None) for n in args.radix2] if args.radix2 else CASES):
             src = work/f'n{n}'
-            artifact, x, expected, results, ids, mounts = _fixture(src, n, seed)
 
             def save(name, words):
                 path = root/f'n{n}.{name}.bin'
                 path.write_bytes(_words(U64, words))
                 return path.name
 
-            row = dict(suite='bootstrap', N=n, residue_format=U64, input_limbs=[len(x.basis)],
-                       inputs=[save('input', _flatten(x.components))], output_limbs=[len(y.basis) for y in expected],
-                       expected=[save(f'oracle.{i}', _flatten(y.components)) for i, y in enumerate(expected)],
+            if args.radix2:
+                from test_bootstrap_fft import _large
+                artifact, words, results, ids, mounts = _large(src, n, again=args.twice)
+                # These are checked CPU ciphertexts, NOT a second integer oracle.
+                row = dict(suite='bootstrap_fft', refreshes=2 if args.twice else 1,
+                           cpu_sha256=[sha256(_words(U64, v)).hexdigest() for v in results])
+            else:
+                artifact, x, expected, results, ids, mounts = _fixture(src, n, seed)
+                words = _flatten(x.components)
+                row = dict(suite='bootstrap', expected=[save(f'oracle.{i}', _flatten(y.components))
+                                                        for i, y in enumerate(expected)])
+            face = artifact.manifest['interface']
+            row.update(N=n, residue_format=U64, input_limbs=[len(face['inputs'][0]['basis'])],
+                       inputs=[save('input', words)], output_limbs=[len(y['basis']) for y in face['outputs']],
                        cpu_expected=[save(f'cpu.{i}', v) for i, v in enumerate(results)])
             fixture = artifact.root, dict(residue_format=U64, evk_content_ids=ids), mounts, row
             for ranks in args.ranks:
                 for transport in ((None,) if ranks == 1 else ('p2p', 'host_staged')):
                     name = f'boot_n{n}_{ranks}x_{transport or "local"}'
-                    cases.append(_m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name))
+                    case = _m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name)
+                    verify_bundle((root/case['bundle']).read_bytes(), U64)
+                    _m2_expected(root, case)
+                    cases.append(case)
     finish_pack(root, dict(version=1, cases=cases, target_sm=args.target_sm))
 
 
@@ -148,5 +164,11 @@ if __name__ == '__main__':
     parser.add_argument('--export', required=True)
     parser.add_argument('--target-sm', required=True, type=int, choices=(70, 80))
     parser.add_argument('--ranks', required=True, nargs='+', type=int, choices=(1, 2, 3, 4, 8))
+    parser.add_argument('--radix2', type=int, nargs='+', choices=(1024, 4096),
+                        help='export large FFT fixtures instead of the small dense integer goldens')
+    parser.add_argument('--twice', action='store_true', help='also refresh the fourth power in each --radix2 graph')
     parser.set_defaults(cache_dir=None, no_fuse=False)
-    _export(parser.parse_args())
+    args = parser.parse_args()
+    if args.twice and not args.radix2:
+        parser.error('--twice requires --radix2')
+    _export(args)
