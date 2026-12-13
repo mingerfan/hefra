@@ -199,6 +199,10 @@ struct Dispatch {
   }
 };
 struct Rank {
+  // Only this rank's submitter writes these counters. Snapshot after drain;
+  // count accepted driver copies, not FIFO jobs that may still be cancelled.
+  struct Transfers { uint64_t h2d = 0, d2h = 0; };
+  std::shared_ptr<Transfers> transfers = std::make_shared<Transfers>();
   State *session = nullptr;
   Device device;
   std::string suffix;
@@ -234,6 +238,7 @@ struct Group {
 struct Domain {
   HefraChannel *channel = nullptr;
   uint64_t next_sequence = 0;
+  HefraChannelBytes async_bytes{}; // written by the group submitter, sampled after drain
   HefraFence tail; // last full-domain P2P completion, even when the VM discards its signal
   std::vector<Group> groups;
   static void dispose(Domain *d) noexcept {
@@ -286,6 +291,12 @@ struct State {
   uint32_t output_dtype = 0;
   std::vector<std::shared_ptr<HefraVmRef>> delivered; // pin until the export returns in declaration order
   uint64_t download_ns = 0;
+#ifdef HEFRA_TEST_PHASE_TIMING
+  // VM-thread-only diagnostic state. Never poll workers or subtract API times
+  // to infer completion of an asynchronous input transfer.
+  uint32_t profile_uploads = 0;
+  std::chrono::steady_clock::time_point inputs_ready;
+#endif
   uint32_t copy_queue() const { return queue_count > 1 ? 1 : 0; }
   Rank &rank_at(uint64_t i) {
     require(i < ranks.size(), "rank ordinal out of range");
@@ -304,7 +315,7 @@ struct State {
     last = {};
     if (domain) domain->tail = {};
   }
-  ~State() { if (hal) hal->drain(); }
+  ~State() { if (hal) hal->close(); }
 };
 void Rank::submit(CommandBuffer cb, uint32_t q) {
   session->last = execute(q, session->last, std::move(cb));
@@ -397,22 +408,24 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
     if constexpr (async) {
       FenceEdge edge(s, a->i64_args[2], a->i64_args[3]);
       const HefraFence wait = edge.wait;
-      struct Batch { Rank *rank; uint32_t queue; CommandBuffer cb; };
+      struct Batch { Rank *rank; uint32_t queue; CommandBuffer cb; uint64_t sites = 0; };
       std::vector<Batch> batches; // submit in first-use order, NOT key order
       std::map<std::pair<Rank *, uint32_t>, size_t> indices;
       for (uint64_t i = start; i < start + count; ++i) {
         const auto &op = s.site_at(i);
         auto [it, fresh] = indices.try_emplace({op.rank, op.queue}, batches.size());
         if (fresh) batches.push_back({op.rank, op.queue, op.rank->begin()});
-        op.record(batches[it->second].cb, op.static_constants);
+        auto &batch = batches[it->second];
+        op.record(batch.cb, op.static_constants);
+        ++batch.sites;
       }
       HefraFence merged;
       for (auto &batch : batches) {
         auto part = batch.rank->execute(batch.queue, wait, std::move(batch.cb));
+        s.stats.dispatch_submissions += batch.sites;
         must(fence_join(merged, part, merged));
       }
       edge.publish(std::move(merged));
-      s.stats.dispatch_submissions += count;
     } else {
       for (uint64_t i = start; i < start + count; ++i) {
         const auto &op = s.site_at(i);
@@ -465,15 +478,15 @@ HefraFence host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host
 #if HEFRA_ENABLE_CUDA
   if (!n) return wait;
   auto cb = s.begin();
-  must(cb->callback([host, b, p, n, upload](void *stream) {
+  must(cb->callback([host, b, p, n, upload, transfers = s.transfers](void *stream) {
     const auto dev = reinterpret_cast<CUdeviceptr>(p);
     auto st = static_cast<CUstream>(stream);
     auto rc = upload ? cuMemcpyHtoDAsync(dev, host.get(), n, st) : cuMemcpyDtoHAsync(host.get(), dev, n, st);
-    return rc == CUDA_SUCCESS ? status() : status(HEFRA_STATUS_DEVICE_ERROR, "CUDA host transfer failed");
+    if (rc != CUDA_SUCCESS) return status(HEFRA_STATUS_DEVICE_ERROR, "CUDA host transfer failed");
+    (upload ? transfers->h2d : transfers->d2h) += n;
+    return status();
   }));
-  auto next = s.execute(q, wait, std::move(cb));
-  (upload ? session.info.h2d_bytes : session.info.d2h_bytes) += n;
-  return next;
+  return s.execute(q, wait, std::move(cb));
 #else
   throw status(HEFRA_STATUS_UNSUPPORTED, "CUDA backend disabled");
 #endif
@@ -553,6 +566,15 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
     if (!upload && !s.initializing) s.download_ns += elapsed_ns(start);
     edge.publish(std::move(next));
+#ifdef HEFRA_TEST_PHASE_TIMING
+    if constexpr (upload && ranked) {
+      if (s.profile_uploads && !--s.profile_uploads) {
+        // All rank-local tails, including any not yet folded into slot 1.
+        must(s.hal->drain());
+        s.inputs_ready = Clock::now();
+      }
+    }
+#endif
   });
 }
 // A synchronous copy of one whole ciphertext, without borrowing an export
@@ -668,7 +690,7 @@ void run_collective(Group &g, const FenceEdge *edge = nullptr) {
     targets.reserve(s.ranks.size());
     for (const auto &rank : s.ranks) targets.push_back({rank.device, s.queue_count, wait});
     std::vector<HefraFence> parts;
-    must(channel::queue_p2p(*s.hal, {s.domain, domain.channel}, call, targets, parts, b));
+    must(channel::queue_p2p(*s.hal, {s.domain, domain.channel}, call, targets, parts, domain.async_bytes));
     for (const auto &part : parts) must(fence_join(done, part, done));
     domain.tail = done;
   } else {
@@ -1280,6 +1302,13 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   must(s->hal->drain());
   s->reset_fences();
+  // Only the CUDA multi-rank inference path needs parallel submission. The
+  // initializer, single-device plans and legacy synchronous HAL stay direct.
+  if (ordinals.size() > 1 && (schedule || async_p2p)) {
+    std::vector<Device> devices;
+    for (auto &rank : s->ranks) devices.push_back(rank.device);
+    must(s->hal->start_cuda_workers(devices, async_p2p));
+  }
   return s;
 }
 } // namespace
@@ -1361,13 +1390,20 @@ extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const 
     throw last;
   });
 }
-extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, const HefraHostCallArgs *a) {
+static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCallArgs *a,
+                          uint32_t uploads = 0, uint64_t *upload_ns = nullptr) {
   return guard([&] {
     require(s && a, "missing session/args", HEFRA_STATUS_INVALID_ARGUMENT);
     std::lock_guard<std::mutex> lock(s->gate);
     require(!s->closing && s->state && !s->state->stats.quarantined, "session closed or quarantined",
             HEFRA_STATUS_DEVICE_ERROR);
     auto &st = *s->state;
+#ifdef HEFRA_TEST_PHASE_TIMING
+    st.profile_uploads = uploads;
+#else
+    (void)uploads;
+    (void)upload_ns;
+#endif
     auto start = std::chrono::steady_clock::now();
     std::array<int64_t, 64> ii{};
     std::array<HefraVmRef *, 64> rr{};
@@ -1382,6 +1418,9 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
       args.ref_rets = rr.data();
       st.next_buffer_call = 0;
       must(hefra_vm_execute(st.vm.get(), ordinal, &args));
+#ifdef HEFRA_TEST_PHASE_TIMING
+      require(!st.profile_uploads, "incomplete benchmark upload prefix");
+#endif
       require(st.next_buffer_call == st.buffer_calls.size(), "missing buffer call in Stage 2 export");
       if (!st.outputs.empty()) {
         require(st.delivered.size() == st.outputs.size() && a->num_ref_rets >= st.outputs.size(),
@@ -1403,12 +1442,33 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
     }
     for (uint32_t i = 0; i < a->num_i64_rets; ++i) a->i64_rets[i] = ii[i];
     for (uint32_t i = 0; i < a->num_ref_rets; ++i) a->ref_rets[i] = rr[i];
+#ifdef HEFRA_TEST_PHASE_TIMING
+    if (upload_ns) *upload_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(st.inputs_ready - start).count();
+#endif
     ++st.stats.invocations_completed;
   });
 }
+extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, const HefraHostCallArgs *a) {
+  return invoke(s, ordinal, a);
+}
+#ifdef HEFRA_TEST_PHASE_TIMING
+// Private test entry, not part of the deployment ABI. The verifier proves a
+// straight-line, upload-only prefix and uses a separate diagnostic Session.
+extern "C" HefraStatus hefra_test_invoke_phased(HefraSession *s, uint32_t ordinal, const HefraHostCallArgs *a,
+                                              uint32_t uploads, uint64_t *upload_ns) {
+  if (!uploads || !upload_ns) return status(HEFRA_STATUS_INVALID_ARGUMENT, "invalid benchmark upload count or timer");
+  return invoke(s, ordinal, a, uploads, upload_ns);
+}
+#endif
 static HefraSessionInspection snapshot(State &st) {
   auto info = st.info;
+  if (st.domain) {
+    info.collective_local_d2d_bytes += st.domain->async_bytes.local_d2d;
+    info.collective_p2p_bytes += st.domain->async_bytes.p2p;
+  }
   for (auto &rank : st.ranks) {
+    info.h2d_bytes += rank.transfers->h2d;
+    info.d2h_bytes += rank.transfers->d2h;
     info.stats.live_allocations += rank.device->live_allocs();
     if (rank.device->is_cuda()) {
       if (rank.persistent) info.current_vram_bytes += rank.persistent->byte_length;
@@ -1456,7 +1516,7 @@ extern "C" HefraStatus hefra_session_close(HefraSession *s) {
     s->closing = true;
     std::lock_guard<std::mutex> lock(s->gate);
     if (s->state) {
-      auto st = s->state->hal->drain();
+      auto st = s->state->hal->close();
       // On a HAL error a quarantined group may still own the domain. Let
       // its final owner dispose of the channel, never free scratch or peer
       // links underneath an unconfirmed stream.
