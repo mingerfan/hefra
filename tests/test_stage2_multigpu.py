@@ -131,25 +131,36 @@ def test_padded_views_preserve_component_stride(limbs, ranks):
 
 def test_prefetch_waits_only_on_the_previous_reader():
     from types import SimpleNamespace
-    from hefra.stage2._native_multigpu import schedule_async
-    t = SimpleNamespace(limits=SimpleNamespace(shared_mem_per_block=0))
+    from hefra.stage2._native_async_schedule import schedule
+    t = SimpleNamespace(devices=('gpu0', 'gpu1'), limits=SimpleNamespace(shared_mem_per_block=0))
     def reads(slot):
         return [('launch', r, SimpleNamespace(bindings=[(2+slot, 2, 0, 64)], shared=0)) for r in (0, 1)]
     # Read A in slot 0; load B into free slot 1; read A again; only now
     # may the copy queue overwrite slot 0 with C. Both ranks must signal.
-    _, _, cmds = schedule_async([reads(0), reads(1), reads(0), reads(0)], [],
-                                 [{10: 0}, {11: 1}, {10: 0}, {12: 0}], t)
-    dispatch = [i for i, c in enumerate(cmds) if c[0] == 'hal.dispatch_range_async']
-    loads = [(i, c) for i, c in enumerate(cmds) if c[0] == 'param.load_slot_async']
-    assert len(dispatch) == 3 and len(loads) == 6
-    for i, (_, rank, param, slot, wait, sig) in loads:
-        assert sig and rank in (0, 1)
-        if param == 11:
-            assert dispatch[0] < i < dispatch[1] and slot == 1 and wait == 0
-        elif param == 12:
-            assert dispatch[1] < i < dispatch[2] and slot == 0 and wait == 1
-    assert not any(c[0] == 'hal.fence_await' for c in cmds)
-    assert ('hal.fence_join', 1, 1, 4) in cmds  # compute waits for both ranks' B load
+    tasks, terminal, _, _ = schedule([reads(0), reads(1), reads(0), reads(0)], [],
+                                     [{10: 0}, {11: 1}, {10: 0}, {12: 0}], t,
+                                     [dict(byte_length=64)]*13, [64, 64], [])
+    for rank in (0, 1):
+        load_a, a, load_b, ba, load_c, c = [task for task in tasks if task.rank == rank]
+        assert [load.args for load in (load_a, load_b, load_c)] == [(0, 10), (1, 11), (0, 12)]
+        assert not load_a.waits and not load_b.waits and load_c.waits == (ba,)
+        assert a.waits == (None, load_a) and ba.waits == (a, load_b) and ba.args[1] == 2
+        assert c.waits == (ba, load_c) and c in terminal
+
+
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native Stage 1 artifact')
+def test_param_copy_queue_rejects_invalid_targets(tmp_path):
+    from hefra.stage2 import compile_stage2
+    from test_m2_multigpu_golden import _m2_trace
+    s1, out = tmp_path / 'm.s1', tmp_path / 'm.hefra'
+    _m2_trace(s1, U64, overlap=True)
+    for kwargs in (dict(backend='cpu', param_copy_queue=0),
+                   dict(hw_query=_mesh(2, 'p2p'), param_copy_queue=1),
+                   dict(hw_query=TARGET[70], async_queues=False, param_copy_queue=0),
+                   *(dict(hw_query=TARGET[70], param_copy_queue=q) for q in (-1, True, 3))):
+        with pytest.raises(ValueError, match='param_copy_queue'):
+            compile_stage2(s1, out, **kwargs)
+        assert not out.exists()
 
 
 def test_async_builtin_policies():
@@ -302,7 +313,8 @@ def _audit(path, fmt, sm, ranks, transport, *, small=True):
         _check_small_sites(hds, count, fmt, ranks)
     insns, calls = _vm_counts(section('vm_code_id'), section('imports_id'))
     assert 0 < insns <= 8192
-    assert calls['hal.dispatch_range_async'] and calls['param.load_slot_async']
+    load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
+    assert calls['hal.dispatch_range_async'] and calls[load]
     assert calls['hal.upload_rank'] == calls['hal.download_like_rank'] == ranks
     if ranks == 1:
         assert calls.keys() <= set(CUDA_ASYNC_BUILTINS)
@@ -457,7 +469,8 @@ def _run_gpu(w, reference, root, cache, sm, ranks, transport, uuids=None, *, fus
     assert words == reference == w.expected  # exact residue, limb, component and coefficient order
     assert stats.device_kind == 2 and stats.invocations_completed == 1
     assert (stats.rank_count, stats.transport) == (ranks, {None: 0, 'host_staged': 1, 'p2p': 2}[transport])
-    assert (stats.dispatch_submissions, stats.parameter_loads) == (sites, calls['param.load_slot_async'])
+    load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
+    assert (stats.dispatch_submissions, stats.parameter_loads) == (sites, calls[load])
     assert min(stats.reserved_vram_bytes, stats.h2d_bytes, stats.d2h_bytes, stats.file_bytes_read) > 0
     assert stats.current_vram_bytes == stats.live_allocations == stats.validation_bytes_read == 0
     assert stats.collective_cpu_copy_bytes == 0

@@ -138,6 +138,8 @@ struct VmBuiltin {
 HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imports, size_t imports_size,
                        const uint8_t *rodata, size_t rodata_size, const char *const *allowlist,
                        size_t allow_count, const VmBuiltin *locals, size_t local_count, HefraVmModule **out);
+// Query the linked imports, not the allowlist (which may grant unused names).
+bool vm_uses_builtin(const HefraVmModule &, decltype(VmBuiltin::fn));
 HefraStatus vm_initialize(HefraVmModule *module); // one-shot, including failure
 } // namespace hefra::rt
 #endif

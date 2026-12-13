@@ -15,6 +15,24 @@
 KERNELS(uint32_t, 32)
 KERNELS(uint64_t, 64)
 
+// A blocking collective cannot pass this rendezvous: the VM only submits
+// the independent opener AFTER collective_async returns. Bound a regression
+// rather than hanging the device; a timeout leaves an unmistakable failure.
+extern "C" __global__ void rendezvous(unsigned *gate, unsigned *send, uint64_t open) {
+  if (open) {
+    atomicExch(gate, 1u);
+    return;
+  }
+  auto start = clock64();
+  while (!atomicAdd(gate, 0u)) {
+    if (clock64() - start > 1500000000ULL) {
+      *send = 1;
+      return;
+    }
+  }
+  *send = 42;
+}
+
 #elif defined(HEFRA_TEST_CPU_IMAGE)
 #include "hefra_rt/bundle.h"
 namespace {
@@ -168,6 +186,7 @@ struct Layout {
   unsigned ranks, width, sm;
   uint32_t transport; // NONE for implicit single rank
   bool domain() const { return transport != HEFRA_PLAN_TRANSPORT_NONE; }
+  bool probe() const { return transport == HEFRA_PLAN_P2P && width == 4; }
   unsigned bytes() const { return elements * width; }
   unsigned arena() const { return (1 + ranks) * bytes(); }
   unsigned workspace() const { return (2 * ranks + 1) * bytes(); }
@@ -248,7 +267,7 @@ void site(Bytes &b, const Layout &l, bool init, unsigned rank, unsigned flags, s
 }
 constexpr unsigned embedded = HEFRA_SITE_FLAG_STATIC_CONSTANTS, init_only = HEFRA_SITE_FLAG_INIT_ONLY;
 Bytes schedule(const Layout &l) {
-  auto b = hds_header(l, 3, 4 * l.ranks);
+  auto b = hds_header(l, 3, 4 * l.ranks + (l.probe() ? 2 : 0));
   for (unsigned pass = 0; pass < 3; ++pass)
     for (unsigned r = 0; r < l.ranks; ++r) {
       const unsigned dst = l.send(r);
@@ -258,11 +277,24 @@ Bytes schedule(const Layout &l) {
     }
   for (unsigned r = 0; r < l.ranks; ++r)
     site(b, l, true, r, embedded | init_only, {{HEFRA_RESOURCE_PERSISTENT, 0}}, {elements, l.seed(r)});
+  if (l.probe()) {
+    const unsigned root = l.ranks - 1;
+    for (unsigned open : {0u, 1u}) {
+      fields(b, {6, 2, root, open ? 2u : 0u, 1, 1, 1, 1, 1, 1, 0, 1, 2, embedded});
+      for (unsigned off : {0u, l.send(root)}) {
+        fields(b, {0, l.fmt()});
+        for (unsigned x : {off, 4u, 4u, 0u}) le(b, x, 8);
+        fields(b, {0, 0});
+      }
+      name(b, "rendezvous");
+      le(b, open, 8);
+    }
+  }
   return b;
 }
 Bytes hck(const Layout &l) {
   auto b = text("HCK1");
-  fields(b, {1, 0, l.sm, 0, 2});
+  fields(b, {1, 0, l.sm, 0, l.probe() ? 3u : 2u});
   for (bool init : {true, false}) {
     unsigned n = init ? 1 : 4;
     fields(b, {n, init ? 2u : 1u, 1, 1, 1, 0, 0, 0});
@@ -271,6 +303,12 @@ Bytes hck(const Layout &l) {
     b.insert(b.end(), n, l.fmt());
     for (unsigned j = 0; j < n; ++j) le(b, l.width, 4);
     name(b, l.entry(init));
+  }
+  if (l.probe()) {
+    fields(b, {2, 1, 1, 1, 1, 0, 0, 0});
+    b.insert(b.end(), {HEFRA_BINDING_RW, HEFRA_BINDING_RW, l.fmt(), l.fmt()});
+    fields(b, {4, 4});
+    name(b, "rendezvous");
   }
   return b;
 }
@@ -294,15 +332,16 @@ Bytes groups(const Layout &l) {
 
 // Tiny assembler for straight-line calls with immediate i64 arguments. Keep
 // the whole async graph in one VM invoke (no implicit drains between edges).
-enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, Collective };
+enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, LoadOn, Collective, Copy };
 const char *const grants[]{"hal.dispatch_range_async", "param.load_slot_async",  "hal.fence_join",
                            "hal.upload_rank",          "hal.download_like_rank", "hal.dispatch_c1",
-                           "hal.collective_async"};
+                           "param.load_slot_async_on", "hal.collective_async",    "hal.copy_rank"};
+unsigned import_count(const Layout &l) { return l.domain() ? std::size(grants) : unsigned(Collective); }
 Bytes imports(const Layout &l) {
   auto b = text("HIM1");
-  unsigned count = l.domain() ? 7 : 6;
+  unsigned count = import_count(l);
   b.push_back(count);
-  const uint8_t nargs[]{4, 5, 3, 5, 4, 2, 3};
+  const uint8_t nargs[]{4, 5, 3, 5, 4, 2, 6, 3, 8};
   for (unsigned j = 0; j < count; ++j) {
     name(b, grants[j]);
     uint8_t in = j == Upload || j == Download, out = j == Download;
@@ -316,9 +355,9 @@ Bytes imports(const Layout &l) {
   return b;
 }
 struct Body : Bytes {
-  void call(uint8_t fn, std::initializer_list<unsigned> args, std::initializer_list<unsigned> refs = {}) {
+  void call(uint8_t fn, std::initializer_list<uint64_t> args, std::initializer_list<unsigned> refs = {}) {
     uint8_t j = 0;
-    for (unsigned x : args) {
+    for (uint64_t x : args) {
       insert(end(), {HEFRA_VM_CONST, j++});
       le(*this, x, 8);
     }
@@ -327,6 +366,9 @@ struct Body : Bytes {
     for (unsigned r : refs) push_back(r);
   }
 };
+// Q == queue_count, a wide i64 that narrows to Q0, and signed -1.
+constexpr uint64_t invalid_queues[]{3, UINT64_C(1) << 32, UINT64_MAX};
+constexpr unsigned bad_group = 4 + std::size(invalid_queues), probe_fn = bad_group + 4;
 Bytes program(const Layout &l) {
   const unsigned n = l.ranks;
   Body init, run, dynamic, wrong_phase;
@@ -344,10 +386,13 @@ Bytes program(const Layout &l) {
   };
   fan(1, [&](unsigned r, unsigned sig) { run.call(Upload, {r, 0, 0, 0, sig}, {r}); });
   for (unsigned pass = 0; pass < 3; ++pass) {
-    // Queue 1 prefetches the other slot independently of Queue 0. Reuse
+    // Exercise the legacy copy queue, then explicit queues 0 and 2. Reuse
     // slot 0 only once its first consumer (fence 4) no longer needs it.
     fan(2, [&](unsigned r, unsigned sig) {
-      run.call(Load, {r, ordinal(r, pass), pass % 2, pass == 2 ? 4u : 0u, sig});
+      const unsigned param = ordinal(r, pass);
+      if (pass == 0) run.call(Load, {r, param, 0, 0, sig});
+      else if (pass == 1) run.call(LoadOn, {r, param, 1, 0, 0, sig});
+      else run.call(LoadOn, {r, param, 0, 2, 4, sig});
     });
     run.call(Join, {3, pass ? 3 + pass : 1, 2});
     run.call(Range, {pass * n, n, 3, 4 + pass});
@@ -368,13 +413,13 @@ Bytes program(const Layout &l) {
   wrong_phase.call(Range, {3 * n - 1, 2, 0, 1});
 
   auto b = text("HVM1");
-  b.insert(b.end(), {4, 0, 0, 0});
+  b.insert(b.end(), {uint8_t(l.domain() ? probe_fn + l.probe() : bad_group), 0, 0, 0});
   Bytes bodies;
   auto func = [&](Body body, bool pub, uint8_t args, uint8_t outs) {
     body.push_back(HEFRA_VM_RETURN);
     for (unsigned i = 0; i < outs; ++i) body.push_back(args + i);
     const uint8_t refs = args + outs;
-    b.insert(b.end(), {uint8_t(pub), 5, refs, 0, args, 0, outs});
+    b.insert(b.end(), {uint8_t(pub), 8, refs, 0, args, 0, outs});
     b.insert(b.end(), args + outs, HEFRA_REF_HOST_VIEW); // signature
     b.insert(b.end(), refs, HEFRA_REF_HOST_VIEW);        // register types
     le(b, body.size(), 4);
@@ -384,6 +429,38 @@ Bytes program(const Layout &l) {
   func(run, true, n, next_ref - n);
   func(dynamic, true, 0, 0);
   func(wrong_phase, true, 0, 0);
+  for (uint64_t queue : invalid_queues) {
+    Body bad_queue;
+    bad_queue.call(LoadOn, {0, 0, 0, queue, 0, 1});
+    func(bad_queue, true, 0, 0);
+  }
+  if (l.domain()) {
+    for (unsigned i = 0; i < 4; ++i) {
+      Body bad;
+      if (i == 3) bad.call(Collective, {0, 0, 0}); // accepted, no VM signal, still must drain on error
+      bad.call(Collective, {i == 0 ? 3u : 0u, i == 1 ? 64u : 0u, i >= 2 ? 64u : 0u});
+      func(bad, true, 0, 0);
+    }
+  }
+  if (l.probe()) {
+    Body probe;
+    probe.call(Range, {4 * n, 1, 0, 63});    // hold broadcast root producer on Q0
+    probe.call(Collective, {0, 63, 63});     // in-place fence, including remote readers
+    probe.call(Collective, {0, 0, 0});       // discard must not break channel sequencing
+    probe.call(Collective, {0, 0, 63});      // same group a third time, still pending
+    // Submit dependent work on Q1 *before* Q2 opens the gate. The joined
+    // signal must protect both the remote reads of root.send (overwrite it
+    // from untouched zeroes) and every local receive (save a snapshot).
+    unsigned root = n - 1;
+    probe.call(Copy, {root, 1, l.recv(HEFRA_COLLECTIVE_ALL_REDUCE_MOD, root), 0, l.send(root), l.bytes(), 63, 0});
+    for (unsigned r = 0; r < n; ++r)
+      probe.call(Copy, {r, 1, l.recv(HEFRA_COLLECTIVE_BROADCAST, r), 1,
+                        l.recv(HEFRA_COLLECTIVE_ALL_REDUCE_MOD, r), l.bytes(), 63, 16 + r});
+    probe.call(Range, {4 * n + 1, 1, 0, 0}); // independent Q2 releases Q0
+    for (unsigned r = 0; r < n; ++r)
+      probe.call(Download, {r, 1, l.recv(HEFRA_COLLECTIVE_ALL_REDUCE_MOD, r), 16 + r}, {0, r + 1});
+    func(probe, true, 1, n);
+  }
   b.insert(b.end(), bodies.begin(), bodies.end());
   return b;
 }
@@ -547,6 +624,27 @@ void wire_tests(const Bytes &elf) {
   must(cuda.verify());
   replace(cuda.json, "host_staged", "nccl");
   bad(cuda, "accepted nccl transport");
+
+  // The pool cannot fit this P2P group even when completely idle. Reject
+  // during linking, before device lookup, also on hosts without CUDA.
+  Bundle undersized({3, 4, 80, HEFRA_PLAN_P2P}, opaque_cubin);
+  replace(undersized.json, "\"event_capacity\":64", "\"event_capacity\":2");
+  Bytes file;
+  must(undersized.serialize(file));
+  auto digest = sha(file);
+  HefraSessionRank ranks[]{{0, {1}}, {1, {2}}, {2, {3}}};
+  HefraDomainDeployment domain{2, 3, ranks, 0, 0, nullptr};
+  HefraSessionOptions opts{};
+  opts.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+  opts.struct_size = sizeof(opts);
+  opts.bundle_sha256 = digest.data();
+  opts.allow_count = std::size(grants);
+  opts.allowlist = grants;
+  opts.domain_count = 1;
+  opts.domains = &domain;
+  HefraSession *s = nullptr;
+  auto st = hefra_session_open(file.data(), file.size(), &opts, &s);
+  check(st.code == HEFRA_STATUS_OUT_OF_MEMORY && !s, "undersized P2P event pool reached device lookup");
 }
 
 using Session = std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)>;
@@ -632,7 +730,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
   HefraSessionOptions options{};
   options.abi_version = HEFRA_RUNTIME_ABI_VERSION;
   options.struct_size = sizeof(options);
-  options.allow_count = l.domain() ? 7 : 6;
+  options.allow_count = import_count(l);
   options.allowlist = grants;
   options.bundle_sha256 = digest.data();
   options.deployment_count = 1;
@@ -671,19 +769,62 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     domain.collective_count = 0;
     reject("accepted non-null collective override with zero count");
     domain.collectives = nullptr;
+  } else {
+    --options.allow_count; // old five-argument Load remains granted; LoadOn is not
+    reject("accepted ungranted param.load_slot_async_on");
+    ++options.allow_count;
   }
-  // Each failed invoke quarantines its own session. Both invalid exports
-  // must fail before the first (otherwise valid) range prefix is submitted.
-  for (unsigned fn : {2, 3}) {
+  // Each failed invoke quarantines its own session. Neither an invalid range
+  // nor an out-of-range load queue may submit work or read parameter bytes.
+  for (unsigned fn = 2; fn < (l.domain() ? probe_fn : bad_group); ++fn) {
     auto s = open();
     HefraHostCallArgs a{};
-    check(hefra_session_invoke(s.get(), fn, &a).code,
-          "accepted static override or init_only dispatch during invoke");
+    check(hefra_session_invoke(s.get(), fn, &a).code == HEFRA_STATUS_VERIFICATION_FAILED,
+          "expected verification failure for export " + to_string(fn));
     auto i = inspect(s);
-    check(i.stats.quarantined && i.stats.dispatch_submissions == n, "invalid invoke submitted work");
+    check(i.stats.quarantined && i.stats.dispatch_submissions == n && !i.stats.parameter_loads &&
+              !i.stats.file_bytes_read && i.stats.free_events == 64, "invalid invoke submitted or leaked work");
+    // Only the last failure has a successful broadcast prefix. In particular
+    // an invalid signal must not enqueue or count even a valid collective.
+    const uint64_t sent = fn == probe_fn - 1 ? n * b : 0;
+    check(i.collective_cpu_copy_bytes + i.collective_local_d2d_bytes + i.collective_p2p_bytes +
+              i.collective_h2d_bytes == sent, "wrong traffic after failed invocation");
+    close(s);
+  }
+  if (l.probe()) {
+    auto s = open();
+    int64_t shape = elements;
+    HefraHostBufferView view{};
+    Ref input(hefra_vm_alloc_host_view(l.dtype(), 1, &shape, &view), hefra_vm_ref_release);
+    auto *in = input.get();
+    std::vector<HefraVmRef *> out(n);
+    HefraHostCallArgs a{nullptr, 0, &in, 1, nullptr, 0, out.data(), n};
+    must(hefra_session_invoke(s.get(), probe_fn, &a));
+    std::vector<Ref> refs;
+    for (auto *raw : out) refs.emplace_back(raw, hefra_vm_ref_release);
+    for (auto &ref : refs) {
+      check(hefra_vm_inspect_host_view(ref.get(), &view) && view.byte_length == b, "bad P2P probe result");
+      uint32_t token;
+      std::memcpy(&token, view.data, sizeof(token));
+      check(token == 42, "P2P blocked independent work, missed a producer, or published completion too early");
+    }
+    auto i = inspect(s);
+    check(i.collective_local_d2d_bytes == 3 * b && i.collective_p2p_bytes == 3 * (n - 1) * b &&
+              i.stats.free_events == 64, "repeated async group accounting or retirement failed");
     close(s);
   }
   auto s = open();
+  if (l.probe()) {
+    // Exactly one group's capacity must work under backpressure, with no
+    // fallback to staging, dynamic pool growth, or leaked upstream pins.
+    replace(bundle.json, "\"event_capacity\":64", "\"event_capacity\":" + to_string(n));
+    must(bundle.serialize(file));
+    digest = sha(file);
+    auto tiny = open();
+    run_vm(tiny, l, 0);
+    check(inspect(tiny).stats.free_events == n, "small event pool was not reclaimed");
+    close(tiny);
+  }
   Bytes{}.swap(file);
   auto i = inspect(s);
   auto reserved = n * (l.arena() + l.workspace() + 3 * b);
@@ -849,8 +990,9 @@ void cuda_cases(int argc, char **argv) {
         std::memcpy(ranks[r].uuid, id.bytes, 16);
       }
       for (unsigned w : {4, 8}) {
-        session_test({n, w, sm, n == 1 ? HEFRA_PLAN_TRANSPORT_NONE : HEFRA_PLAN_HOST_STAGED}, cubin, ranks);
-        if (n > 1) session_test({n, w, sm, HEFRA_PLAN_P2P}, cubin, ranks, !clique);
+        if (n == 1) session_test({n, w, sm, HEFRA_PLAN_TRANSPORT_NONE}, cubin, ranks);
+        session_test({n, w, sm, HEFRA_PLAN_HOST_STAGED}, cubin, ranks);
+        session_test({n, w, sm, HEFRA_PLAN_P2P}, cubin, ranks, !clique);
       }
     }
   }

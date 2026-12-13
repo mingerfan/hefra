@@ -16,7 +16,7 @@
    HEFRA_TEST_CUBIN="$d/probe89.cubin" HEFRA_TEST_WRONG_SM_CUBIN="$d/probe86.cubin" "$d/test"
 
    HEFRA_TEST_CUBIN must name a trusted offline fixture; the second (wrong-SM
-   image) is optional. With no path, even the CUDA build runs only CPU tests.
+   image) is optional. CUDA group and lifetime tests need no offline image.
 */
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA && defined(HEFRA_TEST_BUILD_PROBE) && HEFRA_TEST_BUILD_PROBE
 #include <stdint.h>
@@ -675,11 +675,23 @@ void cuda_group(EventPoolMode mode) {
   targets[0].wait = signals[1]; targets[1].wait = signals[0];
   issued = false;
   auto old = signals;
-  auto partial = [&](const auto &streams) { issue(streams); return status(HEFRA_STATUS_DEVICE_ERROR); };
-  REJECT(rt.queue_execute_group(targets, partial, abort_group, signals));
+  Gate partial_work;
+  auto owner = std::make_shared<int>(1);
+  std::weak_ptr<int> held = owner;
+  auto partial = [&, owner = std::move(owner)](const auto &streams) {
+    CHECK(*owner == 1 && !issued && streams.size() == 2);
+    issued = true;
+    // Rank 0 has real work in flight when rank 1 fails before enqueue.
+    OK(streams.front()->enqueue(pause_queue(partial_work)));
+    return status(HEFRA_STATUS_DEVICE_ERROR, "injected partial group");
+  };
+  REJECT(rt.queue_execute_group(targets, std::move(partial), abort_group, signals));
   CHECK(issued && aborted && signals[0].points() == old[0].points() && signals[1].points() == old[1].points());
+  partial_work.arrived.wait();
+  CHECK(!held.expired()); // no signal, but the group must still own all rank captures
+  partial_work.open();
   REJECT(rt.drain());
-  CHECK(rt.pool_free() == 2);
+  CHECK(held.expired() && rt.pool_free() == 2);
 }
 
 void cuda_partial_enqueue() {
@@ -736,6 +748,19 @@ int main() {
   if (std::getenv("HEFRA_TEST_CUBIN")) {
 #ifdef HEFRA_HAS_DRIVER_TEST
     run("cuda_dispatch", cuda_dispatch);
+#else
+    std::fprintf(stderr, "HEFRA_TEST_CUBIN requires HEFRA_ENABLE_CUDA=1 and HEFRA_TEST_CUDA_DRIVER=1\n");
+    return 1;
+#endif
+  }
+#ifdef HEFRA_HAS_DRIVER_TEST
+  int devices = 0;
+  const auto rc = cuInit(0);
+  if (rc != CUDA_ERROR_NO_DEVICE) {
+    CUDA_OK(rc);
+    CUDA_OK(cuDeviceGetCount(&devices));
+  }
+  if (devices) {
     run("cuda_partial_enqueue", cuda_partial_enqueue);
     run("cuda_group", [] { cuda_group(EventPoolMode::Global); });
     run("cuda_per_queue_group", [] { cuda_group(EventPoolMode::PerQueue); });
@@ -745,11 +770,8 @@ int main() {
       OK(rt.cuda_device(0, 3, d));
       per_queue_chain(rt, d);
     });
-#else
-    std::fprintf(stderr, "HEFRA_TEST_CUBIN requires HEFRA_ENABLE_CUDA=1 and HEFRA_TEST_CUDA_DRIVER=1\n");
-    return 1;
-#endif
   }
+#endif
   return 0;
 }
 #endif // offline probe vs. host test

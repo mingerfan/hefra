@@ -154,6 +154,8 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 
 B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`）全部走单轨原生 MLIR → `.hefra` → C++ HVM1（`--backend plain|cpu|cuda --target targets/... --cache-dir ...`），并支持经由 `tests/test_m2_multigpu_golden.py --export-multigpu / --verify-exported` 在离线无编译器、无 `numpy` 的多卡主机上以纯系统 `python3 -IS` + 独立 CUDA `libhefra_runtime.so` 验证。
 
+单卡异步和多卡 CUDA 共用[物理 Stream → HAL → VM 调度](docs/roadmap/v0/03-lowering-spec.md)（§3.4）。`compile_stage2(..., ir_dump_dir=...)` 可查看实际提交依赖。Session 的 P2P 集合通信可在 GPU 完成前返回；`host_staged` 仍阻塞提交线程，编译器会先提交安全的独立计算。多卡验收可用 `--m2-ranks 4 8 --m2-compute` 导出独立计算与广播案例，验证时加 `--repeat 7 --report-json results.json` 记录预热后的样本和中位数。静态依赖允许并行不代表真机必然重叠，见[复测命令、时间线和新旧对照](docs/handoffs/cuda-async-scheduling.md)。
+
 - **无 MLIR 层**：不设置 `HEFRA_TEST_NATIVE`。Oracle、硬件配置、缓存、CLI 参数/路径、打包及单轨静态守卫无需构建 LLVM。
 - **原生编译器层**：初始化后运行默认 Profile，设置 `HEFRA_TEST_NATIVE=1`；验证真实 Dialect/Pass、Stage 1 字节码、CPU/CUDA/多卡离线 AOT 和原生 VM 结果。
 - **GPU 黄金验收层**：设置 `HEFRA_TEST_M1_GPU=1` / `HEFRA_TEST_M2_GPU=1` / `HEFRA_TEST_M2_MULTIGPU=1` 及 `HEFRA_RUNTIME_LIB=/path/to/libhefra_runtime.so`，或使用 `--export-multigpu` / `--verify-exported` 跨主机离线验证。

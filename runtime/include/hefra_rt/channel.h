@@ -93,8 +93,9 @@ HefraStatus hefra_channel_destroy(HefraChannel **channel);
 }
 #endif
 
-/* Private to the two channel translation units. No CUDA headers in the C API. */
+/* Private channel/Session implementation. No CUDA headers in the C API. */
 #ifdef HEFRA_RT_CHANNEL_IMPL
+#include "hefra_rt/hal.h"
 #include <cstdio>
 namespace hefra::rt::channel {
 inline HefraStatus result(HefraStatusCode code = HEFRA_STATUS_OK, const char *message = "") noexcept {
@@ -118,8 +119,16 @@ template <class T> inline void accumulate(void *dst, const void *src, size_t cou
 }
 struct CudaChannel;
 HefraStatus create_cuda(uint32_t backend, uint32_t count, const int32_t *ordinals, CudaChannel *&out);
-HefraStatus run_cuda(CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &, bool &poisoned);
+HefraStatus run_cuda(CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &,
+                     std::atomic<bool> &poisoned);
 HefraStatus destroy_cuda(CudaChannel *&);
+// Session-only P2P path. The aliasing channel owner also pins every operand
+// and descriptor. HAL retains it until the last rank retires (or quarantines).
+HefraStatus queue_p2p(HalRuntime &, const std::shared_ptr<HefraChannel> &, const HefraCollective &,
+                      const std::vector<QueueTarget> &, std::vector<HefraFence> &, HefraChannelBytes &);
+HefraStatus validate_cuda(const CudaChannel &, const HefraCollective &);
+HefraStatus enqueue_cuda(const CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &,
+                         const std::vector<detail::NativeStream *> &);
 } // namespace hefra::rt::channel
 #endif
 #endif
