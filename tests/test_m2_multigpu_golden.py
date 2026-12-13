@@ -582,9 +582,9 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
         ckks = None
         for row in rows:
             suite = row['suite']
-            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap'):
+            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap', 'mod_raise'):
                 if row['ranks'] == 1:
-                    assert suite in ('async_overlap', 'm2_outputs') and row['transport'] == 0
+                    assert suite in ('async_overlap', 'm2_outputs', 'mod_raise') and row['transport'] == 0
                 else:
                     assert row['ranks'] in _M2_RANKS and row['transport'] in (1, 2)
                 uuids = _gpus(row['target_sm'], row['ranks'])

@@ -30,7 +30,7 @@ import re
 
 from . import _hds
 from ._external_cuda import LinkedCudaEntry
-from ._native_geometry import CRT
+from ._native_geometry import CRT, CRT_LIFTS
 from ._native_kernels import _catalog, _crt_indices, _get, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
 from ._native_schedule import pack
@@ -297,7 +297,7 @@ class _Planner:
         src_qs = self.basis(op.operands[0].type)
         selection = _crt_indices(op, self.ctx)
         radices = tuple(src_qs[i] for i in selection)
-        keep = None if op.name == 'rns.mod_up' else tuple(map(src_qs.index, qs))
+        keep = None if op.name in CRT_LIFTS else tuple(map(src_qs.index, qs))
         self.crt_rows(op.name, src, selection, radices, qs, out, src, keep)
 
     def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None):
@@ -311,7 +311,7 @@ class _Planner:
         self.static('garner', (digit_src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
                     aligns=(w, 4, w, w, w))
         reads = (work, self.mods(qs), self.pairs(qs, radices))
-        if name == 'rns.mod_up':
+        if name in CRT_LIFTS:
             self.static('mod_up', reads, (out,), constants, gy=len(qs))
         else:
             require(len(keep) == len(qs) and all(0 <= i < keep_src[3]//self.row for i in keep),

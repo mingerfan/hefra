@@ -340,28 +340,33 @@ def _switch(s, ranks, views, cmds, hcg):
             p.flush(cmds)
 
 
-def _rescale(s, ranks, cmds, hcg):
+def _distributed_crt(s, ranks, cmds, hcg):
     g = len(ranks)
     logical = ranks[0].logical
     src = logical.basis(s.inputs[0])
-    drop = _crt_indices(s.op, logical.ctx)
-    rad = tuple(src[k] for k in drop)
-    # Each receive row is distinct and remains live until Garner has read
-    # ALL removed primes, even if they came from different roots.
-    received = [p.alloc_rows(len(drop)) for p in ranks]
-    for j, k in enumerate(drop):
+    selection = _crt_indices(s.op, logical.ctx)
+    rad = tuple(src[k] for k in selection)
+    # Broadcast the removed rows for rescale, or ALL source rows for a
+    # centered lift. Keep the original CRT order even across different roots.
+    received = [p.alloc_rows(len(selection)) for p in ranks]
+    for j, k in enumerate(selection):
         root = k % g
         send = _sub(s.reads[0], (k//g)*logical.row, logical.row)
         rows = [_sub(buf, j*logical.row, logical.row) for buf in received]
         _collective(cmds, hcg, _BROADCAST, root, 1, logical.n, (), [send]*g, rows)
     for p, buf in zip(ranks, received, strict=True):
         dst = p.basis(s.outputs[0])
-        if dst:
+        if not dst:
+            continue
+        keep_src = keep = None
+        if s.op.name != 'rns.mod_raise':
             local = p.basis(s.inputs[0])
             require(set(dst) <= set(local), 'rescale would change surviving limb ownership')
-            p.crt_rows(s.op.name, buf, tuple(range(len(rad))), rad, dst, _sub(s.writes[0], 0, len(dst)*p.row),
-                       _sub(s.reads[0], 0, len(local)*p.row), tuple(map(local.index, dst)))
-            p.flush(cmds)
+            keep_src = _sub(s.reads[0], 0, len(local)*p.row)
+            keep = tuple(map(local.index, dst))
+        out = _sub(s.writes[0], 0, len(dst)*p.row)
+        p.crt_rows(s.op.name, buf, tuple(range(len(rad))), rad, dst, out, keep_src, keep)
+        p.flush(cmds)
 
 
 def _plaintext_tiles(nodes, logical, g, views, mappings, start):
@@ -531,8 +536,8 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
             p.flush(cmds)
         elif s.op.name == 'rns.key_switch_inner':
             _switch(s, ranks, param_views, cmds, hcg)
-        elif s.op.name in ('rns.rescale_last', 'rns.rescale_basis'):
-            _rescale(s, ranks, cmds, hcg)
+        elif s.op.name in ('rns.rescale_last', 'rns.rescale_basis', 'rns.mod_raise'):
+            _distributed_crt(s, ranks, cmds, hcg)
         else:
             previous_down = s.index and nodes[s.index - 1].op.name == 'rns.mod_down'
             if previous_down:

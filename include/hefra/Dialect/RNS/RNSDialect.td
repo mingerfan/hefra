@@ -88,6 +88,14 @@ def RNS_DropLimbsOp : RNS_PolyMap<"drop_limbs", (ins RNS_Poly:$input, RNS_BasisA
 def RNS_RescaleBasisOp : RNS_PolyMap<"rescale_basis">;
 def RNS_RescaleLastOp : RNS_PolyMap<"rescale_last">;
 def RNS_ModUpOp : RNS_PolyMap<"mod_up", (ins RNS_Poly:$input, ConfinedAttr<I32Attr, [IntNonNegative]>:$digit_idx)>;
+def RNS_ModRaiseOp : RNS_PolyMap<"mod_raise"> {
+  let summary = "Centered CRT lift from the bottom to the top working basis";
+  let description = [{
+    Reconstruct each coefficient modulo the product D of ALL source primes,
+    choose its representative in (-D/2, D/2), and project it onto each output
+    prime. Unlike mod_up, this uses neither a key-switch digit nor P.
+  }];
+}
 def RNS_KeySwitchInnerOp : RNS_Op<"key_switch_inner", (ins Variadic<RNS_Poly>:$digits,
   RNS_Evk:$evk, I32ElementsAttr:$active_digit_ids), (outs RNS_Poly:$u0, RNS_Poly:$u1), [Pure]>;
 def RNS_ModDownOp : RNS_PolyMap<"mod_down">;

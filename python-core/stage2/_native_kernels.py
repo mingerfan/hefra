@@ -11,7 +11,7 @@ import platform
 import subprocess
 import tempfile
 
-from ._native_geometry import CRT, geometry_for_tile
+from ._native_geometry import CRT, CRT_LIFTS, geometry_for_tile
 from ._native_math import degree, encode_constant, encoder_source, ntt_tables, require, validate_basis
 
 
@@ -63,6 +63,9 @@ def _unwrap(op):
 
 def _crt_indices(op, context):
     src, dst = (tuple(_info(v.type)['basis']) for v in (op.operands[0], op.results[0]))
+    if op.name == 'rns.mod_raise':
+        # Center the joint CRT representative, not each limb or digit.
+        return tuple(range(len(src)))
     if op.name == 'rns.mod_up':
         digits = _get(context, 'digit_partition')
         i = int(op.attributes['digit_idx'])
@@ -240,7 +243,7 @@ class _Image:
         ids = self.array('uint32_t', indices)
         inv = self.array('word', (pow(math.prod(rad[:k]), -1, q) for k, q in enumerate(rad)))
         qs = self.array('word', dst)
-        lift = op.name == 'rns.mod_up'
+        lift = op.name in CRT_LIFTS
         count = len(indices)
         if lift:
             store = 'out0[l*N+j]=t;'

@@ -142,7 +142,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                     'external kernel geometry mismatch')
             args = args[7:]
         elif op.name not in ('rns.poly_neg', 'rns.poly_add', 'rns.poly_sub', 'rns.poly_mul', 'rns.poly_madd',
-                             'rns.drop_limbs', 'rns.automorphism', 'rns.ntt', 'rns.intt', 'rns.mod_up',
+                             'rns.drop_limbs', 'rns.automorphism', 'rns.ntt', 'rns.intt', 'rns.mod_up', 'rns.mod_raise',
                              'rns.key_switch_inner', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis',
                              'rns.ct_pack', 'rns.ct_unpack', 'rns.pt_unpack', 'rns.mod_reduce'):
             raise ValueError(f'unsupported CPU instruction {op.name}')

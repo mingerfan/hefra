@@ -7,7 +7,7 @@ from ._native_mlir import _block, _host, _op
 # All of these send the all-zero polynomial to zero, but some change its
 # type. Keep such conversions until a downstream identity makes them dead.
 _ZERO_MAPS = {'rns.pt_unpack', 'rns.ntt', 'rns.intt', 'rns.drop_limbs', 'rns.mod_up',
-              'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis'}
+              'rns.mod_raise', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis'}
 
 
 def _fold_zeros(block, params):

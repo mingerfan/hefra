@@ -250,6 +250,15 @@ LogicalResult ModUpOp::verify() {
     return emitOpError("must extend B to B || P in order");
   return success();
 }
+LogicalResult ModRaiseOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  if (failed(verifyCoeffMap(*this, in, out)))
+    return failure();
+  // Gate 1B also binds the two bases to the artifact's working catalogue.
+  if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
+    return emitOpError("must strictly extend the ordered working basis");
+  return success();
+}
 LogicalResult ModDownOp::verify() {
   auto in = getInput().getType(), out = getOut().getType();
   if (failed(verifyCoeffMap(*this, in, out)))

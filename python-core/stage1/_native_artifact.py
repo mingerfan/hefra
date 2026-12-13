@@ -179,7 +179,7 @@ def _port(ty, ctx):
 
 
 _NO_ATTRS = ('poly_add', 'poly_sub', 'poly_neg', 'poly_mul', 'poly_madd', 'ntt', 'intt',
-             'rescale_basis', 'rescale_last', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks')
+             'rescale_basis', 'rescale_last', 'mod_raise', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks')
 _OP_ATTRS = {k: () for k in _NO_ATTRS} | {
     'drop_limbs': ('target_basis',), 'mod_up': ('digit_idx',), 'key_switch_inner': ('active_digit_ids',),
     'automorphism': ('galois_elt',), 'mod_reduce': ('basis',),
@@ -307,6 +307,12 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
             evks.append(dict(ctx=out['ctx'], keyset=out['keyset'], key_name=key_name, kind=kind, galois_elt=g,
                              basis=out['basis'], active_digits=out['active_digits'], src=out['src'], dst=out['dst'],
                              dir=out['src']+'->'+out['dst']))
+        elif k == 'mod_raise':
+            # A lift uses every bottom limb and no auxiliary primes. It must
+            # never acquire the owner-only digit provenance of a KS ModUp.
+            require(tuple(ins[0]['basis']) == ctx.basis_at_level[0] and
+                    tuple(out['basis']) == ctx.basis_at_level[-1],
+                    'mod_raise requires bottom to top working basis')
         elif k in ('mod_up', 'mod_down'):
             short, long = (ins[0], out) if k == 'mod_up' else (out, ins[0])
             work = tuple(short['basis'])
@@ -340,7 +346,7 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
             parts, ct = (xs, out) if k == 'ct_pack' else (ys, ins[0])
             for i, v in enumerate(parts):
                 roles.setdefault(v, set()).add((ct['keyset'], i))
-        elif k in ('ntt', 'intt', 'drop_limbs') and xs[0] in roles:
+        elif k in ('ntt', 'intt', 'drop_limbs', 'mod_raise') and xs[0] in roles:
             roles[ys[0]] = roles[xs[0]].copy()
         labels = {switched[v] for v in xs if v in switched}
         if k == 'automorphism':
