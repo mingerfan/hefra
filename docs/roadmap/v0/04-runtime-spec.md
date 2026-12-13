@@ -45,14 +45,16 @@ typedef struct HefraTocEntry {
 - S2 单设备 CUDA Plan 使用 `HDS1` v2：每个 `EXEC_META.image_id` 指向 `CUDA_CUBIN`，`cuda_meta_id`（与 `cpu_launch_id` 互斥）指向独占的 `HCK1` RODATA。部署只绑定可信整包摘要、import allowlist、所选 Plan 的非零 CUDA UUID 和可选 mounts；`exec_count=0, executables=NULL`。逐个镜像加载一次，校验 ELF64、精确 SM/feature 和紧凑 8 字节参数槽，不走 PTX JIT。
   - `HCK1`（小端、无填充/尾随字节、≤16 MiB）：`<4sIIIII>` = `HCK1,1,0,target_sm,target_feature_flags,kernel_count`（1..16384）。按 ordinal 顺序，每核 `<8I>` = `binding_count,constant_count,fixed_block[3],max_dynamic_shared_bytes,in_place_pair_count,0`；随后依次为逐 binding 的 `u8 access`、`u8 format`、`u32 min_align` 数组、`<2H>` 的 `(RO,RW)` 原位对数组和 `u8` 长度前缀的 ASCII 名。binding/constant/pair 上限分别为 4096/64/4096。
   - `HDS1` v2 头 `<4sIIIQ>` = `HDS1,2,0,site_count,cpu_target_hash`（1..16384 点；CPU 为宿主基线，CUDA 为 0）。每点 `<14I>` = `exec_meta_id,kernel_ordinal,rank=0,queue,grid[3],block[3],shared_bytes,constant_count,binding_count,site_flags`，后接与 v1 相同的绑定和入口名。仅定义 `site_flags & 1` (`init_only`)，拒绝未知位；v1 仍仅支持 CPU 且该字段必须为零。
-  - 多卡或多密文输出使用有序 `resources.output_spans`，包括无 HDS1 和设备镜像的纯宿主 Plan。多卡最终输出按需通过 HCG1 `gather_limbs` 归集，与回调内部的数据搬运无关。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
+  - 多卡或多密文输出使用有序 `resources.output_spans`，包括无 HDS1 和设备镜像的纯宿主或纯通信 Plan。多卡最终输出按需通过 HCG1 `gather_limbs` 或连续 Transfer 归集，与回调内部的数据搬运无关。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
   - `resources.persistent_bytes` 为可选十进制 u64 字符串，默认 `"0"`。正值预留独立清零的根，资源号 `HEFRA_RESOURCE_PERSISTENT=0xFFFFFFFF`。打开时按实际核契约拒绝非 `init_only` 点的 RW 绑定；运行时只允许在 `vm.initializer` 中提交 `init_only` 点。推理只能通过 RO 调度绑定读取常驻表；传输类 builtin 不可寻址该根。
   - `resources.slot_bytes` 可选（1..4096 个正 u64 十进制字符串）；声明时，`2+s` 是容量固定、可按子跨度定型的物理参数槽。受 allowlist 控制的 `param.load_slot(i64 ordinal,i64 slot_idx) -> ()` 检查挂载描述符、槽容量及目标跨度后按序装载。`param.load(i)` 等价于选槽 `i`；未声明数组时保留每个参数一个定型槽。
 - S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（CPU v1 同此上限；v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
 - `HDS1` v4 将**调度位置**与**启动描述**分开。小端头 `<4sIIIQII>` = `HDS1,4,0,N,cpu_target_hash,U,D`（32 字节），后接 D 字节的 U 条完整 v3 记录，再接 N 个小端 `u32` 描述 ID，无填充及尾随字节。`1 ≤ N ≤ 2097152`（含初始化），`1 ≤ U ≤ min(N,262144)`，`32+D+4N ≤ 64 MiB`。每个 ID 都小于 U，首用顺序必须完整覆盖 `0..U-1`。记录不可越过 D 的边界。沿用 v3 的 CPU/CUDA、显式域、标志、常量与绑定校验。
   - VM 中 `site_id` 和 `start,count` 一律索引 N 个**位置**，不是字典下标。Session 只链接、干跑 U 份描述并持有自己的索引。调用按位置逐次检查阶段和动态常量、记录和计数；槽内容变化不改变描述，也不能消除提交。v4 单批按每次引用的记录原始字节数累计，超过 64 MiB 或单批点数上限时整批拒绝，不能先提交前缀。
 - 多卡 Plan 可通过 `PLAN_META.collective_table_id`（规范 JSON 中在 `dispatch_table_id` 之前）独占一个 `HCG1` RODATA；不可复用为 VM 常量或其他 launch 元数据。仅限有 `logical_ranks` 和 `transport` 的显式域。部署方提供 `(logical_rank, uuid)` 映射，`collective_count=0, collectives=NULL`；不允许覆盖内嵌组。`p2p` 不会静默回退为 `host_staged`，`nccl` 拒载。
-  - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,1,0,group_count`（1..16384）。按 group ID 顺序，每组 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)、单根循环行收集(4)，仅 (1)、(4) 可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^30/2^60）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
+  - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,version,0,record_count`（1..16384）。无新记录时仍发 v1。v2 可交错存放新旧记录，所有 VM 调用共用按提交顺序编号的表下标。v1/v2 的原集合操作均为 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)、单根循环行收集(4)，仅 (1)、(4) 可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^30/2^60）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
+  - v2 `TRANSFER` (5)，固定 48 B `<6I3Q>`：`5,src_rank,dst_rank,src_resource,dst_resource,0,src_offset,dst_offset,byte_length`。两个不同的域内下标，资源只可为 Arena (0) 或 workspace (1)，偏移及长度按留数宽度对齐，区间非空且不得越界。不能用 `hal.collective_async` 访问该记录，反向亦然。`inspect_bundle` 的 `collective_groups` 保留表记录总数，另列 `collective_version`、`transfer_count`、`reduce_scatter_count`。
+  - v2 `REDUCE_SCATTER_MOD` (6)，仅用于 CUDA P2P。头 `<4IQQ>`：`6,Q,E,0,N,contributors`，`0<Q<E≤128`、`1≤N≤65536`、非零 u64 贡献者掩码不越域；随后 E 个已校验模数和每 rank 一个 `<IIQQ>`，仅限 Arena/workspace。置位者发送 `[2,E,N]`；有 `k=|range(rank,Q,G)|>0` 行的 rank 接收 `[2,k+E-Q,N]`（本地 Q 后接完整 P）。空端资源号和偏移均为 0。每个消费者在自己的通信流启动一个网格，仅读所需行，按模数逐项加；不以部分和不溢出为前提。`collective_p2p_bytes` 含拷贝字节与该核请求的远端操作数字节，不是硬件链路计数器。
   - `GATHER_LIMBS` (4) 每组处理一个密文分量。rank `r` 的连续本地行 `j` 对应全局行 `j*G+r < limbs`；不发送 padding。只有 root 接收一份 `[limbs,coeffs]`，按全局行序直接写入，root 也可以没有发送行。空发送和非根接收的资源号与偏移必须均为零。P2P 区分本地 D2D 和远端字节；`host_staged` 逐块中转而不在宿主拼接完整结果，含本地行的中转 D2H/H2D 都是执行成本。
 - 同步 `hal.dispatch(site_id)`、`hal.dispatch_range(start,count)` 接受零常量或内嵌静态常量点；区间不得越过已验证站点表（同步单批 v1/v3 最多 262144 点，v2/v4 最多 16384 点），逐点提交并等待，遇错即停。`hal.dispatch_c1..c4(site_id,常量...)` 只用于动态常量。
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
@@ -77,6 +79,7 @@ typedef struct HefraTocEntry {
 | `param.load_slot_async_on(r,ordinal,slot,queue,w,s)` | 单次装载使用指定逻辑队列；`queue` 必须在该 Plan 的 `queue_count` 内，否则拒绝，不回退到 Queue 0/1。与五参版本是不同的授权名；HIM1 签名增加，不改变 HVM1 的 `CALL_IMPORT` 或 C host-call ABI。 |
 | `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
 | `hal.download_results(w) -> host_view...` | 一个 i64 入参，无模板或其他引用输入，按 `output_spans` 返回多个独立 HOST_VIEW。`w=0` 用同步隐式链，异步取最终 Fence 槽；等待计算与归集完成后才开始最终下载。 |
+| `hal.transfer_async(id,w,s)` | 独立授权的 HCG1 v2 跨卡拷贝。仅目标设备的私有通信流提交，`s` 同时保护源和目的；不读取、更新域 tail 或递增集合序号。CPU 模拟、显式 `host_staged` 同步等 `w`，完成后发布空信号。 |
 | `hal.collective_async(group,w,s)` | Session P2P 把 `w` 与域上一组完成点合并，交给独立通信线程在各卡私有通信流成组提交；返回时 `s` 覆盖所有 rank 的逻辑完成点，不表示已入流或 GPU 已完成。CPU 和 `host_staged` 仍等 `w`，同步完成后发布空信号。均不 drain 无关预取。旧 sidecar 的 `hal.collective.<i>` 仍是全局屏障。 |
 
 **同步交付与计时**：`hefra_session_invoke` 在所有下载完成、输出引用与声明顺序一致、最终 drain 成功后一次性交付。每项是独立宿主缓冲，重复密文也各持一份引用；可选宿主扩展结果在最后。任一项失败都不发布部分结果。`hefra_session_inspect_timing(session, &execution_ns, &end_to_end_ns)` 返回累计纳秒，关闭后仍可查。`end_to_end_ns` 等于原 `invocation_wall_ns`，含 VM、输入上传、计算、归集和最终下载，不含 Session 创建、加解密或 Python 转换；`execution_ns` 仅扣除计算就绪后的终端下载阶段。稳态用预热后相邻快照的差，不能把整条 D2H 链路（包括中转和等生产者）从执行时间扣除。
@@ -220,11 +223,13 @@ public:
 
 ## 三、单进程多卡 `HefraChannel` 与成组提交协议
 
-**当前实现：Session P2P**。仅当 P2P Plan 链接了 `hal.collective_async` 时，才在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时要求事件池至少容纳一个整组。公开 C API `hefra_channel_collective` 仍是同步接口。
+**当前实现：Session P2P**。P2P Plan 只要链接了 `hal.collective_async` 或 `hal.transfer_async`，即使没有 HDS1，也在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时按最大成组提交宽度检查事件池：完整组为域大小，纯 Transfer 为 1。Session 按内嵌表非空收发范围并集探测并租用 `dst → src` peer 权限；旧 sidecar 及公开通道仍使用全连接契约。公开 C API `hefra_channel_collective` 仍是同步接口。
 
 1. **先等生产者，再发整组**：`queue_execute_group` 在每条目标流插入全域依赖。远端读取由目标卡发起，不能只等本卡生产者。广播、拼接与精确模加复用已有 P2P 拷贝和模加核；归约的暂存分块与后继模加在同一目标流内 FIFO。
 2. **完成点覆盖远端读者**：VM 可先持有所有 rank 的逻辑完成点的 join；所有操作入流且各卡事件都 record 后，才能在同一临界区把这些点全部标为 `published`。即使 `s=0`，域也保存该 join 供下组使用。提交不要求等待 GPU 完成，但事件池背压、宿主中转和调用末尾 drain 仍可能阻塞。
 3. **保活及故障**：在途组共同持有域、通道、描述符和收发缓冲。部分提交失败不发布完成点；通道标记失败，HAL 排空或隔离未确认停止的工作，不复用可能仍被 DMA 读取的存储。调用结束 drain 后重置 Fence 槽和域尾，序号仍按通道递增。
+
+4. **点对点例外**：Transfer 复用同一个通信 Worker，但 `queue_execute_group` 只有一个目标，`cudaMemcpyPeerAsync` 在该流上执行，成功记录事件后才计字节；上面整组 tail 和序号规则不适用于它。目标流的事件覆盖源远端读取，故不能以源设备本地计算完成为由提前覆写。`host_staged` 以最多 256 KiB 的 pinned 块同步中转，失败时也先排空或隔离。
 
 下面的 NCCL / SPMD 接口是规划，不是当前可选 transport。
 

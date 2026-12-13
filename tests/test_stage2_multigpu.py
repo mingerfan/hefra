@@ -70,7 +70,7 @@ def test_explicit_domain_order(select, tmp_path):
 
 
 @pytest.mark.parametrize('invalid,match', [
-    ('nccl', '(?i)nccl'), ('no_peer', 'peer_access'), ('no_host_link', 'missing directed link'),
+    ('nccl', '(?i)nccl'), ('no_host_link', 'missing directed link'), ('no_return_link', 'missing directed link'),
     ('no_host', 'host CPU'), ('no_domain', 'collective domain'), ('unknown_domain', 'collective domain'),
 ])
 def test_reject_illegal_domain(select, tmp_path, invalid, match):
@@ -80,10 +80,9 @@ def test_reject_illegal_domain(select, tmp_path, invalid, match):
     blocks = text.strip().split('\n\n')
     if invalid == 'nccl':
         text = text.replace('transport = "p2p"', 'transport = "nccl"')
-    elif invalid == 'no_peer':
-        text = text.replace('peer_access = true', 'peer_access = false', 1)
-    elif invalid == 'no_host_link':
-        text = '\n\n'.join(b for b in blocks if 'src = "cpu"\ndst = "gpu1"' not in b)
+    elif invalid in ('no_host_link', 'no_return_link'):
+        src, dst = ('cpu', 'gpu1') if invalid == 'no_host_link' else ('gpu1', 'cpu')
+        text = '\n\n'.join(b for b in blocks if f'src = "{src}"\ndst = "{dst}"' not in b)
     elif invalid == 'no_host':
         text = '\n\n'.join(b for b in blocks if '"cpu"' not in b)
     elif invalid == 'no_domain':
@@ -92,6 +91,31 @@ def test_reject_illegal_domain(select, tmp_path, invalid, match):
     path.write_text(text)
     with pytest.raises(ValueError, match=match):
         select(path, backend='cuda', collective_domain='absent' if invalid == 'unknown_domain' else None)
+
+
+@pytest.mark.parametrize('missing', [False, True], ids=['disabled', 'absent'])
+def test_deferred_peer_access(select, tmp_path, missing):
+    from hefra.stage2._native_async_schedule import schedule
+    from hefra.stage2._native_communication import Transfer
+    text = _mesh(2, 'p2p').read_text().replace('["gpu0", "gpu1"]', '["gpu1", "gpu0"]')
+    if missing:
+        text = '\n\n'.join(b for b in text.split('\n\n') if 'src = "gpu0"\ndst = "gpu1"' not in b)
+    else:
+        text = text.replace('peer_access = true', 'peer_access = false', 1)
+    path = tmp_path / 'one-way.toml'
+    path.write_text(text)
+    target = select(path)
+    assert target.devices == ('gpu1', 'gpu0')
+
+    def submit(src, dst):
+        t = Transfer(src, dst, (0, 0, 8, 32), (1, 0, 0, 32))
+        return schedule([[('transfer', 0)]], [], [{}], target, [], [], [t])
+
+    # The destination stream accesses the sender, in domain rank order.
+    tasks, *_ = submit(1, 0)
+    assert [t.kind for t in tasks] == ['transfer']
+    with pytest.raises(ValueError, match='peer_access gpu0->gpu1'):
+        submit(0, 1)
 
 
 def test_explicit_device_is_single_gpu(select):
@@ -174,11 +198,14 @@ def test_param_copy_queue_rejects_invalid_targets(tmp_path):
 
 def test_async_builtin_policies():
     from hefra.stage2 import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS
-    # These are caller-supplied allowlists. In particular a single-rank
-    # approval must not implicitly grant the collective builtin.
+    import test_m2_multigpu_golden as golden
+    # Neither class of communication is implicitly authorized on a single GPU.
     assert isinstance(CUDA_ASYNC_BUILTINS, tuple) and isinstance(MULTIGPU_BUILTINS, tuple)
-    assert 'hal.collective_async' not in CUDA_ASYNC_BUILTINS
-    assert set(MULTIGPU_BUILTINS) == {*CUDA_ASYNC_BUILTINS, 'hal.collective_async'}
+    comm = {'hal.collective_async', 'hal.transfer_async'}
+    assert comm.isdisjoint(CUDA_ASYNC_BUILTINS)
+    assert set(MULTIGPU_BUILTINS) == {*CUDA_ASYNC_BUILTINS, *comm}
+    assert set(golden.CUDA_ASYNC_BUILTINS) == set(CUDA_ASYNC_BUILTINS)
+    assert set(golden.MULTIGPU_BUILTINS) == set(MULTIGPU_BUILTINS)
     assert {'hal.dispatch_range_async', 'param.load_slot_async', 'hal.upload_rank',
             'hal.download_like_rank'} <= set(CUDA_ASYNC_BUILTINS)
 
@@ -263,18 +290,6 @@ def _vm_counts(code, him):
     return count, calls
 
 
-def _collective_ops(data, ranks, groups):
-    assert struct.unpack_from('<4sIII', data) == (b'HCG1', 1, 0, groups)
-    off, ops = 16, set()
-    for _ in range(groups):
-        op, root, limbs, reserved, coeffs = struct.unpack_from('<4IQ', data, off)
-        assert root < ranks and limbs and not reserved and coeffs
-        ops.add(op)
-        off += 24 + (8*limbs if op == 3 else 0) + 24*ranks
-    assert off == len(data)
-    return ops
-
-
 def _check_small_sites(sites, fmt, ranks):
     compute_ranks, kernels = set(), set()
     for site in sites:
@@ -308,12 +323,15 @@ def _check_dispatch(hds, plan, fmt, ranks, *, small):
     else:
         flat = len(hds)
         assert flat <= indexed
-    return dict(hds1_version=version, hds1_sites=count, hds1_descriptors=len(descriptors),
-                hds1_bytes=len(hds), hds1_v3_bytes=flat, hds1_savings_pct=round(100*(flat-len(hds))/flat, 2))
+    metrics = dict(hds1_version=version, hds1_sites=count, hds1_descriptors=len(descriptors),
+                   hds1_bytes=len(hds), hds1_v3_bytes=flat, hds1_savings_pct=round(100*(flat-len(hds))/flat, 2))
+    return metrics, descriptors, order
 
 
 def _audit(path, fmt, sm, ranks, transport, *, degree=8):
     from hefra.stage2 import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, inspect_bundle
+    from test_m2_multigpu_golden import (_check_arithmetic, _m2_calls, _output_layouts, _plan_hcg,
+                                          _result_prefix)
     image = path.read_bytes()
     _verify(image, fmt)
     report = inspect_bundle(path)
@@ -331,7 +349,7 @@ def _audit(path, fmt, sm, ranks, transport, *, degree=8):
     assert 'CUDA_CUBIN' in kinds and 'CPU_ELF' not in kinds
     assert (plan['vm_format'], plan['dispatch_format']) == ('HVM1', 'HDS1')
     assert (plan['logical_ranks'], plan['transport']) == (list(range(ranks)), transport)
-    dispatch = _check_dispatch(section('dispatch_table_id'), plan, fmt, ranks, small=degree == 8)
+    dispatch, descriptors, order = _check_dispatch(section('dispatch_table_id'), plan, fmt, ranks, small=degree == 8)
     code, him = section('vm_code_id'), section('imports_id')
     insns, calls = _vm_counts(code, him)
     assert 0 < insns <= 262144 and max(len(code), len(him)) <= 64 << 20
@@ -342,28 +360,42 @@ def _audit(path, fmt, sm, ranks, transport, *, degree=8):
     assert calls['hal.download_results'] == int(ranks > 1)
     if ranks == 1:
         assert calls.keys() <= set(CUDA_ASYNC_BUILTINS)
-        assert (plan['collective_format'], plan['collective_groups']) == (None, 0)
+        assert (plan['collective_format'], plan['collective_version'], plan['collective_groups'],
+                plan['transfer_count']) == (None, None, 0, 0)
         assert 'collective_table_id' not in meta
     else:
         assert calls.keys() <= set(MULTIGPU_BUILTINS) and calls['hal.collective_async']
-        assert plan['collective_format'] == 'HCG1' and plan['collective_groups'] > 0
-        # A broadcast (rescale), gather and exact modular reduction (full EVK
-        # switch); a mere replicated single-device plan cannot pass.
         output, = res['output_spans']
-        assert output['rank'] == 0 and int(output['offset']) + int(output['byte_length']) <= int(res['arena_bytes'])
-        ops = _collective_ops(section('collective_table_id'), ranks, plan['collective_groups'])
-        # One-limb results already live entirely on rank zero.
-        one_limb = int(output['byte_length']) == 2 * degree * (4 if fmt == U32 else 8)
-        assert ops == ({1, 2, 3} if one_limb else {1, 2, 3, 4})
+        limbs, rem = divmod(int(output['byte_length']), 2 * degree * (4 if fmt == U32 else 8))
+        assert not rem
+        row = dict(N=degree, ranks=ranks, residue_format=fmt, output_limbs=limbs, output_spans=[output],
+                   transport=2 if transport == 'p2p' else 1,
+                   root_bytes=[int(res[k]) for k in ('arena_bytes', 'workspace_bytes')])
+        inference = list(_m2_calls(code, him))
+        records = _plan_hcg(plan, section('collective_table_id'), row, inference)
+        prefix = _result_prefix(records, row, _output_layouts(row))
+        if degree == 8:
+            _, q, p, levels, digits = _catalog(fmt)
+            row.update(special_limbs=len(p), digit_rows=[[q.index(x) for x in digit] for digit in digits])
+            assert set(_check_arithmetic(prefix, row, descriptors, order, inference)) == {len(b) for b in levels[:-1]}
+        else:
+            # Nonlinear graphs can revisit a higher level. Require actual
+            # ModUp/KS and rescale kernels as well as the corresponding traffic.
+            kernels = {d.name for d in descriptors if not d.flags & 1}
+            for stem in ('mod_up', 'key_switch_inner', 'rescale'):
+                assert any(name.startswith(f'hefra_{stem}_') for name in kernels)
+            assert any(r.op in (3, 6) for r in prefix)
+            # These deep two-rank workloads rescale at levels with both
+            # shards live. A digit transfer or a KS broadcast cannot count.
+            assert any(r.op == 1 and r.limbs == 1 for r in prefix)
     params = plan['param_index']['entries']
     scopes = {p['scope'] for p in params}
     assert 'evk' in scopes and scopes & {'raw', 'coeff', 'pt'}
     if degree != 8:
-        from test_m2_multigpu_golden import _m2_calls
         # Decode actual inference operands: repeated loads can target a different
         # slot or rank, but every published ordinal must be used and fit.
         loaded = set()
-        for op, args in _m2_calls(code, him):
+        for op, args in (inference if ranks > 1 else _m2_calls(code, him)):
             if op == load:
                 rank, ordinal, slot = args[:3]
                 assert 0 <= rank < ranks and 0 <= ordinal < len(params)
@@ -514,6 +546,7 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
                    plaintext_uses=trace['plaintext_count'], unique_raw_blobs=trace['unique_raw_blobs'],
                    rns_ops=rns.total(), logical_encodes=rns['rns.encode_ckks'], **dispatch,
                    dispatch_range_calls=calls['hal.dispatch_range_async'], collective_calls=calls['hal.collective_async'],
+                   transfer_calls=calls['hal.transfer_async'],
                    hvm1_instructions=insns, vm_code_bytes=code_bytes, imports_bytes=imports_bytes,
                    code_plus_imports_bytes=code_bytes + imports_bytes, param_store_entries=len(params),
                    plaintext_slabs=len(slabs), evk_mounts=len(params)-len(slabs),

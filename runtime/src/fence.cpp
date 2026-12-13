@@ -510,8 +510,9 @@ public:
   HefraStatus start_workers(const std::vector<Device> &devices, bool private_comm) {
     std::lock_guard<std::mutex> l(mu_);
     if (error_.code) return error_;
-    if (closed_ || submitters_ || unsettled_ || !workers_.empty() || devices.empty() || per_queue_ ||
-        !fits(private_comm ? devices.size() : 1))
+    // Private streams need not participate in a single group. Session
+    // preflights the plan; group_execute checks the actual target count.
+    if (closed_ || submitters_ || unsettled_ || !workers_.empty() || devices.empty() || per_queue_ || !fits(1))
       return status(HEFRA_STATUS_INVALID_ARGUMENT, "expected idle CUDA session with a sufficient shared pool");
     size_t count = 0;
     for (size_t i = 0; i < devices.size(); ++i) {

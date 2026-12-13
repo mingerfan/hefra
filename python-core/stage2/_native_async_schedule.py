@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from . import _hds
 from ._native_cuda_kernels import _PERSISTENT, _overlap
 from ._native_math import require
-from ._native_multigpu import _BROADCAST, _GATHER, _GATHER_LIMBS, _REDUCE
+from ._native_communication import Transfer, TransferHazards, check_links, collective
 
 
 @dataclass(eq=False, slots=True)
@@ -20,44 +20,6 @@ class Task:
     args: tuple
     slots: dict = field(default_factory=dict)  # actual reads: slot -> parameter ordinal
     waits: tuple = ()                         # None denotes the input uploads
-
-
-@dataclass(frozen=True, slots=True)
-class Collective:
-    index: int
-    name: str
-    root: int
-    sends: tuple
-    recvs: tuple
-
-    def accesses(self, rank):
-        send = self.sends[rank]
-        if send[3]:
-            yield send, False
-        if self.recvs[rank][3]:
-            yield self.recvs[rank], True
-
-
-def collective(index, record, ranks, width):
-    """Expand HCG1's implicit byte counts, including the full gathered output."""
-    op, root, limbs, n, _, bindings = record
-    names = {_BROADCAST: 'broadcast', _GATHER: 'all_gather', _REDUCE: 'all_reduce_mod',
-             _GATHER_LIMBS: 'gather_limbs'}
-    require(op in names and len(bindings) == ranks and 0 <= root < ranks and limbs > 0 and n > 0,
-            'invalid physical collective')
-    size = limbs * n * width
-    sends, recvs = [], []
-    for rank, (src, dst, soff, doff) in enumerate(bindings):
-        send = size if op != _BROADCAST or rank == root else 0
-        recv = size * ranks if op == _GATHER else size
-        if op == _GATHER_LIMBS:
-            send = len(range(rank, limbs, ranks)) * n * width
-            recv = size if rank == root else 0
-        require(src in (0, 1) and dst in (0, 1) and (send or src == soff == 0) and
-                (recv or dst == doff == 0), 'invalid collective binding')
-        sends.append((src, 0, soff, send))
-        recvs.append((dst, 0, doff, recv))
-    return Collective(index, names[op], root, tuple(sends), tuple(recvs))
 
 
 def check_buffer_call(reads, writes, ranks):
@@ -130,6 +92,13 @@ def _order(windows, boundaries, staged):
         return tuple(dict.fromkeys(dep for lane in tails for dep in lane))
 
     for i, boundary in enumerate(boundaries):
+        if boundary.kind == 'transfer':
+            # Do not move compute across a transfer. Its actual producer and
+            # consumer waits are added after choosing collective fork order.
+            for r, work in enumerate(windows[i]):
+                issue(r, work)
+            order.append(boundary)
+            continue
         if boundary.kind == 'buffer_call':
             # Close both sides of every collective fork, including remote
             # readers of reused arena bytes and fills on empty ranks. Slot
@@ -167,6 +136,80 @@ def _order(windows, boundaries, staged):
     return order, frontier()
 
 
+def _transfer_edges(order, terminal, records):
+    """Augment the compute/collective order without advancing the domain tail."""
+    hazards = TransferHazards(records)
+    if not hazards.cuts:
+        return terminal
+    # Compute, full-domain and per-destination transfer lanes are each FIFO.
+    # A wait already covered by an earlier submission on this lane is redundant.
+    tails, seen, barrier = {}, defaultdict(dict), None
+    for v, task in enumerate(order, 1):
+        remote = task.kind == 'transfer'
+        if task.kind == 'buffer_call':
+            task.waits = tuple(dict.fromkeys((*task.waits, *tails.values())))
+            tails.clear()
+            hazards.cells.clear()
+            barrier = task
+            continue
+        if remote:
+            _, t = task.args
+            lane = ('transfer', t.dst)
+            task.waits = (tails.get(t.dst, barrier),)
+            tails[t.dst] = task
+            accesses = t.accesses()
+        elif task.kind == 'collective':
+            group, = task.args
+            lane = -2
+            accesses = ((r, b, w) for r in range(len(group.sends)) for b, w in group.accesses(r))
+        elif task.kind == 'fill':
+            root, off, size, _ = task.args
+            lane = task.rank
+            accesses = [(lane, (root, 0, off, size), True)]
+        else:
+            site, = task.args
+            lane = task.rank
+            accesses = ((lane, b, w) for b, w in zip(site.bindings, site.access, strict=True) if b[0] < 2)
+        for other, dep in hazards.record(accesses, lane, v, transfer=remote).items():
+            if dep > seen[lane].get(other, 0):
+                seen[lane][other] = dep
+                task.waits += (order[dep-1],)
+    return _minimal_waits(order, tuple(dict.fromkeys((*terminal, *tails.values()))))
+
+
+def _minimal_waits(order, terminal):
+    """Remove dominated edges before counting exported signals for HDS batching.
+
+    Each ordered lane contributes one scalar clock. Keep only clocks that
+    still have consumers; never materialize the transitive set of tasks.
+    Parameter loads have separate version edges and are inserted afterwards.
+    """
+    uses = Counter(dep for t in order for dep in t.waits)
+    uses.update(terminal)
+    live = {None: (-1, 1, {-1: 1})}
+
+    def reduce(waits):
+        keep, merged = [], {}
+        for dep in waits:
+            lane, v, clock = live[dep]
+            if not any(other != dep and live[other][2].get(lane, 0) >= v for other in waits):
+                keep.append(dep)
+                for key, version in clock.items():
+                    merged[key] = max(merged.get(key, 0), version)
+        for dep in waits:
+            uses[dep] -= 1
+            if not uses[dep]:
+                del live[dep]
+        return tuple(keep), merged
+
+    for v, task in enumerate(order, 1):
+        task.waits, clock = reduce(task.waits)
+        lane = task.rank if task.kind in ('launch', 'fill') else (task.kind, task.rank)
+        clock[lane] = v
+        live[task] = lane, v, clock
+    return reduce(terminal)[0]
+
+
 def _prefetch(order):
     """Prefetch immediately after the old version's actual last reader.
 
@@ -181,7 +224,7 @@ def _prefetch(order):
             if prev is None or prev[0] != param:
                 pos = i
                 if prev is None:
-                    while pos and order[pos-1].kind in ('collective', 'buffer_call'):
+                    while pos and order[pos-1].kind in ('collective', 'transfer', 'buffer_call'):
                         pos -= 1
                 else:
                     pos = prev[1] + 1
@@ -195,6 +238,7 @@ def _prefetch(order):
 def schedule(groups, init, mappings, target, parameters, caps, hcg):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
     ranks = len(target.devices)
+    check_links(target, hcg)
     sizes = [{s+2: size for s, size in enumerate(caps)} for _ in range(ranks)]
     sites, windows, boundaries = [], [[[] for _ in range(ranks)]], []
     collectives = calls = 0
@@ -215,12 +259,22 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
         physical = {s: p for p, s in mapping.items()}
         require(len(physical) == len(mapping), 'two parameters assigned to the same slot at one logical site')
         for op, rank, *args in group:
-            require(op in ('launch', 'buffer_call') or ranks > 1 and op in ('collective', 'fill'),
+            require(op in ('launch', 'buffer_call') or ranks > 1 and op in ('collective', 'transfer', 'fill'),
                     f'unsupported CUDA command: {op}')
-            if op in ('collective', 'buffer_call'):
+            if op in ('collective', 'transfer', 'buffer_call'):
                 index = rank  # site or HCG ordinal, NOT a rank
-                if op == 'collective':
+                if op != 'buffer_call':
                     require(index == collectives < len(hcg), 'missing or out-of-order HCG group')
+                    if op == 'transfer':
+                        t = hcg[index]
+                        require(isinstance(t, Transfer), 'expected transfer HCG record')
+                        t.check(ranks, target.width)
+                        extent(t.src, t.send)
+                        extent(t.dst, t.recv)
+                        boundaries.append(Task(op, t.dst, (index, t)))
+                        windows.append([[] for _ in range(ranks)])
+                        collectives += 1
+                        continue
                     c = collective(index, hcg[index], ranks, target.width)
                     collectives += 1
                     reads, writes = c.sends, c.recvs
@@ -258,6 +312,7 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
             windows[-1][rank].append(task)
     require(collectives == len(hcg), 'unsubmitted HCG groups')
     order, terminal = _order(windows, boundaries, bool(hcg) and target.transport == 'host_staged')
+    terminal = _transfer_edges(order, terminal, hcg)
     order = _prefetch(order)
 
     # A batch can consume a single-use FIFO edge, never an exported signal

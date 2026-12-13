@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <variant>
 #include <vector>
 
 #ifndef HEFRA_ENABLE_CUDA
@@ -235,12 +236,16 @@ struct Group {
   std::vector<HefraChannelRank> ranks;
   std::vector<uint64_t> moduli;
 };
+struct LinkedTransfer {
+  Buffer src, dst;
+  channel::Transfer call{};
+};
 struct Domain {
   HefraChannel *channel = nullptr;
   uint64_t next_sequence = 0;
   HefraChannelBytes async_bytes{}; // written by the group submitter, sampled after drain
   HefraFence tail; // last full-domain P2P completion, even when the VM discards its signal
-  std::vector<Group> groups;
+  std::vector<std::variant<Group, LinkedTransfer>> records; // shared HCG1 ordinals
   static void dispose(Domain *d) noexcept {
     hefra_channel_destroy(&d->channel);
     // Unconfirmed DMA on a synchronous channel: quarantine descriptors,
@@ -673,6 +678,15 @@ void prepare_dispatch(Rank &s, const HefraBundleMetadata &p, const HefraPlanDepl
     }
   }
 }
+void count_sync_copies(State &s, const HefraChannelBytes &b) {
+  s.info.collective_cpu_copy_bytes += b.cpu_copy;
+  s.info.collective_local_d2d_bytes += b.local_d2d;
+  s.info.collective_p2p_bytes += b.p2p;
+  s.info.collective_d2h_bytes += b.d2h;
+  s.info.collective_h2d_bytes += b.h2d;
+  s.info.d2h_bytes += b.d2h;
+  s.info.h2d_bytes += b.h2d;
+}
 void run_collective(Group &g, const FenceEdge *edge = nullptr) {
   auto &s = *g.session;
   auto &domain = *s.domain;
@@ -698,13 +712,7 @@ void run_collective(Group &g, const FenceEdge *edge = nullptr) {
     must(hefra_channel_collective(domain.channel, &call, &b));
   }
   ++domain.next_sequence;
-  s.info.collective_cpu_copy_bytes += b.cpu_copy;
-  s.info.collective_local_d2d_bytes += b.local_d2d;
-  s.info.collective_p2p_bytes += b.p2p;
-  s.info.collective_d2h_bytes += b.d2h;
-  s.info.collective_h2d_bytes += b.h2d;
-  s.info.d2h_bytes += b.d2h;
-  s.info.h2d_bytes += b.h2d;
+  count_sync_copies(s, b);
   if (edge) edge->publish(std::move(done));
 }
 void collective(const HefraHostCallContext *, const HefraHostCallArgs *, void *data, HefraStatus *out) {
@@ -718,9 +726,36 @@ void collective_async(const HefraHostCallContext *, const HefraHostCallArgs *a, 
   *out = guard([&] {
     auto &s = *static_cast<State *>(data);
     const auto *i = a->i64_args;
-    require(uint64_t(i[0]) < s.domain->groups.size(), "collective group out of range");
+    require(uint64_t(i[0]) < s.domain->records.size(), "collective group out of range");
+    auto *group = std::get_if<Group>(&s.domain->records[i[0]]);
+    require(group, "collective import requires a collective record");
     FenceEdge edge(s, i[1], i[2]);
-    run_collective(s.domain->groups[i[0]], &edge);
+    run_collective(*group, &edge);
+  });
+}
+void transfer_async(const HefraHostCallContext *, const HefraHostCallArgs *a, void *data, HefraStatus *out) {
+  *out = guard([&] {
+    auto &s = *static_cast<State *>(data);
+    auto &domain = *s.domain;
+    const auto *i = a->i64_args;
+    require(uint64_t(i[0]) < domain.records.size(), "transfer index out of range");
+    const auto *transfer = std::get_if<LinkedTransfer>(&domain.records[i[0]]);
+    require(transfer, "transfer import requires a transfer record");
+    FenceEdge edge(s, i[1], i[2]);
+    const auto &call = transfer->call;
+    HefraFence done;
+    if (s.info.transport == HEFRA_PLAN_P2P) {
+      // Only the destination stream issues DMA. The compiler supplies both
+      // endpoints' dependencies; neither domain.tail nor seq_id participates.
+      QueueTarget target{s.ranks[call.dst_rank].device, s.queue_count, edge.wait};
+      must(channel::queue_transfer(*s.hal, {s.domain, domain.channel}, call, target, done, domain.async_bytes));
+    } else {
+      must(s.hal->await(edge.wait));
+      HefraChannelBytes b{};
+      must(channel::run_transfer(*domain.channel, call, b));
+      count_sync_copies(s, b);
+    }
+    edge.publish(std::move(done));
   });
 }
 void call_host(const HefraHostCallContext *ctx, const HefraHostCallArgs *args, void *slot, HefraStatus *out) {
@@ -817,10 +852,12 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   }
   if (s.domain) {
     local.push_back({"hal.collective_async", 3, 0, collective_async, &s});
-    if (!embedded_hcg) {
-      for (size_t i = 0; i < s.domain->groups.size(); ++i) {
+    if (embedded_hcg) {
+      local.push_back({"hal.transfer_async", 3, 0, transfer_async, &s});
+    } else {
+      for (size_t i = 0; i < s.domain->records.size(); ++i) {
         names.emplace_back("hal.collective." + std::to_string(i));
-        local.push_back({names.back().c_str(), 0, 0, collective, &s.domain->groups[i]});
+        local.push_back({names.back().c_str(), 0, 0, collective, &std::get<Group>(s.domain->records[i])});
       }
     }
   }
@@ -1102,14 +1139,19 @@ void load_code(Rank &s, const Verified &v, const HefraBundleMetadata &p, const H
 }
 // Link without running a collective. All sizes are derived from the operation,
 // not trusted as independent pointer capacities. Each rank has disjoint roots.
-void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindingFormat fmt) {
+void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindingFormat fmt,
+                uint64_t contributors = 0) {
   uint32_t n = uint32_t(s.ranks.size());
-  require(
-      c.operands && c.operand_count == n && c.root < n &&
-          (c.op == HEFRA_COLLECTIVE_BROADCAST || c.op == HEFRA_COLLECTIVE_GATHER_LIMBS ||
-           ((c.op == HEFRA_COLLECTIVE_ALL_GATHER || c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD) && !c.root)),
-      "invalid collective operation/domain/root");
-  require(bool(c.moduli) == (c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD), "invalid collective basis");
+  // Only verified, embedded v2 records carry a contributor mask. Public
+  // sidecars cannot opt into this session-private layout via the op number.
+  const bool scatter = contributors != 0;
+  const bool valid = scatter ? c.op == channel::scatter_mod && c.root && c.root < c.limbs &&
+                                   c.limbs <= channel::max_scatter_basis && c.coeffs <= 65536
+                             : c.root < n && (c.op == HEFRA_COLLECTIVE_BROADCAST ||
+                                   c.op == HEFRA_COLLECTIVE_GATHER_LIMBS || (!c.root &&
+                                   (c.op == HEFRA_COLLECTIVE_ALL_GATHER || c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD)));
+  require(c.operands && c.operand_count == n && valid, "invalid collective operation/domain/root");
+  require(bool(c.moduli) == (scatter || c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD), "invalid collective basis");
   size_t width = fmt == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
   require(c.coeffs && c.limbs && c.coeffs <= size_t(PTRDIFF_MAX) / width / c.limbs,
           "invalid collective dimensions");
@@ -1128,9 +1170,13 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
       return sub;
     };
     const bool gather = c.op == HEFRA_COLLECTIVE_GATHER_LIMBS;
-    const size_t send_bytes = gather ? channel::gather_limb_rows(c.limbs, n, i) * c.coeffs * width
-                                    : c.op == HEFRA_COLLECTIVE_BROADCAST && c.root != i ? 0 : payload;
-    const size_t recv_bytes = gather && i != c.root ? 0 : output;
+    size_t send_bytes = gather ? channel::gather_limb_rows(c.limbs, n, i) * c.coeffs * width
+                               : c.op == HEFRA_COLLECTIVE_BROADCAST && c.root != i ? 0 : payload;
+    size_t recv_bytes = gather && i != c.root ? 0 : output;
+    if (scatter) {
+      send_bytes = (contributors >> i) & 1 ? 2 * payload : 0;
+      recv_bytes = 2 * channel::scatter_rows(c.root, c.limbs, n, i) * c.coeffs * width;
+    }
     Buffer send, recv;
     if (recv_bytes) recv = span(o.recv_resource, o.recv_offset, recv_bytes);
     else require(!o.recv_resource && !o.recv_offset, "noncanonical unused gather receive");
@@ -1152,6 +1198,13 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
     }
   }
   g.call = {0, c.op, c.root, n, c.limbs, c.coeffs, c.moduli ? g.moduli.data() : nullptr, g.ranks.data()};
+}
+void link_transfer(State &s, LinkedTransfer &t, const TransferRecord &r, HefraBindingFormat fmt) {
+  // The verifier restricts both endpoints to distinct ranks' arenas/workspaces.
+  // Keep the typed subspans in Domain, not in the borrowed bundle or VM frame.
+  must(s.rank_at(r.src_rank).root(r.src_resource)->subspan(r.src_offset, r.byte_length, fmt, t.src));
+  must(s.rank_at(r.dst_rank).root(r.dst_resource)->subspan(r.dst_offset, r.byte_length, fmt, t.dst));
+  t.call = {r.src_rank, r.dst_rank, t.src->device_ptr, t.dst->device_ptr, r.byte_length};
 }
 // Adapt the verified embedded records to the SAME VM import, span, export-table
 // and dry-run dispatch checks as legacy sidecars. These are borrowed only during
@@ -1232,7 +1285,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
                 mapping->collective_count <= 4096 && (!mapping->collective_count || mapping->collectives),
             "invalid domain sidecar");
     s->domain = std::shared_ptr<Domain>(new Domain, Domain::dispose);
-    s->domain->groups.resize(cg ? cg->groups.size() : mapping->collective_count);
+    s->domain->records.resize(cg ? cg->records.size() : mapping->collective_count);
   }
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
     s->ranks[i].session = s.get();
@@ -1246,8 +1299,11 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   prepare_vm(*s, v, p, d, o, schedule != nullptr, cg != nullptr); // allowlist, link and verify; no callbacks or VM execution
   // Legacy sidecar-only plans need neither a group reservation nor an extra
   // HAL stream. Reject impossible async reservations before any device work.
-  const bool async_p2p = topology.transport == HEFRA_PLAN_P2P && vm_uses_builtin(*s->vm, collective_async);
-  if (async_p2p)
+  const bool full_group = topology.transport == HEFRA_PLAN_P2P && vm_uses_builtin(*s->vm, collective_async);
+  const bool async_p2p = full_group || (topology.transport == HEFRA_PLAN_P2P && vm_uses_builtin(*s->vm, transfer_async));
+  // Only full groups reserve all destination events atomically. A transfer
+  // needs one, irrespective of how many other devices belong to the domain.
+  if (full_group)
     require(r.event_capacity >= topology.rank_count, "event pool smaller than P2P group",
             HEFRA_STATUS_OUT_OF_MEMORY);
   s->hal = std::make_unique<HalRuntime>(r.event_capacity);
@@ -1269,8 +1325,12 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     auto backend = ordinals.empty()                       ? HEFRA_CHANNEL_CPU_SIM
                    : topology.transport == HEFRA_PLAN_P2P ? HEFRA_CHANNEL_P2P
                                                           : HEFRA_CHANNEL_HOST_STAGED;
-    must(hefra_channel_create(backend, topology.rank_count, ordinals.empty() ? nullptr : ordinals.data(),
-                              p.residue_format, &s->domain->channel)); // probes/enables every required peer
+    // Only legacy collective sidecars retain the all-pairs contract. An
+    // explicit domain without communication has no peer requirements.
+    constexpr std::array<uint64_t, 64> none{};
+    const auto *peers = cg ? cg->peer_sources.data() : mapping->collective_count ? nullptr : none.data();
+    must(channel::create(backend, topology.rank_count, ordinals.empty() ? nullptr : ordinals.data(),
+                         p.residue_format, peers, &s->domain->channel));
   }
   mount_params(*s, v, p, d, o.enabled_features);
   require(s->store.validation_bytes_read() == 0, "parameter validation accessed payload");
@@ -1285,9 +1345,16 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   if (schedule) load_schedule(*s, v, p, *schedule);
   if (mapping) {
-    const auto *groups = cg ? cg->groups.data() : mapping->collectives;
-    for (size_t i = 0; i < s->domain->groups.size(); ++i)
-      link_group(*s, s->domain->groups[i], groups[i], HefraBindingFormat(p.residue_format));
+    const auto fmt = HefraBindingFormat(p.residue_format);
+    for (size_t i = 0; i < s->domain->records.size(); ++i) {
+      auto &record = s->domain->records[i];
+      if (const auto *t = cg ? std::get_if<TransferRecord>(&cg->records[i]) : nullptr)
+        link_transfer(*s, record.emplace<LinkedTransfer>(), *t, fmt);
+      else if (const auto *sc = cg ? std::get_if<ScatterRecord>(&cg->records[i]) : nullptr)
+        link_group(*s, std::get<Group>(record), sc->group, fmt, sc->contributors);
+      else
+        link_group(*s, std::get<Group>(record), cg ? cg->collective(i) : mapping->collectives[i], fmt);
+    }
   }
   bind_buffer_calls(*s, v, topology, ordinals, HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds

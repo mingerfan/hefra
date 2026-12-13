@@ -5,8 +5,8 @@ from ._native_async_schedule import schedule
 from ._native_cuda_kernels import _PERSISTENT
 from ._native_hw import cuda_queue_count
 from ._native_math import require
-from ._native_mlir import _constant, _integer, _op
-from ._native_stream import _function
+from ._native_mlir import _block, _constant, _host, _integer, _op
+from ._native_stream import _function, lower_tensor_transfer
 
 
 class _Operands:
@@ -113,6 +113,22 @@ def _init_ranges(init):
         yield ('hal.dispatch_range_async', first, len(init)-first, int(first != 0), 1)
 
 
+def placed_transfer_stream(flow, placements, target):
+    """Lower a verified transfer-only Flow region after rank-local allocation.
+
+    This is a physical lowering entry, not the logical RNS planner: callers
+    supply the allocated SSA views. Never skip an unsupported producer.
+    """
+    flow.operation.verify()
+    ops = [v.operation for v in _block(_host(flow)).operations]
+    require(len(ops) >= 2 and ops[-1].name == 'func.return', 'expected a nonempty Flow transfer program')
+    group, records = [], []
+    for op in ops[:-1]:
+        lower_tensor_transfer(op, placements, target, group, records)
+    stream, _, _ = scheduled_stream([group], [], [{}], target, [], [], hcg=records)
+    return stream, records
+
+
 def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=()):
     """Emit the actual, post-packing inference program, plus HDS and initializer."""
     require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
@@ -160,6 +176,12 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
                 done[task] = _op('stream.param_load', [operands[r].roots[2 + s], wait], [tp],
                                  scope=ir.StringAttr.get(param['scope']), key=ir.StringAttr.get(param['key']),
                                  spans=ir.ArrayAttr.get([span]), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
+            elif task.kind == 'transfer':
+                index, t = task.args
+                views = [operands[rank].view(root, off, size) for rank, (root, _, off, size), _ in t.accesses()]
+                done[task] = _op('stream.resource_transfer', [*views, wait], [tp], src_affinity=compute[t.src],
+                                 dst_affinity=compute[t.dst], route=ir.StringAttr.get(target.transport),
+                                 **{'hefra.transfer_id': _integer(index)}).result
             elif task.kind == 'collective':
                 done[task] = _collective(task.args[0], operands, target, wait)
             elif task.kind == 'buffer_call':

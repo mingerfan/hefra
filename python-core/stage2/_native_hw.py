@@ -23,6 +23,7 @@ class Target:
     devices: tuple[str, ...] = ()  # logical rank order; device is rank zero
     transport: str | None = None
     domain_id: str | None = None
+    peer_access: frozenset[tuple[int, int]] | None = None  # accessor rank -> peer rank
 
 
 def cuda_queue_count(target):
@@ -72,11 +73,6 @@ def _cuda_domain(query, domains, gpus, domain_id):
     members = query.domain_members(domain_id)
     if not 2 <= len(members) <= 64 or not all(dev in gpus for dev in members):
         raise ValueError('a CUDA collective domain requires 2..64 CUDA devices')
-    if transport == 'p2p':
-        for src in members:
-            for dst in members:
-                if src != dst and not _require_link(query, src, dst).peer_access:
-                    raise ValueError(f'p2p requires directed peer_access {src}->{dst}; no implicit downgrade')
     return members, transport, domain_id
 
 
@@ -167,7 +163,13 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     limits = query.device_limits(selected.id)
     if limits.queues < 1:
         raise ValueError(f'selected {backend} device lacks a dispatch queue')
-    return Target(selected.id, backend, sm, word_bytes, limits, members, transport, collective_domain)
+    # A domain is not an all-to-all algorithm. Check required edges once the
+    # actual transfers, contributors and receivers have been selected.
+    peers = None
+    if transport == 'p2p':
+        peers = frozenset((i, j) for i, src in enumerate(members) for j, dst in enumerate(members)
+                          if i != j and (link := query.query_link(src, dst)) and link.peer_access)
+    return Target(selected.id, backend, sm, word_bytes, limits, members, transport, collective_domain, peers)
 
 
 def select_cuda_limits(hw_query, context, word_bytes, *, device=None, collective_domain=None):

@@ -139,7 +139,7 @@
 | `flow.param.ref` | `() {scope: "raw"\|"coeff"\|"pt"\|"evk", key, format?, spans: [(off, len, dst_off)...], sha256?} -> tensor<...>` | **支持多 Span 列表**、显式物理格式与 4 类参数 scope：按活动坐标 `(digit_id, target_prime_id, comp)` 生成并合并连续 Span（传统“Q 前缀 + P 尾部”为其特例快路，同时天然兼容双素数与非嵌套基） |
 | `flow.encode_plain` | `(%raw: tensor<...>) {basis: #rns.basis, scale: f64, dist_layout: Attr?, is_const: bool} -> tensor<...>` | 纯值语义逻辑编码节点：结果携带多卡 `dist_layout`（标记各卡负责的 `Q_slice`），延迟至 `stream` 层决定具体物化路线（`offline_rns / coeff_gpu / online_gpu`）；动态输入（`is_const=false`）只能走在线编码 |
 | `flow.ext_call` | `flow.ext_call @bench_foo(%args...) {side_effect: "none"\|"io"} -> (%outs...)` | **v0 仅同步宿主 C++ 外调**（由独立宿主编排层引入，收发普通主机标量/张量） |
-| `flow.tensor.transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 显式跨卡/主机搬运（含已规划的传输路线） |
+| `flow.tensor_transfer` | `(%in) {src_affinity, dst_affinity, route: "p2p"\|"host_staged"} -> tensor<...>` | 两个不同设备间的等类型搬运；可知的生产者放置必须与源设备一致 |
 | `flow.dist.split` / `gather` / `reshard` | `(%in) {src_layout, dst_layout} -> tensor<...>` | 在多卡分布布局间做显式切分/拼装/重分布（Verifier 检查下标覆盖且不交叠） |
 | `flow.collective` | `(%in) {op: "broadcast"\|"all_gather"\|"p2p"\|"all_reduce_mod"\|"reduce_scatter_mod", domain, seq_id, basis?, elem_format, acc_width: i32?} -> tensor<...>` | **严格逻辑坐标对齐的带类型多卡通信**：`all_reduce_mod` 仅在 Verifier 按所选归约位宽 $W$ 与实际素数（含 $P$）重算证明 $\sum_r (m-1) \le 2^W-1$ 时下沉为对应位宽的 `ncclSum` + 本地 `mod_reduce`（`u32` 存 30-bit 超过 4 卡时可扩宽到 `u64` 归约再回窄），否则下沉为分块 `all_gather` + 本地模加 |
 
@@ -164,9 +164,9 @@
 | :--- | :--- | :--- |
 | 显存与静态打包 | `stream.resource.alloc` / `dealloc` / `pack` / `subview` | 每个资源带 `owner_device`、`alloc_id`、`checked_abs_offset`、`length`；Arena 物理区间复用必须证明所有旧读/写 happens-before 新写（或显式插依赖边）；打包后仅消除 Arena `subview` 的物理释放（根 Arena/槽随 Session 生命周期管理，见 `03` 与 `04`） |
 | 显式目标槽预取 | `stream.param.load(%dst_slot, %await_tp) {scope, key, spans, copy_affinity} -> !stream.timepoint` | **显式接收目标槽 `%dst_slot` 与 `%await_tp`**（必须 join 该槽上一轮所有读者完成点才允许覆写！）；支持多 Span 搬运 |
-| 跨卡传输 | `stream.resource.transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | `host_staged` 路线明确降为 `D2H -> host_chunk_ready -> H2D` 两段异步拷贝，并保活 staging chunk 至 H2D 完成 |
+| 跨卡传输 | `stream.resource_transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | 两端为不同设备上等长非空的精确字节视图，owner 与 affinity 一致。`host_staged` 显式分块中转，H2D 完成后才能复用 pinned chunk |
 | 异步命令区域 | `stream.cmd.execute on(#affinity) await(%tp) with(...) { ... } -> !stream.timepoint` | 含 `stream.cmd.dispatch`（带完整 `grid/block/smem` 与只读/读写权限）、`copy`、`fill` |
-| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | 同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点。物理 Stream/HAL 另支持 `gather_limbs`：只向指定 root 收集一个密文分量的有效行，按全局 limb 顺序重排。非根接收及空发送为零长度；不改变逻辑 `rns.ct` 类型。 |
+| 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | 同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点。物理 Stream/HAL 另支持 `gather_limbs`：只向指定 root 收集一个密文分量的有效行，按全局 limb 顺序重排。非根接收及空发送为零长度。物理 `reduce_scatter_mod` 只从贡献者读取，在非空 Q 消费者上输出两个分量的本地 Q 和完整 P（逐项模加，不使用 NCCL）；不改变逻辑 `rns.ct` 类型。 |
 | 同步密文 Buffer 借用 | `stream.sync_buffer_call` → `hal.sync_buffer_call` | 物理 CUDA 调度中一次跨 rank 调用：各 rank 源、目的子区间与一个汇合时间点，返回一个完成时间点。`site_id` 指向 v2 布局；不引入黑盒内部传输。 |
 | 同步宿主视图外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
 | 时间点同步 | `stream.timepoint.immediate` / `join` / `await` | `join` 表示等待所有输入时间点全部完成（不同流各自保留项，不乱合并成一个标量） |
@@ -176,9 +176,9 @@
 ## 七、`hal` 与 `vm` Dialect（硬件抽象与极简 2 槽主控层）
 
 ### 7.1 `hal` Dialect（6 个核心对象 + ~20 个 Op）
-- **6 个核心对象**：`!hal.device`、`!hal.buffer`（含 `COLLECTIVE` 用途位）、`!hal.executable`、`!hal.command_buffer`（v0 明确为 one-shot 录制提交）、`!hal.fence`（独占事件池实现的单机本地向量时钟）、`!hal.channel`（单进程多卡 NCCL / 未来多机 SPMD 通道）。
+- **6 个核心对象**：`!hal.device`、`!hal.buffer`（含 `COLLECTIVE` 用途位）、`!hal.executable`、`!hal.command_buffer`（v0 明确为 one-shot 录制提交）、`!hal.fence`（独占事件池实现的单机本地向量时钟）、`!hal.channel`（单进程多卡 P2P 或显式 Host Staged；NCCL / 多机 SPMD 为未来路线）。
 - **Kernel 侧 4 个接口 Op**（在 `hal.executable.variant` 内供 Native Codegen 使用）：`hal.interface.binding.subspan`、`hal.interface.constant.load`（全 `uint64_t`）、`hal.interface.workgroup.{id,count,size}`。
-- **宿主编排 Op**：设备/通道查找、Buffer 分配/subspan、CommandBuffer 录制（`dispatch` 显式带 `grid/block/smem`、`copy`、`fill`）、`hal.device.queue.execute`、`hal.device.queue.param_load`、`hal.channel.collective_group`（成组提交多卡 NCCL）、`hal.fence.{create,join,await}`。
+- **宿主编排 Op**：设备/通道查找、Buffer 分配/subspan、CommandBuffer 录制（`dispatch` 显式带 `grid/block/smem`、`copy`、`fill`）、`hal.device.queue.execute`、`hal.device.queue.param_load`、`hal.channel_collective_group`（成组提交）、`hal.device_queue_transfer(%src, %dst, %wait) {route, transfer_id} -> !hal.fence`（`transfer_id` 是 HCG 表内的非负 i64 序号，源与目的必须是异卡等长视图）、`hal.fence.{create,join,await}`。
 
 ### 7.2 `vm` Dialect（仅 2 槽：`i64` + `!vm.ref<T>`，~25 个 Op）
 - **仅保留 2 种寄存器槽**：`i64`（所有整型、64 位素数、偏移、长度）和 `!vm.ref<T>`（带真正原子引用计数的对象句柄）。

@@ -213,7 +213,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
             results, names, tile_mappings=mappings if packed and plain > 32 else None,
-            external_images=external_indices)
+            external_images=external_indices, transport=target.transport)
         if ranks > 1:
             results, roots[0] = gather_results(groups, hcg, ranks, results,
                                                [v.type for v in fn.operations[-1].operands], roots[0], ctx.N, width)

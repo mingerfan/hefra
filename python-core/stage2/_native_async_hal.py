@@ -4,7 +4,8 @@ import heapq
 
 from ..mlir import inspect_attr, ir
 from . import _hds
-from ._native_async_schedule import Collective, check_buffer_call, collective
+from ._native_async_schedule import check_buffer_call
+from ._native_communication import Collective, Transfer, TransferHazards, check_links, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
 from ._native_mlir import _block, _constant, _host, _integer, _new_host_stage, _number, _op
@@ -159,6 +160,12 @@ def _to_hal(stream, queue_count):
                 views = [buffer(v) for v in op.operands[:2*n]]
                 env[op.result] = _op('hal.sync_buffer_call', [*views, env[op.operands[-1]]], [fence],
                                      site_id=a['site_id'], operandSegmentSizes=a['operandSegmentSizes']).result
+            elif op.name == 'stream.resource_transfer':
+                src, dst, wait = op.operands
+                require(all(inspect_attr(a[key])['queues'] == [0] for key in ('src_affinity', 'dst_affinity')),
+                        'expected queue-zero transfer endpoint affinities')
+                env[op.result] = _op('hal.device_queue_transfer', [buffer(src), buffer(dst), env[wait]], [fence],
+                                     route=a['route'], transfer_id=_integer(_nat(a, 'hefra.transfer_id'))).result
             elif op.name == 'stream.cmd_collective':
                 require(len(op.results) == n > 1, 'collective rank count mismatch')
                 if channel is None:
@@ -248,10 +255,19 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
     compute, pending = [0]*n, defaultdict(list)
     occupants, ranges = {}, {}
     last_work, next_site, previous = None, None, None
-    seq = calls = 0
+    seq = ordinal = calls = 0
+    transfers = {}
+    hazards = TransferHazards(hcg or ())
+    if target is not None:
+        check_links(target, hcg)
+
+    def verify_access(deps, accesses, lane, version, *, transfer=False):
+        needed = hazards.record(accesses, lane, version, transfer=transfer)
+        require(all(deps.get(key, 0) >= v for key, v in needed.items()), 'unordered transfer resource hazard')
 
     def complete(deps):
         return (deps.get(-1) == 1 and deps.get(-2, 0) == seq and deps.get(-3, 0) == calls and
+                all(deps.get(key, 0) == v for key, v in transfers.items()) and
                 all(deps.get(r, 0) == v for r, v in enumerate(compute)))
 
     def ranked_spans(op, start):
@@ -354,6 +370,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                 require(deps.get(-2, 0) == seq-1, 'compute bypassed multiple collective groups')
                 check_overlap(previous, r, access)
             if hcg:
+                if hazards.cuts:
+                    verify_access(deps, ((r, b, rw) for b, rw in access), r, compute[r])
                 pending[r].append((compute[r], access))
             signal = bank.signal(op.result, {**deps, r: compute[r]})
             commands.append((*cmd, w, signal))
@@ -366,14 +384,35 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             require(complete(deps), 'incomplete buffer call wait')
             calls += 1
             pending.clear()  # no prior compute can be unordered with a later collective
+            hazards.cells.clear()
             commands.append(('sync.buffers', calls-1, w, bank.signal(op.result, {**deps, -3: calls})))
             last_work = op.result
+        elif op.name == 'hal.device_queue_transfer':
+            require(int(a['transfer_id']) == ordinal and hcg and ordinal < len(hcg) and
+                    isinstance(hcg[ordinal], Transfer) and target is not None and launches is not None,
+                    'missing or out-of-order HCG transfer')
+            t = hcg[ordinal]
+            t.check(n, target.width)
+            src, dst, wait = op.operands
+            devs = tuple(devices)
+            require(a['route'].value == target.transport and _span(src, devs[t.src]) == t.send and
+                    _span(dst, devs[t.dst]) == t.recv, 'transfer disagrees with HCG')
+            w, deps = bank.consume(wait)
+            lane = ('transfer', t.dst)
+            version = transfers.get(lane, 0)
+            require(deps.get(-1) == 1 and deps.get(-3, 0) == calls and deps.get(lane, 0) == version,
+                    'transfer does not wait for uploads, buffer call or previous destination transfer')
+            transfers[lane] = version + 1
+            verify_access(deps, t.accesses(), lane, version + 1, transfer=True)
+            signal = bank.signal(op.result, {**deps, lane: version + 1})
+            commands.append(('hal.transfer_async', ordinal, w, signal))
+            ordinal += 1
         elif op.name == 'hal.channel_collective_group':
-            require(len(op.results) == n and int(a['seq_id']) == seq and hcg and seq < len(hcg)
+            require(len(op.results) == n and int(a['seq_id']) == ordinal and hcg and ordinal < len(hcg)
                     and launches is not None and target is not None, 'missing or out-of-order HCG group')
             sends, recvs = ranked_spans(op, 1), ranked_spans(op, 1+n)
-            actual = Collective(seq, a['op'].value, int(a['hefra.root']), sends, recvs)
-            require(actual == collective(seq, hcg[seq], n, target.width) and
+            actual = Collective(ordinal, a['op'].value, int(a['hefra.root']), sends, recvs)
+            require(actual == collective(ordinal, hcg[ordinal], n, target.width) and
                     a['elem_format'].value == f'canonical_u{8*target.width}_le' and
                     op.operands[0].owner.attributes['domain'].value == target.domain_id, 'collective disagrees with HCG')
             waits = op.operands[1+2*n:]
@@ -388,13 +427,16 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                         check_overlap(actual, r, access)
                 pending[r] = [(v, acc) for v, acc in pending[r] if v > deps.get(r, 0)]
             previous, seq = actual, seq+1
-            commands.append(('hal.collective_async', seq-1, w, bank.signal(op.results[0], {**deps, -2: seq})))
+            if hazards.cuts:
+                verify_access(deps, ((r, b, rw) for r in range(n) for b, rw in actual.accesses(r)), -2, seq)
+            commands.append(('hal.collective_async', ordinal, w, bank.signal(op.results[0], {**deps, -2: seq})))
+            ordinal += 1
         elif op.name == 'func.return':
             index, deps = bank.consume(output)
             require((n > 1 or output == last_work) and complete(deps), 'incomplete terminal await')
             require(index == 1 and all(deps.get(s, 0) == v for s, v in writes.items()),
                     'final compute does not cover outstanding parameter loads')
-            require(not fills and seq == len(hcg or ()), 'unsubmitted physical fill or HCG group')
+            require(not fills and ordinal == len(hcg or ()), 'unsubmitted physical fill or HCG group')
         else:
             require(op.name in ('arith.constant', 'hal.device_get', 'hal.allocator_allocate', 'hal.channel_get',
                                 'hal.buffer_subspan', 'hal.command_buffer_create', 'hal.command_buffer_finalize'),

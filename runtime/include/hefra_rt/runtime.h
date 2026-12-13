@@ -276,8 +276,9 @@ typedef struct HefraSessionStats {
  * of steady-clock ns for admitted invokes (including failed VM work and the
  * completion drain; excludes gate contention and open). H2D/D2H are actual
  * CUDA bytes only: host I/O, submitted parameter copies, and successful P01
- * groups. Collective counters are the channel's actual copy counts, not
- * logical message sizes. CPU simulation never reports PCIe or VRAM usage.
+ * groups and transfers. Collective counters include point-to-point transfers
+ * and count copied bytes plus requested remote operand bytes for fused P2P
+ * reduce-scatter, not bus transactions. CPU simulation never reports PCIe or VRAM usage.
  * VRAM is requested CUDA HAL root bytes (arena + workspace + persistent + parameter slots),
  * not driver free-memory deltas, allocator padding, images, channel-private
  * scratch, pinned host staging or context overhead. Fixed reservations stay
@@ -325,9 +326,14 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * param.load_slot(entry,slot) selects the physical parameter slot explicitly.
  * These imports require explicit allowlist grants.
  * The above share a legacy implicit ordering chain. Session-level async
- * dispatch, ranked transfers, async parameter loads and hal.collective_async
+ * dispatch, ranked transfers, async parameter loads and communication imports
  * instead take i64 indices into HEFRA_SESSION_FENCE_SLOTS per session
  * (0=empty/discard, 1..511 reusable across all ranks and queues).
+ * hal.collective_async(index,wait,signal) and hal.transfer_async(index,wait,signal)
+ * require different grants and index the same HCG1 record sequence. Only
+ * collectives advance the channel sequence. Transfer waits must cover both
+ * endpoints; its one destination signal protects both the read and the write.
+ * hal.copy_rank remains local to a single rank.
  * param.load_slot_async(rank,entry,slot,wait,signal) uses the copy queue (1
  * when available, else 0); param.load_slot_async_on(rank,entry,slot,queue,wait,signal)
  * uses the specified rank-local queue (0 <= queue < plan.resources.queue_count).

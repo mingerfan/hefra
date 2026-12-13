@@ -262,6 +262,67 @@ class DialectTest(unittest.TestCase):
         self.round_trip(text)
         self.reject(text.replace("block[%g,%g,%g]", "block[%g,%g]"), "error:")
         self.reject(text.replace('route="p2p"', 'route="auto"'), "route must")
+        self.reject(text.replace("@gpu1", "@gpu0"), "distinct")
+        self.reject(text.replace("@gpu0", "@gpu2", 1), "src_affinity")
+        # The transfer's destination owns the result; queue numbers may differ.
+        chain = text[:-1] + """
+          %back = flow.tensor_transfer %v {src_affinity=#flow.device_affinity<@gpu1, [2]>,
+              dst_affinity=#flow.device_affinity<@gpu0, [0]>, route="host_staged"} : tensor<2xi32>
+        }"""
+        self.round_trip(chain)
+        self.reject(chain.replace("@gpu1, [2]", "@gpu2, [2]"), "src_affinity")
+
+    def test_resource_transfer(self):
+        text = """!r = !stream.resource<transient>
+        #a = #flow.device_affinity<@gpu0, [0]>
+        #b = #flow.device_affinity<@gpu1, [0]>
+        #c = #flow.device_affinity<@gpu2, [0]>
+        module {
+          %x = stream.resource_alloc {owner_device=@gpu0, alloc_id=0:i64,
+              checked_abs_offset=0:i64, length=32:i64} : !r
+          %y = stream.resource_alloc {owner_device=@gpu1, alloc_id=0:i64,
+              checked_abs_offset=0:i64, length=64:i64} : !r
+          %src = stream.resource_subview %x {owner_device=@gpu0, alloc_id=0:i64,
+              checked_abs_offset=8:i64, length=16:i64} : !r
+          %dst = stream.resource_subview %y {owner_device=@gpu1, alloc_id=0:i64,
+              checked_abs_offset=32:i64, length=16:i64} : !r
+          %w = stream.timepoint_immediate
+          %s = stream.resource_transfer(%src, %dst, %w) {
+              src_affinity=#a, dst_affinity=#b, route="p2p"} : !r, !r
+          stream.timepoint_await %s
+        }"""
+        self.round_trip(text)  # Allocation IDs are local to the owner.
+        self.round_trip(text.replace('"p2p"', '"host_staged"'))
+        for old, new, diagnostic in (
+                ('"p2p"', '"auto"', 'route must'),
+                ('dst_affinity=#b', 'dst_affinity=#a', 'distinct'),
+                ('src_affinity=#a', 'src_affinity=#c', 'src_affinity'),
+                ('dst_affinity=#b', 'dst_affinity=#c', 'dst_affinity'),
+                ('%src, %dst', '%src, %src', 'distinct'),
+                ('owner_device=@gpu1', 'owner_device=@gpu0', 'distinct'),
+                ('%src, %dst', '%src, %y', 'equal byte lengths'),
+                ('%src, %dst', '%x, %dst', 'equal byte lengths'),
+                ('length=16', 'length=0', 'nonempty')):
+            with self.subTest(old=old, new=new):
+                self.reject(text.replace(old, new), diagnostic)
+
+    def test_cmd_copy_is_local(self):
+        text = """!r = !stream.resource<transient>
+        module {
+          %x = stream.resource_alloc {owner_device=@gpu0, alloc_id=0:i64,
+              checked_abs_offset=0:i64, length=32:i64} : !r
+          %y = stream.resource_alloc {owner_device=@gpu0, alloc_id=1:i64,
+              checked_abs_offset=0:i64, length=64:i64} : !r
+          %w = stream.timepoint_immediate
+          %s = stream.cmd_execute on(#flow.device_affinity<@gpu0, [1]>) await(%w) with(%x, %y : !r, !r) {
+          ^entry(%a: !r, %b: !r):
+            stream.cmd_copy %a, %b {src_offset=8:i64, dst_offset=32:i64, length=16:i64} : !r, !r
+          }
+        }"""
+        self.round_trip(text)
+        self.reject(text.replace("@gpu0, alloc_id=1", "@gpu1, alloc_id=1"), "local")
+        self.reject(text.replace("@gpu0, [1]", "@gpu1, [1]"), "local")
+        self.reject(text.replace("src_offset=8", "src_offset=24"), "exceeds resource length")
 
     def test_resource_prefetch(self):
         text = """module {
@@ -287,6 +348,81 @@ class DialectTest(unittest.TestCase):
         self.round_trip(text)
         self.reject(text.replace("vm.call_import", "vm.call"), "vm.func")
         self.reject(text.replace("i64", "i32"), "slot|i64")
+
+    def test_transfer_arguments(self):
+        from hefra._native.loader import selected_components
+
+        if "func" not in selected_components()["dialects"]:
+            self.skipTest("Requires func")
+        text = """!r = !stream.resource<transient>
+        module { func.func @transfer(%a: !r, %b: !r, %src: !hal.buffer, %dst: !hal.buffer) {
+          %t = stream.timepoint_immediate
+          %u = stream.resource_transfer(%a, %b, %t) {src_affinity=#flow.device_affinity<@gpu0,[0]>,
+              dst_affinity=#flow.device_affinity<@gpu1,[0]>, route="p2p"} : !r, !r
+          %w = hal.fence_create : () -> !hal.fence
+          %s = hal.device_queue_transfer %src, %dst, %w {route="host_staged", transfer_id=0:i64} :
+              (!hal.buffer, !hal.buffer, !hal.fence) -> !hal.fence
+          return
+        }}"""
+        self.round_trip(text)  # Two unknown owners do not imply the same device.
+        self.reject(text.replace("%a, %b", "%a, %a"), "distinct")
+        self.reject(text.replace("%src, %dst", "%src, %src"), "distinct")
+        # A subview of an unplaced argument still shares its owner's device.
+        alias = text.replace("%t = stream.timepoint_immediate", """
+          %view = stream.resource_subview %a {owner_device=@gpu1, alloc_id=0:i64,
+              checked_abs_offset=0:i64, length=8:i64} : !r
+          %t = stream.timepoint_immediate""")
+        self.reject(alias.replace("%a, %b", "%a, %view"), "distinct")
+
+    def test_hal_transfer(self):
+        from hefra._mlir.dialects import hal
+        from hefra._native.loader import selected_components
+
+        if "arith" not in selected_components()["dialects"]:
+            self.skipTest("Requires arith")
+        prefix = "module {" + input_value("dynamic", "i64") + """
+          %a = hal.device_get {device_id=@gpu0} : () -> !hal.device
+          %b = hal.device_get {device_id=@gpu1} : () -> !hal.device
+          %z = arith.constant 0 : i64
+          %n = arith.constant 8 : i64
+          %m = arith.constant 32 : i64
+          %x = hal.allocator_allocate %a, %m {usage_flags=1:i32} : (!hal.device, i64) -> !hal.buffer
+          %y = hal.allocator_allocate %b, %m {usage_flags=1:i32} : (!hal.device, i64) -> !hal.buffer
+          %src = hal.buffer_subspan %x, %z, %n : (!hal.buffer, i64, i64) -> !hal.buffer
+          %dst = hal.buffer_subspan %y, %n, %n : (!hal.buffer, i64, i64) -> !hal.buffer
+        """
+        text = prefix + """
+          %w = hal.fence_create : () -> !hal.fence
+          %s = hal.device_queue_transfer %src, %dst, %w {route="p2p", transfer_id=17:i64} :
+              (!hal.buffer, !hal.buffer, !hal.fence) -> !hal.fence
+          hal.fence_await %s : (!hal.fence) -> ()
+        }"""
+        module = self.round_trip(text)
+        transfer = module.body.operations[-2]
+        self.assertIsInstance(transfer, hal.DeviceQueueTransferOp)
+        self.assertEqual(int(transfer.transfer_id), 17)
+        self.round_trip(text.replace('%y, %n, %n', '%y, %n, %dynamic'))
+        for old, new, diagnostic in (
+                ('"p2p"', '"auto"', 'route must'),
+                ('route="p2p", ', '', 'route'),
+                ('17:i64', '-1:i64', 'transfer_id'),
+                ('17:i64', '17:i32', 'transfer_id'),
+                (', transfer_id=17:i64', '', 'transfer_id'),
+                ('@gpu1', '@gpu0', 'distinct'),
+                ('%b, %m', '%a, %m', 'distinct'),
+                ('%src, %dst', '%src, %y', 'equal byte lengths'),
+                ('%y, %n, %n', '%y, %m, %n', 'exceeds its source buffer'),
+                ('%y, %n, %n', '%y, %n, %z', 'positive byte lengths')):
+            with self.subTest(old=old, new=new):
+                self.reject(text.replace(old, new), diagnostic)
+        copy = prefix + """
+          %cb = hal.command_buffer_create %a : (!hal.device) -> !hal.command_buffer
+          hal.command_buffer_copy %cb, %src, %z, %dst, %z, %n :
+              (!hal.command_buffer, !hal.buffer, i64, !hal.buffer, i64, i64) -> ()
+          hal.command_buffer_finalize %cb : (!hal.command_buffer) -> ()
+        }"""
+        self.reject(copy, "local")
+        self.round_trip(copy.replace("@gpu1", "@gpu0"))
 
     def test_hal_dispatch(self):
         text = ("module {" + input_value("d", "!hal.device") + input_value("e", "!hal.executable")

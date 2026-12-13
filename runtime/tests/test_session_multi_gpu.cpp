@@ -343,6 +343,11 @@ Bytes groups(const Layout &l) {
   return b;
 }
 
+void transfer_record(Bytes &b, unsigned src, unsigned dst, Span from, Span to, uint64_t bytes) {
+  fields(b, {5, src, dst, from.resource, to.resource, 0});
+  for (uint64_t x : {uint64_t(from.offset), uint64_t(to.offset), bytes}) le(b, x, 8);
+}
+
 // Tiny assembler for straight-line calls with immediate i64 arguments. Keep
 // the whole async graph in one VM invoke (no implicit drains between edges).
 enum Import : uint8_t { Range, Load, Join, Upload, Download, C1, LoadOn, Collective, Copy };
@@ -591,6 +596,92 @@ void indexed_wire_tests(const Bytes &elf) {
   set_word(b.hds, 12, max_sites + 1, 4);
   check(b.verify().code, "accepted v4 schedule over 2^21 sites");
 }
+void transfer_wire_tests(const Bytes &elf) {
+  Bundle b({3, 8, 0, HEFRA_PLAN_HOST_STAGED}, elf);
+  const auto legacy = b.hcg;
+  auto links = [&](std::array<uint64_t, 3> expected) {
+    Bytes file;
+    must(b.serialize(file));
+    HefraVerifiedBundle *v = nullptr;
+    must(hefra_bundle_verify(file.data(), file.size(), 0, &v));
+    auto *table = hefra::rt::collective_table(*v, 2);
+    for (unsigned dst = 0; dst < 3; ++dst)
+      check(table && table->peer_sources[dst] == expected[dst], "wrong directed peer mask");
+    hefra_bundle_destroy(v);
+  };
+  // The three v1 records in isolation: last-rank broadcast, all-gather and reduce.
+  for (unsigned i = 0; i < 3; ++i) {
+    b.hcg = text("HCG1");
+    fields(b.hcg, {1, 0, 1});
+    auto start = legacy.begin() + 16 + i * 96;
+    b.hcg.insert(b.hcg.end(), start, i == 2 ? legacy.end() : start + 96);
+    if (!i) links({4, 4, 0});
+    else links({6, 5, 3});
+  }
+  b.hcg = text("HCG1");
+  fields(b.hcg, {2, 0, 1});
+  transfer_record(b.hcg, 0, 2, {1, 8}, {0, 16}, 24);
+  links({0, 0, 1}); // only destination rank 2 reads rank 0
+  const auto good = b.hcg;
+  set_word(b.hcg, 12, 3, 4);
+  b.hcg.insert(b.hcg.end(), legacy.begin() + 16, legacy.begin() + 16 + 96);
+  transfer_record(b.hcg, 0, 2, {1, 8}, {0, 16}, 24);
+  links({4, 4, 1}); // union with broadcast, not a clique, repeated link counted once
+  auto bad = [&](size_t off, uint64_t value, unsigned width = 4) {
+    b.hcg = good;
+    set_word(b.hcg, off, value, width);
+    check(b.verify().code == HEFRA_STATUS_VERIFICATION_FAILED, "accepted bad transfer at " + to_string(off));
+  };
+  bad(4, 1); bad(4, 3); bad(8, 1); bad(12, 0); bad(12, 2); bad(16, 6);
+  bad(20, 2); bad(20, 3); bad(24, 3); // self, absent source/destination
+  bad(28, 2); bad(32, 3); bad(32, HEFRA_RESOURCE_PERSISTENT); // even reserved slots are forbidden
+  bad(36, 1);
+  bad(40, 4, 8); bad(48, 4, 8); bad(56, 4, 8); bad(56, 0, 8);
+  bad(40, b.l.workspace() - 16, 8); bad(48, b.l.arena() - 16, 8);
+  bad(40, UINT64_MAX - 7, 8); bad(48, UINT64_MAX - 7, 8); bad(56, UINT64_MAX - 7, 8);
+  b.hcg = good;
+  b.hcg.pop_back();
+  check(b.verify().code, "accepted truncated transfer");
+  b.hcg = good;
+  b.hcg.push_back(0);
+  check(b.verify().code, "accepted trailing transfer bytes");
+}
+void scatter_wire_tests() {
+  const Bytes opaque_cubin{1};
+  Bundle b({3, 4, 80, HEFRA_PLAN_P2P}, opaque_cubin);
+  auto &h = b.hcg;
+  h = text("HCG1");
+  fields(h, {2, 0, 1, 6, 2, 3, 0});
+  le(h, 8, 8);
+  le(h, 5, 8); // ranks 0 and 2 contribute, but only 0 and 1 consume Q
+  for (unsigned prime : {17, 19, 23}) le(h, prime, 8);
+  for (unsigned r = 0; r < 3; ++r) {
+    fields(h, {r == 1 ? 0u : 1u, 0});
+    le(h, r == 1 ? 0 : b.l.workspace() - 192, 8);
+    le(h, r == 2 ? 0 : b.l.arena() - 128, 8);
+  }
+  Bytes file;
+  must(b.serialize(file));
+  HefraVerifiedBundle *v = nullptr;
+  must(hefra_bundle_verify(file.data(), file.size(), 0, &v));
+  auto *table = hefra::rt::collective_table(*v, 2);
+  check(table && table->peer_sources[0] == 4 && table->peer_sources[1] == 5 && !table->peer_sources[2],
+        "reduce-scatter lost a contributor or required a link to an idle consumer");
+  hefra_bundle_destroy(v);
+  const auto good = h;
+  auto bad = [&](size_t off, uint64_t value, unsigned width = 4) {
+    h = good;
+    set_word(h, off, value, width);
+    check(b.verify().code, "accepted malformed reduce-scatter at " + to_string(off));
+  };
+  bad(4, 1); bad(20, 0); bad(20, 3); bad(24, 129); bad(28, 1); bad(32, 65537, 8);
+  bad(40, 0, 8); bad(40, 13, 8); bad(48, 18, 8); bad(72, 2);
+  bad(80, b.l.workspace() - 188, 8); bad(88, b.l.arena() - 124, 8);
+  bad(104, 4, 8); bad(136, 4, 8); // non-canonical unused send / receive
+  h = good;
+  replace(b.json, "p2p", "host_staged");
+  check(b.verify().code, "accepted reduce-scatter with staging");
+}
 void wire_tests(const Bytes &elf) {
   Bundle one({1, 4, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf);
   auto simple = [&](unsigned version, unsigned rank, unsigned flags, std::initializer_list<uint64_t> constants) {
@@ -767,6 +858,162 @@ void close(const Session &s) {
   must(hefra_session_close(s.get()));
   auto i = inspect(s);
   check(!i.stats.live_allocations && !i.current_vram_bytes, "leaked rank allocation at close");
+}
+// HCG1 without HDS1, images, or sidecars other than the UUID mapping. The
+// pure variant imports no collective at all. The mixed one interleaves two
+// different rooted broadcasts with a transfer in the same ordinal space.
+void transfer_session(Layout l, std::vector<HefraSessionRank> ranks, bool mixed, bool missing_link = false) {
+  const auto n = l.ranks, dst = n - 1, w = l.width;
+  const unsigned capacity = mixed ? 8 : 1; // a P2P transfer reserves one event, not n
+  const unsigned bytes = 256 * 1024 + w, result_bytes = bytes + 2 * w; // partial final staging chunk
+  const Span arena{0, 2 * w}, workspace{1, w};
+  auto hcg = text("HCG1");
+  fields(hcg, {2, 0, mixed ? 3u : 1u});
+  auto broadcast = [&](unsigned root) {
+    fields(hcg, {HEFRA_COLLECTIVE_BROADCAST, root, 1, 0});
+    le(hcg, bytes / w, 8);
+    for (unsigned r = 0; r < n; ++r) {
+      fields(hcg, {r == root ? 1u : 0u, 0});
+      le(hcg, r == root ? workspace.offset : 0, 8);
+      le(hcg, arena.offset, 8);
+    }
+  };
+  if (mixed) broadcast(0);
+  transfer_record(hcg, 0, dst, mixed ? arena : workspace, mixed ? workspace : arena, bytes);
+  if (mixed) broadcast(dst);
+  const char *allowed[]{"hal.transfer_async", "hal.fill_rank", "hal.download_results", "hal.collective_async"};
+  enum { Xfer, Fill, Results, Group };
+  auto im = text("HIM1");
+  const uint8_t count = mixed ? 4 : 3, nargs[]{3, 7, 1, 3};
+  im.push_back(count);
+  for (unsigned i = 0; i < count; ++i) {
+    name(im, allowed[i]);
+    im.insert(im.end(), {nargs[i], 0, 0, uint8_t(i == Results)});
+    if (i == Results) {
+      im.insert(im.end(), {HEFRA_REF_HOST_VIEW, l.dtype(), 1});
+      le(im, result_bytes / w, 8);
+    }
+  }
+  std::vector<Body> cases(1);
+  auto &ok = cases.front();
+  ok.call(Fill, {0, 1, w, bytes, UINT64_C(0x3928170655443322), 0, 1});
+  if (mixed) ok.call(Group, {0, 1, 1});
+  ok.call(Xfer, {unsigned(mixed), 1, 1});
+  const auto from = mixed ? arena : workspace;
+  ok.call(Fill, {0, from.resource, from.offset, bytes, 0, 1, 1}); // source overwrite after the remote read
+  if (mixed) ok.call(Group, {2, 1, 1});
+  if (mixed) {
+    cases.emplace_back().call(Xfer, {0, 0, 0});
+    cases.emplace_back().call(Group, {1, 0, 0});
+  }
+  cases.emplace_back().call(Xfer, {UINT64_C(1) << 32, 0, 0});
+  cases.emplace_back().call(Xfer, {unsigned(mixed), 512, 0});
+  cases.emplace_back().call(Xfer, {unsigned(mixed), 0, 512});
+  cases.emplace_back().call(Xfer, {unsigned(mixed), 0, 0}); // discarded signal still drains on VM failure
+  cases.back().call(Xfer, {UINT64_MAX, 0, 0});
+  auto vm = text("HVM1");
+  vm.insert(vm.end(), {uint8_t(cases.size()), 255, 0, 0});
+  for (auto &body : cases) {
+    body.call(Results, {1}, {0});
+    body.insert(body.end(), {HEFRA_VM_RETURN, 0});
+    vm.insert(vm.end(), {1, 7, 1, 0, 0, 0, 1, HEFRA_REF_HOST_VIEW, HEFRA_REF_HOST_VIEW});
+    le(vm, body.size(), 4);
+  }
+  for (const auto &body : cases) vm.insert(vm.end(), body.begin(), body.end());
+  std::string logical_ids;
+  for (unsigned r = 0; r < n; ++r) {
+    ranks[r].logical_rank = 31 - r * 5;
+    logical_ids += (r ? "," : "") + to_string(ranks[r].logical_rank);
+  }
+  auto json = std::string(R"({"collective_table_id":12,"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","residue_format":")") +
+      l.residue() + R"(","resources":{"arena_alignment":64,"arena_bytes":)" + quoted(bytes + 3 * w) +
+      ",\"device_kind\":\"" + (l.sm ? "cuda" : "cpu") + "\",\"event_capacity\":" + to_string(capacity) +
+      ",\"logical_ranks\":[" + logical_ids +
+      "],\"output_spans\":[{\"byte_length\":" + quoted(result_bytes) + ",\"offset\":" + quoted(w) +
+      ",\"rank\":" + to_string(dst) + "}],\"queue_count\":2,\"staging_chunk_bytes\":\"0\",\"staging_chunks\":0,\"target_sm\":" +
+      to_string(l.sm) + ",\"transport\":\"" + (l.transport == HEFRA_PLAN_P2P ? "p2p" : "host_staged") +
+      "\",\"workspace_bytes\":" + quoted(bytes + w) + "},\"version\":1,\"vm_code_id\":3}";
+  Bytes index{2, 0, 0, 0}, file;
+  Digest digest;
+  auto encode_plan = [&] {
+    auto p = text(json);
+    must(encode({section(1, 1, index), section(2, 2, p), section(3, 3, vm), section(4, 4, im),
+                 section(5, 12, hcg)}, file));
+    digest = sha(file);
+  };
+  HefraDomainDeployment domain{2, n, ranks.data(), 0, 0, nullptr};
+  HefraSessionOptions o{};
+  o.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+  o.struct_size = sizeof(o);
+  o.bundle_sha256 = digest.data();
+  o.domain_count = 1;
+  o.domains = &domain;
+  encode_plan();
+  HefraSession *raw = nullptr;
+  o.allowlist = allowed + 1;
+  o.allow_count = count - 1;
+  check(hefra_session_open(file.data(), file.size(), &o, &raw).code && !raw, "ungranted transfer linked");
+  o.allowlist = allowed;
+  o.allow_count = count;
+  if (!l.sm && mixed) {
+    // A full P2P group still needs n reservations, even without HDS1.
+    // Check policy before resolving synthetic device UUIDs.
+    auto saved = json;
+    replace(json, "\"cpu\"", "\"cuda\"");
+    replace(json, "\"target_sm\":0", "\"target_sm\":80");
+    replace(json, "host_staged", "p2p");
+    replace(json, "\"event_capacity\":8", "\"event_capacity\":1");
+    encode_plan();
+    check(hefra_session_open(file.data(), file.size(), &o, &raw).code == HEFRA_STATUS_OUT_OF_MEMORY && !raw,
+          "missing mixed-group P2P reservation");
+    json = saved;
+    encode_plan();
+  }
+  if (missing_link) {
+    check(hefra_session_open(file.data(), file.size(), &o, &raw).code && !raw, "missing transfer link silently staged");
+    return;
+  }
+  for (unsigned fn = cases.size(); fn-- > 0;) {
+    must(hefra_session_open(file.data(), file.size(), &o, &raw));
+    Session s(raw, hefra_session_destroy);
+    HefraVmRef *out = nullptr;
+    HefraHostCallArgs args{nullptr, 0, nullptr, 0, nullptr, 0, &out, 1};
+    if (fn) {
+      check(hefra_session_invoke(raw, fn, &args).code == HEFRA_STATUS_VERIFICATION_FAILED && !out,
+            "bad transfer index, kind or fence accepted");
+      auto i = inspect(s);
+      const auto traffic = i.collective_cpu_copy_bytes + i.collective_p2p_bytes + i.collective_h2d_bytes;
+      check(i.stats.quarantined && i.stats.free_events == capacity && traffic == (fn + 1 == cases.size() ? bytes : 0),
+            "failed transfer invoke did not quarantine or drain its prefix");
+    } else {
+      Bytes{}.swap(file); // no borrowed bundle descriptors survive open
+      for (unsigned run = 1; run <= 2; ++run) {
+        must(hefra_session_invoke(raw, fn, &args));
+        Ref view(out, hefra_vm_ref_release);
+        out = nullptr;
+        HefraHostBufferView v{};
+        check(hefra_vm_inspect_host_view(view.get(), &v) && v.byte_length == result_bytes && v.dtype == l.dtype(),
+              "wrong transfer result shape");
+        auto *p = static_cast<uint8_t *>(v.data);
+        for (unsigned i = 0; i < result_bytes; ++i) {
+          uint8_t expected = i < w || i >= bytes + w ? 0 : UINT64_C(0x3928170655443322) >> (8 * ((i - w) % 8));
+          if (p[i] != expected) throw std::runtime_error("transfer data/canary mismatch");
+        }
+        auto i = inspect(s);
+        const uint64_t unit = run * bytes, broadcasts = mixed ? 2 : 0;
+        const bool peer = l.transport == HEFRA_PLAN_P2P, staged = l.sm && !peer;
+        check(i.stats.free_events == capacity && i.stats.invocations_completed == run &&
+                  i.collective_cpu_copy_bytes == (!l.sm ? unit * (1 + n * broadcasts) : 0) &&
+                  i.collective_p2p_bytes == (peer ? unit * (1 + (n - 1) * broadcasts) : 0) &&
+                  i.collective_local_d2d_bytes == (peer ? unit * broadcasts : 0) &&
+                  i.collective_h2d_bytes == (staged ? unit * (1 + n * broadcasts) : 0) &&
+                  i.collective_d2h_bytes == (staged ? unit * (1 + broadcasts) : 0) &&
+                  i.h2d_bytes == i.collective_h2d_bytes &&
+                  i.d2h_bytes == i.collective_d2h_bytes + (l.sm ? run * result_bytes : 0), "wrong transfer accounting");
+      }
+    }
+    close(s);
+  }
 }
 // Near-modulus inputs make both limbs wrap on reduce. Width=8 uses residues
 // beyond 2^53; neither folding to 32 bits nor floating point is exact here.
@@ -1102,6 +1349,13 @@ void cuda_cases(int argc, char **argv) {
         ranks[r].logical_rank = logical[r];
         std::memcpy(ranks[r].uuid, id.bytes, 16);
       }
+      if (n > 1) {
+        int link;
+        cu_ok(cuDeviceCanAccessPeer(&link, devices[selected.back()], devices[selected.front()]));
+        transfer_session({n, 4, sm, HEFRA_PLAN_HOST_STAGED}, ranks, false);
+        transfer_session({n, 8, sm, HEFRA_PLAN_P2P}, ranks, false, !link);
+        if (clique) transfer_session({n, 4, sm, HEFRA_PLAN_P2P}, ranks, true);
+      }
       for (unsigned w : {4, 8}) {
         if (n == 1) session_test({n, w, sm, HEFRA_PLAN_TRANSPORT_NONE}, cubin, ranks);
         if (w == 8) session_test({n, w, sm, HEFRA_PLAN_HOST_STAGED, true}, cubin, ranks);
@@ -1118,6 +1372,8 @@ int main(int argc, char **argv) try {
   check(argc >= 3 && (argc % 2), "expected CPU ELF fixtures and optional (SM CUBIN) pairs");
   auto elf = image(argv[1]);
   wire_tests(elf);
+  transfer_wire_tests(elf);
+  scatter_wire_tests();
   indexed_wire_tests(elf);
   if (std::string(argv[2]) != "-") legacy_image_test(image(argv[2]));
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -1127,6 +1383,8 @@ int main(int argc, char **argv) try {
     ranks[r].uuid[0] = r + 1;
   }
   for (unsigned width : {4, 8}) {
+    transfer_session({3, width, 0, HEFRA_PLAN_HOST_STAGED}, ranks, false);
+    transfer_session({3, width, 0, HEFRA_PLAN_HOST_STAGED}, ranks, true);
     session_test({1, width, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf, ranks);
     session_test({3, width, 0, HEFRA_PLAN_HOST_STAGED}, elf, ranks);
   }

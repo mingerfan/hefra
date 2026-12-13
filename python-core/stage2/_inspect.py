@@ -86,7 +86,8 @@ def inspect_bundle(path):
                 raise ValueError('invalid plan resources')
             report = dict(metadata=plan, vm_format='HVM1', executables=executions, param_index=params,
                           logical_ranks=resources.get('logical_ranks', [0]), transport=resources.get('transport'),
-                          dispatch_version=None, collective_format=None, collective_groups=0)
+                          dispatch_version=None, collective_format=None, collective_version=None, collective_groups=0,
+                          transfer_count=0, reduce_scatter_count=0)
             if 'host_imports' in plan:
                 hosts = {}
                 records = plan['host_imports']
@@ -116,9 +117,25 @@ def inspect_bundle(path):
                 if len(table) < TABLE_HEADER.size:
                     raise ValueError('truncated HCG1 collective table')
                 magic, version, flags, groups = TABLE_HEADER.unpack_from(table)
-                if (magic, version, flags) != (b'HCG1', 1, 0) or not 0 < groups <= 16384:
+                if (magic, flags) != (b'HCG1', 0) or version not in (1, 2) or not 0 < groups <= 16384:
                     raise ValueError('invalid HCG1 collective header')
-                report.update(collective_format='HCG1', collective_groups=groups)
+                pos = TABLE_HEADER.size
+                for _ in range(groups):
+                    if len(table) - pos < 24:
+                        raise ValueError('truncated HCG1 record')
+                    op, _, limbs, _ = Struct('<4I').unpack_from(table, pos)
+                    if version == 2 and op == 5:
+                        report['transfer_count'] += 1
+                        pos += 48
+                    elif op in (1, 2, 3, 4) or version == 2 and op == 6:
+                        report['reduce_scatter_count'] += int(op == 6)
+                        pos += 24 * (1 + len(report['logical_ranks'])) + (8 * limbs if op in (3, 6) else 0)
+                        pos += 8 if op == 6 else 0
+                    else:
+                        raise ValueError('unknown HCG1 record')
+                if pos != len(table):
+                    raise ValueError('invalid HCG1 table length')
+                report.update(collective_format='HCG1', collective_version=version, collective_groups=groups)
             plans[str(ident)] = report
         except (KeyError, TypeError) as exc:
             raise ValueError('invalid plan metadata') from exc

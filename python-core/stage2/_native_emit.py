@@ -30,7 +30,7 @@ _INT_BUILTINS = {
     'hal.dispatch': 1, 'hal.dispatch_range': 2, 'param.load_slot': 2,
     'hal.dispatch_async': 3, 'hal.dispatch_range_async': 4,
     'param.load_slot_async': 5, 'param.load_slot_async_on': 6,
-    'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3,
+    'hal.fence_join': 3, 'hal.fence_await': 1, 'hal.collective_async': 3, 'hal.transfer_async': 3,
     'hal.fill_rank': 7, 'hal.copy_rank': 8,
     **{f'hal.dispatch_c{k}': k+1 for k in range(1, 5)},
     **{f'hal.dispatch_async_c{k}': k+3 for k in range(1, 5)},
@@ -470,16 +470,28 @@ def _cuda_tables(sm, images, sites, *, v3=False):
     return sections
 
 
-def _collective_table(groups, rank_count):
-    """Encode group IDs in schedule order and operands in channel rank order."""
+def _collective_table(groups, rank_count, width):
+    """HCG IDs follow VM issue order, distinct from channel sequence numbers."""
+    from ._native_communication import SCATTER, TRANSFER, Transfer, collective
     _require(0 < len(groups) <= 16384, 'invalid HCG1 group count')
-    table = bytearray(struct.pack('<4sIII', b'HCG1', 1, 0, len(groups)))
-    for op, root, limbs, coeffs, moduli, bindings in groups:
-        _require(op in (1, 2, 3, 4) and 0 <= root < rank_count and (op in (1, 4) or root == 0), 'invalid HCG1 op/root')
-        _require(limbs > 0 and coeffs > 0 and len(bindings) == rank_count, 'invalid HCG1 shape')
-        _require(len(moduli) == (limbs if op == 3 else 0), 'incorrect HCG1 modulus count')
-        _require(len(table) + 24 + 8*len(moduli) + 24*rank_count <= 16 << 20, 'HCG1 table too large')
-        table.extend(struct.pack('<4IQ', op, root, limbs, 0, coeffs))
+    version = 2 if any(isinstance(g, Transfer) or g[0] == SCATTER for g in groups) else 1
+    table = bytearray(struct.pack('<4sIII', b'HCG1', version, 0, len(groups)))
+    for i, record in enumerate(groups):
+        if isinstance(record, Transfer):
+            record.check(rank_count, width)
+            _require(len(table) + 48 <= 16 << 20, 'HCG1 table too large')
+            table.extend(struct.pack('<6I3Q', TRANSFER, record.src, record.dst, record.send[0], record.recv[0],
+                                     0, record.send[2], record.recv[2], record.send[3]))
+            continue
+        op, root, limbs, coeffs, moduli, bindings, *extra = record
+        collective(i, record, rank_count, width)
+        _require(op in (1, 4) or root == 0, 'invalid HCG1 root')
+        _require(len(moduli) == (limbs if op in (3, SCATTER) else 0), 'incorrect HCG1 modulus count')
+        header = 32 if op == SCATTER else 24
+        _require(len(table) + header + 8*len(moduli) + 24*rank_count <= 16 << 20, 'HCG1 table too large')
+        table.extend(struct.pack('<4IQ', op, extra[0] if op == SCATTER else root, limbs, 0, coeffs))
+        if op == SCATTER:
+            table.extend(struct.pack('<Q', extra[1]))
         table.extend(struct.pack(f'<{len(moduli)}Q', *moduli))
         for binding in bindings:
             table.extend(struct.pack('<IIQQ', *binding))
@@ -492,8 +504,8 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
                      slot_bytes, parameters, numerical_status, target=None, collective_groups=(), research=False,
                      output_spans=(), host_images=None, buffer_sites=()):
     """Use the target's queue budget and rank order for static HDS1 v3/v4 plans."""
-    if not sites and host_images is not None:
-        _require(not images, 'surplus CUDA image for host-only plan')
+    if not sites and (host_images is not None or collective_groups):
+        _require(not images, 'surplus CUDA image for dispatch-free plan')
         sections = []
     else:
         sections = _cuda_tables(sm, images, sites, v3=target is not None)
@@ -527,7 +539,7 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
     if collective_groups:
         _require(rank_count > 1, 'HCG1 requires a multi-rank target')
         plan['collective_table_id'] = _COLLECTIVE_TABLE
-        sections.append((5, _COLLECTIVE_TABLE, _collective_table(collective_groups, rank_count)))
+        sections.append((5, _COLLECTIVE_TABLE, _collective_table(collective_groups, rank_count, target.width)))
     for i, (image, _) in enumerate(images):
         exe, img, hck = _cuda_ids(i)
         sections.extend([(wire.EXEC, exe, _json(dict(common, cuda_meta_id=hck, image_id=img))), (8, img, image)])
