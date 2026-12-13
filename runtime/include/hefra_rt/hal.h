@@ -229,13 +229,20 @@ public:
   HalRuntime &operator=(const HalRuntime &) = delete;
   HefraStatus cpu_device(uint32_t queue_count, Device &out);
   HefraStatus cuda_device(int ordinal, uint32_t queue_count, Device &out);
+  // Session-only opt-in after initialization/drain. From then on, submissions
+  // return issued points; await/drain also report deferred submission failures.
+  // The last queue of each device, if private, is exclusively for groups.
+  HefraStatus start_cuda_workers(const std::vector<Device> &devices, bool private_comm);
   HefraStatus queue_execute_group(const std::vector<QueueTarget> &, GroupEnqueue,
                                   std::function<void()> abort, std::vector<HefraFence> &signals);
   HefraStatus await(const HefraFence &);
   HefraStatus drain();
+  // Session owner only: stop admission, drain and join before channel teardown.
+  HefraStatus close();
   size_t pool_free() const;
-private:
+  // Backend registration (also used by in-process backend fixtures).
   HefraStatus add(std::shared_ptr<detail::Backend>, uint32_t queue_count, Device &out);
+private:
   std::shared_ptr<detail::Scheduler> scheduler_;
 };
 namespace detail { std::shared_ptr<Backend> make_cpu_backend(); }

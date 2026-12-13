@@ -189,14 +189,20 @@ def build_vm(hal, width, result, order, pipeline, summary, host_view_contracts, 
                 src, = args  # unary host operand, never a sharded ciphertext
                 values[dest] = [call(symbol, src, [view], views).result]
                 continue
-            wait = 0
-            for shards, n, start in zip(args, lengths, offsets, strict=True):
-                for rank, arg in enumerate(shards):
+            # Rank-local arenas are disjoint. Keep argument order on each
+            # rank, but never wait for another rank's input. Fold each tail
+            # into the schedule's entry fence (1); scratch slot 2 is dead
+            # before submit(order), even for domains wider than the bank.
+            for rank in range(rank_count):
+                wait, tail = 0, 1 if rank == 0 else 2
+                for shards, n, start in zip(args, lengths, offsets, strict=True):
                     if async_mode:
-                        call('hal.upload_rank', [*map(imm, (rank, 0, start, wait, 1)), arg], views=[contract(n)])
-                        wait = 1
+                        call('hal.upload_rank', [*map(imm, (rank, 0, start, wait, tail)), shards[rank]], views=[contract(n)])
+                        wait = tail
                     else:
-                        call('hal.upload', [imm(0), imm(start), arg], views=[contract(n)])
+                        call('hal.upload', [imm(0), imm(start), shards[rank]], views=[contract(n)])
+                if rank:
+                    call('hal.fence_join', [imm(1), imm(1), imm(tail)])
             submit(order)
             result_views = [contract(length)]*2
             if async_mode:

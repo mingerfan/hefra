@@ -186,8 +186,7 @@ HefraStatus hefra_channel_collective(HefraChannel *h, const HefraCollective *c, 
 
 HefraStatus ch::queue_p2p(HalRuntime &hal, const std::shared_ptr<HefraChannel> &h, const HefraCollective &c,
                           const std::vector<QueueTarget> &targets, std::vector<HefraFence> &signals,
-                          HefraChannelBytes &bytes) {
-  bytes = {};
+                          HefraChannelBytes &totals) {
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
   if (!h || h->backend != HEFRA_CHANNEL_P2P || targets.size() != h->count)
     return invalid("incomplete HAL P2P group");
@@ -201,13 +200,19 @@ HefraStatus ch::queue_p2p(HalRuntime &hal, const std::shared_ptr<HefraChannel> &
   for (uint32_t i = 0; i < h->count; ++i)
     if (c.ranks[i].ready_event)
       return invalid("Session collectives require HAL fence dependencies");
-  s = validate_cuda(*h->cuda, c);
-  if (s.code != HEFRA_STATUS_OK)
-    return s;
-
-  auto copied = std::make_shared<HefraChannelBytes>();
-  auto issue = [h, c, width, copied](const auto &streams) {
-    return enqueue_cuda(*h->cuda, c, width, *copied, streams);
+  // h aliases the Session's Domain, keeping descriptors and counters alive.
+  // Only the communication submitter writes totals. Never borrow a VM stack
+  // result: queue_execute_group may return before this callback even starts.
+  auto issue = [h, c, width, &totals](const auto &streams) {
+    auto st = validate_cuda(*h->cuda, c);
+    if (st.code) return st;
+    HefraChannelBytes copied{};
+    st = enqueue_cuda(*h->cuda, c, width, copied, streams);
+    if (!st.code) {
+      totals.local_d2d += copied.local_d2d;
+      totals.p2p += copied.p2p;
+    }
+    return st;
   };
   // CUDA copies have no cancellation API. Fail closed without taking the
   // submitter's mutex; HAL drains or quarantines every affected stream.
@@ -216,7 +221,6 @@ HefraStatus ch::queue_p2p(HalRuntime &hal, const std::shared_ptr<HefraChannel> &
   if (s.code != HEFRA_STATUS_OK)
     return s;
   ++h->next_seq;
-  bytes = *copied;
   return result();
 #else
   return result(HEFRA_STATUS_UNSUPPORTED, "CUDA transport not built");

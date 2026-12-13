@@ -11,6 +11,8 @@ DIR (including the CKKS client for benchmark packs) and LIB must be trusted
 publisher inputs. No compiler, site-packages, or other source files are used
 by the verifier. Each session is opened once with one warmup and --repeat
 checked steady invocations (default 1). JSON includes samples and the median.
+Export with --phase-timing to also run a separate diagnostic Session with
+synchronous upload, compute and download boundaries. Never deploy that bundle.
 """
 import argparse
 from array import array
@@ -313,9 +315,38 @@ def _check_view(v, tag, count, width):
 
 
 _TRAFFIC = ('h2d_bytes', 'd2h_bytes', 'collective_p2p_bytes', 'collective_d2h_bytes', 'collective_h2d_bytes')
+_PHASES = ('upload', 'compute', 'download')
 
 
 def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None):
+    # Keep the unmodified end-to-end measurement independent of the two
+    # additional synchronization points in the optional diagnostic run.
+    actual, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, split=False)
+    stats['invoke_ms'] = stats['steady_exec_ms']
+    if 'phase_bundle' in row:
+        profile = dict(row, bundle=row['phase_bundle'], bundle_sha256=row['phase_sha256'])
+        _, measured = _measure(lib, root, profile, uuids, inputs, repeat, actual, mount_paths, split=True)
+        for key in ('steady_bytes', 'dispatch_submissions', 'parameter_loads', 'file_bytes_read'):
+            assert measured[key] == stats[key], (key, measured[key], stats[key])
+        for phase in _PHASES:
+            for suffix in ('_ms', '_samples_ms'):
+                stats[phase + suffix] = measured[phase + suffix]
+    return actual, stats
+
+
+def _check_phase(phase, before, after, input_bytes, output_bytes):
+    assert after.invocation_wall_ns > before.invocation_wall_ns
+    d2h = (after.d2h_bytes - before.d2h_bytes) - (after.collective_d2h_bytes - before.collective_d2h_bytes)
+    assert d2h == (output_bytes if phase == 'download' else 0)
+    if phase == 'compute':
+        assert after.dispatch_submissions > before.dispatch_submissions
+        return  # includes param/EVK uploads and all collective transports
+    assert after.h2d_bytes - before.h2d_bytes == (input_bytes if phase == 'upload' else 0)
+    for key in ('dispatch_submissions', 'parameter_loads', *_TRAFFIC[2:]):
+        assert getattr(after, key) == getattr(before, key), (phase, key)
+
+
+def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, *, split):
     """Return (logical output residue array, post-close counters + steady invoke metrics).
 
     `inputs` and optional `expected` are unpadded logical word arrays. Inputs
@@ -329,6 +360,7 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
     for v, limbs in zip(inputs, row['input_limbs']):
         assert v.typecode == code
         vectors.extend(_ShardLayout(limbs, layout.degree, layout.ranks).split(v))
+    input_bytes = sum(len(v)*width for v in vectors)
     if all(len(v) != layout.shard_words for v in vectors):
         vectors.append(array(code, [0]) * layout.shard_words)
     assert len(vectors) <= 64 and max(len(v) * width for v in vectors) <= 64 << 20
@@ -344,8 +376,22 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
                 _check_view(view, tag, len(v), width)
                 ct.memmove(view.data, v.buffer_info()[0], view.byte_length)
             reference, samples = expected, []
+            phases = {k: [] for k in _PHASES} if split else {}
+            if split:
+                calls = [(1, _Args(ref_args=refs, num_ref_args=len(refs))), (2, _Args()), (3, args)]
+            else:
+                calls = [(row['export_ordinal'], args)]
             for n in range(1, repeat+2):
-                _check(lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args)), 'invoke ' + row['bundle'])
+                before = previous
+                for j, (ordinal, arguments) in enumerate(calls, 1):
+                    _check(lib.hefra_session_invoke(session, ordinal, ct.byref(arguments)), 'invoke ' + row['bundle'])
+                    after = _inspect(lib, session, row, (n-1)*len(calls) + j)
+                    if split:
+                        phase = _PHASES[j-1]
+                        _check_phase(phase, before, after, input_bytes, layout.shard_words*layout.ranks*width)
+                        if n > 1:
+                            phases[phase].append((after.invocation_wall_ns - before.invocation_wall_ns) / 1e6)
+                        before = after
                 parts = []
                 for i, handle in enumerate(out):
                     view = _View()
@@ -359,7 +405,6 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
                     reference = actual  # CKKS: identical ciphertext on the repeat; decrypt/check below
                 else:
                     assert actual == reference, (row['bundle'], n, 'logical ciphertext mismatch')
-                after = _inspect(lib, session, row, n)
                 steady_ms = (after.invocation_wall_ns - previous.invocation_wall_ns) / 1e6
                 traffic = {k: getattr(after, k) - getattr(previous, k) for k in _TRAFFIC}
                 assert steady_ms > 0 and min(traffic['h2d_bytes'], traffic['d2h_bytes']) > 0
@@ -380,9 +425,12 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
                 if handle:
                     lib.hefra_vm_ref_release(handle)
         _check(lib.hefra_session_close(session), 'close')
-        closed = _inspect(lib, session, row, repeat+1, closed=True)
+        closed = _inspect(lib, session, row, (repeat+1)*len(calls), closed=True)
     stats = {k: getattr(closed, k) for k, _ in closed._fields_}
     stats.update(steady_exec_ms=median(samples), steady_samples_ms=samples, steady_bytes=traffic)
+    for name, values in phases.items():
+        stats[name + '_ms'] = median(values)
+        stats[name + '_samples_ms'] = values
     return actual, stats
 
 
@@ -445,6 +493,9 @@ def _metrics(name, seg, stats):
     comparison = f"{stats['max_abs_error']:.3e}" if 'max_abs_error' in stats else 'bit-exact'
     print(f"{name:<28} {target:<22} {stats['rank_count']:5d} {transport:<11} {catalog:<16} "
           f"{stats['steady_exec_ms']:14.3f} {stats['reserved_vram_bytes']:14d} {traffic}  {comparison}", flush=True)
+    if 'compute_ms' in stats:
+        print('  independent phases: ' + '  '.join(f'{k}={stats[k]:.3f}' for k in
+              ('upload_ms', 'compute_ms', 'download_ms')), flush=True)
 
 
 def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
@@ -485,6 +536,10 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
                    steady_exec_ms=sum(s['steady_exec_ms'] for s in results),
                    reserved_vram_bytes=max(s['reserved_vram_bytes'] for s in results),
                    steady_bytes={k: sum(s['steady_bytes'][k] for s in results) for k in _TRAFFIC})
+    summary['invoke_ms'] = summary['steady_exec_ms']
+    if 'compute_ms' in results[0]:
+        for key in ('upload_ms', 'compute_ms', 'download_ms'):
+            summary[key] = sum(s[key] for s in results)
     if row['suite'] == 'b3':
         # CIFAR-10: ignore padding if the publisher supplies the entire
         # zero-padded reference vector rather than just the ten logits.
@@ -799,9 +854,8 @@ def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False):
     return s1, options, mounts, row
 
 
-def _m2_calls(code, him):
-    """Decode actual import calls in the exported body, including integer register reuse."""
-    import struct
+def _m2_program(code, him):
+    """The publisher emits one private initializer and one straight-line export."""
     assert him[:4] == b'HIM1'
     pos, imports = 5, []
     for _ in range(him[4]):
@@ -814,35 +868,126 @@ def _m2_calls(code, him):
         pos += 4 + nr + ore
         for _ in range(nr + ore):
             pos += 2 + 8 * him[pos+1]
-    assert pos == len(him) and code[:5] == b'HVM1\x02' and code[5] in (0, 1)
-    pos, functions = 8 + code[7], []
+    assert pos == len(him) and code[:5] == b'HVM1\x02' and code[5] in (0, 1) and code[6:8] == bytes(2)
+    pos, headers, lengths = 8, [], []
     for i in range(2):
-        public, _, nref, _, nrarg, oi, ore = code[pos:pos+7]
-        assert bool(public) == (i != code[5])
-        pos += 7 + nrarg + ore + nref
-        length, = struct.unpack_from('<I', code, pos)
-        functions.append((length, oi+ore))
-        pos += 4
-    assert pos + sum(n for n, _ in functions) == len(code)
-    ordinal = 1 - code[5]
-    pos += sum(n for n, _ in functions[:ordinal])
-    end = pos + functions[ordinal][0]
-    regs = {}
-    while pos < end:
-        opcode = code[pos]
-        if opcode == 1:  # CONST_I64
-            regs[code[pos+1]], = struct.unpack_from('<q', code, pos+2)
-            pos += 10
-        elif opcode == 15:  # CALL_IMPORT
-            name, ni, nargs = imports[code[pos+1]]
-            yield name, tuple(regs[r] for r in code[pos+2:pos+2+ni])
-            pos += 2 + nargs
-        elif opcode == 9:  # RELEASE ref register
-            pos += 2
+        public, _, nref, ia, nrarg, oi, ore = code[pos:pos+7]
+        assert bool(public) == (i != code[5]) and ia == oi == 0
+        end = pos + 7 + nrarg + ore + nref
+        headers.append(code[pos:end])
+        lengths.append(struct.unpack_from('<I', code, end)[0])
+        pos = end + 4
+    assert pos + sum(lengths) == len(code)
+    bodies = code[pos:pos+lengths[0]], code[pos+lengths[0]:]
+    init = code[5]
+    return imports, (headers[init], bodies[init]), (headers[1-init], bodies[1-init])
+
+
+def _instructions(imports, header, body):
+    pos = 0
+    while pos < len(body):
+        opcode, name, ni = body[pos], None, 0
+        if opcode == 15:  # CALL_IMPORT
+            name, ni, nargs = imports[body[pos+1]]
+            length = 2 + nargs
+        elif opcode in (1, 9):  # CONST_I64 / RELEASE
+            length = 10 if opcode == 1 else 2
         else:
-            assert opcode == 16 and pos + 1 + functions[ordinal][1] == end
+            assert opcode == 16 and pos + 1 + header[6] == len(body)
+            yield None, (), body[pos:]
             return
+        assert pos + length <= len(body)
+        yield name, body[pos+2:pos+2+ni], body[pos:pos+length]
+        pos += length
     raise AssertionError('unterminated inference export')
+
+
+def _m2_calls(code, him):
+    """Decode actual import calls in the exported body, including integer register reuse."""
+    imports, _, export = _m2_program(code, him)
+    for name, args, _ in _decoded_calls(imports, *export):
+        yield name, args
+
+
+def _decoded_calls(imports, header, body):
+    regs = {}
+    for name, args, insn in _instructions(imports, header, body):
+        if insn[0] == 1:
+            regs[insn[1]], = struct.unpack_from('<q', insn, 2)
+        elif name:
+            yield name, tuple(regs[r] for r in args), insn[2+len(args):]
+
+
+def _phase_vm(code, him):
+    """Test-only HVM1. Three ordered invokes on the same private Session arena.
+
+    Keep real call operands and register reuse. Only constants can cross a
+    boundary in the integer bank; the download template is a host argument.
+    Each invoke drains, so fence slots are correctly empty on the next entry.
+    Never produce this diagnostic interface for general host pipelines.
+    """
+    imports, init, (header, body) = _m2_program(code, him)
+    upload, compute, download = parts = [bytearray() for _ in range(3)]
+    phase, constants, defined = 0, {}, {}
+    seen = [False]*3
+    for name, args, insn in _instructions(imports, header, body):
+        if insn[0] == 1:
+            constants[insn[1]] = insn
+            continue
+        if name:
+            assert name in MULTIGPU_BUILTINS
+            if name == 'hal.upload_rank':
+                assert phase == 0
+            elif name == 'hal.download_like_rank':
+                assert phase >= 1 and insn[2+len(args)] < header[4]
+                phase = 2
+            elif name == 'hal.fence_join' and phase == 0:
+                assert seen[0]
+            else:
+                assert phase != 2 and seen[0]
+                phase = 1
+            if not seen[phase]:
+                defined.clear()
+                seen[phase] = True
+            for r in args:
+                if defined.get(r) != constants[r]:
+                    parts[phase].extend(constants[r])
+                    defined[r] = constants[r]
+        parts[phase].extend(insn)
+    assert all(seen) and header[4] and header[6]
+    # Upload has the same inputs but no outputs. Compute is () -> ().
+    nrarg, nrret = header[4], header[6]
+    up_header = header[:6] + b'\0' + header[7:7+nrarg] + header[7+nrarg+nrret:]
+    compute_header = bytes([1, header[1], 0, 0, 0, 0, 0])
+    functions = [init, (up_header, upload + b'\x10'), (compute_header, compute + b'\x10'), (header, download)]
+    assert sum(1 for h, b in functions for _ in _instructions(imports, h, b)) <= 8192
+    # Rematerializing integer constants must preserve every import operand,
+    # including overwritten registers, and the original HOST_VIEW indices.
+    assert [call for h, b in functions[1:] for call in _decoded_calls(imports, h, b)] == list(
+        _decoded_calls(imports, header, body))
+    result = (b'HVM1\x04\0\0\0' + b''.join(h + struct.pack('<I', len(b)) for h, b in functions)
+              + b''.join(b for _, b in functions))
+    assert len(result) <= 1 << 20
+    return result
+
+
+def _publish_phases(root, row):
+    from hefra._native.ffi import serialize_sections
+    from hefra.stage2 import inspect_bundle
+    from hefra.stage2._inspect import _KINDS
+    path = _pack_path(root, row['bundle'])
+    src = path.read_bytes()
+    assert sha256(src).hexdigest() == row['bundle_sha256']
+    report = inspect_bundle(path)
+    plan, = report['plans'].values()
+    meta = plan['metadata']
+    sections = {r['id']: src[r['offset']:r['offset'] + r['length']] for r in report['toc']}
+    vm = meta['vm_code_id']
+    sections[vm] = _phase_vm(sections[vm], sections[meta['imports_id']])
+    image = serialize_sections([(_KINDS.index(r['kind']), r['id'], sections[r['id']]) for r in report['toc']])
+    dest = path.with_suffix('.phases.hefra')
+    dest.write_bytes(image)
+    row.update(phase_bundle=str(dest.relative_to(root)), phase_sha256=sha256(image).hexdigest())
 
 
 def _m2_sites(hds, ranks):
@@ -860,6 +1005,23 @@ def _m2_sites(hds, ranks):
         pos += 1 + hds[pos] + (8*nconst if flags & 2 else 0)
     assert pos == len(hds)
     return sites
+
+
+def _check_upload_fanout(calls, ranks, inputs):
+    """Replay fence slots up to the physical schedule's input timepoint."""
+    clocks, local = {0: set()}, [set() for _ in range(ranks)]
+    for pc, (name, args) in enumerate(calls):
+        if name == 'hal.fence_join':
+            dst, lhs, rhs = args
+            clocks[dst] = clocks[lhs] | clocks[rhs]
+        elif name == 'hal.upload_rank':
+            rank, _, _, wait, signal = args
+            assert signal and clocks[wait] == local[rank], 'input upload waits on the wrong rank or version'
+            local[rank] = clocks[signal] = clocks[wait] | {pc}
+        else:
+            break
+    assert all(len(uploads) == inputs for uploads in local)
+    assert clocks[1] == set.union(*local), 'entry fence does not cover every input'
 
 
 def _m2_compute_windows(calls, sites, ranks, transport):
@@ -1008,7 +1170,7 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
         assert pos == len(table)
         calls = list(_m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']]))
         assert [a[0] for op, a in calls if op == 'hal.collective_async'] == list(range(len(ops)))
-        assert sum(op == 'hal.upload_rank' for op, _ in calls) == ranks * len(row['inputs'])
+        _check_upload_fanout(calls, ranks, len(row['inputs']))
         assert {op for op, _ in calls if op.startswith('param.load_slot')} == {'param.load_slot_async'}
         sites = _m2_sites(sections[meta['dispatch_table_id']], ranks)
         if row['suite'] == 'm2_compute':
@@ -1088,7 +1250,7 @@ def test_m2_wide_handoff_offline(tmp_path):
     from test_stage2_multigpu import _verify as verify_bundle
     root = tmp_path / 'pack'
     subprocess.run([sys.executable, str(SCRIPT), '--export-multigpu', str(root), '--target-sm', '80',
-                    '--skip-wrong-sm', '--m2-ranks', '4', '8', '--m2-compute', '--no-fuse'],
+                    '--skip-wrong-sm', '--m2-ranks', '4', '8', '--m2-compute', '--no-fuse', '--phase-timing'],
                    check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
     manifest = json.loads((root / 'manifest.json').read_bytes())
     assert manifest['wrong_sm'] is None and (root / SCRIPT.name).read_bytes() == SCRIPT.read_bytes()
@@ -1098,6 +1260,9 @@ def test_m2_wide_handoff_offline(tmp_path):
         for ranks in (4, 8) for t in (1, 2)}
     for row in rows:
         verify_bundle((root / row['bundle']).read_bytes(), row['residue_format'])
+        phase_image = (root / row['phase_bundle']).read_bytes()
+        assert sha256(phase_image).hexdigest() == row['phase_sha256'] != row['bundle_sha256']
+        verify_bundle(phase_image, row['residue_format'])
         assert row['logical_ranks'] == list(range(row['ranks'])) and row['output_limbs'] >= row['ranks']
         assert (root / row['expected']).read_bytes() == (root / row['cpu_expected']).read_bytes()
         if row['suite'] == 'm2_compute':
@@ -1191,7 +1356,7 @@ def test_m2_gpu_golden_multigpu(tmp_path):
         pytest.skip('requires three visible devices of the same supported SM')
     script = str(Path(__file__).resolve())
     pack = str(tmp_path / 'handoff')
-    subprocess.run([sys.executable, script, '--suite', 'm2', '--catalogs', 'both', '--export-multigpu', pack,
+    subprocess.run([sys.executable, script, '--suite', 'm2', '--catalogs', 'both', '--export-multigpu', pack, '--phase-timing',
                     '--target-sm', str(sm), '--wrong-sm', str(150-sm)], check=True,
                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
     result = tmp_path / 'report.json'
@@ -1202,6 +1367,11 @@ def test_m2_gpu_golden_multigpu(tmp_path):
         (fmt, ranks, t) for fmt in (U64, U32) for ranks in (2, 3) for t in (1, 2)}
     assert {r['name'] for r in report['cases'] if r['suite'] == 'async_overlap'} == {'async_overlap_1x', 'async_overlap_2x'}
     assert set(report['negatives']) == {'wrong_sm', 'digest', 'tamper', 'dup_uuid', 'bad_uuid', 'allowlist'}
+    for row in report['cases']:
+        assert row['invoke_ms'] == row['steady_exec_ms']
+        for phase in _PHASES:
+            assert row[phase + '_samples_ms'] == [row[phase + '_ms']]
+            assert row[phase + '_ms'] > 0
 
 
 def test_ckks_client_matches_oracle(tmp_path, monkeypatch):
@@ -1345,6 +1515,10 @@ def _publish(args, suites):
                         argv.append('--no-fuse')
                     if benchmark.main(argv, publish=(root, manifest['cases'])):
                         raise RuntimeError(f'{suite}: export failed')
+    if args.phase_timing:
+        for case in manifest['cases']:
+            for row in case.get('segments', [case]):
+                _publish_phases(root, row)
     finish_pack(root, manifest)
     print(f"Published {len(manifest['cases'])} cases to {root}")
 
@@ -1368,6 +1542,8 @@ def _main():
                    help='export just these M2 transports (default both)')
     p.add_argument('--m2-compute', action='store_true',
                    help='also export independent compute + rescale broadcasts at N=16384')
+    p.add_argument('--phase-timing', action='store_true',
+                   help='export additional test-only upload/compute/download entry points in a separate bundle')
     p.add_argument('--case', help='verify only this exact case name, without negative opens (for profiling)')
     p.add_argument('--repeat', type=int, default=1, help='checked steady invokes per Session after warmup (report median)')
     p.add_argument('--catalogs', choices=('single', 'dual', 'both'), default='both')
@@ -1381,8 +1557,8 @@ def _main():
     args = p.parse_args()
     m2_options = args.m2_ranks or args.m2_transports or args.m2_compute
     if args.verify_exported:
-        if m2_options:
-            p.error('--m2-* options select cases at export time; use --case for verification')
+        if m2_options or args.phase_timing:
+            p.error('--m2-* and --phase-timing are export options; use --case for verification')
         if not args.runtime_lib:
             p.error('provide --runtime-lib or HEFRA_RUNTIME_LIB')
         os.environ['PATH'] = ''

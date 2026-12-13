@@ -70,7 +70,7 @@ typedef struct HefraTocEntry {
 | `param.load_slot_async(r,ordinal,slot,w,s)` / `hal.copy_rank(r,src,src_off,dst,dst_off,bytes,w,s)` | 在 Queue 1 预取/复制（仅有一条队列时用 0），可与 Queue 0 计算重叠。`hal.fill_rank(r,res,off,bytes,pattern,w,s)` 在 Queue 0。 |
 | `param.load_slot_async_on(r,ordinal,slot,queue,w,s)` | 单次装载使用指定逻辑队列；`queue` 必须在该 Plan 的 `queue_count` 内，否则拒绝，不回退到 Queue 0/1。与五参版本是不同的授权名；HIM1 签名增加，不改变 HVM1 的 `CALL_IMPORT` 或 C host-call ABI。 |
 | `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
-| `hal.collective_async(group,w,s)` | Session P2P 把 `w` 与域上一组完成点合并，在各卡私有通信队列挂等待并成组入队；返回时 `s` 覆盖所有 rank 的完成点，无需宿主等通信结束。CPU 和 `host_staged` 仍等 `w`，同步完成后发布空信号。均不 drain 无关预取。旧 sidecar 的 `hal.collective.<i>` 仍是全局屏障。 |
+| `hal.collective_async(group,w,s)` | Session P2P 把 `w` 与域上一组完成点合并，交给独立通信线程在各卡私有通信流成组提交；返回时 `s` 覆盖所有 rank 的逻辑完成点，不表示已入流或 GPU 已完成。CPU 和 `host_staged` 仍等 `w`，同步完成后发布空信号。均不 drain 无关预取。旧 sidecar 的 `hal.collective.<i>` 仍是全局屏障。 |
 
 1. **单 Session 严格单在途调用（Single In-Flight Invocation）**：
    - 每个 `Session` 独占一套可写根 Arena、预取槽、库 workspace 与 pinned staging 池；v0 规定同 `Session` 同一时刻**只允许 1 个在途调用**（由内部互斥门闩强制串行化，不采用“仅串接 `end_fence` 允许宿主提前提交下次调用”的松弛做法，防止提前覆写 staging）；
@@ -133,12 +133,12 @@ struct HefraBuffer {
      CompletionRetainList retained;      // 挂接 CommandBuffer/Buffer/Exe/Source 及上游 hw_waiter_pins
    };
    ```
-3. **4 步防死锁提交与两步回收协议（不做无锁黑魔法）**：
+3. **4 步防死锁提交与两步回收协议**：以下针对物理入流。§2.4 的多线程路径在这四步之前已分配逻辑 Fence，且仅当全部依赖已发布时才进入 Step 1。
    - **Step 1（先预留本次 signal 事件，再 pin 上游）**：先从事件池为本次提交预留 signal `EventRecord`（`collective_group` 一次性预留全组所需事件，池容量根本不足直接拒绝该 Plan，绝不拿半组等半组）；若池满，在**不持任何队列锁且不持任何上游临时 pin** 的状态下主动推进回收或等待回收者（确保有人做 `cuEventQuery`）。
    - **Step 2（源锁内原子决定，随后立刻解源锁）**：遍历 `wait_fence` 中的每条已发布依赖 `(src_q, epoch)`：
      1. 若 `src_q == dst_q` 且该 `epoch` 已发布提交：走同流 FIFO 快路跳过；
      2. 短暂获取 `src_q` 队列元数据锁：若队列已 `Failed` 立即向上传播失败；若 `epoch <= completed_epoch[src_q]`（落入连续成功前缀）直接跳过；否则在 pending map 中查到对应记录并**在同一把源锁内递增 `hw_waiter_pins`**（未知或未发布 epoch 视为错误，绝不当作已完成），然后**立刻释放源锁**！
-   - **Step 3（仅持目标提交锁入流与发布）**：此时所有源锁均已释放（彻底消除跨队列 ABBA 互锁），且上游记录已由 `hw_waiter_pins > 0` 保护绝不会被重录。单独持有 `dst_q` 提交锁：依次 `cuStreamWaitEvent` → 排入命令 → `cuEventRecord(signal)` → 登记到 `dst_q` pending map 并发布逻辑 `HefraFence`；若已有命令可能入流而后续步骤失败，ticket 转入 drain/quarantine，不走普通回滚。
+   - **Step 3（仅持目标提交锁入流与发布）**：此时所有源锁均已释放（彻底消除跨队列 ABBA 互锁），且上游记录已由 `hw_waiter_pins > 0` 保护绝不会被重录。单独持有 `dst_q` 提交锁：依次 `cuStreamWaitEvent` → 排入命令 → `cuEventRecord(signal)` → 登记到 `dst_q` pending map 并推进 `published`（直接提交路径此时才返回 Fence）；若已有命令可能入流而后续步骤失败，ticket 转入 drain/quarantine，不走普通回滚。
    - **Step 4（硬件确认完成时的两步回收）**：对每队列 FIFO 队头执行 `cuEventQuery` 成功后：
      1. **锁内**：单调推进 `completed_epoch[q]`、从 pending map 摘除该项、**立即把 `retained` 移出**（**即使本事件此刻仍有 `hw_waiter_pins > 0`，也立刻继续推进后续已完成队头！**）；失败记录不推进成功前缀；
      2. **锁外**：释放移出的 `retained`（释放 `CommandBuffer / Buffer / Exe / ParamStore` 句柄，并递减所有上游 `EventRecord` 的 `hw_waiter_pins`）。
@@ -170,7 +170,40 @@ public:
   // 录制时深拷贝 constants 与 binding 列表并 retain 全部 buffer/exe；重复 submit 直接报错
 };
 ```
-- `HefraDevice::queue_execute(queue_idx, wait_fence, cb, out_signal_fence)` 提交时将 `cb` 整体 move 进本次提交的 `HefraEventRecord::retained`，并在出错时停止新提交、转入受控 drain/quarantine（硬件未确认停止前绝不复用显存或 unpin 主机内存）。
+- `HefraDevice::queue_execute(queue_idx, wait_fence, cb, out_signal_fence)` 消耗一次性 `cb`，其命令及引用由待提交任务保活，物理提交时移交给 `HefraEventRecord::retained`，并在出错时停止新提交、转入受控 drain/quarantine（硬件未确认停止前绝不复用显存或 unpin 主机内存）。
+
+### 2.4 CUDA 多线程提交与独立通信线程
+
+**启用范围**：多卡 CUDA Session（有 HDS 调度或异步 P2P）在初始化 drain 之后启动常驻线程。VM 仍按编译期静态顺序录制和分发，Runtime 不重建 DAG 或维护通用 Ready Queue。单卡、初始化和未启用 Worker 的 HAL 仍直接提交；CPU 线程池不变。`host_staged` 仍在 VM 同步执行通信，只有异步 P2P 创建独立通信线程。
+
+```text
+每个 Session：VM（控制流、Fence 槽、任务分发）
+  ├─ 每个本地 GPU 一个 Submit Worker → 本卡各公开队列的 FIFO → 对应 CUDA 流
+  └─ 一个独立 Comm Worker（P2P）   → 整组通信 FIFO         → 各卡私有通信流
+共享 Progress 线程：查询所有流的队头事件，推进完成进度并回收资源
+```
+
+- **队列归属**：Submit Worker 公平轮询本卡各 FIFO 的队首，不越过同队列前项；某个队首缺依赖时仍可推进其他队列。FIFO 数按 Plan 的 `queue_count` 创建，不固定为三个。典型配置为每卡计算、复制两个公开 FIFO，另有一条由 Comm Worker 独占提交的私有通信流，**不是**每卡再排一份通信任务。CPU 仍使用自身的队列和计算线程池。
+- **通信顺序**：启用异步 P2P 时，每个 Session 只设一个 Comm Worker，不由 VM 兼任，也不为每个 rank 启线程。VM 按域内计划顺序把整组描述符、输入依赖和上一组逻辑尾点的快照放入该域 FIFO，同时保留本组逻辑尾点（即使 `s=0`）。Comm Worker 只取域队首，沿用 §三的 `queue_execute_group`：所有本地目标流都等全域生产者及上组读者，整组预留、入流，**全部** Event Record 成功后才统一发布各卡信号。不等 GPU 完成再发下一组；独立计算也不必等通信发布。未来 NCCL 的一次 `GroupStart/End` 必须在该线程内配对，不能跨线程拆组。
+
+**逻辑依赖与硬件进度**：`!stream.timepoint → !hal.fence → HVM1 Fence 槽` 仍只表达完成条件。VM 分发时按值复制依赖，不让 Worker 回读可复用的槽。每条提交队列维护三个单调、无回绕的连续前缀 `completed ≤ published ≤ issued`，不是三个 IR 值，也不是通信 `seq_id`。
+
+| 进度 | 唯一推进者 | 推进条件 |
+|---|---|---|
+| `issued` | VM | 任务成功入 FIFO，分配逻辑 `(queue_id, epoch)`；不提前占用 Event。 |
+| `published` | 该流的 Submit Worker 或 Comm Worker | 命令及对应 Event 已成功入流，物理 Fence 可供下游安全获取。 |
+| `completed` | Progress 线程 | 确认该队列的连续前缀已执行成功；资源回收仍遵守 §2.2 的 pin 规则。 |
+
+- 逻辑票据按队列批次分配，不能直接用指令序号：跨卡 `dispatch_range_async` 合并各批票据，`fence_join` 不分配新票据。参数装载每个分块各分配一个点，返回最后一个分块的 Fence。每条队列严格 FIFO，因此物理提交可按 `published + 1` 兑现同一编号。只接受本 Runtime 已分发的前驱；数据边、队列边及通信域顺序均遵循分发顺序，不能构造等待未来 VM 指令的环。
+- 每个依赖点只需 O(1) 比较进度；这不包括查找和 pin 具体事件。已完成可跳过；已发布的 GPU 依赖按 §2.2 建立流等待；已分发但未发布则暂缓该队首，不把未来票据传给现有 `pin()`。宿主读取、覆写 staging 和显式 `await` 必须等完成。依赖不足或池满时不持有半组资源、上游 pin 或提交锁等待。
+
+**唤醒、背压与关闭**：
+
+1. 每个 Worker 有独立条件变量。某 FIFO 从空变为非空时通知所有者；队首尚缺依赖时，向第一条未发布的源队列登记本地 Worker。每条源队列用去重列表，按本地线程数（含 Comm Worker）预留空间，不用固定宽度位图。检查、登记、条件等待和发布在同一元数据锁下协调，发布后只唤醒登记者；醒来重检。该机制与 HVM1 的 64 槽及 Plan 的 rank 限制无关。未来多机 SPMD 的跨进程同步仍走 Channel。
+2. 每条 FIFO 最多缓存 `event_capacity` 个未取出的任务。已具备提交条件的通信组等待共享池时，暂停向普通提交分配空闲事件，直到整组可一次取得。只从空闲槽中优先选择同设备 Event。Progress 没有进展但仍有在途 GPU 工作时，多线程路径最多等待 50 µs 再轮询，直接路径仍为 1 ms。
+3. 单 Session 单在途。drain 覆盖 FIFO、已取出未发布、已入流及锁外回收。提交失败唤醒所有 Worker、丢弃未提交命令并排空或隔离已入流工作，不把失败点视作成功。关闭先停收、drain 并 join 线程，再释放通道与设备资源。
+
+`test_fence_pool` 用模拟设备覆盖 63/64/65 个本地提交线程、延迟发布、跨队列推进、整组失败、小事件池和关闭。`test_session_multi_gpu` 用真卡反向门闩检查远端读者与整组完成；更多数据见 [CUDA 复测](../../handoffs/cuda-async-scheduling.md)。
 
 ---
 
@@ -179,7 +212,7 @@ public:
 **当前实现：Session P2P**。仅当 P2P Plan 链接了 `hal.collective_async` 时，才在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时要求事件池至少容纳一个整组。公开 C API `hefra_channel_collective` 仍是同步接口。
 
 1. **先等生产者，再发整组**：`queue_execute_group` 在每条目标流插入全域依赖。远端读取由目标卡发起，不能只等本卡生产者。广播、拼接与精确模加复用已有 P2P 拷贝和模加核；归约的暂存分块与后继模加在同一目标流内 FIFO。
-2. **完成点覆盖远端读者**：所有操作入流且各卡事件都 record 后，才能发布所有完成点的 join。即使 `s=0`，域也保存该 join 供下组使用。提交不要求等待 GPU 完成，但事件池背压、宿主中转和调用末尾 drain 仍可能阻塞。
+2. **完成点覆盖远端读者**：VM 可先持有所有 rank 的逻辑完成点的 join；所有操作入流且各卡事件都 record 后，才能在同一临界区把这些点全部标为 `published`。即使 `s=0`，域也保存该 join 供下组使用。提交不要求等待 GPU 完成，但事件池背压、宿主中转和调用末尾 drain 仍可能阻塞。
 3. **保活及故障**：在途组共同持有域、通道、描述符和收发缓冲。部分提交失败不发布完成点；通道标记失败，HAL 排空或隔离未确认停止的工作，不复用可能仍被 DMA 读取的存储。调用结束 drain 后重置 Fence 槽和域尾，序号仍按通道递增。
 
 下面的 NCCL / SPMD 接口是规划，不是当前可选 transport。

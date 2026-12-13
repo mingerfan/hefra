@@ -41,6 +41,7 @@ extern "C" __global__ void fence_probe(const uint64_t *input, uint64_t *output, 
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <thread>
 
 namespace {
 using namespace hefra::rt;
@@ -724,6 +725,202 @@ void cuda_partial_enqueue() {
 }
 #endif
 
+// Exercise the exact CUDA submission scheduler on CPU-only builders. The fake
+// device can hold completion back independently of submission and record.
+struct TestEvent final : detail::NativeEvent {
+  std::atomic<bool> &complete;
+  bool recorded = false;
+  explicit TestEvent(std::atomic<bool> &done) : complete(done) {}
+  HefraStatus query(bool &ready) override { CHECK(recorded); ready = complete; return {}; }
+  HefraStatus synchronize() override { return {}; }
+};
+struct TestStream final : detail::NativeStream {
+  HefraStatus wait(detail::NativeEvent &e) override {
+    CHECK(static_cast<TestEvent &>(e).recorded);
+    return {};
+  }
+  HefraStatus enqueue(const QueueCallback &cb) override { return cb(this); }
+  HefraStatus record(detail::NativeEvent &e) override {
+    static_cast<TestEvent &>(e).recorded = true;
+    return {};
+  }
+  HefraStatus synchronize() override { return {}; }
+};
+struct TestBackend final : detail::Backend {
+  std::atomic<bool> complete{true};
+  bool cuda() const noexcept override { return true; }
+  HefraStatus stream(std::unique_ptr<detail::NativeStream> &out) override {
+    out = std::make_unique<TestStream>();
+    return {};
+  }
+  HefraStatus event(std::unique_ptr<detail::NativeEvent> &out) override {
+    out = std::make_unique<TestEvent>(complete);
+    return {};
+  }
+  HefraStatus allocate(uint64_t, uint32_t, void *&) override { return status(HEFRA_STATUS_UNSUPPORTED); }
+  void free(void *) noexcept override {}
+  HefraStatus copy(void *, void *, const void *, uint64_t) override { return status(HEFRA_STATUS_UNSUPPORTED); }
+  HefraStatus fill(void *, void *, uint64_t, uint64_t) override { return status(HEFRA_STATUS_UNSUPPORTED); }
+};
+
+void parallel_submission() {
+  HalRuntime rt(12);
+  auto backend = std::make_shared<TestBackend>();
+  Device a, b;
+  OK(rt.add(backend, 3, a));
+  OK(rt.add(backend, 3, b));
+  auto noop = [](void *) { return status(); };
+  auto init = submit(a, 0, {}, command(a, noop));
+  OK(rt.drain());
+  REJECT(rt.start_cuda_workers({a, a}, true));
+  OK(rt.start_cuda_workers({a, b}, true));
+  backend->complete = false;
+  HefraFence unused;
+  REJECT(a->queue_execute(2, {}, command(a, noop), unused));
+  Gate producer, group;
+  std::thread::id ta, tb, tc;
+  const auto vm = std::this_thread::get_id();
+  auto fa = submit(a, 0, init, command(a, [&](void *) {
+    ta = std::this_thread::get_id();
+    producer.pause();
+    return status();
+  }));
+  producer.arrived.wait();
+  CHECK(fa.points()[0].second == 2 && ta != vm);
+  std::atomic<int> order{0};
+  auto fb = submit(b, 0, fa, command(b, [&](void *) {
+    CHECK(order++ == 0 && tb == std::this_thread::get_id());
+    return status();
+  }));
+  fa = {}; // the waiting job must own a snapshot, not a borrowed VM register
+  std::promise<void> independent, consumer;
+  submit(b, 1, {}, command(b, [&](void *) {
+    tb = std::this_thread::get_id();
+    independent.set_value();
+    return status();
+  }));
+  independent.get_future().wait(); // Q0 is stalled, but Q1 can still run
+  CHECK(tb != ta && tb != vm && order == 0);
+  std::vector<HefraFence> parts;
+  OK(rt.queue_execute_group({{a, 2, {}}, {b, 2, fb}}, [&](const auto &) {
+    tc = std::this_thread::get_id();
+    CHECK(order++ == 1);
+    group.pause();
+    return status();
+  }, [] { CHECK(false); }, parts));
+  producer.open();
+  group.arrived.wait();
+  CHECK(tc != ta && tc != tb && tc != vm);
+  // A second group has no explicit waits. It may not pass the first one.
+  OK(rt.queue_execute_group({{b, 2, {}}, {a, 2, {}}}, [&](const auto &) {
+    CHECK(tc == std::this_thread::get_id() && order++ == 2);
+    return status();
+  }, [] { CHECK(false); }, parts));
+  HefraFence joined;
+  OK(fence_join(parts[0], parts[1], joined));
+  CHECK(joined.points().size() == 2 && joined.points()[0].second == 2 && joined.points()[1].second == 2);
+  auto end = submit(a, 1, joined, command(a, [&](void *) {
+    CHECK(ta == std::this_thread::get_id() && order++ == 3);
+    consumer.set_value();
+    return status();
+  }));
+  group.open();
+  consumer.get_future().wait(); // all submitted, no GPU event has completed
+  CHECK(rt.pool_free() == 4);
+  backend->complete = true;
+  OK(rt.await(end));
+  OK(rt.drain());
+  CHECK(rt.pool_free() == 12);
+}
+
+void worker_fanout() {
+  for (size_t n : {62, 63, 64}) { // 63/64/65 local submitters including communication
+    HalRuntime rt(n + 1);
+    std::vector<Device> devices(n);
+    for (auto &d : devices) OK(rt.add(std::make_shared<TestBackend>(), 3, d));
+    OK(rt.start_cuda_workers(devices, true));
+    Gate source;
+    auto point = submit(devices[0], 0, {}, command(devices[0], [&](void *) {
+      source.pause();
+      return status();
+    }));
+    source.arrived.wait();
+    std::atomic<size_t> count{0};
+    for (size_t i = 1; i < n; ++i) {
+      auto &d = devices[i];
+      submit(d, 0, point, command(d, [&](void *) { ++count; return status(); }));
+      // Establish a blocked queue head on every device before publishing.
+      OK(rt.await(submit(d, 1, {}, command(d, [](void *) { return status(); }))));
+    }
+    CHECK(count == 0);
+    source.open();
+    OK(rt.drain());
+    CHECK(count == n - 1 && rt.pool_free() == n + 1);
+  }
+}
+
+void worker_backpressure_and_close() {
+  // A group needs every slot. Repeatedly alternate producer/collective with
+  // no waits on the caller and discard all but the final joined points.
+  HalRuntime rt(2);
+  Device a, b;
+  OK(rt.add(std::make_shared<TestBackend>(), 2, a));
+  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.start_cuda_workers({a, b}, true));
+  std::atomic<int> groups{0};
+  auto noop = [](void *) { return status(); };
+  HefraFence previous;
+  for (int i = 0; i < 100; ++i) {
+    auto x = submit(a, 0, previous, command(a, noop));
+    auto y = submit(b, 0, previous, command(b, noop));
+    std::vector<HefraFence> parts;
+    OK(rt.queue_execute_group({{a, 1, x}, {b, 1, y}}, [&, i](const auto &) {
+      CHECK(groups++ == i);
+      return status();
+    }, [] { CHECK(false); }, parts));
+    OK(fence_join(parts[0], parts[1], previous));
+  }
+  Gate busy;
+  auto source = submit(a, 0, previous, command(a, [&](void *) { busy.pause(); return status(); }));
+  busy.arrived.wait();
+  std::atomic<bool> ran{false};
+  auto last = submit(b, 0, source, command(b, [&](void *) { ran = true; return status(); }));
+  auto closed = std::async(std::launch::async, [&] { return rt.close(); });
+  busy.open();
+  OK(closed.get());
+  CHECK(ran && groups == 100 && rt.pool_free() == 2);
+  OK(rt.await(last));
+  OK(rt.close());
+  REJECT(b->queue_execute(0, {}, command(b, noop), last));
+}
+
+void worker_failure() {
+  HalRuntime rt(2);
+  Device a, b;
+  OK(rt.add(std::make_shared<TestBackend>(), 2, a));
+  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.start_cuda_workers({a, b}, true));
+  std::atomic<int> aborted{0};
+  Gate failure;
+  std::vector<HefraFence> parts;
+  auto capture = std::make_shared<int>(0);
+  std::weak_ptr<int> held = capture;
+  OK(rt.queue_execute_group({{a, 1, {}}, {b, 1, {}}}, [&](const auto &) {
+    failure.pause();
+    return status(HEFRA_STATUS_DEVICE_ERROR, "worker group failure");
+  }, [&] { ++aborted; }, parts));
+  failure.arrived.wait();
+  auto last = submit(b, 0, parts[0], command(b, [capture = std::move(capture)](void *) {
+    CHECK(false);
+    return status();
+  }));
+  CHECK(!held.expired());
+  failure.open();
+  CHECK(rt.await(last).code == HEFRA_STATUS_DEVICE_ERROR);
+  CHECK(rt.drain().code == HEFRA_STATUS_DEVICE_ERROR);
+  CHECK(held.expired() && aborted == 1 && rt.pool_free() == 2);
+}
+
 void run(const char *name, void (*test)()) {
   // Bound deadlock regressions as failures, never use time to establish order.
   auto done = std::async(std::launch::async, test);
@@ -734,6 +931,10 @@ void run(const char *name, void (*test)()) {
 } // namespace
 
 int main() {
+  run("parallel_submission", parallel_submission);
+  run("worker_fanout", worker_fanout);
+  run("worker_backpressure_and_close", worker_backpressure_and_close);
+  run("worker_failure", worker_failure);
   run("one_event_chain", one_event_chain);
   run("per_queue_chain", [] { HalRuntime rt(1, EventPoolMode::PerQueue); per_queue_chain(rt, cpu(rt, 3)); });
   run("zero_capacity", zero_capacity);

@@ -186,6 +186,7 @@ struct Group {
 struct Domain {
   HefraChannel *channel = nullptr;
   uint64_t next_sequence = 0;
+  HefraChannelBytes async_bytes{}; // written by the group submitter, sampled after drain
   HefraFence tail; // last full-domain P2P completion, even when the VM discards its signal
   std::vector<Group> groups;
   static void dispose(Domain *d) noexcept {
@@ -229,7 +230,7 @@ struct State {
     last = {};
     if (domain) domain->tail = {};
   }
-  ~State() { if (hal) hal->drain(); }
+  ~State() { if (hal) hal->close(); }
 };
 void Rank::submit(CommandBuffer cb, uint32_t q) {
   session->last = execute(q, session->last, std::move(cb));
@@ -513,7 +514,7 @@ void run_collective(Group &g, const FenceEdge *edge = nullptr) {
     targets.reserve(s.ranks.size());
     for (const auto &rank : s.ranks) targets.push_back({rank.device, s.queue_count, wait});
     std::vector<HefraFence> parts;
-    must(channel::queue_p2p(*s.hal, {s.domain, domain.channel}, call, targets, parts, b));
+    must(channel::queue_p2p(*s.hal, {s.domain, domain.channel}, call, targets, parts, domain.async_bytes));
     for (const auto &part : parts) must(fence_join(done, part, done));
     domain.tail = done;
   } else {
@@ -954,6 +955,13 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   must(s->hal->drain());
   s->reset_fences();
+  // Only the CUDA multi-rank inference path needs parallel submission. The
+  // initializer, single-device plans and legacy synchronous HAL stay direct.
+  if (ordinals.size() > 1 && (schedule || async_p2p)) {
+    std::vector<Device> devices;
+    for (auto &rank : s->ranks) devices.push_back(rank.device);
+    must(s->hal->start_cuda_workers(devices, async_p2p));
+  }
   return s;
 }
 } // namespace
@@ -1072,6 +1080,10 @@ extern "C" HefraStatus hefra_session_invoke(HefraSession *s, uint32_t ordinal, c
 }
 static HefraSessionInspection snapshot(State &st) {
   auto info = st.info;
+  if (st.domain) {
+    info.collective_local_d2d_bytes += st.domain->async_bytes.local_d2d;
+    info.collective_p2p_bytes += st.domain->async_bytes.p2p;
+  }
   for (auto &rank : st.ranks) {
     info.stats.live_allocations += rank.device->live_allocs();
     if (rank.device->is_cuda()) {
@@ -1110,7 +1122,7 @@ extern "C" HefraStatus hefra_session_close(HefraSession *s) {
     s->closing = true;
     std::lock_guard<std::mutex> lock(s->gate);
     if (s->state) {
-      auto st = s->state->hal->drain();
+      auto st = s->state->hal->close();
       // On a HAL error a quarantined group may still own the domain. Let
       // its final owner dispose of the channel, never free scratch or peer
       // links underneath an unconfirmed stream.
