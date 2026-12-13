@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(HEFRA_ENABLE_CUDA "Build native CUDA kernels and HAL/channel providers" OFF)
+option(HEFRA_ENABLE_PROFILER "Build the optional in-process Perfetto recorder" OFF)
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CTest)
@@ -17,6 +18,11 @@ target_include_directories(hefra_runtime PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(hefra_runtime PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(hefra_runtime PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+
+if(HEFRA_ENABLE_PROFILER)
+  target_sources(hefra_runtime PRIVATE profiler/trace.cpp profiler/resolve.cpp profiler/perfetto.cpp)
+  target_compile_definitions(hefra_runtime PRIVATE HEFRA_ENABLE_PROFILER=1)
+endif()
 
 if(HEFRA_ENABLE_CUDA)
   # CUDA 12.x builds native images for both deployment systems. CUDA >=13

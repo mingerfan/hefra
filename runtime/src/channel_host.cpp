@@ -1,5 +1,6 @@
 #define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
+#include "../profiler/trace.h"
 
 #include <cstring>
 #include <memory>
@@ -232,6 +233,8 @@ HefraStatus ch::run_transfer(HefraChannel &h, const Transfer &t, HefraChannelByt
   std::lock_guard<std::mutex> lock(h.mutex);
   if (auto s = validate(h, t); s.code) return s;
   if (h.backend == HEFRA_CHANNEL_CPU_SIM) {
+    HEFRA_TRACE(hefra::rt::profile::Span copy(hefra::rt::profile::Kind::Copy, "CPU copy", t.bytes,
+                                             t.src_rank, t.dst_rank);)
     std::memcpy(t.dst, t.src, t.bytes);
     bytes.cpu_copy += t.bytes;
     return result();
