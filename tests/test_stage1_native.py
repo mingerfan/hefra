@@ -70,6 +70,7 @@ def _raw_values(path, digest):
 
 def _evaluate(artifact, inputs, evks=None):
     """Evaluate just the RNS ops used by these fixtures; unknown ops fail closed."""
+    from hefra.cache import ContentStore
     from hefra.mlir import inspect_type, ir
     block = _block(artifact.module)
     env = dict(zip(block.arguments, inputs, strict=True))
@@ -96,12 +97,22 @@ def _evaluate(artifact, inputs, evks=None):
             outputs = (pointwise[name](*args),)
         elif name == 'rns.raw_ref':
             outputs = (_raw_values(artifact.root, attrs['sha256'].value),)
+        elif name == 'rns.pt_ref':
+            digest, length = attrs['sha256'].value, attrs['byte_len'].value
+            assert length == 8 * ctx.N * len(ty['basis'])  # U64, already in bit-reversed NTT order
+            data = ContentStore(artifact.root / 'pt').validate(digest, length).read_bytes()
+            assert sha256(data).hexdigest() == digest
+            limbs = tuple(struct.iter_unpack(f'<{ctx.N}Q', data))
+            outputs = (rns.Poly(ty['basis'], limbs, 'ntt', ctx),)
         elif name == 'rns.encode_ckks':
             outputs = (ckks.encode_pt(args[0], ty['basis'], ty['scale'], ctx=ctx),)
         elif name == 'rns.evk_ref':
             key = evks[attrs['key_name'].value]
             assert (key.src, key.dst, key.galois_elt) == (ty['src'], ty['dst'], ty['galois_elt'])
             outputs = (key,)
+        elif name == 'rns.mod_raise':
+            p, = args
+            outputs = (rns.Poly.from_coeffs(rns.centered_crt(p, p.basis), ty['basis'], ctx),)
         elif name == 'rns.mod_up':
             outputs = (rns.mod_up(args[0], args[0].basis, int(attrs['digit_idx']), ctx),)
         elif name == 'rns.key_switch_inner':

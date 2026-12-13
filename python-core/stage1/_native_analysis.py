@@ -13,6 +13,7 @@ import struct
 import warnings
 
 from ..mlir import ir, passmanager, inspect_attr
+from ._native_bootstrap import BootstrapSite
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, logical_data
 from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error,
                            _fields, _integer, _nonnegative, _real_sequence,
@@ -63,9 +64,11 @@ def _finite(*xs):
 
 
 def _add(a, b, subtract):
-    if not _finite(a, b):
+    # An uncertified HE error does not erase the ideal source domain. This
+    # distinction matters at a second bootstrap after ordinary arithmetic.
+    if not (math.isfinite(a.magnitude) and math.isfinite(b.magnitude)):
         return _UNBOUNDED
-    e = _round(Fraction(a.error) + Fraction(b.error))
+    e = _round(Fraction(a.error) + Fraction(b.error)) if _finite(a, b) else math.inf
     if a.lo is None or b.lo is None:
         y = Bound(None, _round(Fraction(a.magnitude) + Fraction(b.magnitude)), e)
     else:
@@ -78,10 +81,13 @@ def _add(a, b, subtract):
 
 
 def _mul(a, b, *, square=False):
-    if not _finite(a, b):
+    if not (math.isfinite(a.magnitude) and math.isfinite(b.magnitude)):
         return _UNBOUNDED
-    m, n, e, f = map(Fraction, (a.magnitude, b.magnitude, a.error, b.error))
-    error = _round(m*f + n*e + e*f)
+    m, n = Fraction(a.magnitude), Fraction(b.magnitude)
+    error = math.inf
+    if _finite(a, b):
+        e, f = Fraction(a.error), Fraction(b.error)
+        error = _round(m*f + n*e + e*f)
     if a.lo is None or b.lo is None:
         return Bound(None, _round(m*n), error)
     if square:
@@ -142,19 +148,22 @@ def _cos_bounds(n, unit):
 
 
 def _small_coeffs(values, scale, n):
-    """Exact ties-to-even witnesses for small, inline real-slot encodes only.
+    """Exact ties-to-even coefficients for small real or complex slot vectors.
 
     Combine conjugate-pair contributions in Q[z]/(z**n+1) before bounding
     cosines. A surviving nonconstant basis coefficient rules out a half tie.
     No FFT rounding (or execution of shadow IR) enters a rejection decision.
     """
     factor = Fraction(scale)/n
-    terms = [(pow(5, i, 2*n), Fraction(v)*factor) for i, v in enumerate(values) if v]
+    # Re((a+ib) exp(-i theta)) = a cos(theta) + b cos(theta-pi/2).
+    # Accumulate BOTH before rounding, including the X^(N/2) coefficient.
+    terms = [(pow(5, i, 2*n), shift, Fraction(w)*factor) for i, v in enumerate(values)
+             for shift, w in ((0, v.real), (n//2, v.imag)) if w]
     coeffs = []
     for j in range(n):
         p = [0]*n
-        for e, weight in terms:
-            for exponent in (j*e, -j*e):
+        for e, shift, weight in terms:
+            for exponent in (j*e-shift, shift-j*e):
                 sign, k = divmod(exponent % (2*n), n)
                 p[k] += -weight if sign else weight
         pairs = [(k, 2*p[k]) for k in range(1, n//2) if p[k]]
@@ -234,6 +243,12 @@ def _check_call(op, outs, context, profile, custom_calls, allow_research, declar
         # function_layout bound the private declaration to this template and
         # checked there are no other callees. MLIR checked the signature.
         _, call = declarations[callee]
+        if isinstance(call, BootstrapSite):
+            require(len(op.operands) == len(outs) == 1 and
+                    op.result.type == call.result_type(op.operands[0].type, context, profile),
+                    'bootstrap planned signature mismatch')
+            _steady(outs[0], profile)
+            return call
     else:
         call = custom_calls.resolve(callee)
         require(call.route == 'B' and allow_research, 'opaque custom call requires research opt-in')
@@ -257,7 +272,7 @@ _PRIMITIVES = {'fhe.' + s for s in ('add', 'sub', 'neg', 'square', 'mul', 'mul_p
                                       'conjugate', 'encode', 'const_raw', 'reinterpret_scale', 'custom_call')}
 
 
-def _hard_gate(module, context, profile, custom_calls, allow_research, recipes):
+def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None):
     # Use the *registered native pass* to replay the dialect verifiers. In
     # particular, scale products/quotients are checked in APFloat binary64.
     try:
@@ -270,7 +285,7 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes):
     require('fhe.crypto_context' in attrs, 'Gate 1A requires the planned module context')
     spec = inspect_attr(attrs['fhe.crypto_context'])
     require(spec and CryptoContext.from_dict(spec['spec']) == context, 'Gate 1A context mismatch')
-    fn, declarations = function_layout(module, custom_calls)
+    fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
     block = fn.regions[0].blocks[0]
     args = tuple(block.arguments)
     ops = tuple(view.operation for view in block.operations)
@@ -296,7 +311,7 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes):
         elif op.name in ('fhe.custom_call', 'func.call'):
             calls[op] = _check_call(op, outs, context, profile, custom_calls, allow_research, declarations)
     require(all(types[v]['kind'] in ('fhe.ct', 'fhe.pt') for v in returns), 'Stage 1 must return CKKS values')
-    return args, ops[:-1], returns, types, calls, resolve_recipe_anchors(module, recipes, custom_calls)
+    return args, ops[:-1], returns, types, calls, resolve_recipe_anchors(module, recipes, custom_calls, bootstrap_profile)
 
 
 def _inline_values(op, count, raw_sources):
@@ -392,6 +407,12 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             e = max(profile.E_rescale, _round(Fraction(context.N, 2)/Fraction(t['scale'])))
             y = _scale_error(x, ratio, e)
             y = replace(y, coeffs=None if x.coeffs is None else tuple(round(c/divisor) for c in x.coeffs))
+        elif isinstance(calls.get(op), BootstrapSite):
+            require(x.magnitude <= calls[op].profile.max_abs_input, 'bootstrap input outside reference domain')
+            # Track the ideal identity separately from the unproved HE error.
+            # In particular no provider approval can promote this to Verified.
+            y = replace(x, error=math.inf, coeffs=None)
+            note(out, 'bootstrap accuracy is not certified')
         elif op in calls:
             transfer = calls[op].contract.numerical_transfer
             site_proven = not failed_proof
@@ -435,9 +456,9 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
 
 def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_bounds=None,
                                custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
-                               recipes=DEFAULT_RECIPES, raw_sources=None, warn=True) -> Analysis:
+                               recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None) -> Analysis:
     """Reject structural errors and deterministic wrap; warn once on a failed proof."""
     with module.context, ir.Location.unknown():
-        graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes)
+        graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile)
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
                      {} if raw_sources is None else raw_sources, warn)

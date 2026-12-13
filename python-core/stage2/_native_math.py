@@ -8,6 +8,8 @@ from functools import lru_cache
 from math import isfinite, isqrt
 import struct
 
+from ..stage1._native_ntt import ntt as _ntt, ntt_tables, root
+
 
 def require(condition, message):
     if not condition:
@@ -20,28 +22,6 @@ def degree(context):
     return n
 
 
-@lru_cache(maxsize=2048)
-def root(n, q):
-    """Least quadratic non-residue convention; reject composites before root search."""
-    require(type(q) is int and 2 < q < 2**60 and q % (2*n) == 1, 'invalid NTT modulus')
-    odd = q-1
-    while not odd & 1:
-        odd >>= 1
-    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
-        if a % q == 0:
-            continue
-        x, d = pow(a, odd, q), odd
-        if x == 1:
-            continue
-        while x != q-1 and d < (q-1)//2:
-            x, d = x*x % q, 2*d
-        require(x == q-1, 'composite NTT modulus')
-    g = 2
-    while pow(g, (q-1)//2, q) != q-1:
-        g += 1
-    return pow(g, (q-1)//(2*n), q)
-
-
 def validate_basis(n, basis, word_bytes):
     require(type(word_bytes) is int and word_bytes in (4, 8), 'expected u32 or u64 residues')
     require(basis and len(set(basis)) == len(basis), 'expected distinct ordered primes')
@@ -49,31 +29,6 @@ def validate_basis(n, basis, word_bytes):
         limit = 1 << (30 if word_bytes == 4 else 60)
         require(type(q) is int and 2 < q < limit, 'modulus outside physical profile')
         root(n, q)
-
-
-@lru_cache(maxsize=2048)
-def ntt_tables(n, q, inverse):
-    """Compressed bit-reversed twiddles shared by embedded and offline NTT."""
-    psi = root(n, q)
-    if inverse:
-        psi = pow(psi, -1, q)
-    powers = [n >> (k+1) for k in range(n.bit_length()-1)]
-    return tuple(pow(psi, k, q) for k in powers), tuple(pow(psi, 3*k-n, q) for k in powers)
-
-
-def _ntt(row, q):
-    n = len(row)
-    first, delta = ntt_tables(n, q, False)
-    for h, w in enumerate(first):
-        groups = 1 << h
-        step = n//(2*groups)
-        for i in range(groups):
-            for j in range(i*2*step, (i*2+1)*step):
-                a, b = row[j], row[j+step]*w
-                row[j], row[j+step] = (a+b) % q, (a-b) % q
-            j = i+1
-            w = w * delta[(j & -j).bit_length()-1] % q
-    return row
 
 
 @lru_cache(maxsize=8)

@@ -1,6 +1,7 @@
 """Hardware-independent CKKS compilation on registered native MLIR."""
 
-__all__ = ['CryptoContext', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error', 'scale_bits', 'scale_from_bits',
+__all__ = ['BootstrapProfile', 'CryptoContext', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error',
+           'scale_bits', 'scale_from_bits',
            'DEFAULT_RECIPES', 'Recipe', 'RecipeRegistry', 'RecipeStep', 'CustomCall', 'CustomContract', 'CustomRegistry',
            'DEFAULT_CUSTOM_CALLS', 'EVKRequirement', 'NumericalTransfer', 'OutputRule', 'RnsTemplate', 'SelfAddTemplate',
            'TemplateStep', 'TemplateType', 'fhe_expand_and_inline', 'fhe_level_and_scale_plan', 'verify_fhe_crypto_contract',

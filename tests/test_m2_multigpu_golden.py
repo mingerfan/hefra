@@ -547,6 +547,9 @@ def _m2_expected(root, row):
     oracle, cpu = row['expected'], row['cpu_expected']
     if row['suite'] == 'm2_outputs':
         assert len(layouts) == 6
+    elif row['suite'] == 'bootstrap':
+        assert row['input_limbs'] == [1]
+        assert row['output_limbs'] == {8: [3, 1, 2], 16: [3, 1]}[row['N']]
     else:
         assert len(layouts) == 1
         oracle, cpu = [oracle], [cpu]
@@ -582,9 +585,9 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
         ckks = None
         for row in rows:
             suite = row['suite']
-            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap', 'mod_raise'):
+            if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap', 'mod_raise', 'bootstrap'):
                 if row['ranks'] == 1:
-                    assert suite in ('async_overlap', 'm2_outputs', 'mod_raise') and row['transport'] == 0
+                    assert suite in ('async_overlap', 'm2_outputs', 'mod_raise', 'bootstrap') and row['transport'] == 0
                 else:
                     assert row['ranks'] in _M2_RANKS and row['transport'] in (1, 2)
                 uuids = _gpus(row['target_sm'], row['ranks'])
@@ -1278,7 +1281,7 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
             record['compute_window_ranks'] = windows
             print(f'{name}: HVM1 permits independent add/broadcast on {len(windows)}/{ranks} ranks', flush=True)
         else:
-            assert set(ops) == {1, 2, 3}
+            assert set(ops) == ({1, 2, 3} if ranks > 1 else set())
             owners = {r for op, a in calls if op == 'hal.dispatch_range_async'
                       for r, _, kernel in sites[a[0]:a[0]+a[1]] if kernel.startswith('hefra_key_switch_inner_')}
             assert owners == set(range(ranks)), ('missing key-switch compute', owners)

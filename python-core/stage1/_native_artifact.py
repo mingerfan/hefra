@@ -19,6 +19,7 @@ import tempfile
 
 from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
+from ._native_bootstrap import BOOTSTRAP_RECIPE
 from ._native_contracts import CustomContract, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
@@ -124,6 +125,9 @@ def _check_metadata(m):
                 and all(map(logical_id, r['recipe_id'].split(':'))) and all(_digest(r[k]) for k in hashes),
                 'invalid recipe fingerprint')
     status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
+    if any(r['recipe_id'] == BOOTSTRAP_RECIPE for r in m['recipes']):
+        require(ctx.security_profile == 'test-only-ternary' and status == conditional == 'Unknown',
+                'experimental bootstrap cannot certify accuracy or deployment security')
     require(status in ('Unknown', 'Verified') and conditional in ('Unknown', 'Verified')
             and (diag is None) == (status == 'Verified') and (diag is None or type(diag) is str and
             re.fullmatch(r'%[A-Za-z0-9_.#-]+: [A-Za-z0-9 ._-]+', diag)), 'invalid numerical summary')

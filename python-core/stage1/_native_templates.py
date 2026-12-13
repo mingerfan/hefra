@@ -1,10 +1,11 @@
-"""Temporary typed Route A declarations and their native RNS instantiation.
+"""Temporary typed template and bootstrap declarations and their RNS instantiation.
 
 Only Route B passes through fhe.custom_call/rns.opaque_call. A general Route A
 site uses a private signature so the native type converter lowers its ports,
 then disappears. Never publish this intermediate calling convention.
 """
 from ..mlir import ir, passmanager
+from ._native_bootstrap import BootstrapSite
 from ._native_contracts import RnsTemplate, _basis_attr, logical_data
 from ._native_data import CryptoContext, Stage1Error, require
 from ._native_mlir import attr, info, unpack
@@ -27,7 +28,7 @@ def emit_template_call(fn, symbol, call, operands, results, params):
                                attributes={'callee': ir.FlatSymbolRefAttr.get(symbol)}).results
 
 
-def function_layout(module, custom_calls=None):
+def function_layout(module, custom_calls=None, bootstrap_profile=None):
     """Return the definition and the *only* declarations legal at this stage.
 
     By default no declarations/calls are legal (source and final artifacts).
@@ -44,6 +45,12 @@ def function_layout(module, custom_calls=None):
             fn = op
             continue
         a = op.attributes
+        symbol = unpack(a['sym_name'])
+        require(symbol not in declarations, 'duplicate private template symbol')
+        site = BootstrapSite.from_declaration(a, bootstrap_profile)
+        if site is not None:
+            declarations[symbol] = op, site
+            continue
         required = {'sym_name', 'sym_visibility', 'function_type', _ID, _TEMPLATE, _CONTRACT}
         require(custom_calls is not None and required <= set(a) <= required | {_PARAMS}
                 and unpack(a['sym_visibility']) == 'private', 'unexpected Stage 1 function declaration')
@@ -53,8 +60,6 @@ def function_layout(module, custom_calls=None):
         if _PARAMS in a:
             params = unpack(a[_PARAMS])
             require(type(params) is dict and logical_data(params), 'invalid custom call parameters')
-        symbol = unpack(a['sym_name'])
-        require(symbol not in declarations, 'duplicate private template symbol')
         declarations[symbol] = op, call
     require(fn is not None, 'missing defined Stage 1 function')
     used = set()
@@ -129,15 +134,15 @@ def _expand(template, inputs, results, keys):
     return outputs
 
 
-def finish_templates(module, context, custom_calls):
-    """After C++ conversion, eliminate Route A calls, append Route B EVKs, and replay Gate 1B."""
+def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, profile=None, raw_sources=None):
+    """Inline private calls, append Route B EVKs, and replay Gate 1B."""
     with module.context, ir.Location.unknown():
         module.operation.verify()
         attrs = module.operation.attributes
         require('rns.crypto_context' in attrs and CryptoContext.from_dict(unpack(attrs['rns.crypto_context'])) == context,
                 'converted module crypto context mismatch')
-        fn, declarations = function_layout(module, custom_calls)
-        evks = {}
+        fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
+        evks, expanded = {}, []
         block = fn.regions[0].blocks[0]
         for view in list(block.operations):
             op = view.operation
@@ -150,6 +155,10 @@ def finish_templates(module, context, custom_calls):
             if op.name == 'func.call':
                 symbol = ir.FlatSymbolRefAttr(op.attributes['callee']).value
                 _, call = declarations[symbol]
+                if isinstance(call, BootstrapSite):
+                    call.inline(op, context, profile, raw_sources)
+                    expanded.append(call.profile.fingerprint())
+                    continue
             else:
                 call = custom_calls.resolve(unpack(op.attributes['callee']))
                 require(call.route == 'B' and unpack(op.attributes['contract_sha256']) == call.contract.sha256,
@@ -172,6 +181,11 @@ def finish_templates(module, context, custom_calls):
                 op.erase()
         for decl, _ in declarations.values():
             decl.erase()
+        if expanded:
+            # Anchor selectors index the original nonlinear recipes. Append
+            # only after Gate 1A, using actual expansions, not source counts.
+            prior = unpack(attrs['hefra.recipes']) if 'hefra.recipes' in attrs else []
+            attrs['hefra.recipes'] = attr(prior + expanded)
         function_layout(module)  # No temporary symbols or calls in public bytecode.
         try:
             passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)').run(module.operation)

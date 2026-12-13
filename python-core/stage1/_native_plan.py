@@ -6,6 +6,7 @@ import math
 import struct
 
 from ..mlir import ir
+from ._native_bootstrap import BootstrapProfile, BootstrapSite
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, SelfAddTemplate, logical_data
 from ._native_data import Profile, Stage1Error, catalog_candidates, positive, require, scale_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
@@ -24,8 +25,8 @@ _SOURCE_ATTRS = {
 }
 
 
-def _function(module, custom_calls=None):
-    return function_layout(module, custom_calls)[0]
+def _function(module, custom_calls=None, bootstrap_profile=None):
+    return function_layout(module, custom_calls, bootstrap_profile)[0]
 
 
 def _ops(block):
@@ -305,13 +306,13 @@ class Anchor:
     recipe: object
 
 
-def resolve_recipe_anchors(module, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS):
+def resolve_recipe_anchors(module, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS, bootstrap_profile=None):
     """Resolve *current* SSA edges after L2; never reuse pre-rewrite handles."""
     selectors = _field(module.operation, 'hefra.recipe_selectors', [])
     fingerprints = _field(module.operation, 'hefra.recipes', [])
     require(len(selectors) == len(fingerprints), 'nonlinear recipe metadata mismatch')
     ins, outs = {}, {}
-    for op in _ops(_function(module, custom_calls).regions[0].blocks[0]):
+    for op in _ops(_function(module, custom_calls, bootstrap_profile).regions[0].blocks[0]):
         for mark, table in ((_ENTRY, ins), (_EXIT, outs)):
             if mark not in op.attributes:
                 continue
@@ -340,8 +341,9 @@ def _close(a, b, tol):
 
 class _Plan:
     """Topological SSA rewrite. All scale arithmetic below is node-local RN64."""
-    def __init__(self, ctx, profile, calls, sources):
+    def __init__(self, ctx, profile, calls, sources, bootstrap_profile=None):
         self.ctx, self.p, self.calls = ctx, profile, calls
+        self.bootstrap = bootstrap_profile
         self.ladder = ctx.ladder(profile.bottom_scale)
         self.literals = _Literals(ctx, sources)
         self.values, self.pending, self.encodes, self.origins = {}, {}, {}, {}
@@ -351,7 +353,7 @@ class _Plan:
         require(type(l) is int and 0 <= l < len(self.ladder), 'UNSAT: FHE level outside catalogue')
         return l
 
-    def input(self, ty):
+    def input(self, ty, *, default_bottom=False):
         if isinstance(ty, ir.RankedTensorType):
             t = ir.RankedTensorType(ty)
             require(len(t.shape) == 1 and 0 < t.shape[0] <= self.ctx.N//2 and isinstance(t.element_type, ir.F64Type),
@@ -364,7 +366,8 @@ class _Plan:
             self.level(t['level'])
             positive(t['scale'])
             return ty
-        l = len(self.ladder)-1 if t['level'] is None else self.level(t['level'])
+        default = 0 if default_bottom else len(self.ladder)-1
+        l = default if t['level'] is None else self.level(t['level'])
         return ct_type(ctx=t['ctx'], keyset=t['keyset'], ncomp=t['ncomp'], level=l,
                        scale=self.ladder[l] if t['scale'] is None else positive(t['scale']))
 
@@ -406,8 +409,6 @@ class _Plan:
             require(s < target and _close(s, target, self.p.rel_tol),
                     'reinterpret_scale must raise the smaller scale within rel_tol')
             s = target
-        elif name == 'bootstrap':
-            l = self.level(fields['target_level'])  # reserved; C++ Gate 1A rejects it
         else:
             require(name == 'neg', f'unsupported FHE primitive {name}')
         attrs = {k: _f64(v) if k == 'target_scale' else _i32(v) for k, v in fields.items()}
@@ -492,6 +493,11 @@ class _Plan:
         require(l > 0, 'UNSAT: cannot align different scales at level 0')
         return self.tiny(self.repair(x, self.ladder[l-1]), self.repair(y, self.ladder[l-1]), repaired=True)
 
+    def private_symbol(self):
+        symbol = f'__hefra_template_{self.site}'
+        self.site += 1
+        return symbol + '_' if symbol == _field(self.fn, 'sym_name') else symbol
+
     def visit(self, op, explicit, rescales):
         name = op.name.removeprefix('fhe.')
         require(op.name.startswith('fhe.') and name in _BASIC | {'custom_call', 'bootstrap'},
@@ -523,6 +529,14 @@ class _Plan:
                 require(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
                         'UNSAT: forward-recomputed mul_plain scale outside rel_tol')
             ys = [v]
+        elif name == 'bootstrap':
+            require(type(self.bootstrap) is BootstrapProfile, 'unverified bootstrap: supply a BootstrapProfile')
+            require(set(op.attributes) == {'target_level'}, 'unexpected source attributes on fhe.bootstrap')
+            site = BootstrapSite(self.bootstrap, _field(op, 'target_level'))
+            v = site.emit(self.fn, self.private_symbol(), self.get(vs[0]), self.ctx, self.p)
+            fixed = info(op.result.type)['scale']
+            require(fixed is None or fixed == info(v.type)['scale'], 'UNSAT: conflicting fixed bootstrap result scale')
+            ys = [v]
         elif name == 'custom_call':
             xs = [self.get(v) for v in vs]
             call = self.calls.resolve(_callee(op))
@@ -537,18 +551,14 @@ class _Plan:
                 require((v.type,) == tuple(types), 'Route A template violates frozen contract')
                 ys = [v]
             elif call.route == 'A':
-                symbol = f'__hefra_template_{self.site}'
-                self.site += 1
-                if symbol == _field(self.fn, 'sym_name'):
-                    symbol += '_'
-                ys = emit_template_call(self.fn, symbol, call, xs, types, op.attributes.get('params'))
+                ys = emit_template_call(self.fn, self.private_symbol(), call, xs, types, op.attributes.get('params'))
             else:
                 self.has_opaque = True
                 attrs = _attrs(op) | {'contract': _contract_attr(c), 'contract_sha256': attr(c.sha256),
                                       'hefra.custom_route': attr(call.route)}
                 ys = list(_op(op.name, xs, types, attrs).results)
         else:
-            require(name in _BASIC or name == 'bootstrap', f'unsupported or unexpanded source op {op.name}')
+            require(name in _BASIC, f'unsupported or unexpanded source op {op.name}')
             xs = [self.get(v) for v in vs]
             if name in ('add', 'sub'):
                 xs = self.align(*xs)
@@ -567,7 +577,11 @@ class _Plan:
 
     def function(self, fn):
         b = fn.regions[0].blocks[0]
-        types = [self.input(v.type) for v in b.arguments]
+        # Only a direct bootstrap boundary fixes an otherwise untyped input
+        # to B0. Never silently drop an explicit or shared high-level input.
+        def bottom(v):
+            return self.bootstrap is not None and {u.owner.name for u in v.uses} == {'fhe.bootstrap'}
+        types = [self.input(v.type, default_bottom=bottom(v)) for v in b.arguments]
         new = ir.Operation.create('func.func', regions=1, attributes=_attrs(fn))
         self.fn, self.site = new, 0
         entry = new.regions[0].blocks.append(*types)
@@ -606,7 +620,7 @@ class _Plan:
 
 
 def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls=DEFAULT_CUSTOM_CALLS,
-                             raw_sources=None, allow_research=False):
+                             raw_sources=None, allow_research=False, bootstrap_profile=None):
     """Plan to a fresh native function, publishing only a fully verified candidate."""
     contexts = catalog_candidates(context)
     with module.context, ir.Location.unknown():
@@ -615,20 +629,22 @@ def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls
         for i, ctx in enumerate(contexts):
             ctx.security_check()
             scratch = ir.Module.create()
-            crypto = crypto_attr(ctx)
-            scratch.operation.attributes['fhe.crypto_context'] = crypto
             sources = {} if raw_sources is None else dict(raw_sources)
             with ir.InsertionPoint(scratch.body):
                 try:
-                    plan = _Plan(ctx, profile, custom_calls, sources)
+                    plan = _Plan(ctx, profile, custom_calls, sources, bootstrap_profile)
                     plan.function(fn)
+                    # Let the planner reject incompatible candidates (including
+                    # a missing P for key switching) before parsing the context.
+                    crypto = crypto_attr(ctx)
+                    scratch.operation.attributes['fhe.crypto_context'] = crypto
                     scratch.operation.verify()
                 except Stage1Error as e:
                     if i+1 < len(contexts) and str(e).startswith('UNSAT:'):
                         continue
                     raise
             # Publish the whole verified symbol table, including temporary
-            # Route A declarations referenced by the planned definition.
+            # Route A and bootstrap declarations referenced by the definition.
             for view in list(scratch.body.operations):
                 view.operation.move_before(fn)
             fn.erase()

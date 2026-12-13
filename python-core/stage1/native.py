@@ -19,6 +19,7 @@ from . import __all__ as __all__
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, verify_fhe_crypto_contract
 from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
+from ._native_bootstrap import BootstrapProfile
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
                                 NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
 from ._native_data import (CryptoContext, NumericWarning, PrimeCatalog, Profile, Stage1Error, _ENCODER,
@@ -36,7 +37,8 @@ def _run(module, pipeline):
         passmanager.PassManager.parse(text).run(module.operation)
 
 
-def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False):
+def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
+                       bootstrap_profile=None, profile=Profile(), raw_sources=None):
     """Convert frozen native FHE ports, then instantiate any checked RNS templates."""
     with module.context:
         attrs = module.operation.attributes
@@ -45,14 +47,15 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
         # Rational basis hops are valid mathematical FHE/RNS IR, but M0 has
         # execution kernels only for one- and two-prime drops. Never silently
         # publish a projection for a transition which introduces a prime.
-        for view in _function(module, custom_calls).regions[0].blocks[0].operations:
+        for view in _function(module, custom_calls, bootstrap_profile).regions[0].blocks[0].operations:
             op = view.operation
             if op.name == 'fhe.rescale_next':
                 src = set(context.basis_at_level[info(op.operands[0].type)['level']])
                 dst = set(context.basis_at_level[info(op.result.type)['level']])
                 require(dst < src and len(src - dst) in (1, 2), 'rational/unsupported rescale is not enabled')
         _run(module, 'hefra-convert-fhe-to-rns')
-        return finish_templates(module, context, custom_calls)
+        return finish_templates(module, context, custom_calls, bootstrap_profile=bootstrap_profile,
+                                profile=profile, raw_sources=raw_sources)
 
 
 def _publish(artifact, root, allow_research, hit):
@@ -96,11 +99,12 @@ def _native_identity():
 
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
-                   host_pipeline=None, racy_window_ns=2_000_000_000):
+                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
     must be on the same filesystem for zero-payload-read publication.
+    Bootstrap is disabled unless an explicit test-only BootstrapProfile is supplied.
     """
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
@@ -142,8 +146,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             bounds = (source.input_bounds if is_dsl else {}) | (input_bounds or {})
             bounds = {names.index(k) if type(k) is str and k in names else k: v for k,v in bounds.items()}
             weights, callees, inline_constants = [], set(), []
+            boot_count = 0
             for op in block.operations:
-                if op.operation.name == 'fhe.const_raw':
+                name = op.operation.name
+                if name == 'fhe.const_raw':
                     a = op.attributes
                     key, digest = unpack(a['raw_id']), unpack(a['sha256'])
                     shape = list(a['shape'])
@@ -158,11 +164,20 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     if isinstance(raw[key], bytes):
                         inline_constants.append(key)  # analysis knows the inline interval, not a file's range
                     weights.append(dict(sha256=digest, shape=shape, dtype='f64'))
-                if op.operation.name == 'fhe.custom_call':
+                elif name == 'fhe.custom_call':
                     callees.add(ir.FlatSymbolRefAttr(op.attributes['callee']).value)
+                elif name == 'fhe.bootstrap':
+                    boot_count += 1
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
+            require(bootstrap_profile is None or type(bootstrap_profile) is BootstrapProfile,
+                    'expected an immutable BootstrapProfile')
+            require(not boot_count or bootstrap_profile is not None, 'unverified bootstrap: supply a BootstrapProfile')
+            if not boot_count:
+                bootstrap_profile = None
+            else:
+                fingerprints.extend([bootstrap_profile.fingerprint()] * boot_count)
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
                 build, extensions = _native_identity()
@@ -189,7 +204,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                         return _publish(cached, root, allow_research, hit=True)
                 try:
                     fhe_level_and_scale_plan(module, ctx, profile, custom_calls=custom_calls, raw_sources=raw,
-                                             allow_research=allow_research)
+                                             allow_research=allow_research, bootstrap_profile=bootstrap_profile)
                 except Stage1Error as exc:
                     if i+1 < len(contexts) and str(exc).startswith('UNSAT:'):
                         continue
@@ -198,8 +213,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             for pipeline in extra_passes:
                 _run(module, pipeline)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
-                                                  raw_sources=raw, allow_research=allow_research, recipes=recipes)
-            convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research)
+                                                  raw_sources=raw, allow_research=allow_research, recipes=recipes,
+                                                  bootstrap_profile=bootstrap_profile)
+            convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
+                               bootstrap_profile=bootstrap_profile, profile=profile, raw_sources=raw)
             try:
                 result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
                                                    raw_sources=raw, staged=store, input_names=names, input_records=records,

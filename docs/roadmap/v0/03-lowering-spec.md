@@ -70,7 +70,8 @@
        - 不同深（$\ell_s > \ell_d$，如 $x^4 + x$）：**绝不先 drop 到底层**，而是将浅支投影（或沿合法跃迁链步进）到 **$\ell_d + 1$**，乘以按 $U = \operatorname{RN64}(\operatorname{RN64}(f_{\ell_d+1} \cdot s_d) / s_s)$ 编码的**数值 1 明文 `encode(1, U)`**，再 `rescale_next`；前向重算 $s_{\text{actual}}$，相等则直连，差 1 ULP 且 $\le \text{rel\_tol}$ 补插 `fhe.reinterpret_scale`，否则重规划；
        - 同层（$\ell_L == \ell_R$）：若其中一支有未 drop 的 $\ell+1$ 上层前驱，退回该前驱做上述“乘编码 1 + rescale”；或若当前 $\ell > 0$ 且全图后继重算深度仍有余量，允许双方共消耗一层对齐；若已到底层 `ℓ = 0`、$U$ 跌穿精度底线或无合法修复路径，**立即报 `UNSAT` 拒编**（严禁静默改 metadata 或做低精度小乘数 `upscale`）。
 4. **`fhe.custom_call` 契约式规划**：Pass 1.2 直接解释 L0 声明式 `#fhe.custom_contract`（输入要求、逻辑层/基跃迁规则——`preserve`/耗 $k$ 层/真子集投影、确定性 `RN64` 输出 Scale 规则、分量 `ncomp` 与必需 EVK 列表），按外图实际输入前向推导并冻结端口类型、`scale_bits` 及所需 EVK；外侧对齐与 `fhe.reinterpret_scale` 仅由规划器合法插入（v0 不引入未受检的任意规划回调，不将未验证 `bootstrap` 伪装为普通黑盒）。
-5. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
+5. **`fhe.bootstrap` 实验分解**：仅当显式传入内置 [B4 `BootstrapProfile`](../boot/README.md) 时，允许满足该配方目录与输入约束的 level 0 两分量密文。规划器以原生 FHE 子图前向计算 `target_level` 与 `scale_bits`，临时私有签名绑定配方指纹；Gate 1A 重建并独立复验内部边、外部签名与输入参考域。转换时绑定两个分量的 `INTT → mod_raise → NTT` 及离线复数 `rns.pt_ref`，在 Gate 1B 前完全内联。配方指纹进入 Stage 1 缓存键与工件。无可用数值证书时保留理想参考域并将输出误差置为无界，禁止将刷新当成新鲜密文；本实验配方一律 `Unknown`。任意残余 `fhe.bootstrap` 仍由原生 Gate 1A 拒绝。
+6. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：
