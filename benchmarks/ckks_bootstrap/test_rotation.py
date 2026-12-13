@@ -39,6 +39,16 @@ class RotationTests(unittest.TestCase):
             self.assertLess(report['stress_slot_error'], 1e-5)
 
     @unittest.skipUnless(os.environ.get('HEFRA_TEST_NATIVE') == '1', 'native MLIR')
+    def test_real_evalmod_depth(self):
+        from hefra.stage1 import NumericWarning
+        from .encrypted_evalmod import compile_probe
+        ctx = parameters.context(65536, 'candidate')
+        with tempfile.TemporaryDirectory() as tmp, self.assertWarnsRegex(NumericWarning, 'Unknown'):
+            a = compile_probe(Path(tmp)/'probe.s1', ctx)
+        self.assertEqual(a.manifest['numerical_status'], 'Unknown')
+        self.assertEqual([len(v['basis']) for v in a.manifest['interface']['outputs']], [6, 6])
+
+    @unittest.skipUnless(os.environ.get('HEFRA_TEST_NATIVE') == '1', 'native MLIR')
     def test_audited_contexts_and_projections(self):
         from hefra.stage1 import BootstrapProfile, Stage1Error
         with self.assertRaisesRegex(Stage1Error, '128-bit security'):

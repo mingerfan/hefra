@@ -140,15 +140,18 @@ def export(root, cache, name, target, fixture):
     case_dir = root/name/target.stem
     case_dir.mkdir(parents=True)
     store = case_dir/'params'
+    evalmod = record['case'] == 'evalmod'
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
                                  evk_content_ids=ids, param_store_dir=store, async_queues=True,
-                                 cache_dir=cache/'cubins')
+                                 encode_route='coeff' if evalmod else 'auto', cache_dir=cache/'cubins')
     plan, = inspect_bundle(bundle)['plans'].values()
     status = {'Verified': 'Proven Safe', 'Unknown': 'Unknown'}[record['numerical_status']]
     assert plan['vm_format'] == 'HVM1' and plan['metadata']['numerical_status'] == status
-    assert all(p['scope'] == 'evk' for p in plan['param_index']['entries'])
+    scopes = {p['scope'] for p in plan['param_index']['entries']}
+    assert scopes == ({'evk', 'raw'} if evalmod else {'evk'})
     row = publish_wire(root, bundle, store, mounts, FMT)
-    row.update(record, suite='b45_rotation', name=f'{name}_{target.stem}', residue_format=FMT,
+    row.update(record, suite='b45_evalmod' if evalmod else 'b45_rotation',
+               name=f'{name}_{target.stem}', residue_format=FMT,
                collective_groups=plan['collective_groups'], target=target.stem)
 
     def save(label, words):
@@ -162,6 +165,11 @@ def export(root, cache, name, target, fixture):
     row['input'] = save('input', x)
     row['expected'] = [save(f'cpu-{i}', y) for i, y in enumerate(outputs)]
     return row
+
+
+def publish(root, rows):
+    finish_pack(root, dict(version=1, cases=rows))
+    shutil.copyfile(Path(__file__).with_name('verify.py'), root/'verify.py')
 
 
 def main(argv=None):
@@ -205,8 +213,7 @@ def main(argv=None):
                     rows.extend(export(root, cache, name, t, fixture) for t in args.targets)
                 del fixture
     if root:
-        finish_pack(root, dict(version=1, cases=rows))
-        shutil.copyfile(Path(__file__).with_name('verify.py'), root/'verify.py')
+        publish(root, rows)
 
 
 if __name__ == '__main__':
