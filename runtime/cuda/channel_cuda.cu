@@ -209,11 +209,13 @@ HefraStatus check_ptrs(const CudaChannel &h, const HefraCollective &c) {
   for (uint32_t i = 0; i < c.rank_count; ++i) {
     const auto &rank = h.ranks[i];
     CUDA_TRY(cudaSetDevice(rank.device));
-    auto s = check_ptr(c.ranks[i].recv, c.ranks[i].recv_bytes, rank);
-    if (s.code != HEFRA_STATUS_OK)
-      return s;
-    if (c.op != HEFRA_COLLECTIVE_BROADCAST || i == c.root) {
-      s = check_ptr(c.ranks[i].send, c.ranks[i].send_bytes, rank);
+    if (receives(c, i)) {
+      auto s = check_ptr(c.ranks[i].recv, c.ranks[i].recv_bytes, rank);
+      if (s.code != HEFRA_STATUS_OK)
+        return s;
+    }
+    if (send_rows(c, i)) {
+      auto s = check_ptr(c.ranks[i].send, c.ranks[i].send_bytes, rank);
       if (s.code != HEFRA_STATUS_OK)
         return s;
     }
@@ -227,8 +229,7 @@ HefraStatus wait_ready(const CudaChannel &h, const HefraCollective &c) {
     for (uint32_t src = 0; src < c.rank_count; ++src) {
       // Peer copies run on the destination stream and read remote inputs.
       // Staged D2H/H2D each run on the stream of their local device endpoint.
-      if (src != dst && (h.backend == HEFRA_CHANNEL_HOST_STAGED ||
-                          (c.op == HEFRA_COLLECTIVE_BROADCAST && src != c.root)))
+      if (src != dst && (h.backend == HEFRA_CHANNEL_HOST_STAGED || !receives(c, dst) || !send_rows(c, src)))
         continue;
       if (c.ranks[src].ready_event)
         CUDA_TRY(cudaStreamWaitEvent(r.stream, static_cast<cudaEvent_t>(c.ranks[src].ready_event), 0));
@@ -265,6 +266,17 @@ HefraStatus peer_rank(const CudaChannel &h, const HefraCollective &c, size_t wid
   const size_t limb = c.coeffs * width, payload = c.limbs * limb;
   Rank r = h.ranks[dst];
   r.stream = stream;
+  if (c.op == HEFRA_COLLECTIVE_GATHER_LIMBS) {
+    if (dst != c.root)
+      return result(); // HAL still records completion on every rank's stream.
+    for (uint32_t l = 0; l < c.limbs; ++l) {
+      auto row = gather_row(c, l, limb);
+      auto s = device_copy(r, row.dst, h.ranks[row.rank], row.src, limb, m);
+      if (s.code != HEFRA_STATUS_OK)
+        return s;
+    }
+    return result();
+  }
   if (c.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD) {
     auto s = device_copy(r, output(c, dst), r, input(c, dst), payload, m);
     if (s.code != HEFRA_STATUS_OK)
@@ -341,6 +353,25 @@ HefraStatus distribute(const CudaChannel &h, const HefraCollective &c, size_t of
 }
 HefraStatus staged_group(const CudaChannel &h, const HefraCollective &c, size_t width, HefraChannelBytes &m) {
   const size_t limb = c.coeffs * width, payload = c.limbs * limb;
+  if (c.op == HEFRA_COLLECTIVE_GATHER_LIMBS) {
+    // Force staging even for root-local rows. Upload each chunk directly to
+    // its final device offset; the host never assembles a complete payload.
+    const Rank &root = h.ranks[c.root];
+    for (uint32_t l = 0; l < c.limbs; ++l) {
+      auto row = gather_row(c, l, limb);
+      for (size_t pos = 0; pos < limb; pos += chunk_bytes) {
+        size_t len = std::min(limb - pos, chunk_bytes);
+        auto s = download(h.ranks[row.rank], h.pinned, row.src + pos, len, m);
+        if (s.code != HEFRA_STATUS_OK)
+          return s;
+        CUDA_TRY(cudaSetDevice(root.device));
+        CUDA_TRY(cudaMemcpyAsync(row.dst + pos, h.pinned, len, cudaMemcpyHostToDevice, root.stream));
+        CUDA_TRY(cudaStreamSynchronize(root.stream));
+        m.h2d += len;
+      }
+    }
+    return result();
+  }
   if (c.op != HEFRA_COLLECTIVE_ALL_REDUCE_MOD) {
     for (uint32_t src = 0; src < c.rank_count; ++src) {
       if (c.op == HEFRA_COLLECTIVE_BROADCAST && src != c.root)

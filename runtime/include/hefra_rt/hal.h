@@ -108,6 +108,8 @@ struct NativeStream {
 struct Backend {
   virtual ~Backend() = default;
   virtual bool cuda() const noexcept = 0;
+  // Borrowed while the device (and hence its primary-context retain) is live.
+  virtual void *cuda_context() const noexcept { return nullptr; }
   virtual HefraStatus allocate(uint64_t bytes, uint32_t alignment, void *&ptr) = 0;
   virtual void free(void *ptr) noexcept = 0;
   virtual HefraStatus copy(void *stream, void *dst, const void *src, uint64_t bytes) = 0;
@@ -233,8 +235,11 @@ public:
   // return issued points; await/drain also report deferred submission failures.
   // The last queue of each device, if private, is exclusively for groups.
   HefraStatus start_cuda_workers(const std::vector<Device> &devices, bool private_comm);
+  // submitted runs once after all records succeed, before publication. Like
+  // abort it must not throw or call back into the scheduler.
   HefraStatus queue_execute_group(const std::vector<QueueTarget> &, GroupEnqueue,
-                                  std::function<void()> abort, std::vector<HefraFence> &signals);
+                                  std::function<void()> abort, std::vector<HefraFence> &signals,
+                                  std::function<void()> submitted = {});
   HefraStatus await(const HefraFence &);
   HefraStatus drain();
   // Session owner only: stop admission, drain and join before channel teardown.

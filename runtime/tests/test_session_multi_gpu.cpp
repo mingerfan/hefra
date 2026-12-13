@@ -118,6 +118,9 @@ Bytes image(const char *path) {
 void le(Bytes &b, uint64_t x, unsigned n) {
   for (unsigned i = 0; i < n; ++i) b.push_back(uint8_t(x >> (8 * i)));
 }
+void set_word(Bytes &b, size_t offset, uint64_t x, unsigned width) {
+  for (unsigned i = 0; i < width; ++i) b.at(offset + i) = uint8_t(x >> (8 * i));
+}
 void fields(Bytes &b, std::initializer_list<uint32_t> xs) {
   for (auto x : xs) le(b, x, 4);
 }
@@ -185,8 +188,10 @@ HefraStatus verify_wire(const std::vector<HefraBundleSection> &sections) {
 struct Layout {
   unsigned ranks, width, sm;
   uint32_t transport; // NONE for implicit single rank
+  bool indexed = false;
   bool domain() const { return transport != HEFRA_PLAN_TRANSPORT_NONE; }
   bool probe() const { return transport == HEFRA_PLAN_P2P && width == 4; }
+  unsigned base_sites() const { return 4 * ranks + (probe() ? 2 : 0); }
   unsigned bytes() const { return elements * width; }
   unsigned arena() const { return (1 + ranks) * bytes(); }
   unsigned workspace() const { return (2 * ranks + 1) * bytes(); }
@@ -267,8 +272,10 @@ void site(Bytes &b, const Layout &l, bool init, unsigned rank, unsigned flags, s
 }
 constexpr unsigned embedded = HEFRA_SITE_FLAG_STATIC_CONSTANTS, init_only = HEFRA_SITE_FLAG_INIT_ONLY;
 Bytes schedule(const Layout &l) {
-  auto b = hds_header(l, 3, 4 * l.ranks + (l.probe() ? 2 : 0));
-  for (unsigned pass = 0; pass < 3; ++pass)
+  auto b = hds_header(l, l.indexed ? 4 : 3, l.base_sites());
+  // Pass 2 reuses pass 0's descriptors but with newly loaded weights in slot 0.
+  if (l.indexed) fields(b, {l.base_sites() - l.ranks, 0});
+  for (unsigned pass = 0; pass < (l.indexed ? 2u : 3u); ++pass)
     for (unsigned r = 0; r < l.ranks; ++r) {
       const unsigned dst = l.send(r);
       site(b, l, false, r, embedded,
@@ -289,6 +296,12 @@ Bytes schedule(const Layout &l) {
       name(b, "rendezvous");
       le(b, open, 8);
     }
+  }
+  if (l.indexed) {
+    set_word(b, 28, b.size() - 32, 4);
+    for (unsigned group : {0, 1, 0, 2})
+      for (unsigned r = 0; r < l.ranks; ++r) le(b, group * l.ranks + r, 4);
+    if (l.probe()) fields(b, {3 * l.ranks, 3 * l.ranks + 1});
   }
   return b;
 }
@@ -368,7 +381,11 @@ struct Body : Bytes {
 };
 // Q == queue_count, a wide i64 that narrows to Q0, and signed -1.
 constexpr uint64_t invalid_queues[]{3, UINT64_C(1) << 32, UINT64_MAX};
-constexpr unsigned bad_group = 4 + std::size(invalid_queues), probe_fn = bad_group + 4;
+constexpr unsigned last_fence = HEFRA_SESSION_FENCE_SLOTS - 1;
+constexpr unsigned bad_group = 4 + std::size(invalid_queues), after_groups = bad_group + 4;
+// A static add32/add64 descriptor occupies 56 + 4*48 + 6 + 8 = 262 bytes.
+constexpr unsigned oversized_batch = (64u << 20) / 262 + 1;
+unsigned probe_fn(const Layout &l) { return (l.domain() ? after_groups : bad_group) + l.indexed; }
 Bytes program(const Layout &l) {
   const unsigned n = l.ranks;
   Body init, run, dynamic, wrong_phase;
@@ -394,8 +411,8 @@ Bytes program(const Layout &l) {
       else if (pass == 1) run.call(LoadOn, {r, param, 1, 0, 0, sig});
       else run.call(LoadOn, {r, param, 0, 2, 4, sig});
     });
-    run.call(Join, {3, pass ? 3 + pass : 1, 2});
-    run.call(Range, {pass * n, n, 3, 4 + pass});
+    run.call(Join, {last_fence, pass ? 3 + pass : 1, 2});
+    run.call(Range, {pass * n, n, last_fence, 4 + pass});
   }
   unsigned next_ref = n;
   if (l.domain()) {
@@ -408,12 +425,12 @@ Bytes program(const Layout &l) {
       }
   } else
     run.call(Download, {0, 0, l.send(0), 6}, {0, next_ref++});
-  dynamic.call(C1, {0, elements});
+  dynamic.call(C1, {l.indexed ? 2 * n : 0, elements});
   // Valid prefix followed by an init_only site. Neither may be submitted.
   wrong_phase.call(Range, {3 * n - 1, 2, 0, 1});
 
   auto b = text("HVM1");
-  b.insert(b.end(), {uint8_t(l.domain() ? probe_fn + l.probe() : bad_group), 0, 0, 0});
+  b.insert(b.end(), {uint8_t(probe_fn(l) + l.probe()), 0, 0, 0});
   Bytes bodies;
   auto func = [&](Body body, bool pub, uint8_t args, uint8_t outs) {
     body.push_back(HEFRA_VM_RETURN);
@@ -438,9 +455,14 @@ Bytes program(const Layout &l) {
     for (unsigned i = 0; i < 4; ++i) {
       Body bad;
       if (i == 3) bad.call(Collective, {0, 0, 0}); // accepted, no VM signal, still must drain on error
-      bad.call(Collective, {i == 0 ? 3u : 0u, i == 1 ? 64u : 0u, i >= 2 ? 64u : 0u});
+      bad.call(Collective, {i == 0 ? 3u : 0u, i == 1 ? 512u : 0u, i >= 2 ? 512u : 0u});
       func(bad, true, 0, 0);
     }
+  }
+  if (l.indexed) {
+    Body too_large;
+    too_large.call(Range, {l.base_sites(), oversized_batch, 0, 1});
+    func(too_large, true, 0, 0);
   }
   if (l.probe()) {
     Body probe;
@@ -513,11 +535,61 @@ private:
   }
 };
 
-void set_word(Bytes &b, size_t offset, uint64_t x, unsigned width) {
-  for (unsigned i = 0; i < width; ++i) b.at(offset + i) = uint8_t(x >> (8 * i));
-}
 void replace(std::string &s, const std::string &from, const std::string &to) {
   s.replace(s.find(from), from.size(), to);
+}
+void indexed_wire_tests(const Bytes &elf) {
+  Bundle b({1, 4, 0, HEFRA_PLAN_TRANSPORT_NONE, true}, elf);
+  must(b.verify());
+  const auto good = b.hds;
+  const size_t ids = good.size() - 4 * 4; // [0, 1, 0, 2]
+  auto corrupt = [&](size_t offset, uint32_t value, const char *why) {
+    b.hds = good;
+    set_word(b.hds, offset, value, 4);
+    check(b.verify().code, why); // verify_wire hashes each modified section and the TOC
+  };
+  corrupt(4, 5, "accepted future indexed HDS1 version");
+  corrupt(8, 1, "accepted v4 header flags");
+  corrupt(12, 0, "accepted empty v4 schedule");
+  corrupt(16, 0, "ignored v4 CPU profile");
+  corrupt(24, 0, "accepted empty dictionary");
+  corrupt(24, 5, "accepted more descriptors than sites");
+  corrupt(28, UINT32_MAX, "overflow in descriptor byte count");
+  corrupt(32 + 8, 1, "accepted v4 rank outside domain");
+  corrupt(32 + 12, 3, "accepted v4 queue outside plan");
+  corrupt(32 + 52, embedded | 4, "ignored unknown v4 descriptor flag");
+  corrupt(ids - 16, elements + 1, "ignored v4 static binding minimum");
+  corrupt(ids + 8, 3, "accepted out-of-range descriptor ID");
+  corrupt(ids + 12, 0, "accepted unreferenced descriptor");
+  b.hds = good;
+  set_word(b.hds, ids + 4, 2, 4);
+  set_word(b.hds, ids + 12, 1, 4);
+  check(b.verify().code, "accepted out-of-order first uses [0,2,0,1]");
+  b.hds = good;
+  b.hds.pop_back();
+  check(b.verify().code, "accepted truncated descriptor ID");
+  b.hds = good;
+  b.hds.push_back(0);
+  check(b.verify().code, "accepted trailing v4 bytes");
+  // Keep 32+D+4*N exact. A reader must not steal a byte from the first ID
+  // to finish the last static constant, or accept padding before the IDs.
+  b.hds = good;
+  b.hds.erase(b.hds.begin() + ids - 1);
+  set_word(b.hds, 28, ids - 32 - 1, 4);
+  check(b.verify().code, "read through the end of the descriptor region");
+  b.hds = good;
+  b.hds.insert(b.hds.begin() + ids, 0);
+  set_word(b.hds, 28, ids - 32 + 1, 4);
+  check(b.verify().code, "accepted descriptor padding");
+
+  constexpr unsigned max_sites = 1u << 21;
+  b.hds = good;
+  b.hds.resize(ids + 4 * max_sites, 0);
+  set_word(b.hds, 12, max_sites, 4);
+  must(b.verify());
+  le(b.hds, 0, 4);
+  set_word(b.hds, 12, max_sites + 1, 4);
+  check(b.verify().code, "accepted v4 schedule over 2^21 sites");
 }
 void wire_tests(const Bytes &elf) {
   Bundle one({1, 4, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf);
@@ -548,7 +620,7 @@ void wire_tests(const Bytes &elf) {
   bad(one, "overflow in static constant length minimum");
   simple(3, 1, embedded, {elements});
   bad(one, "single-device v3 accepted nonzero rank");
-  simple(4, 0, 0, {});
+  simple(5, 0, 0, {});
   bad(one, "accepted unknown HDS1 version");
 
   // A valid schedule at the v3 site limit, also above the old 16 MiB cap.
@@ -564,6 +636,39 @@ void wire_tests(const Bytes &elf) {
   set_word(one.hds, 12, max_sites + 1, 4);
   one.hds.insert(one.hds.end(), record.begin(), record.end());
   bad(one, "v3 site count above 262144");
+  // Both counts are legal for v4 positions, but only one for descriptors.
+  // At the descriptor limit, 252 bytes/record + 4 bytes/ID fill 64 MiB
+  // exactly if the first name is 32 bytes shorter to allow for the header.
+  for (unsigned u : {max_sites + 1, max_sites}) {
+    if (u == max_sites) {
+      record.resize(56);
+      name(record, std::string(195, 'a'));
+    }
+    one.hds = hds_header(one.l, 4, u);
+    fields(one.hds, {u, 0});
+    one.hds.reserve(32 + u * (record.size() + 4));
+    for (unsigned i = 0; i < u; ++i) {
+      set_word(record, 16, i + 1, 4); // distinct grid_x
+      one.hds.insert(one.hds.end(), record.begin(), record.end());
+      if (i == 0 && u == max_sites) {
+        one.hds[32 + 56] -= 32;
+        one.hds.resize(one.hds.size() - 32);
+      }
+    }
+    const auto bytes = one.hds.size() - 32;
+    set_word(one.hds, 28, bytes, 4);
+    for (unsigned i = 0; i < u; ++i) le(one.hds, i, 4);
+    if (u > max_sites) {
+      bad(one, "v4 dictionary above 262144 descriptors");
+    } else {
+      check(one.hds.size() == 64u << 20, "wrong v4 boundary fixture size");
+      must(one.verify());
+      ++one.hds[32 + 56];
+      one.hds.insert(one.hds.begin() + 32 + 57, 'a');
+      set_word(one.hds, 28, bytes + 1, 4);
+      bad(one, "v4 table above 64 MiB");
+    }
+  }
   Bytes{}.swap(one.hds);
 
   Bundle multi({3, 4, 0, HEFRA_PLAN_HOST_STAGED}, elf);
@@ -624,6 +729,10 @@ void wire_tests(const Bytes &elf) {
   must(cuda.verify());
   replace(cuda.json, "host_staged", "nccl");
   bad(cuda, "accepted nccl transport");
+  Bundle indexed_cuda({3, 4, 80, HEFRA_PLAN_HOST_STAGED, true}, opaque_cubin);
+  must(indexed_cuda.verify());
+  set_word(indexed_cuda.hds, 32 + 4, 0, 4); // add32 descriptor, init32 ordinal
+  bad(indexed_cuda, "v4 descriptor bypassed HCK1 validation");
 
   // The pool cannot fit this P2P group even when completely idle. Reject
   // during linking, before device lookup, also on hosts without CUDA.
@@ -717,9 +826,14 @@ void run_vm(const Session &s, const Layout &l, unsigned iteration) {
 void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank> &ranks,
                   bool missing_link = false) {
   const unsigned n = l.ranks, b = l.bytes();
-  std::fprintf(stderr, "%s sm%u, %u ranks, u%u, transport %u\n", l.sm ? "CUDA" : "CPU", l.sm, n, l.width * 8,
-               l.transport);
+  std::fprintf(stderr, "%s sm%u, %u ranks, u%u, transport %u, HDS1 v%u\n", l.sm ? "CUDA" : "CPU", l.sm, n,
+               l.width * 8, l.transport, l.indexed ? 4u : 3u);
   Bundle bundle(l, elf);
+  if (l.indexed) {
+    // One legal count but over 64 MiB expanded; the short ranges must still run.
+    bundle.hds.resize(bundle.hds.size() + 4 * oversized_batch, 0);
+    set_word(bundle.hds, 12, l.base_sites() + oversized_batch, 4);
+  }
   Bytes file;
   must(bundle.serialize(file));
   auto digest = sha(file);
@@ -776,7 +890,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
   }
   // Each failed invoke quarantines its own session. Neither an invalid range
   // nor an out-of-range load queue may submit work or read parameter bytes.
-  for (unsigned fn = 2; fn < (l.domain() ? probe_fn : bad_group); ++fn) {
+  for (unsigned fn = 2; fn < probe_fn(l); ++fn) {
     auto s = open();
     HefraHostCallArgs a{};
     check(hefra_session_invoke(s.get(), fn, &a).code == HEFRA_STATUS_VERIFICATION_FAILED,
@@ -784,9 +898,8 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     auto i = inspect(s);
     check(i.stats.quarantined && i.stats.dispatch_submissions == n && !i.stats.parameter_loads &&
               !i.stats.file_bytes_read && i.stats.free_events == 64, "invalid invoke submitted or leaked work");
-    // Only the last failure has a successful broadcast prefix. In particular
-    // an invalid signal must not enqueue or count even a valid collective.
-    const uint64_t sent = fn == probe_fn - 1 ? n * b : 0;
+    // Only the last collective failure has a successful broadcast prefix.
+    const uint64_t sent = fn == after_groups - 1 ? n * b : 0;
     check(i.collective_cpu_copy_bytes + i.collective_local_d2d_bytes + i.collective_p2p_bytes +
               i.collective_h2d_bytes == sent, "wrong traffic after failed invocation");
     close(s);
@@ -799,7 +912,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     auto *in = input.get();
     std::vector<HefraVmRef *> out(n);
     HefraHostCallArgs a{nullptr, 0, &in, 1, nullptr, 0, out.data(), n};
-    must(hefra_session_invoke(s.get(), probe_fn, &a));
+    must(hefra_session_invoke(s.get(), probe_fn(l), &a));
     std::vector<Ref> refs;
     for (auto *raw : out) refs.emplace_back(raw, hefra_vm_ref_release);
     for (auto &ref : refs) {
@@ -861,7 +974,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
         "lost reservation or cumulative counters at close");
 }
 // Reuse the S1 write_id export unchanged. This short program mixes static and
-// dynamic sites, uses slot 63 in-place, and checks first-use grouping Q2,Q1,Q2.
+// dynamic sites, uses the last fence in-place, and checks first-use grouping Q2,Q1,Q2.
 void legacy_image_test(const Bytes &elf) {
   Layout l{1, 8, 0, HEFRA_PLAN_TRANSPORT_NONE};
   auto hds = hds_header(l, 3, 4);
@@ -891,12 +1004,12 @@ void legacy_image_test(const Bytes &elf) {
   Body body;
   body.call(SyncSite, {1});
   body.call(SyncRange, {2, 1}); // await the implicit chain before switching to explicit fences
-  body.call(Fill, {0, 1, 0, 32, 42, 0, 63});
-  body.call(Dynamic, {0, 5, 63, 63});
-  body.call(AsyncSite, {1, 63, 63});
-  body.call(Batch, {1, 3, 63, 63});
-  body.call(Copy, {0, 0, 8, 1, 8, 8, 63, 63});
-  body.call(Await, {63});
+  body.call(Fill, {0, 1, 0, 32, 42, 0, last_fence});
+  body.call(Dynamic, {0, 5, last_fence, last_fence});
+  body.call(AsyncSite, {1, last_fence, last_fence});
+  body.call(Batch, {1, 3, last_fence, last_fence});
+  body.call(Copy, {0, 0, 8, 1, 8, 8, last_fence, last_fence});
+  body.call(Await, {last_fence});
   body.call(Read, {1, 0}, {8});
   body.call(Read, {1, 8}, {9});
   body.call(Read, {0, 24}, {10});
@@ -991,6 +1104,7 @@ void cuda_cases(int argc, char **argv) {
       }
       for (unsigned w : {4, 8}) {
         if (n == 1) session_test({n, w, sm, HEFRA_PLAN_TRANSPORT_NONE}, cubin, ranks);
+        if (w == 8) session_test({n, w, sm, HEFRA_PLAN_HOST_STAGED, true}, cubin, ranks);
         session_test({n, w, sm, HEFRA_PLAN_HOST_STAGED}, cubin, ranks);
         session_test({n, w, sm, HEFRA_PLAN_P2P}, cubin, ranks, !clique);
       }
@@ -1004,6 +1118,7 @@ int main(int argc, char **argv) try {
   check(argc >= 3 && (argc % 2), "expected CPU ELF fixtures and optional (SM CUBIN) pairs");
   auto elf = image(argv[1]);
   wire_tests(elf);
+  indexed_wire_tests(elf);
   if (std::string(argv[2]) != "-") legacy_image_test(image(argv[2]));
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   std::vector<HefraSessionRank> ranks(3);
@@ -1015,6 +1130,7 @@ int main(int argc, char **argv) try {
     session_test({1, width, 0, HEFRA_PLAN_TRANSPORT_NONE}, elf, ranks);
     session_test({3, width, 0, HEFRA_PLAN_HOST_STAGED}, elf, ranks);
   }
+  session_test({3, 8, 0, HEFRA_PLAN_HOST_STAGED, true}, elf, ranks);
 #endif
 #if HEFRA_ENABLE_CUDA
   cuda_cases(argc, argv);

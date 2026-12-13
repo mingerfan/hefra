@@ -1,11 +1,14 @@
 """Lower physical Stream SSA to HAL and resolve its edges, without rescheduling."""
 from collections import defaultdict
+import heapq
 
 from ..mlir import inspect_attr, ir
-from ._native_async_schedule import Collective, collective
+from . import _hds
+from ._native_async_schedule import Collective, check_buffer_call, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
 from ._native_mlir import _block, _constant, _host, _integer, _new_host_stage, _number, _op
+from ._native_wire import FENCE_SLOTS
 
 
 def _nat(attrs, name):
@@ -28,7 +31,7 @@ def _command_buffer(execute, device, cb_type, slots, env, scalar):
                                        for k in ('dst_offset', 'length', 'pattern'))])
         return cb
     first, count = (_nat(a, k) for k in ('hefra.first', 'hefra.count'))
-    require(0 < count <= 262144 - first, 'invalid HDS1 site range')
+    require(0 < count <= min(_hds.MAX_ASYNC_RANGE, _hds.MAX_SCHEDULE_SITES - first), 'invalid HDS1 site range')
     require(len(body.operations) == count, 'site range does not match dispatch count')
     reads = set()
     for view in body.operations:
@@ -96,7 +99,7 @@ def _to_hal(stream, queue_count):
     def buffer(value):
         if value not in env:
             view = value.owner
-            require(view.name == 'stream.resource_subview', 'unresolved collective buffer')
+            require(view.name == 'stream.resource_subview', 'unresolved physical buffer')
             a = view.attributes
             env[value] = _op('hal.buffer_subspan', [env[view.operands[0]], scalar(int(a['checked_abs_offset'])),
                                                     scalar(int(a['length']))], [buf]).result
@@ -151,6 +154,11 @@ def _to_hal(stream, queue_count):
                 cbv = _command_buffer(op, device, cb, slots, env, scalar)
                 _op('hal.command_buffer_finalize', [cbv])
                 env[op.result] = _op('hal.device_queue_execute', [device, wait, cbv], [fence], queue=q).result
+            elif op.name == 'stream.sync_buffer_call':
+                require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
+                views = [buffer(v) for v in op.operands[:2*n]]
+                env[op.result] = _op('hal.sync_buffer_call', [*views, env[op.operands[-1]]], [fence],
+                                     site_id=a['site_id'], operandSegmentSizes=a['operandSegmentSizes']).result
             elif op.name == 'stream.cmd_collective':
                 require(len(op.results) == n > 1, 'collective rank count mismatch')
                 if channel is None:
@@ -173,7 +181,8 @@ def _to_hal(stream, queue_count):
 class _Fences:
     """Map live HAL SSA fences to the runtime bank, including in-place last uses."""
     def __init__(self, upload, output):
-        self.free = set(range(2, 64))  # 0 = immediate/discard; 1 initially holds the input uploads
+        # Min-heap: 0 is immediate/discard, 1 initially holds the input uploads.
+        self.free = list(range(2, FENCE_SLOTS))
         self.output = output
         self.live = {}
         self.bind(upload, 1, {-1: 1})
@@ -188,7 +197,7 @@ class _Fences:
         if remaining == 1:
             del self.live[value]
             if i:
-                self.free.add(i)
+                heapq.heappush(self.free, i)
         else:
             self.live[value] = i, clock, remaining - 1
         return i, clock
@@ -198,12 +207,11 @@ class _Fences:
         if not uses:
             return 0  # no consumer; the submit itself still executes
         if value == self.output:
-            require(1 in self.free, 'output fence would clobber a live dependency')
-            index = 1
-        else:
-            require(self.free, 'physical schedule exceeds 64-entry VM fence bank')
-            index = min(self.free)
-        self.free.remove(index)
+            require(self.free and self.free[0] == 1, 'output fence would clobber a live dependency')
+        if not self.free:
+            raise ValueError(f'physical schedule exceeds {FENCE_SLOTS}-entry VM fence bank: '
+                             f'{FENCE_SLOTS - 1} signals still live across all ranks; slot 0 is reserved')
+        index = heapq.heappop(self.free)
         self.live[value] = index, clock, uses
         return index
 
@@ -212,15 +220,17 @@ def _span(value, device):
     op = value.owner
     if op.name == 'hal.buffer_subspan':
         root, off, length = op.operands
-        op, off = root.owner, _number(off)
+        op, off, length = root.owner, _number(off), _number(length)
     else:
-        off, length = 0, op.operands[1]
-    require(op.name == 'hal.allocator_allocate' and op.operands[0] == device, 'nonlocal collective buffer')
-    return int(op.attributes['hefra.resource']), 0, off, _number(length)
+        off, length = 0, _number(op.operands[1])
+    require(op.name == 'hal.allocator_allocate' and op.operands[0] == device, 'nonlocal physical buffer')
+    require(off >= 0 and length >= 0 and off + length <= _number(op.operands[1]), 'physical buffer out of bounds')
+    return int(op.attributes['hefra.resource']), 0, off, length
 
 
 def _resolve(hal, *, launches=None, hcg=None, target=None):
-    """Validate transitive waits with a lane per rank, slot version and domain.
+    """Validate transitive waits with lanes for ranks, slot versions, uploads
+    (-1), the communication domain (-2) and synchronous buffer calls (-3).
 
     The immutable HDS/HCG tables are used for validation, not for scheduling.
     Recheck both directions of a fork: compute can be submitted before C
@@ -237,7 +247,15 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
     writes, last_read, site_queues, commands, fills = {}, {}, {}, [], {}
     compute, pending = [0]*n, defaultdict(list)
     occupants, ranges = {}, {}
-    last_compute, next_site, previous, seq = None, None, None, 0
+    last_work, next_site, previous = None, None, None
+    seq = calls = 0
+
+    def complete(deps):
+        return (deps.get(-1) == 1 and deps.get(-2, 0) == seq and deps.get(-3, 0) == calls and
+                all(deps.get(r, 0) == v for r, v in enumerate(compute)))
+
+    def ranked_spans(op, start):
+        return tuple(_span(v, dev) for v, dev in zip(op.operands[start:start+n], devices, strict=True))
 
     def check_overlap(group, rank, access):
         require(not any((w or other_w) and _overlap(b, other) for b, w in access if b[0] < 2
@@ -260,13 +278,16 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             # Match SSA producers AND waits, not recycled integer fence slots.
             x, y = op.operands
             if x in ranges and y in ranges:
-                i, wait = ranges[x]
-                if (i == len(commands)-2 and ranges[y] == (i+1, wait) and
+                i, wait, left_size = ranges[x]
+                j, other_wait, right_size = ranges[y]
+                if (i == len(commands)-2 and j == i+1 and wait == other_wait and
+                        commands[i][2] + commands[j][2] <= _hds.MAX_ASYNC_RANGE and
+                        left_size + right_size <= _hds.MAX_BYTES and
                         all(sum(1 for _ in value.uses) == 1 for value in (x, y))):
                     left_cmd, right_cmd = commands[-2:]
                     commands[-2:] = [('hal.dispatch_range_async', left_cmd[1], left_cmd[2] + right_cmd[2],
                                       left_cmd[-2], signal)]
-                    ranges[op.result] = i, wait
+                    ranges[op.result] = i, wait, left_size + right_size
                     continue
             commands.append(('hal.fence_join', signal, lhs, rhs))
         elif op.name == 'hal.device_queue_param_load':
@@ -296,6 +317,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             w, deps = bank.consume(wait)
             require(deps.get(-1) == 1 and deps.get(r, 0) == compute[r],
                     'compute does not wait for previous compute submission or uploads')
+            require(deps.get(-3, 0) == calls, 'compute does not wait for buffer call')
             ca = cb.owner.attributes
             compute[r] += 1
             access = []
@@ -317,13 +339,17 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                 require(next_site is None or next_site == first, 'noncontiguous physical dispatch ranges')
                 next_site = first + count
                 site_queues.update(dict.fromkeys(range(first, next_site), int(a['queue'])))
+                size = 0
                 if launches is not None:
+                    require(next_site <= len(launches), 'incomplete HDS1 site range')
                     for _, site, rank, _ in launches[first:next_site]:
                         require(r == rank, 'dispatch affinity disagrees with HDS rank')
+                        size += _hds.record_bytes(site)
                         if hcg:
                             access.extend(zip(site.bindings, site.access, strict=True))
+                require(size <= _hds.MAX_BYTES, 'expanded dispatch range too large')
                 cmd = ('hal.dispatch_range_async', first, count)
-                ranges[op.result] = len(commands), wait
+                ranges[op.result] = len(commands), wait, size
             if seq > deps.get(-2, 0):
                 require(deps.get(-2, 0) == seq-1, 'compute bypassed multiple collective groups')
                 check_overlap(previous, r, access)
@@ -331,12 +357,21 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                 pending[r].append((compute[r], access))
             signal = bank.signal(op.result, {**deps, r: compute[r]})
             commands.append((*cmd, w, signal))
-            last_compute = op.result
+            last_work = op.result
+        elif op.name == 'hal.sync_buffer_call':
+            require(int(a['site_id']) == calls, 'missing or out-of-order buffer call site')
+            require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
+            check_buffer_call(ranked_spans(op, 0), ranked_spans(op, n), n)
+            w, deps = bank.consume(op.operands[-1])
+            require(complete(deps), 'incomplete buffer call wait')
+            calls += 1
+            pending.clear()  # no prior compute can be unordered with a later collective
+            commands.append(('sync.buffers', calls-1, w, bank.signal(op.result, {**deps, -3: calls})))
+            last_work = op.result
         elif op.name == 'hal.channel_collective_group':
             require(len(op.results) == n and int(a['seq_id']) == seq and hcg and seq < len(hcg)
                     and launches is not None and target is not None, 'missing or out-of-order HCG group')
-            sends, recvs = (tuple(_span(v, dev) for v, dev in zip(op.operands[i:i+n], devices, strict=True))
-                            for i in (1, 1+n))
+            sends, recvs = ranked_spans(op, 1), ranked_spans(op, 1+n)
             actual = Collective(seq, a['op'].value, int(a['hefra.root']), sends, recvs)
             require(actual == collective(seq, hcg[seq], n, target.width) and
                     a['elem_format'].value == f'canonical_u{8*target.width}_le' and
@@ -346,6 +381,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             for wait in waits:
                 w, deps = bank.consume(wait)
             require(deps.get(-1) == 1 and deps.get(-2, 0) == seq, 'missing collective upload or sequence dependency')
+            require(deps.get(-3, 0) == calls, 'collective does not wait for buffer call')
             for r in range(n):
                 for version, access in pending[r]:
                     if version > deps.get(r, 0):
@@ -355,8 +391,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             commands.append(('hal.collective_async', seq-1, w, bank.signal(op.results[0], {**deps, -2: seq})))
         elif op.name == 'func.return':
             index, deps = bank.consume(output)
-            require((n > 1 or output == last_compute) and deps.get(-2, 0) == seq and
-                    all(deps.get(r, 0) == v for r, v in enumerate(compute)), 'incomplete terminal await')
+            require((n > 1 or output == last_work) and complete(deps), 'incomplete terminal await')
             require(index == 1 and all(deps.get(s, 0) == v for s, v in writes.items()),
                     'final compute does not cover outstanding parameter loads')
             require(not fills and seq == len(hcg or ()), 'unsubmitted physical fill or HCG group')

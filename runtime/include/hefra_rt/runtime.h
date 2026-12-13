@@ -7,8 +7,10 @@
 #endif
 #ifdef __cplusplus
 #define HEFRA_STATIC_ASSERT static_assert
+#define HEFRA_RT_NOEXCEPT noexcept
 #else
 #define HEFRA_STATIC_ASSERT _Static_assert
+#define HEFRA_RT_NOEXCEPT
 #endif
 /* Use the identical SDK declarations if building a host extension. The
  * standalone runtime needs neither an SDK checkout nor a compiler install. */
@@ -90,7 +92,62 @@ typedef struct HefraHostFnSignature {
  uint32_t num_i64_args,num_ref_args; const HefraRefTypeId *ref_arg_types;
  uint32_t num_i64_rets,num_ref_rets; const HefraRefTypeId *ref_ret_types;
 } HefraHostFnSignature;
+/* Standalone SDK mirror; see hefra/ExtFunc.h for the unary RNS host ABI. */
+#define HEFRA_HOST_DSO_QUERY_SYMBOL "hefra_host_executable_query_v1"
+typedef struct HefraHostExport {
+ const char *entry_name; HefraHostFn fn; HefraHostFnSignature signature; uint32_t dtype,reserved;
+} HefraHostExport;
+typedef struct HefraHostExportTable {
+ uint32_t abi_version,struct_size,export_count,reserved; const HefraHostExport *exports;
+} HefraHostExportTable;
+typedef const HefraHostExportTable *(*HefraHostQueryLibraryFn)(void);
+const HefraHostExportTable *hefra_host_executable_query_v1(void);
 #endif
+#ifndef HEFRA_BUFFER_CALL_ABI_VERSION
+/* V2 uses the same export table with version 2, reserved=0, U32/U64 dtype
+ * and signature {0, 2, [LIST, LIST], 0, 0, NULL}. */
+#define HEFRA_BUFFER_CALL_ABI_VERSION 2u
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL "hefra_host_executable_query_v2"
+const HefraHostExportTable *hefra_host_executable_query_v2(void);
+#define HEFRA_BUFFER_CPU 1u
+#define HEFRA_BUFFER_CUDA 2u
+/* data already includes the offset. CPU address or CUDA device address in
+ * the borrowed CUcontext; logical_rank is not a physical device ordinal.
+ * For component c and local limb j, only ring_degree residues at byte offset
+ * c*component_stride_bytes + j*limb_stride_bytes are valid, never padding.
+ * limb_indices[j] indexes basis (call-local IDs) and moduli (arithmetic
+ * moduli). Empty ranks have NULL buffer/data and zero limb_count/span_bytes. */
+typedef struct HefraBufferShard {
+ const HefraVmRef *buffer;
+ void *data, *context;
+ int32_t device_ordinal;
+ uint32_t logical_rank, device_kind, is_writable, limb_count;
+ const uint32_t *limb_indices;
+ uint64_t span_bytes, component_stride_bytes, limb_stride_bytes;
+} HefraBufferShard;
+/* Check version and sizeof(HefraBufferCallContext) before casting base.
+ * ref_args[0] (RO) and [1] (writable destination) are immutable List<Buffer>
+ * in plan order, length rank_count. No integers/results. Only ref_type_of
+ * and get_shard are provided. Pass this call's context and either list:
+ * returns 1 even for empty ranks, 0 on invalid arguments. Never retain,
+ * release or cache borrowed refs/pointers. The author handles transfers,
+ * restores the calling thread's context and completes all borrowed-memory
+ * work before returning, including on error. No exceptions across the ABI. */
+typedef struct HefraBufferCallContext {
+ HefraHostCallContext base;
+ uint32_t ncomp, ring_degree, basis_count, dtype, rank_count;
+ const uint64_t *basis; /* ordered Stage 1 prime IDs, not local positions */
+ const uint64_t *moduli;
+ int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef *list,
+                      uint32_t rank_index, HefraBufferShard *out);
+} HefraBufferCallContext;
+/* Copies the user import name; code and user_data must outlive calls. Same
+ * name/fn/dtype keeps first user_data. Returns NULL or static error text.
+ * No implicit authorization or direct VM access. */
+const char *hefra_register_buffer_fn(const char *name, HefraHostFn fn, uint32_t dtype,
+                                     void *user_data) HEFRA_RT_NOEXCEPT;
+#endif
+#undef HEFRA_RT_NOEXCEPT
 #define HEFRA_LAYOUT(T,N,F,O) HEFRA_STATIC_ASSERT(sizeof(T)==(N) && offsetof(T,F)==(O),#T " layout")
 HEFRA_STATIC_ASSERT(sizeof(void*)==8,"64-bit pointers required");
 HEFRA_LAYOUT(HefraCpuDispatchState,64,binding_ptrs,40);
@@ -103,11 +160,19 @@ HEFRA_LAYOUT(HefraHostBufferView,96,shape,32);
 HEFRA_LAYOUT(HefraHostCallArgs,64,num_ref_rets,56);
 HEFRA_LAYOUT(HefraHostCallContext,56,alloc_host_view,48);
 HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
+HEFRA_LAYOUT(HefraHostExport,56,dtype,48);
+HEFRA_LAYOUT(HefraHostExportTable,24,exports,16);
+HEFRA_STATIC_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION==2u,"buffer call ABI version");
+HEFRA_LAYOUT(HefraBufferShard,80,limb_indices,48);
+HEFRA_LAYOUT(HefraBufferShard,80,limb_stride_bytes,72);
+HEFRA_LAYOUT(HefraBufferCallContext,104,base,0);
+HEFRA_LAYOUT(HefraBufferCallContext,104,get_shard,96);
 /* Standalone session API, version 1 (distinct from both extension ABIs).
  * Inputs, including bundle bytes, must be immutable during open. Native code
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.
  * Options may be NULL: CPU interpreter, no imports, features or sidecars. */
 #define HEFRA_RUNTIME_ABI_VERSION 1u
+#define HEFRA_SESSION_FENCE_SLOTS 512u
 #define HEFRA_RESOURCE_PERSISTENT UINT32_C(0xFFFFFFFF)
 #define HEFRA_SITE_FLAG_INIT_ONLY (UINT32_C(1) << 0)
 #define HEFRA_SITE_FLAG_STATIC_CONSTANTS (UINT32_C(1) << 1)
@@ -179,7 +244,7 @@ typedef struct HefraSessionOptions {
   const char *const *allowlist;        /* includes builtins; empty grants nothing */
   /* Independently trusted digest of the ENTIRE approved bundle (32 raw
    * bytes), mandatory with sidecars OR when loading an embedded HCL1/HDS1
-   * executable. dlopen may run native code during open, even if no dispatch
+   * executable or a bundled host DSO. dlopen may run native code during open, even if no dispatch
    * is invoked. Do not derive this approval from untrusted input. */
   const uint8_t *bundle_sha256;
   uint32_t deployment_count, reserved;
@@ -261,10 +326,14 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * These imports require explicit allowlist grants.
  * The above share a legacy implicit ordering chain. Session-level async
  * dispatch, ranked transfers, async parameter loads and hal.collective_async
- * instead take explicit fence indices (0=empty/discard, 1..63 reusable).
+ * instead take i64 indices into HEFRA_SESSION_FENCE_SLOTS per session
+ * (0=empty/discard, 1..511 reusable across all ranks and queues).
  * param.load_slot_async(rank,entry,slot,wait,signal) uses the copy queue (1
  * when available, else 0); param.load_slot_async_on(rank,entry,slot,queue,wait,signal)
  * uses the specified rank-local queue (0 <= queue < plan.resources.queue_count).
+ * hal.download_results(wait) materializes the ordered, complete ciphertexts
+ * in resources.output_spans as independent HOST_VIEWs. One rank owns each
+ * complete result. No output is published unless all transfers succeed.
  * See the runtime spec for signatures and range grouping semantics.
  * VM never receives a pointer/ref to private arena/slot storage. */
 HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const HefraHostCallArgs *);
@@ -272,6 +341,10 @@ HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const 
  * reservation sizes are retained, live_allocations is sampled after teardown. */
 HefraStatus hefra_session_inspect(HefraSession *, HefraSessionStats *out);
 HefraStatus hefra_session_inspect_full(HefraSession *, HefraSessionInspection *out);
+/* Cumulative nanoseconds. End-to-end is invocation_wall_ns. Execution excludes
+ * terminal host downloads only, after readiness (including gathers) is observed.
+ * Separate API preserves the v1 inspection layout. Also valid after close. */
+HefraStatus hefra_session_inspect_timing(HefraSession *, uint64_t *execution_ns, uint64_t *end_to_end_ns);
 /* Close may race with invoke; rejects new calls, waits for admission holder,
  * drains and disposes resources. Idempotent. Destroy must not race with any
  * caller. Callbacks must not reenter their session or close/destroy it. */

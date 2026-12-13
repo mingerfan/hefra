@@ -23,6 +23,7 @@ typedef enum HefraTocKind {
   HEFRA_TOC_CPU_ELF = 7,
   HEFRA_TOC_CUDA_CUBIN = 8,
   HEFRA_TOC_PARAM_INDEX = 9,
+  HEFRA_TOC_HOST_ELF = 10, // synchronous host exports, never a Dispatch executable
 } HefraTocKind;
 
 // Bits in canonical metadata's feature_bits, not the header/TOC flags.

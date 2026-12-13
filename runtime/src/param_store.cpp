@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -133,8 +134,9 @@ struct Meters {
     if (validation_depth) validation.fetch_add(bytes, std::memory_order_relaxed);
   }
 };
+// Physical bytes only. Logical metadata lives in the catalog key, so sharing
+// a file never substitutes one parameter's encoding for another's.
 struct Source {
-  Descriptor desc;
   int fd = -1;
   const uint8_t *memory = nullptr;
   bool pinned = false;
@@ -144,12 +146,13 @@ struct Source {
     if (fd >= 0) ::close(fd);
     if (release) release(owner);
   }
-  HefraStatus check_file_size() const {
+  HefraStatus check_file_size(uint64_t bytes, struct stat *info = nullptr) const {
     if (fd < 0) return status();
     struct stat st{};
     if (fstat(fd, &st) != 0) return io_error("fstat");
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) != desc.byte_length)
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) != bytes)
       return bad("expected regular parameter file of exact manifest length");
+    if (info) *info = st;
     return status();
   }
   HefraStatus read(uint64_t off, uint8_t *dst, size_t n, Meters &meters) const {
@@ -243,6 +246,13 @@ HefraStatus submit(const Device &dev, uint32_t queue, const HefraFence &wait, Qu
 }
 } // namespace
 
+bool HefraParamDescriptor::operator==(const Descriptor &other) const {
+  return fields(*this) == fields(other);
+}
+bool HefraParamDescriptor::operator<(const Descriptor &other) const {
+  return fields(*this) < fields(other);
+}
+
 HefraStatus check_param_requirement(const Requirement &r) {
   return checked([&] {
     const auto &d = r.descriptor;
@@ -266,7 +276,11 @@ HefraStatus check_param_requirement(const Requirement &r) {
 
 struct HefraParamStore::Impl {
   std::mutex catalog;
-  std::map<std::pair<std::string, std::string>, Handle> entries;
+  std::map<Descriptor, Handle> entries;
+  // Only logical entries and in-flight transfers own sources. Never share a
+  // memory lease or infer file equivalence from just a path or content ID.
+  using FileKey = std::tuple<dev_t, ino_t, std::string, uint64_t>;
+  std::map<FileKey, std::weak_ptr<Source>> files;
   // Captured by submitted transfers; never capture the ParamStore itself.
   std::shared_ptr<Meters> meters = std::make_shared<Meters>();
   std::mutex producer;
@@ -276,11 +290,21 @@ struct HefraParamStore::Impl {
   size_t chunk_bytes = 0, next = 0;
   std::vector<HefraFence> readers;
 
-  HefraStatus insert(const Handle &h, void (*release)(void *) = nullptr) {
+  HefraStatus insert(const Descriptor &d, Handle h, void (*release)(void *) = nullptr) {
+    struct stat st{};
+    PARAM_TRY(h->check_file_size(d.byte_length, &st));
     std::lock_guard<std::mutex> l(catalog);
-    if (!entries.emplace(std::make_pair(h->desc.scope, h->desc.content_id), h).second)
-      return invalid("duplicate immutable parameter mount");
-    h->release = release; // ownership transfers only when insertion succeeded
+    auto pos = entries.lower_bound(d);
+    if (pos != entries.end() && pos->first == d) return invalid("duplicate immutable parameter mount");
+    if (h->fd >= 0) {
+      auto &file = files[{st.st_dev, st.st_ino, d.content_id, d.byte_length}];
+      if (auto held = file.lock())
+        h = std::move(held);
+      else
+        file = h;
+    }
+    entries.emplace_hint(pos, d, h);
+    if (release) h->release = release; // adopt a memory lease only after insertion succeeded
     return status();
   }
   HefraStatus resolve(const Requirement &r, HefraBindingFormat binding, Handle &h) {
@@ -288,13 +312,22 @@ struct HefraParamStore::Impl {
     if (format(r.descriptor) != binding) return bad("kernel/parameter binding format mismatch");
     {
       std::lock_guard<std::mutex> l(catalog);
-      auto it = entries.find({r.descriptor.scope, r.descriptor.content_id});
-      if (it == entries.end()) return status(HEFRA_STATUS_NOT_FOUND, "parameter is not mounted");
+      const auto &d = r.descriptor;
+      auto it = entries.lower_bound(d);
+      if (it == entries.end() || !(it->first == d)) {
+        // fields() orders by (scope, content_id) first. Preserve the distinction
+        // between an incompatible descriptor and a missing content object.
+        auto same_content = [&](const Descriptor &other) {
+          return other.scope == d.scope && other.content_id == d.content_id;
+        };
+        if ((it != entries.end() && same_content(it->first)) ||
+            (it != entries.begin() && same_content(std::prev(it)->first)))
+          return bad("parameter manifest disagrees with plan descriptor");
+        return status(HEFRA_STATUS_NOT_FOUND, "parameter is not mounted");
+      }
       h = it->second;
     }
-    if (fields(h->desc) != fields(r.descriptor))
-      return bad("parameter manifest disagrees with plan descriptor");
-    return h->check_file_size();
+    return h->check_file_size(r.descriptor.byte_length);
   }
 };
 HefraParamStore::HefraParamStore() : impl_(std::make_unique<Impl>()) {}
@@ -306,11 +339,9 @@ HefraStatus HefraParamStore::mount_file(const Descriptor &d, const char *path) {
     if (!path || !*path) return invalid("missing deployment path");
     PARAM_TRY(check_descriptor(d));
     auto h = std::make_shared<Source>();
-    h->desc = d;
     h->fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (h->fd < 0) return io_error("open");
-    PARAM_TRY(h->check_file_size());
-    return impl_->insert(h);
+    return impl_->insert(d, std::move(h));
   });
 }
 HefraStatus HefraParamStore::mount_memory_entry(const Descriptor &d, const void *ptr, uint64_t bytes,
@@ -322,11 +353,10 @@ HefraStatus HefraParamStore::mount_memory_entry(const Descriptor &d, const void 
       return invalid("invalid immutable memory range or lease");
     PARAM_TRY(check_descriptor(d));
     auto h = std::make_shared<Source>();
-    h->desc = d;
     h->memory = static_cast<const uint8_t *>(ptr);
     h->pinned = pinned;
     h->owner = owner;
-    return impl_->insert(h, release);
+    return impl_->insert(d, std::move(h), release);
   });
 }
 HefraStatus HefraParamStore::validate(const Requirement &r, HefraBindingFormat binding) const {
@@ -379,7 +409,7 @@ HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const 
       // Don't invalidate that mount via an alias of the destination buffer.
       for (const auto &span : r.spans) {
         auto off = slot + span.dst_byte_offset;
-        if (off < src + h->desc.byte_length && src < off + span.byte_length)
+        if (off < src + r.descriptor.byte_length && src < off + span.byte_length)
           return invalid("destination aliases immutable parameter source");
       }
     }

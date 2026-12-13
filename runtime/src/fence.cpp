@@ -57,7 +57,7 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
   struct Queue;
   struct Group {
     GroupEnqueue enqueue;
-    std::function<void()> abort;
+    std::function<void()> abort, submitted;
     bool aborted = false; // submitter before publication, then solely the progress thread
     void cancel() noexcept {
       if (!aborted) { aborted = true; abort(); }
@@ -620,13 +620,14 @@ public:
   }
 
   HefraStatus group_execute(const std::vector<QueueTarget> &targets, GroupEnqueue enqueue,
-                            std::function<void()> abort, std::vector<HefraFence> &out) {
+                            std::function<void()> abort, std::vector<HefraFence> &out,
+                            std::function<void()> submitted) {
     Admission a;
     if (auto st = admit(a); st.code) return st;
     const size_t n = targets.size();
     if (!n || !enqueue || !abort) return status(HEFRA_STATUS_INVALID_ARGUMENT, "missing collective group or callbacks");
     if (!fits(n)) return status(HEFRA_STATUS_OUT_OF_MEMORY, "event pool smaller than collective group");
-    auto group = std::make_shared<Group>(Group{std::move(enqueue), std::move(abort)});
+    auto group = std::make_shared<Group>(Group{std::move(enqueue), std::move(abort), std::move(submitted)});
     std::vector<Queue *> queues(n);
     std::vector<HefraFence> signals(n);
     {
@@ -704,6 +705,7 @@ public:
       for (auto &r : rs) if (auto w = stream_waits(*r.slot); w.code) return w;
       if (auto e = group->enqueue(streams); e.code) return e;
       for (size_t i = 0; i < n; ++i) if (auto e = streams[i]->record(*rs[i].slot->event); e.code) return e;
+      if (group->submitted) group->submitted();
       return status();
     });
     if (st.code) group->cancel();
@@ -788,8 +790,11 @@ HefraStatus HalRuntime::start_cuda_workers(const std::vector<Device> &devices, b
   return scheduler_->start_workers(devices, private_comm);
 }
 HefraStatus HalRuntime::queue_execute_group(const std::vector<QueueTarget> &targets, GroupEnqueue enqueue,
-                                            std::function<void()> abort, std::vector<HefraFence> &signals) {
-  return checked([&] { return scheduler_->group_execute(targets, std::move(enqueue), std::move(abort), signals); });
+                                            std::function<void()> abort, std::vector<HefraFence> &signals,
+                                            std::function<void()> submitted) {
+  return checked([&] {
+    return scheduler_->group_execute(targets, std::move(enqueue), std::move(abort), signals, std::move(submitted));
+  });
 }
 HefraStatus HalRuntime::await(const HefraFence &f) { return scheduler_->await(f); }
 HefraStatus HalRuntime::drain() { return scheduler_->drain(); }

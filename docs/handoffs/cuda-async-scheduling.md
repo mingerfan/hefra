@@ -2,14 +2,16 @@
 
 实现契约见 [Stage 2 §3.4](../roadmap/v0/03-lowering-spec.md) 和 [Runtime §1.3、§三](../roadmap/v0/04-runtime-spec.md)。下面区分三个问题：编译器是否允许重叠，通信是否真的异步，最终是否更快。
 
-前两组历史数据是 **VM 单线程提交**，比较的是同步与异步通信。文末单独比较同一异步包在单线程与[多线程提交（Runtime §2.4）](../roadmap/v0/04-runtime-spec.md)下的表现。
+前两组历史数据是 **VM 单线程提交**，比较的是同步与异步通信。后文单独比较同一异步包在单线程与[多线程提交（Runtime §2.4）](../roadmap/v0/04-runtime-spec.md)下的表现。
+
+当前多卡包在设备端完成密文归集，`steady_exec_ms` 包含归集与等待，不含最终下载；`steady_end_to_end_ms` 保留含下载的口径。下文历史测量基于当时的分片返回 ABI 和 `invocation_wall_ns`，不可直接与新主指标比较。新接口与验收见 [arranger 接入记录](arranger-compat.md)。
 
 ## 复测
 
 ```bash
 # 编译机：使用目标 SM 的工具链。输出目录须为空，跨编译器版本不要共用缓存。
 uv run --locked python tests/test_m2_multigpu_golden.py --export-multigpu wide \
-  --target-sm 80 --wrong-sm 70 --m2-ranks 4 8 --m2-compute --no-fuse
+  --target-sm 80 --wrong-sm 70 --m2-ranks 4 8 --m2-compute --m2-outputs --no-fuse
 uv run --locked python tests/test_m2_multigpu_golden.py --export-multigpu b1 \
   --target-sm 70 --targets 2x_v100_pcie --suite b1 --catalogs single --no-fuse
 
@@ -45,7 +47,7 @@ nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite -o b1-tr
 
 V100 和 A800 共 34 个矩阵案例，每例 1 次预热、7 次稳态均与 CPU 和整数 Oracle 逐位相同。4/8 卡按真实分片验收，不代表更多卡必然更快。例如 8×A800 的小尺寸 `m2_01_u64` 实测 P2P 38.71 ms，`host_staged` 15.00 ms；而 `m2_compute_u64` 为 8.48 和 9.40 ms。通信方式由 Plan 指定，不自动切换。
 
-大模型 `test_full_n32768_scaling[stage3b-2]` 是离线编译和包校验，不是 GPU 性能数据。它有 62607 个 HDS 站点、956 次集合通信；共享前沿和安全合批后共 6132 条 HVM1 指令，未提高 8192 条限制。
+大模型 `test_full_n32768_scaling[stage3b-2]` 是离线编译和包校验，不是 GPU 性能数据。它有 62607 个 HDS 站点、956 次集合通信；共享前沿和安全合批后共 6132 条 HVM1 指令，低于当时的 8192 条限制。后续扩容与实测见 [arranger 兼容性验收](arranger-compat.md)。
 
 ## 多线程提交复测（相同 HVM1，仅替换 Runtime）
 
@@ -97,19 +99,19 @@ V100 和 A800 共 34 个矩阵案例，每例 1 次预热、7 次稳态均与 CP
 
 ## 独立计算计时与并行上传
 
-上文的宿主 API 分段只用于定位问题，**不是**排除首尾 DMA 后的计算耗时。需要分段数据时，在编译机导出时加 `--phase-timing`，验证端仍用同一命令：
+上文的宿主 API 分段只用于定位问题，**不是**排除首尾 DMA 后的计算耗时。当前版本使用 `-DBUILD_TESTING=ON` 构建测试 Runtime，**在验证端**加 `--phase-timing`：
 
 ```bash
 uv run --locked python tests/test_m2_multigpu_golden.py --export-multigpu timed \
-  --target-sm 70 --wrong-sm 80 --m2-compute --no-fuse --phase-timing
+  --target-sm 70 --wrong-sm 80 --m2-compute --no-fuse
 python3 -IS timed/test_m2_multigpu_golden.py --verify-exported timed \
-  --runtime-lib "$LIB" --repeat 21 --report-json timed.json
+  --runtime-lib "$LIB" --phase-timing --repeat 21 --report-json timed.json
 ```
 
-- `invoke_ms` 是原包预热后 `invocation_wall_ns` 增量的中位数，等于兼容字段 `steady_exec_ms`。不改变原包的提交和同步路径。
-- `--phase-timing` 另生成带独立 SHA-256 的 `*.phases.hefra`，只供可信测试端按序调用，**不得部署**。支持本验证器的单段直线程序，不对任意用户 VM 推断边界。在另一个 Session 中，每轮重新上传输入，再执行计算，再取回结果。三个入口共享该 Session 的设备内存，每次 `invoke` 都真实 drain 并清空 Fence 槽，所以计算开始时所有输入已经驻留，计算完成后才允许下载。原有初始化不重复计时。
-- `compute_ms` 包含 VM、HAL、提交与等待、执行期参数/EVK 读取和传输、跨卡通信（含 host_staged 中转）、计算和收尾 drain；不是 kernel 用时之和。`upload_ms`、`download_ms` 也各含一次独立提交和 drain。三段各自取中位数并保留 `*_samples_ms`，**不能相加还原 `invoke_ms`**：多了同步点，上传与预取的重叠也被切断。多段 CKKS 汇总沿用各段中位数求和，原始样本在 `segments` 中。
-- 发布时校验拆分前后的调用序列、整数和引用操作数；运行时逐轮比对输出，检查边界字节数，并核对总流量、分派数、参数加载次数及读取字节数。仅在上传阶段写入密文输入；不把 EVK 的 H2D 或暂存通信的 D2H 误扣成首尾 I/O。
+- 正常 Session 的 `invoke_ms` 等于 `steady_end_to_end_ms`，来自预热后 `invocation_wall_ns` 的增量；`steady_exec_ms` 来自 `execution_ns` 的增量，仍含输入上传。两者不插入新同步。
+- 诊断时另开 Session，执行**同一包、同一完整入口**。验证器只接受本测试的直线程序，检查上传前缀及其 Join、唯一终端下载。私有测试入口在最后一个输入上传后 drain 并打点；正式接口在结果就绪后才计下载。每个诊断样本以本次 `execution_ns` 增量扣除本次从入口到输入 drain 完成的时间，得到 `compute_ms`；绝不拿不同调用的中位数相减。保留尾部 VM 收尾、drain、设备归集、EVK/参数读取与传输、通信和等待，不是 kernel 用时之和。
+- `upload_ms` 截至输入 drain 完成；`download_ms` 是本次终端下载阶段。逐次复核完整输出、总流量、分派数、参数加载及读取量。各阶段保留 `*_samples_ms`，多段 CKKS 按段取中位数再求和。诊断同步切断了上传与预取的重叠，**不可相加还原正常 `invoke_ms`**。
+- 以下两组及旧版 ResNet-20 数据来自 `69f43c0`：当时在导出端加 `--phase-timing`，通过另一个 `*.phases.hefra` 的三个同步入口测量，`steady_exec_ms` 当时等于 `invoke_ms`。新 ABI 要求完整结果一次交付，不再生成部分入口。
 
 ### 先比较提交策略，再只替换上传依赖
 

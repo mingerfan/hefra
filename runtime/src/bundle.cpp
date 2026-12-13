@@ -52,7 +52,11 @@ struct Metadata {
   uint32_t collective_table_id = 0, dispatch_table_id = 0;
   uint64_t persistent_bytes = 0;
   std::vector<uint64_t> slots; // empty = legacy one-to-one typed slots
+  bool has_host_imports = false;
+  std::vector<hefra::rt::HostImport> host_imports;
+  std::vector<hefra::rt::BufferCallSite> buffer_sites;
   std::vector<uint32_t> executables, ranks;
+  std::vector<hefra::rt::OutputSpan> outputs;
   uint32_t transport = HEFRA_PLAN_TRANSPORT_NONE;
 };
 } // namespace
@@ -71,7 +75,6 @@ namespace {
 using View = std::string_view;
 constexpr uint32_t kMaxSections = 65536;
 constexpr size_t kMaxMetadataBytes = 16 * 1024 * 1024;
-constexpr size_t kMaxDispatchV3Bytes = 64 * 1024 * 1024;
 constexpr uint64_t kMaxBytes = UINT64_MAX / 8; // SHA-256's 64-bit bit length
 constexpr size_t kHeader = 64, kEntry = 64;
 
@@ -362,12 +365,12 @@ HefraParamRequirement param_entry(Json &j) {
 void param_entries(Json &j, Fields &f, HefraVerifiedBundle &v, uint32_t id) {
   f.key("entries");
   auto &entries = v.params[id];
-  std::set<std::pair<std::string, std::string>> identities;
+  // Ordinals survive vector growth and avoid copying the descriptor arrays.
+  auto less = [&entries](size_t a, size_t b) { return entries[a].descriptor < entries[b].descriptor; };
+  std::set<size_t, decltype(less)> identities(less);
   j.array([&] {
-    auto r = param_entry(j);
-    const auto &d = r.descriptor;
-    check(identities.emplace(d.scope, d.content_id).second, "duplicate parameter identity");
-    entries.push_back(std::move(r));
+    entries.push_back(param_entry(j));
+    check(identities.insert(entries.size() - 1).second, "duplicate parameter descriptor");
   });
 }
 void check_entry_formats(const std::vector<HefraParamRequirement> &entries, uint32_t format) {
@@ -399,6 +402,38 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
       m.ranks.push_back(id);
     });
     check(!m.ranks.empty(), "empty collective domain");
+  }
+  if (f.opt("output_spans")) {
+    // A pure host plan has no device image or HDS1. It still uses the same
+    // ordered result import and, on multiple GPUs, the final HCG1 gathers.
+    const bool host_only = m.has_host_imports && m.executables.empty() &&
+                           (m.ranks.empty() || !m.buffer_sites.empty());
+    check((m.dispatch_table_id || host_only) && m.fields.imports_id, "output spans require a scheduled plan with imports");
+    const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+    const auto ranks = m.ranks.empty() ? 1 : m.ranks.size();
+    uint64_t remaining = 64u << 20; // cumulative host-view allocation budget, not per result
+    j.array([&] {
+      Fields entry(j);
+      entry.key("byte_length");
+      const auto length = j.u64();
+      entry.key("offset");
+      const auto off = j.u64();
+      entry.key("rank");
+      const auto rank = j.u32();
+      entry.end();
+      check(m.outputs.size() < 64 && rank < ranks && length && length <= remaining &&
+                !(length % width) && !(off % width) && off <= r.arena_bytes && length <= r.arena_bytes - off,
+            "invalid output span or result budget exceeded");
+      // Repeated SSA returns may read the same bytes. Partial overlaps cannot
+      // be distinct, simultaneously live whole ciphertexts.
+      for (const auto &prev : m.outputs)
+        check(rank != prev.rank || (off == prev.offset && length == prev.byte_length) ||
+                  off + length <= prev.offset || prev.offset + prev.byte_length <= off,
+              "partially overlapping output spans");
+      remaining -= length;
+      m.outputs.push_back({rank, off, length});
+    });
+    check(!m.outputs.empty(), "empty output spans");
   }
   if (f.opt("persistent_bytes")) m.persistent_bytes = j.u64();
   f.key("queue_count");
@@ -435,6 +470,59 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
         "invalid Plan resources");
   return r;
 }
+// The only v2 layout is cyclic sharding of a whole, non-aliased arena CT.
+// Derive per-rank extents from this definition, never trust pointer capacities.
+void buffer_calls(Json &j, Metadata &m) {
+  j.array([&] {
+    check(m.buffer_sites.size() < 8192, "too many buffer calls");
+    auto &s = m.buffer_sites.emplace_back();
+    Fields h(j);
+    h.key("basis");
+    std::set<uint64_t> seen;
+    j.array([&] {
+      auto q = j.u64();
+      check(s.basis.size() < 4096 && seen.insert(q).second, "invalid buffer call basis");
+      s.basis.push_back(q);
+    });
+    h.key("degree"); s.degree = j.u32();
+    h.key("dst"); s.dst = j.u64();
+    h.key("dst_padded"); s.dst_padded = j.u32();
+    h.key("import"); s.symbol = name(j);
+    h.key("ncomp"); s.ncomp = j.u32();
+    h.key("src"); s.src = j.u64();
+    h.key("src_padded"); s.src_padded = j.u32();
+    h.key("version");
+    check(j.u32() == 2 && !s.basis.empty() && s.degree >= 2 && !(s.degree & (s.degree - 1)) &&
+              s.degree == m.buffer_sites.front().degree && s.ncomp && s.ncomp <= 16 &&
+              s.src_padded <= 1 && s.dst_padded <= 1 && s.symbol.find_first_of(".-") == View::npos &&
+              ((s.symbol.size() > 4 && s.symbol.substr(0, 4) == "ext_") ||
+               (s.symbol.size() > 6 && s.symbol.substr(0, 6) == "bench_") ||
+               (s.symbol.size() > 8 && s.symbol.substr(0, 8) == "example_")), "invalid buffer call contract");
+    h.end();
+  });
+  check(!m.buffer_sites.empty(), "empty buffer call table");
+}
+void validate_buffer_calls(const Metadata &m) {
+  const auto &r = m.fields.resources;
+  check(m.has_host_imports && m.fields.vm_code_id && m.fields.imports_id &&
+            (r.device_kind == HEFRA_PLAN_CUDA || m.ranks.empty()), "missing buffer call imports or invalid domain");
+  const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
+  std::set<View> names;
+  for (const auto &s : m.buffer_sites) {
+    names.insert(s.symbol);
+    for (auto q : s.basis)
+      check(q > 2 && q < (uint64_t(1) << (width == 4 ? 30 : 60)) && q % (2ull * s.degree) == 1,
+            "invalid buffer call modulus");
+    // ncomp <= 16, limbs <= 4096 and degree is u32, so all products fit u64.
+    uint64_t size = width * s.degree * s.basis.size() * s.ncomp;
+    check(size <= r.arena_bytes && std::max(s.src, s.dst) <= r.arena_bytes - size &&
+              !(s.src % width || s.dst % width) && std::min(s.src, s.dst) + size <= std::max(s.src, s.dst),
+          "overlapping, misaligned or out-of-bounds buffer call");
+  }
+  check(names.size() <= 64, "too many buffer call symbols");
+  for (const auto &h : m.host_imports)
+    check(names.count(h.symbol), "embedded buffer import has no call site");
+}
 void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t enabled, Metadata &m) {
   if (f.opt("collective_table_id")) m.collective_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   if (f.opt("dispatch_table_id")) m.dispatch_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
@@ -447,6 +535,26 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
     });
   }
   feature_bits(j, f, enabled, m);
+  if (f.opt("host_buffer_sites")) buffer_calls(j, m);
+  if (f.opt("host_imports")) {
+    m.has_host_imports = true;
+    check(m.fields.feature_bits & HEFRA_FEATURE_OPAQUE_CALL_RESEARCH, "host imports require research opt-in");
+    std::set<View> symbols;
+    j.array([&] {
+      Fields h(j);
+      h.key("entry");
+      auto entry = name(j);
+      h.key("image_id");
+      auto image_id = link(v, j.u32(), HEFRA_SECTION_HOST_ELF);
+      h.key("import");
+      auto symbol = name(j);
+      h.end();
+      check(symbol.find('-') == View::npos && symbol.substr(0, 4) != "hal." && symbol.substr(0, 6) != "param." &&
+                symbols.size() < 64 && symbols.insert(symbol).second,
+            "invalid, reserved, duplicate or excessive host import");
+      m.host_imports.push_back({symbol, entry, image_id});
+    });
+  }
   if (f.opt("imports_id")) m.fields.imports_id = link(v, j.u32(), HEFRA_SECTION_IMPORTS);
   f.key("numerical_status");
   View status = j.str();
@@ -457,10 +565,13 @@ void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t 
   if (f.opt("param_index_id")) m.fields.param_index_id = link(v, j.u32(), HEFRA_SECTION_PARAM_INDEX);
   residue_format(j, f, m);
   m.fields.resources = resources(j, f, m);
+  check(!m.has_host_imports || !m.buffer_sites.empty() || (m.ranks.size() <= 1 && m.fields.imports_id),
+        "host imports require a single device and HIM1 imports");
   if (f.opt("rodata_id")) m.fields.rodata_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
   f.key("version");
   check(j.u32() == 1, "unsupported JSON version");
   if (f.opt("vm_code_id")) m.fields.vm_code_id = link(v, j.u32(), HEFRA_SECTION_VM_CODE);
+  if (!m.buffer_sites.empty()) validate_buffer_calls(m);
 }
 
 // Launch metadata is independent of native struct layout and section alignment.
@@ -637,19 +748,20 @@ void check_resource_span(const Metadata &m, const std::vector<HefraParamRequirem
 void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, OwnedDispatchTable &out) {
   const auto &p = plan.fields;
   const auto &wire = target(v, plan.dispatch_table_id);
-  LaunchReader in(wire, kMaxDispatchV3Bytes);
+  using hefra::rt::DispatchTable;
+  LaunchReader in(wire, DispatchTable::max_bytes);
   const auto *header = in.take(24);
   const uint32_t version = le32(header + 4);
   const bool cuda = p.resources.device_kind == HEFRA_PLAN_CUDA;
-  check(!std::memcmp(header, "HDS1", 4) && version >= 1 && version <= 3 && !le32(header + 8),
+  check(!std::memcmp(header, "HDS1", 4) && version >= 1 && version <= 4 && !le32(header + 8),
         "invalid HDS1 magic/version/flags");
-  check(version == 3 || wire.length <= kMaxMetadataBytes, "legacy HDS1 section too large");
-  check((!cuda || version >= 2) && (plan.ranks.empty() || version == 3),
+  check(version != 2 || wire.length <= kMaxMetadataBytes, "HDS1 v2 section too large");
+  check((!cuda || version >= 2) && (plan.ranks.empty() || version >= 3),
         "unsupported HDS1 device or collective domain");
   out.table.version = version;
   const uint32_t rank_count = plan.ranks.empty() ? 1 : uint32_t(plan.ranks.size());
   const uint32_t allowed_flags = (version >= 2 ? HEFRA_SITE_FLAG_INIT_ONLY : 0u) |
-                                 (version == 3 ? HEFRA_SITE_FLAG_STATIC_CONSTANTS : 0u);
+                                 (version >= 3 ? HEFRA_SITE_FLAG_STATIC_CONSTANTS : 0u);
   std::set<uint32_t> authorized(plan.executables.begin(), plan.executables.end());
   for (uint32_t id : authorized) {
     check(!v.cpu_launches.count(id), "HDS1 plan also references HCL1");
@@ -657,11 +769,33 @@ void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, Ow
     check(!cuda || v.cuda_meta.count(id), "missing HCK1 for scheduled CUBIN");
   }
   const auto *params = p.param_index_id ? &v.params.at(p.param_index_id) : nullptr;
-  uint32_t count = le32(header + 12);
+  const uint32_t n = le32(header + 12);
   out.table.cpu_target_hash = cuda ? le64(header + 16) : cpu_profile(header + 16);
   check(!cuda || !out.table.cpu_target_hash, "nonzero CUDA schedule CPU hash");
-  check(count && count <= (version == 3 ? 262144u : 16384u) && count <= in.left / 58,
-        "invalid HDS1 site count");
+  uint32_t count = n;
+  if (version == 4) {
+    const auto *ext = in.take(8);
+    count = le32(ext);
+    const uint32_t bytes = le32(ext + 4);
+    check(n && n <= DispatchTable::max_schedule_sites && count && count <= n &&
+              count <= DispatchTable::max_descriptors && count <= bytes / 58 &&
+              uint64_t(bytes) + 4ull * n == in.left, "invalid HDS1 dictionary size");
+    // Limit the record reader before parsing any variable-length kernel.
+    const auto *ids = in.p + bytes;
+    in.left = bytes;
+    out.table.schedule.reserve(n);
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t id = le32(ids + 4 * i);
+      check(id < count && id <= next, "invalid HDS1 descriptor reference or first-use order");
+      if (id == next) ++next;
+      out.table.schedule.push_back(id);
+    }
+    check(next == count, "unused HDS1 descriptor");
+  } else {
+    check(count && count <= (version == 2 ? 16384u : DispatchTable::max_descriptors) && count <= in.left / 58,
+          "invalid HDS1 site count");
+  }
   out.table.sites.resize(count);
   out.bindings.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
@@ -685,6 +819,7 @@ void parse_dispatch_table(const HefraVerifiedBundle &v, const Metadata &plan, Ow
       for (uint32_t j = 0; j < launch.constant_count; ++j)
         site.static_constants[j] = le64(words + 8 * j);
     }
+    site.record_bytes = uint32_t(in.p - s);
     if (cuda) {
       const auto &kernels = v.cuda_meta.at(site.exec_meta_id).table.kernels;
       check(site.kernel_ordinal < kernels.size(), "invalid HDS1 CUDA ordinal");
@@ -725,13 +860,15 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
     auto &storage = out.storage[i];
     g = {le32(r), le32(r + 4), le32(r + 8), n, le64(r + 16), nullptr, nullptr};
     const bool broadcast = g.op == HEFRA_COLLECTIVE_BROADCAST;
-    const bool gather = g.op == HEFRA_COLLECTIVE_ALL_GATHER;
+    const bool all_gather = g.op == HEFRA_COLLECTIVE_ALL_GATHER;
     const bool reduce = g.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD;
-    check((broadcast || gather || reduce) && !le32(r + 12) && g.root < n && (broadcast || !g.root),
+    const bool gather_limbs = g.op == HEFRA_COLLECTIVE_GATHER_LIMBS;
+    check((broadcast || all_gather || reduce || gather_limbs) && !le32(r + 12) && g.root < n &&
+              (broadcast || gather_limbs || !g.root),
           "invalid HCG1 operation/root/flags");
     check(g.limbs && g.coeffs && g.coeffs <= uint64_t(PTRDIFF_MAX) / width / g.limbs,
           "invalid HCG1 dimensions");
-    const uint64_t payload = width * g.limbs * g.coeffs, parts = gather ? n : 1;
+    const uint64_t row_bytes = width * g.coeffs, payload = row_bytes * g.limbs, parts = all_gather ? n : 1;
     check(payload <= uint64_t(PTRDIFF_MAX) / parts, "HCG1 output size overflow");
     const uint64_t output = payload * parts;
     if (reduce) {
@@ -755,17 +892,23 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
       const auto *o = ops + 24 * rank;
       auto &operand = storage.operands[rank];
       operand = {le32(o), le32(o + 4), le64(o + 8), le64(o + 16)};
-      check_span(operand.recv_resource, operand.recv_offset, output);
-      if (broadcast && rank != g.root) {
+      const bool receives = !gather_limbs || rank == g.root;
+      uint64_t send = broadcast && rank != g.root ? 0 : payload;
+      if (gather_limbs)
+        send = row_bytes * hefra::rt::channel::gather_limb_rows(g.limbs, n, rank);
+      if (receives)
+        check_span(operand.recv_resource, operand.recv_offset, output);
+      else
+        check(!operand.recv_resource && !operand.recv_offset, "noncanonical unused HCG1 recv");
+      if (send)
+        check_span(operand.send_resource, operand.send_offset, send);
+      else
         check(!operand.send_resource && !operand.send_offset, "noncanonical unused HCG1 send");
-      } else {
-        check_span(operand.send_resource, operand.send_offset, payload);
-        // Different ranks have disjoint allocations, even for the same resource id.
-        check(operand.send_resource != operand.recv_resource ||
-                  operand.send_offset + payload <= operand.recv_offset ||
+      // Different ranks have disjoint allocations, even for the same resource id.
+      if (send && receives && operand.send_resource == operand.recv_resource)
+        check(operand.send_offset + send <= operand.recv_offset ||
                   operand.recv_offset + output <= operand.send_offset,
               "overlapping HCG1 operands");
-      }
     }
     g.operands = storage.operands.data();
   }
@@ -872,7 +1015,7 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
 }
 
 void add_section(HefraVerifiedBundle &v, const HefraBundleSection &s) {
-  check(s.kind >= HEFRA_SECTION_PLAN_INDEX && s.kind <= HEFRA_SECTION_PARAM_INDEX, "unknown TOC kind");
+  check(s.kind >= HEFRA_SECTION_PLAN_INDEX && s.kind <= HEFRA_SECTION_HOST_ELF, "unknown TOC kind");
   check(s.id != 0 && v.ordinals.emplace(s.id, uint32_t(v.sections.size())).second,
         "zero or duplicate section id");
   check(s.alignment && !(s.alignment & (s.alignment - 1)), "section alignment not a power of two");
@@ -1013,6 +1156,13 @@ extern "C" HefraStatus hefra_bundle_metadata(const HefraVerifiedBundle *bundle, 
   out->exec_meta_ids = it->second.executables.data();
   return {};
 }
+const std::vector<hefra::rt::HostImport> *hefra::rt::host_imports(const HefraVerifiedBundle &v, uint32_t id) {
+  auto it = v.meta.find(id);
+  return it == v.meta.end() || !it->second.has_host_imports ? nullptr : &it->second.host_imports;
+}
+const std::vector<hefra::rt::BufferCallSite> &hefra::rt::buffer_call_sites(const HefraVerifiedBundle &v, uint32_t id) {
+  return v.meta.at(id).buffer_sites;
+}
 const hefra::rt::CudaMetaTable *hefra::rt::cuda_meta_table(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.cuda_meta.find(id);
   return it == v.cuda_meta.end() ? nullptr : &it->second.table;
@@ -1024,6 +1174,10 @@ uint64_t hefra::rt::persistent_bytes(const HefraVerifiedBundle &v, uint32_t id) 
 const std::vector<uint64_t> *hefra::rt::physical_slot_bytes(const HefraVerifiedBundle &v, uint32_t id) {
   auto it = v.meta.find(id);
   return it == v.meta.end() || it->second.slots.empty() ? nullptr : &it->second.slots;
+}
+const std::vector<hefra::rt::OutputSpan> *hefra::rt::output_spans(const HefraVerifiedBundle &v, uint32_t id) {
+  auto it = v.meta.find(id);
+  return it == v.meta.end() || it->second.outputs.empty() ? nullptr : &it->second.outputs;
 }
 const hefra::rt::DispatchTable *hefra::rt::dispatch_table(const HefraVerifiedBundle &v, uint32_t plan_id) {
   auto it = v.dispatch_tables.find(plan_id);

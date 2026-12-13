@@ -735,12 +735,14 @@ struct TestEvent final : detail::NativeEvent {
   HefraStatus synchronize() override { return {}; }
 };
 struct TestStream final : detail::NativeStream {
+  bool fail_record = false;
   HefraStatus wait(detail::NativeEvent &e) override {
     CHECK(static_cast<TestEvent &>(e).recorded);
     return {};
   }
   HefraStatus enqueue(const QueueCallback &cb) override { return cb(this); }
   HefraStatus record(detail::NativeEvent &e) override {
+    if (fail_record) return status(HEFRA_STATUS_DEVICE_ERROR, "injected group record failure");
     static_cast<TestEvent &>(e).recorded = true;
     return {};
   }
@@ -865,7 +867,7 @@ void worker_backpressure_and_close() {
   HalRuntime rt(2);
   Device a, b;
   OK(rt.add(std::make_shared<TestBackend>(), 2, a));
-  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.add(std::make_shared<TestBackend>(), 3, b));
   OK(rt.start_cuda_workers({a, b}, true));
   std::atomic<int> groups{0};
   auto noop = [](void *) { return status(); };
@@ -874,24 +876,55 @@ void worker_backpressure_and_close() {
     auto x = submit(a, 0, previous, command(a, noop));
     auto y = submit(b, 0, previous, command(b, noop));
     std::vector<HefraFence> parts;
-    OK(rt.queue_execute_group({{a, 1, x}, {b, 1, y}}, [&, i](const auto &) {
+    OK(rt.queue_execute_group({{a, 1, x}, {b, 2, y}}, [&, i](const auto &) {
       CHECK(groups++ == i);
       return status();
     }, [] { CHECK(false); }, parts));
     OK(fence_join(parts[0], parts[1], previous));
   }
+  // Finish the pool pressure phase first. Otherwise A could pin the last
+  // group's second event and leave no slot for the admission probe below.
+  OK(rt.drain());
   Gate busy;
   auto source = submit(a, 0, previous, command(a, [&](void *) { busy.pause(); return status(); }));
   busy.arrived.wait();
   std::atomic<bool> ran{false};
   auto last = submit(b, 0, source, command(b, [&](void *) { ran = true; return status(); }));
   auto closed = std::async(std::launch::async, [&] { return rt.close(); });
+  // B's independent public lane can retire on the remaining event. Keep A
+  // blocked until close actually stops admission, not just until async starts.
+  HefraFence probe;
+  for (;;) {
+    auto st = b->queue_execute(1, {}, command(b, noop), probe);
+    if (st.code) { CHECK(st.code == HEFRA_STATUS_DEVICE_ERROR); break; }
+    OK(rt.await(probe));
+  }
+  CHECK(!ran && closed.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
   busy.open();
   OK(closed.get());
   CHECK(ran && groups == 100 && rt.pool_free() == 2);
   OK(rt.await(last));
   OK(rt.close());
   REJECT(b->queue_execute(0, {}, command(b, noop), last));
+}
+
+void worker_record_failure() {
+  HalRuntime rt(2);
+  Device a, b;
+  OK(rt.add(std::make_shared<TestBackend>(), 2, a));
+  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.start_cuda_workers({a, b}, true));
+  int submitted = 0, aborted = 0;
+  std::vector<HefraFence> parts;
+  for (bool inject : {false, true}) {
+    OK(rt.queue_execute_group({{a, 1, {}}, {b, 1, {}}}, [inject](const auto &streams) {
+      static_cast<TestStream *>(streams[1])->fail_record = inject;
+      return status();
+    }, [&] { ++aborted; }, parts, [&] { ++submitted; }));
+    if (!inject) OK(rt.drain());
+  }
+  CHECK(rt.drain().code == HEFRA_STATUS_DEVICE_ERROR);
+  CHECK(submitted == 1 && aborted == 1 && rt.pool_free() == 2);
 }
 
 void worker_failure() {
@@ -934,6 +967,7 @@ int main() {
   run("parallel_submission", parallel_submission);
   run("worker_fanout", worker_fanout);
   run("worker_backpressure_and_close", worker_backpressure_and_close);
+  run("worker_record_failure", worker_record_failure);
   run("worker_failure", worker_failure);
   run("one_event_chain", one_event_chain);
   run("per_queue_chain", [] { HalRuntime rt(1, EventPoolMode::PerQueue); per_queue_chain(rt, cpu(rt, 3)); });

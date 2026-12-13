@@ -17,8 +17,9 @@
 
 namespace {
 constexpr unsigned kRegs = 64, kFunctions = 32, kImports = 64;
-constexpr unsigned kInstructions = 8192, kFuel = 65536;
-constexpr size_t kSection = 1 << 20, kPayload = 64 << 20;
+constexpr unsigned kBufferRanks = 64; // PLAN_META logical_ranks bound, not VM register use
+constexpr unsigned kInstructions = 1u << 18, kFuel = 1u << 21;
+constexpr size_t kSection = 64u << 20, kPayload = 64u << 20;
 std::atomic<uint64_t> live{0};
 
 HefraStatus error(HefraStatusCode code, const char* message) noexcept {
@@ -101,15 +102,21 @@ Signature signature(Reader& r) {
   auto ia = r.count(kRegs), ra = r.count(kRegs), io = r.count(kRegs), ro = r.count(kRegs);
   return {ia, io, types(r, ra), types(r, ro)};
 }
-bool valid_name(const std::string& name) {
+bool valid_name(std::string_view name) {
   return !name.empty() && name.size() <= 255 &&
          std::all_of(name.begin(), name.end(), [](unsigned char c) {
            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                   c == '_' || c == '.';
          });
 }
-bool builtin(const std::string& s) {
+bool builtin(std::string_view s) {
   return s.compare(0, 4, "hal.") == 0 || s.compare(0, 6, "param.") == 0;
+}
+bool buffer_name(const char* name) {
+  return name && strnlen(name, 256) < 256 && valid_name(name) && !builtin(name);
+}
+bool buffer_dtype(uint32_t dtype) {
+  return dtype == HEFRA_DTYPE_U32 || dtype == HEFRA_DTYPE_U64;
 }
 #ifdef HEFRA_ENFORCE_SELECTED_HOST_PREFIXES
 // Generated from the selected LayerSpec extensions at build time. An empty
@@ -132,9 +139,16 @@ struct Binding {
   HefraHostFn fn;
   void* data;
 };
+struct BufferBinding {
+  uint32_t dtype;
+  HefraHostFn fn;
+  void* data;
+};
 struct Registry {
   std::mutex mutex;
   std::map<std::string, Binding> names;
+  // Same namespace and lock, but never a source of VM imports or v1 lookups.
+  std::map<std::string, BufferBinding> buffers;
 };
 Registry& registry() {
   static Registry r;
@@ -205,15 +219,24 @@ void copy_ref(HefraVmRef*& dst, HefraVmRef* src) {
 }
 struct List final : HefraVmRef {
   static void dispose(HefraVmRef* p) noexcept { delete static_cast<List*>(p); }
-  List(size_t n, uint8_t t) : HefraVmRef(HEFRA_REF_LIST, dispose), items(n), type(t) {}
+  List(size_t n, uint8_t t, const HefraBufferShard* shards = nullptr)
+      : HefraVmRef(HEFRA_REF_LIST, dispose), items(n), type(t), shards(shards) {}
   ~List() {
     for (auto* p : items)
       hefra_vm_ref_release(p);
   }
   std::vector<HefraVmRef*> items;
   uint8_t type;
+  const HefraBufferShard* const shards; // non-null only for immutable callback lists
   std::mutex lock;
 };
+struct BufferCall {
+  HefraBufferCallContext context;
+  List src, dst;
+};
+bool callback_list(const HefraVmRef* p) {
+  return p && p->destroy == List::dispose && static_cast<const List*>(p)->shards;
+}
 List& checked_list(HefraVmRef* p, int64_t index, uint8_t t) {
   require(p && p->destroy == List::dispose, "not a VM list");
   auto& l = *static_cast<List*>(p);
@@ -260,9 +283,23 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
             "invalid allowed name");
     names.emplace(allow[i]);
   }
+  require(!nlocals || locals, "missing Session bindings");
+  std::map<std::string, const hefra::rt::VmBuiltin*> required_hosts;
+  for (size_t i = 0; i < nlocals; ++i) {
+    const auto& b = locals[i];
+    require(b.name, "missing Session binding name");
+    if (b.buffer_call)
+      verify(buffer_name(b.name) && b.fn && b.inputs == 3 && !b.outputs && !b.view_inputs &&
+                 !b.view_outputs && !b.rns_dtype, "invalid Session buffer adapter");
+    if (b.rns_dtype || b.buffer_call)
+      verify(!builtin(b.name) && required_hosts.emplace(b.name, &b).second,
+             "reserved or duplicate Session host import");
+  }
   std::vector<Import> out;
-  if (!r.left)
+  if (!r.left) {
+    verify(required_hosts.empty(), "missing Session host import");
     return out;
+  }
   r.magic("HIM1");
   auto n = r.count(kImports);
   auto& reg = registry();
@@ -273,13 +310,19 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     verify(valid_name(name) && names.erase(name), "unauthorized or duplicate import");
     auto sig = signature(r);
     Binding host{};
-    if (locals && builtin(name)) {
-      auto it = std::find_if(locals, locals + nlocals, [&](const auto &b){ return name == b.name; });
-      if (it == locals + nlocals) throw error(HEFRA_STATUS_NOT_FOUND, "unknown session builtin");
-      host = {{it->inputs, it->outputs, Bytes(it->view_inputs, HEFRA_REF_HOST_VIEW),
-               Bytes(it->view_outputs, HEFRA_REF_HOST_VIEW)},
-              it->fn,
-              it->user_data};
+    const hefra::rt::VmBuiltin *local = nullptr;
+    if (auto it = required_hosts.find(name); it != required_hosts.end()) {
+      local = it->second;
+      verify(!reg.names.count(name) && (local->buffer_call || !reg.buffers.count(name)),
+             "ambiguous registered and Session host import");
+      required_hosts.erase(it);
+    } else if (locals && builtin(name)) {
+      local = std::find_if(locals, locals + nlocals, [&](const auto &b){ return name == b.name; });
+      if (local == locals + nlocals) throw error(HEFRA_STATUS_NOT_FOUND, "unknown session builtin");
+    }
+    if (local) {
+      host = {{local->inputs, local->outputs, Bytes(local->view_inputs, HEFRA_REF_HOST_VIEW),
+               Bytes(local->view_outputs, HEFRA_REF_HOST_VIEW)}, local->fn, local->user_data};
     } else {
       auto it = reg.names.find(name);
       if (it == reg.names.end()) throw error(HEFRA_STATUS_NOT_FOUND, "unregistered import");
@@ -287,7 +330,22 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     }
     verify(sig == host.sig, "import signature mismatch");
     out.push_back({std::move(host), !builtin(name), shapes(r, sig.ra), shapes(r, sig.ro)});
+    if (local && local->view_output_bytes) {
+      for (size_t j = 0; j < out.back().out.size(); ++j) {
+        const auto &view = out.back().out[j];
+        verify(view.rank == 1 && view.dtype == local->view_output_dtype && view.bytes == local->view_output_bytes[j],
+               "result view disagrees with plan output span");
+      }
+    }
+    if (local && local->rns_dtype) {
+      const auto& im = out.back();
+      const auto& a = im.in.at(0);
+      const auto& b = im.out.at(0);
+      verify(a.dtype == local->rns_dtype && a.rank == 3 && a.bytes && b.dtype == a.dtype &&
+                 b.rank == a.rank && b.dims == a.dims, "embedded host import RNS view contract mismatch");
+    }
   }
+  verify(required_hosts.empty(), "Session host binding has no corresponding HIM1 import");
   r.end();
   return out;
 }
@@ -342,6 +400,7 @@ struct HefraVmModule {
 struct HefraRuntime {
   size_t& remaining;
   std::shared_ptr<CallIdentity> id;
+  const BufferCall* buffers = nullptr;
 };
 
 HefraVmRef::HefraVmRef(HefraRefTypeId t, Destroy d) noexcept : type_id(t), destroy(d) {
@@ -352,7 +411,9 @@ HefraVmRef::HefraVmRef(HefraRefTypeId t, Destroy d) noexcept : type_id(t), destr
 HefraVmRef::~HefraVmRef() { live.fetch_sub(1, std::memory_order_relaxed); }
 extern "C" uint64_t hefra_vm_live_refs() { return live.load(std::memory_order_relaxed); }
 extern "C" void hefra_vm_ref_retain(HefraVmRef* p) {
-  if (!p)
+  // The two callback lists are scoped to a stack frame, never ref-owned.
+  // Even a linked author using the VM entry points cannot take ownership.
+  if (!p || callback_list(p))
     return;
   auto n = p->ref_count.load(std::memory_order_relaxed);
   do {
@@ -361,7 +422,7 @@ extern "C" void hefra_vm_ref_retain(HefraVmRef* p) {
   } while (!p->ref_count.compare_exchange_weak(n, n + 1, std::memory_order_relaxed));
 }
 extern "C" void hefra_vm_ref_release(HefraVmRef* p) {
-  if (p) {
+  if (p && !callback_list(p)) {
     auto old = p->ref_count.fetch_sub(1, std::memory_order_acq_rel);
     if (old <= 0)
       std::abort();
@@ -399,6 +460,8 @@ extern "C" const char* hefra_register_host_fn(const char* name, HefraHostFn fn,
       return "invalid host function ref type";
     auto& reg = registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
+    if (reg.buffers.count(name))
+      return "conflicting buffer function registration";
     auto it = reg.names.find(name);
     if (it != reg.names.end())
       return it->second.fn == fn && it->second.sig == sig
@@ -433,6 +496,41 @@ extern "C" const char* hefra_lookup_host_fn(const char* name, const HefraHostFnS
   } catch (...) {
     return "host function lookup failed";
   }
+}
+extern "C" const char* hefra_register_buffer_fn(const char* name, HefraHostFn fn, uint32_t dtype,
+                                                void* data) noexcept {
+  try {
+    if (!buffer_name(name) || !fn || !buffer_dtype(dtype))
+      return "invalid buffer function registration";
+#ifdef HEFRA_ENFORCE_SELECTED_HOST_PREFIXES
+    if (!selected_name(name))
+      return "buffer function name lacks a selected extension prefix";
+#endif
+    auto& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (reg.names.count(name))
+      return "conflicting host function registration";
+    const auto& entry = reg.buffers.emplace(name, BufferBinding{dtype, fn, data}).first->second;
+    return entry.fn == fn && entry.dtype == dtype ? nullptr : "conflicting buffer function registration";
+  } catch (...) {
+    return "could not register buffer function";
+  }
+}
+HefraStatus hefra::rt::lookup_buffer_fn(const char* name, uint32_t dtype, HefraHostFn& fn, void*& data) {
+  fn = nullptr;
+  data = nullptr;
+  return guarded([&] {
+    require(buffer_name(name) && buffer_dtype(dtype), "invalid buffer function lookup");
+    auto& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    verify(!reg.names.count(name), "host function ABI mismatch");
+    auto it = reg.buffers.find(name);
+    if (it == reg.buffers.end())
+      throw error(HEFRA_STATUS_NOT_FOUND, "unregistered buffer function");
+    verify(it->second.dtype == dtype, "buffer function dtype mismatch");
+    fn = it->second.fn;
+    data = it->second.data;
+  });
 }
 extern "C" int32_t hefra_vm_inspect_host_view(const HefraVmRef* p, HefraHostBufferView* out) {
   if (auto* v = as_view(p); v && out) {
@@ -766,6 +864,39 @@ void commit(Slots& frame, const Registers& g, Slots& results) noexcept {
   for (size_t n = 0; n < g.ro.size(); ++n)
     std::swap(frame.r[g.ro[n]], results.r[n]);
 }
+void invoke_checked(HefraHostFn fn, void* data, const HefraHostCallContext& ctx,
+                    const HefraHostCallArgs& args) {
+  HefraStatus status{};
+  status.code = HEFRA_STATUS_INTERNAL;
+  try {
+    CallScope scope(ctx.runtime->id.get());
+    fn(&ctx, &args, data, &status);
+  } catch (...) {
+    throw error(HEFRA_STATUS_INTERNAL, "host function threw across ABI");
+  }
+  status.message[sizeof(status.message) - 1] = 0;
+  uint32_t code;
+  static_assert(sizeof(code) == sizeof(status.code), "status layout");
+  std::memcpy(&code, &status.code, sizeof(code));
+  if (code > HEFRA_STATUS_INTERNAL)
+    throw error(HEFRA_STATUS_INTERNAL, "invalid import status");
+  if (code != HEFRA_STATUS_OK)
+    throw status;
+}
+int32_t get_shard(const HefraHostCallContext* ctx, const HefraVmRef* ref, uint32_t index,
+                  HefraBufferShard* out) {
+  if (!ctx || ctx->abi_version != HEFRA_BUFFER_CALL_ABI_VERSION ||
+      ctx->struct_size != sizeof(HefraBufferCallContext) || !ctx->runtime || !out)
+    return 0;
+  const auto* call = ctx->runtime->buffers;
+  if (!call || ctx != &call->context.base || (ref != &call->src && ref != &call->dst))
+    return 0;
+  const auto& list = *static_cast<const List*>(ref);
+  if (index >= list.items.size() || list.items[index] != list.shards[index].buffer)
+    return 0;
+  *out = list.shards[index];
+  return 1;
+}
 void call_host(const Import& imp, Budget& budget, const Borrowed& in, Slots& out) {
   const auto& host = imp.host;
   const auto& s = host.sig;
@@ -785,25 +916,11 @@ void call_host(const Import& imp, Budget& budget, const Borrowed& in, Slots& out
                                  allocate_view};
   const HefraHostCallArgs args{in.i.data(),  s.ia, in.r.data(),  uint32_t(s.ra.size()),
                                out.i.data(), s.io, out.r.data(), uint32_t(s.ro.size())};
-  HefraStatus status{};
-  status.code = HEFRA_STATUS_INTERNAL;
-  try {
-    CallScope scope(rt.id.get());
-    host.fn(&ctx, &args, host.data, &status);
-  } catch (...) {
-    throw error(HEFRA_STATUS_INTERNAL, "host function threw across ABI");
-  }
-  status.message[sizeof(status.message) - 1] = 0;
-  uint32_t code;
-  static_assert(sizeof(code) == sizeof(status.code), "status layout");
-  std::memcpy(&code, &status.code, sizeof(code));
-  if (code > HEFRA_STATUS_INTERNAL)
-    throw error(HEFRA_STATUS_INTERNAL, "invalid import status");
-  if (code != HEFRA_STATUS_OK)
-    throw status;
+  invoke_checked(host.fn, host.data, ctx, args);
   for (size_t j = 0; j < s.ro.size(); ++j) {
     auto* p = out.r[j];
     require(hefra_vm_ref_type_of(p) == s.ro[j], "import result type mismatch or NULL");
+    require(!callback_list(p), "borrowed buffer list cannot enter the VM");
     if (s.ro[j] == HEFRA_REF_HOST_VIEW) {
       auto* v = as_view(p);
       require(imp.out[j].matches(v) && v->desc.is_writable == 1, "output view contract mismatch");
@@ -979,6 +1096,50 @@ void run(HefraVmModule& m, unsigned fn, Budget& budget, const int64_t* integers,
 }
 } // namespace
 
+HefraStatus hefra::rt::invoke_buffer_fn(HefraHostFn fn, void* data, const HefraBufferCallContext& layout,
+                                        const HefraBufferShard* src, const HefraBufferShard* dst) {
+  return guarded([&] {
+    require(fn && src && dst && layout.ncomp && layout.ring_degree && layout.basis_count &&
+                layout.basis && layout.moduli && buffer_dtype(layout.dtype) && layout.rank_count &&
+                layout.rank_count <= kBufferRanks, "invalid buffer call layout");
+    BufferCall call{{},
+                    {layout.rank_count, HEFRA_REF_BUFFER, src},
+                    {layout.rank_count, HEFRA_REF_BUFFER, dst}};
+    bool nonempty = false;
+    for (uint32_t i = 0; i < layout.rank_count; ++i) {
+      require(src[i].logical_rank == dst[i].logical_rank &&
+                  bool(src[i].limb_count) == bool(dst[i].limb_count), "buffer call rank mismatch");
+      if (src[i].limb_count) {
+        require(src[i].buffer != dst[i].buffer, "in-place buffer call");
+        nonempty = true;
+      }
+      for (auto* list : {&call.src, &call.dst}) {
+        const auto& shard = list->shards[i];
+        require(shard.is_writable == uint32_t(list == &call.dst), "buffer call access mismatch");
+        if (!shard.limb_count) {
+          require(!shard.buffer && !shard.data && !shard.span_bytes, "invalid empty buffer shard");
+          continue;
+        }
+        require(hefra_vm_ref_type_of(shard.buffer) == HEFRA_REF_BUFFER && shard.data &&
+                    shard.limb_indices && shard.span_bytes, "invalid buffer shard");
+        // Each List temporarily owns one strong reference; neither the Session
+        // nor the callback transfers ownership. Unwinding releases partial lists.
+        copy_ref(list->items[i], const_cast<HefraVmRef*>(shard.buffer));
+      }
+    }
+    require(nonempty, "all buffer shards are empty");
+    size_t remaining = 0; // no view allocation or ref ownership API for v2
+    HefraRuntime rt{remaining, {}, &call};
+    call.context = {{HEFRA_BUFFER_CALL_ABI_VERSION, sizeof(HefraBufferCallContext), &rt,
+                     nullptr, nullptr, hefra_vm_ref_type_of, nullptr, nullptr},
+                    layout.ncomp, layout.ring_degree, layout.basis_count, layout.dtype,
+                    layout.rank_count, layout.basis, layout.moduli, get_shard};
+    HefraVmRef* refs[] = {&call.src, &call.dst};
+    const HefraHostCallArgs args{nullptr, 0, refs, 2, nullptr, 0, nullptr, 0};
+    invoke_checked(fn, data, call.context.base, args);
+  });
+}
+
 HefraStatus hefra::rt::vm_prepare(const uint8_t *code, size_t nc, const uint8_t *imports, size_t ni,
                                   const uint8_t *data, size_t nd, const char *const *allow, size_t na,
                                   const VmBuiltin *locals, size_t nlocals, HefraVmModule **out) {
@@ -1030,8 +1191,10 @@ extern "C" HefraStatus hefra_vm_execute(HefraVmModule *m, uint32_t ordinal, cons
     require((!s.ia || a.i64_args) && (!s.io || a.i64_rets) && (s.ra.empty() || a.ref_args) &&
                 (s.ro.empty() || a.ref_rets),
             "missing entry arguments or results");
-    for (size_t j = 0; j < s.ra.size(); ++j)
+    for (size_t j = 0; j < s.ra.size(); ++j) {
       require(!a.ref_args[j] || a.ref_args[j]->type_id == s.ra[j], "wrong entry ref type");
+      require(!callback_list(a.ref_args[j]), "borrowed buffer list cannot enter the VM");
+    }
     for (size_t j = 0; j < s.ro.size(); ++j)
       require(!a.ref_rets[j], "occupied entry output slot");
     std::lock_guard<std::mutex> gate(m->admission);

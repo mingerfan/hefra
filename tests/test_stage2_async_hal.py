@@ -2,6 +2,8 @@
 import os
 import unittest
 
+from hefra.stage2._native_wire import FENCE_SLOTS
+
 
 def alloc(slot):
     return (f'%s{slot} = stream.resource_alloc {{owner_device=@g, alloc_id={slot + 2}:i64, '
@@ -84,7 +86,7 @@ class AsyncHALTest(unittest.TestCase):
                         self.assertEqual(count, 2 if first == 4 else 1)
                         event = f'compute{first}'
                     edges[event] = clocks[wait]
-                    self.assertTrue(0 < signal < 64)
+                    self.assertTrue(0 < signal < FENCE_SLOTS)
                     clocks[signal] = clocks[wait] | {event}
                 self.assertEqual(edges['load4'], set())
                 self.assertEqual(edges['compute3'], {'upload', 'load4'})
@@ -151,10 +153,10 @@ class AsyncHALTest(unittest.TestCase):
         # is allowed to depend on d0 alone, NOT the most recent compute.
         ops = [alloc(0), alloc(1), load('a', 0, 0), '%ready = stream.timepoint_join(%upload, %a)',
                execute('d0', 0, 'ready', [0])]
-        for i in range(1, 101):
+        for i in range(1, FENCE_SLOTS + 1):
             ops.append(execute(f'd{i}', i, f'd{i - 1}', [0]))
-        ops += [load('b', 1, 1, 'd0'), '%both = stream.timepoint_join(%d100, %b)',
-                execute('done', 101, 'both', [1])]
+        ops += [load('b', 1, 1, 'd0'), f'%both = stream.timepoint_join(%d{FENCE_SLOTS}, %b)',
+                execute('done', FENCE_SLOTS + 1, 'both', [1])]
         _, commands, _ = self.compile(program(*ops, output='done'))
         dispatch = [c for c in commands if c[0] == 'hal.dispatch_range_async']
         b, = [c for c in commands if c[:3] == ('param.load_slot_async_on', 0, 1)]
@@ -171,7 +173,9 @@ class AsyncHALTest(unittest.TestCase):
             ops += ['%join = stream.timepoint_join(%upload,' + ','.join(f'%p{s}' for s in slots) + ')',
                     execute('done', 0, 'join', slots)]
             return program(*ops, output='done')
-        _, commands, _ = self.compile(wide(62))
-        self.assertTrue(all(0 < c[-1] < 64 for c in commands if c[0] == 'param.load_slot_async_on'))
-        with self.assertRaisesRegex(ValueError, '64-entry'):
-            self.compile(wide(63))
+        _, commands, _ = self.compile(wide(FENCE_SLOTS - 2))
+        signals = [c[-1] for c in commands if c[0] == 'param.load_slot_async_on']
+        self.assertCountEqual(signals, range(2, FENCE_SLOTS))
+        self.assertEqual(commands[-1][-1], 1)
+        with self.assertRaisesRegex(ValueError, '512-entry VM fence bank: 511 signals still live'):
+            self.compile(wide(FENCE_SLOTS - 1))

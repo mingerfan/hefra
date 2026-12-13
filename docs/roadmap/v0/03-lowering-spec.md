@@ -41,8 +41,9 @@
 - 遇到未验证分解的 `fhe.bootstrap` 或未注册非线性近似 profile，直接拒编。
 
 ### 2.2 Pass 1.1：`fhe-expand-and-inline`
-- **`fhe.nonlinear` 展开**：按 `(fn, profile, params)` 查不可变注册表，将配方实例化为有限、隔离、无副作用的纯 `fhe` SSA 子图（允许由多段 `fhe.poly_eval` 与受检基础 `fhe` 算术组成，覆盖复合 ReLU、牛顿迭代 `inv_sqrt`、缩域平方 `exp`、`silu/sign/sigmoid` 等；严禁捕获外部值、密文条件分支、递归或内嵌 `rns/flow/reinterpret_scale`）。展开时把 L0 管理的**区间前提与近似误差分析记录**锚定到真实输入/输出 SSA 边上留待 Gate 1A 核查；未知配方、重复冲突注册或残余未展开节点直接拒编；
-- `fhe.poly_eval` 按既定明文/密文乘法树展开（不凭估算深度，最终由真实展开图重新计深）；
+- **`fhe.nonlinear` 展开**：按 `(fn, profile, params)` 查不可变注册表，将配方实例化为有限、隔离、无副作用的纯 `fhe` SSA 子图（允许由多段 `fhe.poly_eval` 与受检基础 `fhe` 算术组成，例如复合 ReLU、牛顿迭代 `inv_sqrt`、缩域平方 `exp`；严禁捕获外部值、密文条件分支、递归或内嵌 `rns/flow/reinterpret_scale`）。展开时把 L0 管理的**区间前提与近似误差分析记录**锚定到真实输入/输出 SSA 边上留待 Gate 1A 核查；未知配方、重复冲突注册或残余未展开节点直接拒编；
+  - `hefra.exp@1` 和 `hefra.inv_sqrt@1` 仅接受调用方提供的 `Recipe`。区间端点须有限且 `lo < hi`，逆平方根还要求 `lo > 0`。显式选择的 `domain` 必须与配方一致，Gate 1A 要求真实输入边的参考实槽区间包含于该域。拟合、近似误差上界 `approx_error` 及依据 `evidence` 由调用方提供；编译器记录指纹并计入误差预算，不自动拟合或证明拟合质量。
+- **`fhe.poly_eval` 展开**：直接在 SSA 操作数上按既定明文/密文乘法树求值。仅在 DSL 显式选择 `normalize_domain=True` 时，追踪阶段先用 `fhe.mul_plain` 和 `fhe.add_plain` 构造 $t=\alpha x+\beta$，其中 $\alpha=2/(hi-lo)$，$\beta=-(hi+lo)/(hi-lo)$，再生成 `domain=[-1, 1]`、系数不变的 `fhe.poly_eval`。拒绝非有限系数或不可表示的仿射映射（含斜率舍入为零）。若 $\alpha=1$ 则省略乘法，若 $\beta=0$ 则省略加法；恒等映射和常数多项式不发射额外操作。非平凡乘法的层数、重缩放与明文编码误差由后续规划和 Gate 1A 按实际图计入。配方中的 `RecipeStep('poly_eval', ...)` 不隐式归一化；
 - `fhe.region` 必须同时通过 `IsolatedFromAbove` + body 递归无副作用检查，随后内联替换 `fhe.yield`；`fhe.custom_call` 在此步保持原样并校验其注册语义契约存在（v0 仍拒绝未定链的任意 `bridge_to_rns`）。
 
 ### 2.3 Pass 1.2：`fhe-level-and-scale-plan`（确定性全 DAG `binary64` 规划）
@@ -112,7 +113,10 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 ## 三、Stage 2 精确规格（单机多卡切分、N 槽判环与下降）
 
 ### 3.1 Pass 2.1 & 2.2：外部 TOML 配置注入 + 单机多卡切分（`rns → flow`）
+- **验证后的 RNS 化简**：仅在 Gate 1A 和重载 Gate 1B 之后、Flow 融合之前处理纯 SSA；不能提前删除配方的数值分析锚点。CPU 和 CUDA 共用已选的 `canonicalize` / `cse` 和死代码清理，保留外部调用。`x-x` 以及实际所选 `pt` / `coeff` 表示全零的编码可传播精确零；`raw` 路线只识别紧凑载荷全零的摘要，不读载荷猜测量化结果。不得按浮点幅度阈值剪枝，同一常量须按各自 Scale 判定。
+- **零值及挂载**：在相同多项式类型上化简加、减、乘、旋转及零输入的 KeySwitch；需要返回的零仍物化所有密文分量。精确零的 `INTT → rescale → NTT` 可改为目标基投影，保留 `ct_pack` 的输出类型和 Scale。仅为仍活跃的参数分配挂载；不同描述符共享物理内容的正确性不得依赖本化简。
 - **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；核对 `u32` 后端支持范围时必须逐个校验素数实值，严禁凭“约 30-bit”口头放行。
+- **函数返回边界**：复用 Stage 1 `interface.outputs` 与 `rns.ct`。函数可按声明顺序返回一个或多个完整密文，各项独立保留分量数、有序基、Scale 和 Keyset。Stream/HAL 对每个返回位置传递逻辑长度，将对应底层 SSA（含别名及透传输入）保活到末尾；重复位置不能因 CSE 或相同跨度而被删去。显式 host pipeline 只调用一次 FHE 入口，按原顺序返回全部密文，最后可附一个独立宿主扩展结果。
 - **三种一等公民多卡放置（规则式默认放置器 + `placement.toml` 覆盖）**：
   1. **按 Limb 切分**：把当前有序工作基 $B$ 划分为 $G$ 个互不相交的有序 `Q_slice` 分给 `@gpu0..@gpu_{G-1}`；
      - `poly_* / ntt / intt / automorphism / drop_limbs` 全本地零通信；
@@ -130,12 +134,12 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
      - **模式 B：Limb 切分 KS（输入汇聚型）**：
        - 各目标 owner 取得**所有活动 digit 的源块**，本地 `mod_up` 到自有目标并 NTT，加载 **`all_digits × local_targets`** 的 EVK；无 digit 归约；若 `P` 复制计算则零 `P` 通信，若 `P` 分片计算（显式声明 `P_local` 布局）则在 `mod_down` 前必须 `AllGather(P)` 拿齐两个分量完整的 `P` 系数余数。
   3. **按独立密文 / Batch 并行**：不同样本/独立分支按 `#hefra.device.affinity` 分配到不同卡，跨卡边插入 `flow.tensor.transfer`（按可用链接选 `p2p` 或显式 `host_staged`）。
-- **明文编码节点保留（不提前物化）**：`rns.encode_ckks` 映射为纯值语义 `flow.encode_plain`，结果携带目标多卡 `#hefra.dist.layout`（标记每张卡只需生成的 `Q_slice`）；**无需为编码新增任何跨卡 collective**（各非空切片卡独立生成本卡有序素数对应的 canonical bit-reversed NTT 明文）。
+- **存活的明文编码节点**（所选离线编码结果可缓存复用）：`rns.encode_ckks` 映射为纯值语义 `flow.encode_plain`，结果携带目标多卡 `#hefra.dist.layout`（标记每张卡只需生成的 `Q_slice`）；**无需为编码新增任何跨卡 collective**（各非空切片卡独立生成本卡有序素数对应的 canonical bit-reversed NTT 明文）。
 - **EVK 多 Span 展开**：`rns.evk_ref` 按所选 KS 模式严格展开对应的 `(digit_id, target_prime_id, comp)` 坐标与物理步长，生成多 Span 列表并合并连续段（传统前缀基自然合并为“Q 前缀 + P 尾”，非嵌套基自动兼容，严禁单一前缀假设）。
 - **重算子、外部核与 `rns.opaque_call`（路线 B）链接**：
   - `ntt/intt/mod_up/mod_down/key_switch_inner/automorphism/rescale_last` 在 GPU 上优先绑定受契约校验（含 `binding_format`）的 `flow.extern_kernel`（预编译 CUBIN），在 CPU 上绑定参考核；外部 C++ 宿主函数由独立宿主编排声明降为同步 `flow.ext_call`（注：仅加速现有 RNS 已可表达子图时直接在 Stage 2 匹配替换，无需在 `fhe` 层建黑盒）；
   - **`rns.opaque_call` 链接、审批核验与多卡逐返回值布局边界**：
-    - **链接与数值审批核验**：须在最终放置前解析并固定兼容的 CPU `.so` 或 CUDA `.cubin` provider（一律走 Dispatch ABI 的 `flow.extern_kernel`，**绝不走宿主 `flow.ext_call`**；缺失/不兼容 provider 或未启研究授权直接报硬错误）；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
+    - **链接与数值审批核验**：Stage 2 按 `(semantic_id, contract_sha256)` 逐调用点运行受信 selector。`CpuKernel` / `CudaKernel` 固定为走 Dispatch ABI 的 `flow.extern_kernel`；显式 `SyncHostFunction` 则产生 `stream.sync_host_call` → `hal.sync_host_call` → 同步 VM import。后者为一入一出同类型密文，逻辑形状 `[component][有序 basis][coefficient]`、canonical u32/u64。v1 仅限单设备完整宿主视图；v2 在 CPU 走隐式链，CUDA 在物理调度中产生一个跨 rank 的 `stream.sync_buffer_call` → `hal.sync_buffer_call`，以各 rank 的真实读写区间与完成依赖为操作数。等待上传、计算、fill、前次回调及通信的完整前沿，不等待无关参数预取；作者负责调用内传输与同步。不能隐式 gather、解密，或因设备绑定失败而改走宿主。缺失/不兼容绑定或未启研究授权直接报硬错误；同时拿实际打包的二进制字节、入口、契约/传递规则摘要、静态参数、目录、端口基/Scale、目标、`binding_format` 与算法相关 sidecar/表核对受信数值审批记录（ABI 兼容或自称不等于审批）：匹配仅解除实现一致条件（不能修复失败的调用处证明）；合法但无数值审批的研究态二进制仍允许运行，须将该调用、依赖它的输出及 Plan 总结论降为 `Unknown` 并记录于 Plan 元数据；
     - **多卡调用点的单设备前置条件**：根据每个输入端口的实际放置，检查其完整、有序的逻辑视图能否在指定执行卡上读取；每个返回值按自身类型及布局校验能否仅在该卡写入。满足则仅在该卡 dispatch 一次；否则在此调用点报错。不据 Plan 卡数拒编，也不默认 gather、拆回原布局、逐卡复制调用或退化为宿主外调。需要搬运时由调用方在黑盒之外显式安排，空分片不等于副本；不得在核内私藏跨卡通信。当前 native 导入 ABI 仅实现同类型一入一出密文。
     - **显存全账与解耦**：全部 gather 缓冲、输出/scratch/常驻表/同时读取的 EVK 槽数与 workspace 上界均入 `stream` 峰值与判环检查；后期在同一语义 ID 下补注册路线 A 的纯 `rns.*` 实现即可零改上层 FHE 源码平滑解耦并对拍。
 
@@ -157,10 +161,14 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 **当前 CUDA 异步实现（单卡可选，多卡必经）**：`compile_stage2(..., ir_dump_dir=...)` 在异步路径输出 `logical.stream.mlir`（逻辑绑定）、`scheduled.stream.mlir`（打包、物理 kernel 展开和调度后的提交）和 `scheduled.hal.mlir`。后两者是生成 VM 推理提交的依据，不是事后打印的模拟图。初始化和宿主 I/O 仍按 Session ABI 处理；物理 Stream 的 `!stream.timepoint` 入参代表输入上传完成，`timepoint_immediate` 用于不依赖上传的首次装载。单卡可用 `async_queues=True` 开启，或用 `param_copy_queue=q` 同时开启并指定支持的复制队列。
 
+- **多卡密文输出**：循环分片只是内部布局。当前将第 `i` 项（从零计）放在 `i % G`，按分量用 `gather_limbs` 将有效行重排到该设备的连续 `[ncomp,L,N]` 区间。仅 `L=1` 且所有者为 rank 0 时可直接使用已完整的结果。新空间在原 Arena 尾部按 64 字节对齐，同设备不重叠，跨设备可复用偏移；把每卡最大所需容量计入预算。收集操作在物理 Stream/HAL 上与其他操作共用依赖、通信组序号及最终 Fence；只读有效行，空发送和非根接收没有读写依赖。完成信号必须覆盖所有输出，不能靠调用方下载分片或拼接补全结果。
 - **先调度，再合批**：语义融合在物理展开之前。对每个通信组 C，按 `(rank, 根分配, 字节区间, RO/RW)` 检查实际 HDS 绑定和 HCG 收发范围。非根广播不读发送区；AllGather 写整个拼接区。扫描 C 前可独立的连续后缀和每卡 C 后至多 32 个 launch；跨过其他计算还须与其无 RAW、WAR、WAW 及槽版本冲突。遇到 fill 或下一组停止。直接复用原布局，scratch 别名不能靠改名消除。
 - **例**：A 生产发送区，U 也读该区但另写结果，B 消费接收区。P2P 提交 `A → C → U → B`，`host_staged` 提交 `A → U → C → B`。两者中 C 都只等生产前沿和上组完成，不等 U；B 等 C 及本卡计算前沿。若 U 覆盖哪怕部分发送区，则必须等 C 的**整组**完成。每个 `(rank, slot)` 的新装载等旧版本的最后实际读者，消费者等正确版本；最终 join 覆盖全部 rank、装载和通信。
 - **输入上传**：外部 `HOST_VIEW` 参数仍按“密文、rank”排列；VM 按 rank 分发，首个 `hal.upload_rank` 等待空槽 0，同 rank 后续输入按参数顺序依赖本 rank 的上次上传，不跨 rank 串接。rank 0 的尾点写槽 1，其余 rank 各自写临时槽 2，每个 rank 提交完输入就用 `hal.fence_join(1,1,2)` 折入槽 1。Join 只合并逻辑依赖，不阻塞宿主。进入物理调度时槽 1 覆盖全部输入、槽 2 可复用；参数预取仍可独立于上传。下载的同步语义不变。
-- **编码边界**：同卡仅合并没有额外 wait 且中间信号无其他用户的连续 launch。相同 SSA wait 的相邻分派若仅供同一个 join 使用，可折成一个跨 rank 的 `hal.dispatch_range_async`。预计指令压力大时共享各卡生产前沿和独立计算前沿，不把 C 与 U 串起来。HAL 按 SSA 生存期复用 Fence 槽，检查物理冲突、槽版本、通信顺序及终点覆盖；HVM1 的 64 槽、8192 条指令上限不变。
+- **编码边界**：同卡仅合并没有额外 wait 且中间信号无其他用户的连续 launch。相同 SSA wait 的相邻分派若仅供同一个 join 使用，可折成一个跨 rank 的 `hal.dispatch_range_async`。预计指令压力大时共享各卡生产前沿和独立计算前沿，不把 C 与 U 串起来。HAL 按 SSA 生存期复用每个 Session 的 512 个 Fence 槽，检查物理冲突、槽版本、通信顺序及终点覆盖。0 号槽表示空依赖或丢弃信号，1 号槽起初存上传依赖，最后存输出完成信号。最后一次读取后即可原位复用。限制的是跨 rank 同时存活的信号数（最多 511），不是累计提交数或每卡参数槽数。HVM1 仍为每类 64 个寄存器，8192 仅作调度压缩的启发式阈值；最终按整模块 262144 条实际指令验收。
+
+- **HDS1 静态调度编码**：异步 CUDA 在物理提交顺序、参数槽、rank、队列、镜像和 HCK1 ordinal 确定后，以完整 v3 记录字节为键按首次出现顺序去重。若 `32 + 唯一记录总字节 + 4 × 位置数` 比合法 v3 严格更小，或只有 v4 可容纳，则写 v4；否则保留合法 v3。两者均超限时拒编。去重不改变 HVM1 中的位置、等待和参数装载。CPU v1 与同步 CUDA v2 路线不变。格式与兼容边界见 [Runtime §1](04-runtime-spec.md)。
+- **分批独立于全表容量**：物理调度可有 2097152 个位置；每个 `hal.dispatch_range_async` 最多 262144 个位置，逐次累计记录最多 64 MiB。同卡合批达到预算时保留原 FIFO 依赖，跨卡合并会超限则保留原 join；初始化分批串接完成信号。全表的字节上限只计算实际存储的描述及索引，不能用展开后的总字节数拒绝可分批的计划。
 
 **TODO — Phase 4：调度感知的显存分配（尚未实现）**
 

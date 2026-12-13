@@ -8,11 +8,13 @@ import json
 from pathlib import Path
 from struct import Struct, iter_unpack
 
+from . import _hds
+
 HEADER = Struct('<4sHHQQII32s')
 TOC_ENTRY = Struct('<IIQQII32s')
-TABLE_HEADER = Struct('<4sIII')  # common HDS1/HCG1 prefix
+TABLE_HEADER = Struct('<4sIII')  # HCG1 header
 _KINDS = ('', 'PLAN_INDEX', 'PLAN_META', 'VM_CODE', 'IMPORTS', 'RODATA', 'EXEC_META',
-          'CPU_ELF', 'CUDA_CUBIN', 'PARAM_INDEX')
+          'CPU_ELF', 'CUDA_CUBIN', 'PARAM_INDEX', 'HOST_ELF')
 
 
 def inspect_bundle(path):
@@ -85,15 +87,30 @@ def inspect_bundle(path):
             report = dict(metadata=plan, vm_format='HVM1', executables=executions, param_index=params,
                           logical_ranks=resources.get('logical_ranks', [0]), transport=resources.get('transport'),
                           dispatch_version=None, collective_format=None, collective_groups=0)
+            if 'host_imports' in plan:
+                hosts = {}
+                records = plan['host_imports']
+                if not isinstance(records, list) or len(records) > 64:
+                    raise ValueError('invalid host binding records')
+                for record in records:
+                    symbol, entry, image = record['import'], record['entry'], record['image_id']
+                    if not isinstance(symbol, str) or not isinstance(entry, str) or symbol in hosts:
+                        raise ValueError('invalid or duplicate host binding')
+                    section(image, 'HOST_ELF')
+                    hosts[symbol] = dict(entry=entry, image_id=image)
+                report.update(host_imports=hosts, dispatch_sites=0)
+                if 'host_buffer_sites' in plan:
+                    sites = plan['host_buffer_sites']
+                    if not isinstance(sites, list) or not 1 <= len(sites) <= 8192 or not all(
+                            isinstance(s, dict) and s.get('version') == 2 and isinstance(s.get('import'), str)
+                            for s in sites):
+                        raise ValueError('invalid buffer call sites')
+                    report['buffer_calls'] = [s['import'] for s in sites]
             if 'dispatch_table_id' in plan:
                 table = section(plan['dispatch_table_id'], 'RODATA')
-                if len(table) < 24:
-                    raise ValueError('truncated HDS1 dispatch table')
-                magic, version, flags, sites = TABLE_HEADER.unpack_from(table)
-                site_limit = 262144 if version == 3 else 16384
-                if magic != b'HDS1' or version not in (1, 2, 3) or flags or not 0 < sites <= site_limit:
-                    raise ValueError('invalid HDS1 dispatch header')
-                report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites)
+                version, sites, descriptors, _ = _hds.layout(table)
+                report.update(dispatch_format='HDS1', dispatch_version=version, dispatch_sites=sites,
+                              dispatch_descriptors=descriptors, dispatch_bytes=len(table))
             if 'collective_table_id' in plan:
                 table = section(plan['collective_table_id'], 'RODATA')
                 if len(table) < TABLE_HEADER.size:

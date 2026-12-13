@@ -110,12 +110,16 @@ def _oracle(ctx, kind, bottom):
 
 def _flow_sites(s1):
     """Identify sites independently from the wire geometry, in program order."""
-    from hefra.mlir import inspect_type, ir, passmanager
+    from hefra.mlir import inspect_type, ir, passmanager, selected_components
     from hefra.stage1.native import verify_rns_artifact
     flow = verify_rns_artifact(s1).module
     sites = []
     with flow.context, ir.Location.unknown():
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse('#flow.device_affinity<@cpu, [0]>')
+        # These nonzero inputs need no constant folding. Account for the
+        # shared ct_unpack in x**4 + x before counting actual hardware sites.
+        if 'cse' in selected_components()['passes']:
+            passmanager.PassManager.parse('builtin.module(cse)').run(flow.operation)
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         fn, = (op for op in flow.body.operations if op.operation.name == 'func.func')
         for op in fn.regions[0].blocks[0].operations:

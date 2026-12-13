@@ -1,4 +1,4 @@
-"""Physical CUDA lowering of a resolved, arena-packed HAL program (HDS1 v3).
+"""Physical CUDA lowering of a resolved, arena-packed HAL program (HDS1 v3/v4).
 
 Each rank retains the *original* arena allocation/offsets. Ordinary values
 occupy a compact prefix of their logical span. Only uploaded/downloaded CTs
@@ -10,12 +10,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ._external_cuda import LinkedCudaEntry, LocalCudaCall
-from ._native_cuda_kernels import _ARITH, _ALIGN, _PERSISTENT, _Planner, _sub, plan_cuda_sites, slot_schedule
+from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _U32, _U64, _Planner, _sub,
+                                  plan_cuda_sites, slot_schedule)
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
 from ._native_schedule import pack
+from ._native_wire import FENCE_SLOTS
+from ._sync_host import HostSite
 
-_BROADCAST, _GATHER, _REDUCE = 1, 2, 3
+_BROADCAST, _GATHER, _REDUCE, _GATHER_LIMBS = 1, 2, 3, 4
 
 
 def contract_multiply_add(module):
@@ -26,16 +29,7 @@ def contract_multiply_add(module):
     live at the consumer, even when the product and add aren't adjacent.
     """
     from ._native_mlir import _block, _host, _op
-    from ..mlir import ir, passmanager, selected_components
-    passes = selected_components()['passes']
-    if {'canonicalize', 'cse'}.issubset(passes):
-        passmanager.PassManager.parse('builtin.module(canonicalize,cse)').run(module.operation)
-    else:
-        # Also support minimal wheels with no optional upstream passes. Dead
-        # pack operations don't count as uses of the arithmetic they box.
-        for view in list(_block(_host(module)).operations):
-            if view.operation.name == 'rns.ct_pack' and not list(view.result.uses):
-                view.operation.erase()
+    from ..mlir import ir
     for add in list(_block(_host(module)).operations):
         if add.operation.name != 'rns.poly_add':
             continue
@@ -84,7 +78,7 @@ class _Site:
     digit: int | None = None  # full-E digit producer (ModUp or its forward NTT)
 
 
-def _analyze(logical, kernels, sites, inputs, result, g):
+def _analyze(logical, kernels, sites, inputs, results, g):
     """Recover SSA edges before shrinking spans. Stream.pack gives whole-value
     reads/writes and closed lifetimes, so the last writer of each original
     (resource, offset, size) is the reaching definition at a read. In
@@ -94,19 +88,26 @@ def _analyze(logical, kernels, sites, inputs, result, g):
     external = set(latest.values())
     digits, nodes = {}, []
     sizes, first, last = {}, {}, {}
-    for i, (ordinal, _, _, _, _, bindings) in enumerate(sites):
-        require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
-        entry = kernels[ordinal]
-        if isinstance(entry, LinkedCudaEntry):
-            op = entry.placement
-            require(isinstance(op, LocalCudaCall) and len(bindings) == 2 and
-                    logical.length(op.port_type) == entry.byte_length, 'missing ranked CUDA port contract')
-            ins = outs = (op.port_type,)
-            route = None
-            reads, writes = (bindings[0],), (bindings[1],)
+    for i, site in enumerate(sites):
+        if isinstance(site, HostSite):
+            op, route = site, None
+            ins = outs = (site.impl.port_type,)
+            require(logical.length(ins[0]) == site.size, 'invalid buffer host port span')
+            reads, writes = ((0, logical.fmt, site.src, site.size),), ((0, logical.fmt, site.dst, site.size),)
         else:
-            op, route, reads, writes = logical.logical_ports(entry, bindings)
-            ins, outs = entry[1:3]
+            ordinal, *_, bindings = site
+            require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
+            entry = kernels[ordinal]
+            if isinstance(entry, LinkedCudaEntry):
+                op = entry.placement
+                require(isinstance(op, LocalCudaCall) and len(bindings) == 2 and
+                        logical.length(op.port_type) == entry.byte_length, 'missing ranked CUDA port contract')
+                ins = outs = (op.port_type,)
+                route = None
+                reads, writes = (bindings[0],), (bindings[1],)
+            else:
+                op, route, reads, writes = logical.logical_ports(entry, bindings)
+                ins, outs = entry[1:3]
         require(all(r[0] != 0 or _addr(r) in latest for r in reads), 'arena read without reaching definition')
         uses = tuple(latest.get(_addr(r)) for r in reads)
         defs = tuple((i, j) for j in range(len(writes)))
@@ -134,8 +135,8 @@ def _analyze(logical, kernels, sites, inputs, result, g):
             out, = defs
             digits[out] = op.name, s.digit
         nodes.append(s)
-    require(nodes and tuple(result) in latest, 'missing final CUDA result')
-    external.add(latest[tuple(result)])
+    require(nodes and results and all(tuple(v) in latest for v in results), 'missing final CUDA result')
+    external.update(latest[tuple(v)] for v in results)
     # Gather buffers live across site boundaries (including intervening
     # non-KS operations); only disjoint logical intervals may reuse bytes.
     offsets, reserved = pack(sizes, first, last)
@@ -181,12 +182,7 @@ class _Rank(_Planner):
     def ordinary(self, s, external, views, commands, aliases):
         name = s.op.name
         qs = self.basis(s.outputs[0])
-        # Unused tail rows of external results aren't part of the math, but
-        # are returned over the wire. Initialize those bytes deterministically.
-        packed = s.defs[0] in external and name == 'rns.ct_pack'
-        if packed and len(qs) < _ceil(len(self.logical.basis(s.outputs[0])), self.g):
-            r, _, off, n = self.local_span(s.writes[0], s.outputs[0], True)
-            commands.append(('fill', self.rank, r, off, n, 0))
+        # The final gather reads only active rows, never the internal padding.
         if not qs:
             return
         reads = []
@@ -235,12 +231,45 @@ class _Rank(_Planner):
 def _collective(cmds, hcg, op, root, limbs, n, mods, sends, recvs):
     bindings = []
     for rank, (src, dst) in enumerate(zip(sends, recvs, strict=True)):
-        # Non-root BROADCAST sends must be canonical (resource=offset=0).
-        used = op != _BROADCAST or rank == root
-        bindings.append((src[0] if used else 0, dst[0], src[2] if used else 0, dst[2]))
+        send = (op != _BROADCAST or rank == root) and (op != _GATHER_LIMBS or rank < limbs)
+        recv = op != _GATHER_LIMBS or rank == root
+        bindings.append((src[0] if send else 0, dst[0] if recv else 0, src[2] if send else 0, dst[2] if recv else 0))
     require(len(hcg) < 16384, 'too many HCG1 collectives')
     cmds.append(('collective', len(hcg)))
     hcg.append((op, root, limbs, n, mods, tuple(bindings)))
+
+
+def gather_results(groups, hcg, ranks, results, types, arena_bytes, degree, width):
+    """Materialize each ciphertext contiguously on one rank after its last writer.
+
+    Allocate disjoint tails above the original arena, reusing the same offsets
+    on distinct devices. The caller reserves the largest per-rank extent.
+    Each group interleaves the valid rows of one component directly into its
+    final position; there is no all-gather replica or host-side unpadding.
+    """
+    require(ranks > 1 and groups and results, 'missing ranked result producers')
+    row_bytes = degree * width
+    ends = [arena_bytes] * ranks
+    outputs = []
+    for i, ((resource, off, length), ty) in enumerate(zip(results, types, strict=True)):
+        ct = _info(ty)
+        limbs, components = len(ct['basis']), ct['ncomp']
+        require(resource == 0 and ct['kind'] == 'rns.ct' and length == limbs * components * row_bytes
+                and 0 <= off <= arena_bytes - length, 'invalid ciphertext result span')
+        root = i % ranks
+        if limbs == 1 and root == 0:
+            # All components already reside on rank zero without padding.
+            outputs.append((root, off, length))
+            continue
+        dst = (ends[root] + 63) & ~63
+        ends[root] = dst + length
+        outputs.append((root, dst, length))
+        for component in range(components):
+            source = (0, 0, off + component * _ceil(limbs, ranks) * row_bytes)
+            target = (0, 0, dst + component * limbs * row_bytes)
+            _collective(groups[-1], hcg, _GATHER_LIMBS, root, limbs, degree,
+                        (), [source] * ranks, [target] * ranks)
+    return outputs, max(ends)
 
 
 def _digit_up(s, ranks, first, gathers, cmds, hcg):
@@ -411,16 +440,25 @@ def _local_external(s, site, entry, image, ranks, host_defs, cmds):
              zip((*s.reads, *s.writes), (*s.uses, *s.defs), strict=True)]
     owner.external_site(entry, ports, image, *site[2:5])
     owner.flush(cmds)
-    if s.defs[0] in host_defs:
-        # HOST_VIEW returns a uniform padded CT on every rank. Never expose
-        # stale arena bytes on the empty ranks (including on repeated invoke).
-        for p in ranks:
-            if p is not owner:
-                r, _, off, n = p.local_span(s.writes[0], loc.port_type, True)
-                cmds.append(('fill', p.rank, r, off, n, 0))
 
 
-def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_span, fused_names=None,
+def _buffer_call(s, ranks, external, commands):
+    """Physical spans must agree with the compact cyclic site descriptor."""
+    site, ty = s.op, s.inputs[0]
+    site.src_padded, site.dst_padded = s.uses[0] in external, s.defs[0] in external
+    reads, writes = [], []
+    for p in ranks:
+        local = p.basis(ty)
+        require(local == p.logical.basis(ty)[p.rank::p.g], 'unsupported non-cyclic buffer call layout')
+        src = p.local_span(s.reads[0], ty, site.src_padded)
+        dst = p.local_span(s.writes[0], ty, site.dst_padded)
+        # The public gather consumes only valid rows; padding is never exported.
+        reads.append(src if local else (*src[:3], 0))
+        writes.append(dst if local else (*dst[:3], 0))
+    commands.append(('buffer_call', site.index, tuple(reads), tuple(writes)))
+
+
+def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
                     *, tile_mappings=None, external_images=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
 
@@ -434,21 +472,34 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     require(type(G) is int and 1 <= G <= 64, 'expected 1..64 CUDA ranks')
     if G == 1:
         # Same specialized NVPTX/static kernel selection as the v2 planner,
-        # but with rank-0 slab subviews and the v3 dispatch table capacity.
+        # but with rank-0 slab subviews and the static schedule capacity.
         rebased = []
-        for i, (*prefix, bindings) in enumerate(sites):
+        for i, site in enumerate(sites):
+            if isinstance(site, HostSite):
+                continue
+            *prefix, bindings = site
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span
                   for j, span in enumerate(bindings)]
             rebased.append((*prefix, bs))
-        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images)
-        return ([[('launch', 0, x) for x in group] for group in plan.groups],
+        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images,
+                               host_boundaries=len(rebased) != len(sites))
+        launches = iter(plan.groups)
+        groups = []
+        for site in sites:
+            if isinstance(site, HostSite):
+                fmt = _U32 if width == 4 else _U64
+                groups.append([('buffer_call', site.index, ((0, fmt, site.src, site.size),),
+                                ((0, fmt, site.dst, site.size),))])
+            else:
+                groups.append([('launch', 0, x) for x in next(launches)])
+        return (groups,
                 [('launch', 0, x) for x in plan.init], plan.workspace_bytes, plan.persistent_bytes, [])
 
     images = dict(external_images or {})
     require(images.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)},
             'invalid ranked external CUDA image mapping')
     logical = _Planner(ctx, width, v3=True)
-    nodes, external, first, gathers, reserved = _analyze(logical, kernels, sites, input_spans, result_span, G)
+    nodes, external, first, gathers, reserved = _analyze(logical, kernels, sites, input_spans, result_spans, G)
     tiles, skip, exports = {}, set(), {}
     if tile_mappings is not None:
         tiles, skip, exports, reserved = _plaintext_tiles(nodes, logical, G, param_views, tile_mappings, reserved)
@@ -459,7 +510,9 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         cmds = []
         for p in ranks:
             p.scratch.end = reserved  # site-local scratch cannot clobber a live gather
-        if isinstance(s.op, LocalCudaCall):
+        if isinstance(s.op, HostSite):
+            _buffer_call(s, ranks, external, cmds)
+        elif isinstance(s.op, LocalCudaCall):
             site = sites[s.index]
             ordinal = site[0]
             _local_external(s, site, kernels[ordinal], images[ordinal], ranks, external, cmds)
@@ -507,13 +560,16 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
 def _physical_slots(readers, params, target, num_slots):
     """Separate EVK cache and ping-pong weight slots unless the caller caps the pool."""
     require(num_slots is None or type(num_slots) is int and num_slots >= 1, 'slot count must be positive')
-    groups = [(lambda p: True, min(num_slots, 61))] if num_slots is not None else []
     if num_slots is None:
         max_key = max((p['byte_length'] for p in params if p['scope'] == 'evk'), default=1)
-        # Leave room in the 64-element fence bank for two slab slots, the
-        # compute chain, a scratch fence for cross-rank joins, and fence zero.
+        # Keep the default per-rank EVK cache and VRAM budget unchanged when
+        # the session-wide fence bank grows.
         keys = max(2, min(59, target.limits.memory_bytes // (4 * max_key)))
         groups = [(lambda p: p['scope'] == 'evk', keys), (lambda p: p['scope'] != 'evk', 2)]
+    else:
+        # Leave room for zero, compute and a join. This per-rank heuristic
+        # cannot bound cross-rank prefetches; HAL checks actual live signals.
+        groups = [(lambda p: True, min(num_slots, FENCE_SLOTS - 3))]
     caps, mappings = [], [{} for _ in readers]
     for predicate, limit in groups:
         filtered = [tuple(p for p in row if predicate(params[p])) for row in readers]
@@ -533,6 +589,9 @@ def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
         if command == 'param.load_slot':
             param, slot = args
             resident[2 + slot] = param
+        elif command == 'sync.buffers':
+            require(args == [len(operands)] and isinstance(sites[args[0]], HostSite), 'invalid buffer call order')
+            operands.append({})
         else:
             require(command == 'hal.dispatch' and args == [len(operands)], 'invalid CUDA submission order')
             operands.append({j: resident[r] for j, (r, *_) in enumerate(sites[args[0]][-1]) if r >= 2})

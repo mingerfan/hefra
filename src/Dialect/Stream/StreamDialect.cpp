@@ -217,7 +217,7 @@ LogicalResult CmdCollectiveOp::verify() {
     return emitOpError(
         "requires one send, receive, wait and completion per rank");
   StringRef op = getOp();
-  if (op != "broadcast" && op != "all_gather" && op != "p2p" &&
+  if (op != "broadcast" && op != "all_gather" && op != "gather_limbs" && op != "p2p" &&
       op != "all_reduce_mod" && op != "reduce_scatter_mod")
     return emitOpError("unknown collective kind: ") << op;
   return success();

@@ -100,7 +100,7 @@ LogicalResult ChannelCollectiveGroupOp::verify() {
       getSends().size() != n || getRecvs().size() != n ||
       getWaits().size() != n)
     return emitOpError("expected one send, receive, wait and signal per rank");
-  if (!llvm::is_contained({"all_gather", "broadcast", "p2p", "all_reduce_mod",
+  if (!llvm::is_contained({"all_gather", "gather_limbs", "broadcast", "p2p", "all_reduce_mod",
                            "reduce_scatter_mod"},
                           getOp()) ||
       getElemFormat().empty())

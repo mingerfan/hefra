@@ -21,7 +21,7 @@ from time import perf_counter
 DEFAULT_CUDA_TARGET = Path(__file__).resolve().parents[1] / 'targets' / '1x_a800_pcie.toml'
 FORMATS = {'single': 'canonical_u64_le', 'dual': 'canonical_u32_le'}
 # Independent deployment policies, never inferred from HIM1 imports.
-CPU_BUILTINS = ('hal.upload', 'hal.download_like', 'hal.fill', 'hal.copy', 'param.load',
+CPU_BUILTINS = ('hal.upload', 'hal.download_like', 'hal.download_results', 'hal.fill', 'hal.copy', 'param.load',
                 'hal.dispatch', 'hal.dispatch_c1', 'hal.dispatch_c2', 'hal.dispatch_c3',
                 'hal.dispatch_c4', 'hal.dispatch_range')
 
@@ -124,9 +124,9 @@ def _stage2(cache, s1, root_digest, ctx, backend, query, fmt, ids, fuse, options
         # An installed compiler wheel need not have a checkout next to stage2/native.py.
         sdk = options.get('kernel_dir') or os.getenv('HEFRA_CUDA_KERNEL_DIR') or DEFAULT_CUDA_TARGET.parents[1] / 'runtime/cuda'
         options = dict(options, kernel_dir=Path(sdk).resolve())
-    # The wire ABI didn't change, but older CUDA bundles chain every rank's
-    # upload through one fence instead of joining independent rank tails.
-    schema = 'benchmark-stage2-cuda-v3' if backend == 'cuda' else 'benchmark-stage2-v1'
+    # Both the indexed HDS1 writer and the rank-local upload changes used
+    # v3 independently. Re-emit CUDA plans with both optimizations.
+    schema = 'benchmark-stage2-cuda-v4' if backend == 'cuda' else 'benchmark-stage2-v1'
     key = _key(schema, root_digest, backend, query.fingerprint if query else None,
                fmt, ids, fuse, options, platform.machine(), os.getenv('HEFRA_PROFILE'),
                backend == 'cuda' and mlir.has_nvptx_codegen())
@@ -252,7 +252,8 @@ def format_metrics(info, compile_s, meta):
     fields = ('reserved_vram_bytes', 'h2d_bytes', 'd2h_bytes', 'collective_p2p_bytes',
               'collective_d2h_bytes', 'collective_h2d_bytes')
     return ' '.join([*(f'{k}={meta[k]}' for k in ('target', 'ranks', 'transport', 'catalog')),
-                     f'compile_s={compile_s:.3f}', f'steady_exec_ms={info.invocation_wall_ns / 1e6:.3f}',
+                     f'compile_s={compile_s:.3f}', f'steady_exec_ms={info.execution_ns / 1e6:.3f}',
+                     f'end_to_end_ms={info.end_to_end_ns / 1e6:.3f}',
                      *(f'{k}={getattr(info, k)}' for k in fields)])
 
 
@@ -339,7 +340,7 @@ def publish_wire(root, bundle, store, mount_paths, fmt, *, regenerate=False, cas
         _link_or_copy(store / 'manifest.json', dest / 'params' / 'manifest.json')
     catalog.write_bytes(data)
     mounts = []
-    for e in entries:
+    for e, ordinal in zip(entries, ordinals, strict=True):
         scope, key = identity = e['scope'], e['content_id']
         source = Path(mount_paths.get(identity, store / scope / (key + '.bin')))
         if source.stat().st_size != int(e['byte_length']):
@@ -354,12 +355,12 @@ def publish_wire(root, bundle, store, mount_paths, fmt, *, regenerate=False, cas
             else:
                 rel = Path('params') / scope / (key + '.bin')
                 _link_or_copy(source, root / rel)
-        mounts.append([str(rel), ordinals[identity], rt.wire.binding_format(e, fmt)])
+        mounts.append([str(rel), ordinal, rt.wire.binding_format(e, fmt)])
     roots = [int(res[k]) for k in ('arena_bytes', 'workspace_bytes', 'persistent_bytes')]
     return dict(bundle=str(bundle.relative_to(root)), bundle_sha256=sha256(image).hexdigest(),
                 catalog=str(catalog.relative_to(root)), mounts=mounts, export_ordinal=1-image[off+5],
                 root_bytes=roots + list(map(int, res['slot_bytes'])), logical_ranks=res.get('logical_ranks', [0]),
-                ranks=len(res.get('logical_ranks', [0])),
+                ranks=len(res.get('logical_ranks', [0])), output_spans=res.get('output_spans', []),
                 transport={None: 0, 'host_staged': 1, 'p2p': 2}[res.get('transport')], target_sm=res['target_sm'])
 
 
@@ -427,7 +428,7 @@ def run_compiled(args, suite, slots, models, samples, publish=None):
         traffic_keys = ('h2d_bytes', 'd2h_bytes', 'collective_p2p_bytes', 'collective_d2h_bytes', 'collective_h2d_bytes')
         traffic = dict.fromkeys(traffic_keys, 0)
         peak = poly_agreement = exact_agreement = 0
-        worst = elapsed = 0.
+        worst = elapsed = end_to_end = 0.
         for j, (slots_in, refs, exact_top1) in enumerate(samples):
             for i, (s, ref) in enumerate(zip(prepared, refs, strict=True)):
                 # Initial encryption, or host refresh from the ACTUAL previous segment output.
@@ -438,7 +439,8 @@ def run_compiled(args, suite, slots, models, samples, publish=None):
                 if not np.isfinite(error):
                     raise ValueError(f'{meta["name"]}: nonfinite CKKS error')
                 worst = max(worst, error)
-                elapsed += info.invocation_wall_ns / 1e6
+                elapsed += info.execution_ns / 1e6
+                end_to_end += info.end_to_end_ns / 1e6
                 peak = max(peak, info.reserved_vram_bytes)
                 for k in traffic:
                     traffic[k] += getattr(info, k)
@@ -454,7 +456,8 @@ def run_compiled(args, suite, slots, models, samples, publish=None):
         if suite == 'b3':
             n = len(samples)
             totals = ' '.join(f'{k}={v/n:.0f}' for k, v in traffic.items())
-            print(f'B3 aggregate: steady_exec_ms={elapsed/n:.3f} reserved_vram_bytes={peak} {totals} '
+            print(f'B3 aggregate: steady_exec_ms={elapsed/n:.3f} end_to_end_ms={end_to_end/n:.3f} '
+                  f'reserved_vram_bytes={peak} {totals} '
                   f'max_abs_error={worst:.3e} poly_top1_agreement={poly_agreement}/{n} '
                   f'exact_relu_top1_agreement={exact_agreement}/{n}')
         return int(not (worst < 1e-7 and (suite != 'b3' or poly_agreement == len(samples))))
