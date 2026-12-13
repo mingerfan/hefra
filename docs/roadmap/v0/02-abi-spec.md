@@ -163,7 +163,7 @@ typedef struct HefraCudaKernelMeta {
 
 ## 二、Host Function Call ABI 规格
 
-VM 的 `vm.call.import`（涵盖内置 `@hal.*`、`@param.*` 与扩展 `@ext_*`、`@bench_*`）全部走这一套唯一 C ABI。**v0 严格禁用异步用户外调**（用户函数不得获取 stream、设备指针或 fence，也不得保存 `HostView` 供后台线程使用）。
+VM 的 `vm.call.import`（涵盖内置 `@hal.*`、`@param.*` 与扩展 `@ext_*`、`@bench_*`）全部走这一套唯一 C ABI。**严格禁用异步用户外调**。不得保存借用资源供返回后使用。普通宿主视图不暴露设备指针；只有下述受限 v2 入口可在同步调用期间借用设备地址和上下文，不暴露 Hefra 的 stream 或 fence。
 
 ### 2.1 状态码、原子引用头与宿主张量视图
 
@@ -285,17 +285,19 @@ typedef void (*HefraHostFn)(
 #endif
 ```
 
-**Stage 2 研究态密文宿主导入**也遵循上述同步签名。独立部署的宿主 `.so` 在包内作为 `HOST_ELF`，通过 `hefra_host_executable_query_v1` 导出 `HefraHostExportTable`（`include/hefra/ExtFunc.h`），不复用 CPU dispatch 查询表。Plan 将 VM import 显式绑定到镜像和镜像内的入口；运行时须独立批准 bundle 哈希、研究授权与导入名。预注册实现则必须已存在于同一 runtime 的注册表中；不从作者路径加载函数。详见 [Stage 2 API 示例](../../external-kernels.md#explicit-synchronous-host-implementation)。
+**Stage 2 研究态密文宿主导入**也遵循上述同步签名。独立部署的宿主 `.so` 在包内作为 `HOST_ELF`，通过唯一的 `hefra_host_executable_query_v1` 或 `hefra_host_executable_query_v2` 导出 `HefraHostExportTable`（`include/hefra/ExtFunc.h`），不复用 CPU dispatch 查询表。Plan 将 VM import 显式绑定到镜像和镜像内的入口；运行时须独立批准 bundle 哈希、研究授权与导入名。预注册实现则必须已存在于同一 runtime 的注册表中；不从作者路径加载函数。详见 [Stage 2 API 示例](../../external-kernels.md#explicit-synchronous-host-implementation)。
+
+**v2 借用例外**：Session 适配器的 HIM1 签名为 `(i64 site, i64 wait, i64 signal) -> ()`，仅限显式绑定并授权的用户 import；这是调度参数，不透传给作者。适配器等待后调用一次 `HefraHostFn`，其 `HefraBufferCallContext` 以 v1 context 为首成员并声明版本 2 和完整大小。作者签名为 `(LIST<BUFFER> src, LIST<BUFFER> dst) -> ()`，零整数、零返回引用，只有预分配的 dst 有效区域可写。列表仅在适配器内构造，不成为可保存、修改或返回的字节码寄存器。v2 使用 `hefra_register_buffer_fn` 或嵌入镜像，不放宽普通注册入口。布局、空 rank、借用规则与完成责任见[作者契约](../../black-box-author.md)。
 
 ### 2.3 `OP_CALL_IMPORT` 的 Gather / Commit 原子所有权协议
 
 VM 执行一次外部调用严格分 **3 步**（杜绝 `in == out` 同槽踩踏、重复引用泄漏和异常双释）：
 1. **Gather（不写原帧）**：校验源/目标寄存器索引、返回目标槽互不重复；把非连续寄存器 gather 到局部 scratch `i64_args/ref_args`（输入 ref 为借用，原帧在整个调用期间保活）；独立输出 scratch `tmp_ref_rets[]` 清零，`status.code` 初始化为非 OK。
-2. **Call & Validate**：调用 `fn(&ctx, &args, user_data, &status)`；若 `status.code == HEFRA_STATUS_OK`，再逐项验证每个 `tmp_ref_rets[j]` 的非空性、`type_id`、以及若是 `HOST_VIEW` 则核验 `dtype/shape/byte_length/writable`。用户外调必须只读输入、产生新拥有的输出，失败不得留下半写入输入。
+2. **Call & Validate**：调用 `fn(&ctx, &args, user_data, &status)`；若 `status.code == HEFRA_STATUS_OK`，再逐项验证每个 `tmp_ref_rets[j]` 的非空性、`type_id`、以及若是 `HOST_VIEW` 则核验 `dtype/shape/byte_length/writable`。用户外调必须只读输入；返回的引用须为新拥有的输出。v2 无返回槽，失败不发布目的缓冲区。
 3. **Commit or Rollback**：
    - 全部验证通过：无失败地把 `tmp_ref_rets[j]` move 进帧目标槽，**随后**对被覆盖的旧槽引用执行 `ref_release`；
    - 任一步失败：释放全部非空 `tmp_ref_rets[j]`，原帧保持不变，转入 VM 错误退栈。
-4. **同步 D2H / 异步 H2D 保活边界**：用户外调前，编译器保证输入已完成 **D2H 且 `fence_await` 就绪**；调用返回的输出 `HostView` 若被下游异步 H2D 传回 GPU，其存储必须挂载到该 H2D 的在途完成票据上，**保活至 H2D 完成**而非宿主函数返回。
+4. **仅限 v1 设备与宿主视图之间的传输**：用户外调前，编译器保证输入已完成 **D2H 且 `fence_await` 就绪**；调用返回的输出 `HostView` 若被下游异步 H2D 传回 GPU，其存储必须挂载到该 H2D 的在途完成票据上，**保活至 H2D 完成**而非宿主函数返回。
 
 ---
 

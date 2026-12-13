@@ -58,8 +58,8 @@ compile_stage2_cuda('model.s1', 'model.cuda.hefra', hw_query='targets/1x_a800_pc
   Supply the grid, up to four u64 constants and any dynamic shared-memory size
   for each call. The link step audits the CUBIN and sidecar against the target;
   it does not invoke nvcc on the provider. Other built-in kernels in the same
-  Plan still use their usual offline compilation path. Single-device imports
-  currently use the single-queue path.
+  Plan still use their usual offline compilation path. Device-only single-GPU
+  external Plans use the single-queue path.
 
 ## Multi-GPU Plans: check placement, do not change it
 
@@ -110,6 +110,31 @@ compile_stage2_cuda('model.s1', 'model.host.hefra', hw_query='targets/1x_a800_pc
                     kernel_bindings={key: on_host}, allow_research=True)
 ```
 
+### Borrowed buffers (new implementations)
+
+Read the [black-box author contract](black-box-author.md) and the
+[standalone C example](../tests/fixtures/sync_host_buffers.c). The Python
+selector above is unchanged. The ELF must expose exactly one host query;
+`hefra_host_executable_query_v2` selects borrowed buffers without executing
+any author code at compile time. No `abi` or placement flag is required.
+
+- One callback per site, with **two immutable lists of borrowed buffers**:
+  read-only source and preallocated destination, in Plan rank order. CPU and
+  single-GPU lists have one element. The author uses `get_shard` for native
+  addresses, contexts, limb indices, byte strides and empty ranks. The input
+  and output can have different physical strides even at the same site.
+- Hefra waits for the scheduled dependencies and resumes only on synchronous
+  success. The author owns **all transfers inside the operation**, including
+  any desired gathering, and must finish all work before returning, even on
+  error. No extra framework transfer is inserted at this boundary. CUDA uses
+  the physical queue schedule; do not force `async_queues=False`.
+- The new alternative to embedding code is `SyncHostFunction.registered(...)`
+  with the same `symbol`, `residue_format`, `basis` and `shape`, paired with
+  `hefra_register_buffer_fn` in the serving runtime. Registration is not
+  authorization. A Plan may not mix legacy view and borrowed buffer sites.
+
+### Legacy host views
+
 - The ELF exposes `hefra_host_executable_query_v1` from [ExtFunc.h](../include/hefra/ExtFunc.h).
   Its `entry_name` resolves **within that image**; `symbol` names the import in
   the deployment allowlist. Use a distinct symbol for a different implementation
@@ -135,7 +160,7 @@ compile_stage2_cuda('model.s1', 'model.host.hefra', hw_query='targets/1x_a800_pc
 The Plan contains the actual selected kernel bytes, image-local entry references,
 launch geometry and resource bindings. It contains no author path or selector.
 Same bytes via two paths occupy one image section; different images can both
-export `run`. Two calls to the same implementation still produce two dispatches.
+export `run`. Two sites using one implementation still produce two calls.
 A fresh compile of a black-box `.s1` without a matching selector fails, even if
 some other model with the same logical ID has previously been compiled.
 
@@ -143,5 +168,6 @@ A binary digest identifies bytes; it does **not** establish semantic correctness
 or trust. Research Plans retain the `Unknown` numerical status. At deployment,
 use the usual independently approved bundle digest and import allowlist **and**
 explicitly pass `allow_research=True` to the Python runner, or use `hefra run
---allow-research`. No original `.so`, `.cubin`, sidecar, selector or compiler
-is needed to execute the bundle. Native images run as trusted code.
+--allow-research`. Embedded images need no original `.so`, `.cubin`, sidecar,
+selector or compiler at execution. Pre-registered code must be provided by the
+serving process. Native images run as trusted code.

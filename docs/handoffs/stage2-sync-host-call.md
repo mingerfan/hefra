@@ -1,16 +1,48 @@
-# 设计交接：为 FHE 黑盒显式选择同步宿主实现
+# Stage 2 同步宿主调用：实现与验收
 
-单设备实现与可用接口见 [external-kernels.md](../external-kernels.md#explicit-synchronous-host-implementation)。回归入口：`HEFRA_TEST_NATIVE=1 python -m pytest -q tests/test_stage2_sync_host.py`；另在可见 V100/A800、具备对应 SM 离线工具链时，设 `HEFRA_TEST_CUDA_STAGE2=1` 和 `HEFRA_RUNTIME_LIB` 指向启用 CUDA 的 standalone runtime 以运行真机用例。C++ 运行时的 `test_session_host` 单独检查授权在加载 DSO 之前完成。当前不实现分片宿主 ABI。
+作者先看[黑盒作者契约](../black-box-author.md)和[绑定示例](../external-kernels.md#explicit-synchronous-host-implementation)。本页供修改编译器或 Runtime 时定位依赖和复现实验。实现基线为 `02ca4c4`，借用 ABI、Session、物理调度、Stage 2 和验收套件分别见 `5d1c43e`、`1b1c54d`、`172b2c5`、`ba155ff`、`1e39146`。
 
-以下为原始设计约束。
+## 代码路径
 
-起点：从包含提交 `27ab653` 的 `main` 创建新分支和独立工作区。保持 Stage 1 的 `fhe.custom_call → rns.opaque_call` 与硬件无关；不要修改 `main`。第 1 步的设备路径已实现：多卡 Plan 逐调用点核验端口放置，设备核仅在指定卡执行一次。**放置失败必须原样报错，不能转为 host call**。现有导入 ABI 是一入一出同类型密文，并非任意 `rns.poly` 接口。
+1. `python-core/stage2/_native_external.py` 按 `.s1` 原有 `(semantic_id, contract_sha256)` 调 selector，分别处理 `CpuKernel`、`CudaKernel` 和 `SyncHostFunction`。不因设备放置失败改选宿主。`_native_cpu_image.py` 只检查动态符号和 ELF 依赖，不 `dlopen`。v1 继续传递完整宿主视图，v2 使用借用 Buffer。预注册 v2 用 `SyncHostFunction.registered`，无需加载作者代码才能决定编译路径。
+2. 逻辑 `stream.sync_host_call` / `hal.sync_host_call` 保留非原位读写和闭区间生命周期。`_native_vm.py` 在 CPU 上沿用隐式队列链。CUDA 走 `_native_multigpu.py` 和 `_native_async_{schedule,stream,hal}.py`：按 reaching definition 区分公开 I/O 与紧凑中间结果，短分片公开输出先清零；每站点一个 `stream.sync_buffer_call` → `hal.sync_buffer_call`，不是 HDS dispatch 或 HCG collective。
+3. 等待前沿覆盖所有 rank 的上传、计算、fill、前次调用和在途 collective 的发送与接收，包括 Arena 复用的远端读。该边界保守地汇合计算与通信，不对无关的参数预取做全局 drain。`native.py::_link_async_schedule` 复核各 rank 的物理区间。`_native_emit.py` 将实现绑定与逐站点布局分别写入 `host_imports` 和 `host_buffer_sites`。纯宿主计划无需 HDS 或占位镜像。
+4. `runtime/src/bundle.cpp` 校验元数据；`c_api.cpp` 按实际部署 UUID 和预留根资源创建 HAL subspan。Session 导入 `(site, wait, signal)` 只负责授权范围内的绑定和执行；CPU 用 `(site, 0, 0)`。`vm.cpp::invoke_buffer_fn` 在依赖完成后创建两份真正的 VM `List<Buffer>`，只借给本次 `HefraHostFn`，不允许任意 VM 字节码传入、替换或保存列表。作者返回成功才发布完成信号。引用计数保证分配存活，防止覆盖依赖的是排程而非引用计数。
+5. 保留独立摘要、研究授权、逐名 allowlist 和 `Unknown`。`inspect_bundle` 在 `plans[id].buffer_calls` 列出调用序列，`metadata.host_buffer_sites` 提供详细布局；镜像按字节去重，不按 symbol 合并调用点。公共 `HOST_VIEW` I/O 与顶层 f64 宿主编排不变。
 
-建议从最窄的闭环做起：
+## 复现
 
-1. 在 `python-core/stage2/_native_external.py` 的 selector 返回值中增加独立的同步宿主实现类型（例如 `SyncHostFunction`，名字未定）。它与 `CpuKernel`、`CudaKernel` 并列，不根据 `.so` 后缀或设备布局猜 ABI。先定义一入一出 RNS 端口需要的 dtype、形状、有序 basis、component/分片顺序和输出布局。主机拿到的是 canonical u32/u64 余数，不是解密后的明文。
-2. 阅读 `python-core/stage2/{_native_host,_native_vm,_native_stream}.py` 与 `docs/roadmap/v0/{02-abi-spec,03-lowering-spec}.md`。现有 `host.ext_call` 属于顶层宿主编排，native 接口只接一维 f64；不要直接掏空它的类型检查。为函数体内的显式宿主调用切分设备命令序列：所需 D2H 完成并 await → 带契约的同步 host import → 验证返回视图 → 下游若需要则 H2D，保活到传输完成。宿主函数不能获取 Hefra 的 stream、device pointer 或 fence。若声明接收分片，按声明分别传视图，不擅自拼接。
-3. 先用已注册的测试宿主函数验证编排，再明确部署方案。**预注册回调不等于完成作者二进制的独立部署**。正式支持作者构建的 `.so` 时，要设计包内宿主镜像与导出绑定，和 CPU Dispatch ABI 区分；检查 `runtime/include/hefra_rt/{runtime,vm}.h` 的函数签名及导入授权。不得重新依赖作者 Python、原始 `.so` 路径、sidecar 或扫描目录。保持 bundle 哈希固定、独立 allowlist、研究授权和 Unknown 状态。
-4. 验收：同一 `.s1` 显式选设备或宿主，产物调用路径可区分；错误的设备绑定不进入宿主函数；覆盖错误的宿主签名/分片/返回类型、授权拒绝，以及删除作者文件后的全新进程。用数值对拍、实际调用次数及跨调用依赖一起验证，避免只测输出形状。
+```bash
+cmake -S runtime -B build/rt -DCMAKE_BUILD_TYPE=Release
+cmake --build build/rt -j4
+ctest --test-dir build/rt --output-on-failure
+HEFRA_TEST_NATIVE=1 python -m pytest -q tests/test_stage2*.py tests/test_abi_layout.py tests/test_packaging.py
+python scripts/build_wheel.py --verify
+```
 
-这项设计改变现行「Route B 只能走 Dispatch」规格，实施时同步更新规格与回归；不要顺带开启任意异步宿主外调或隐式解密。
+离线导出需要支持目标 SM 的 `nvcc` 和 Driver API 的头文件及链接 stub。必要时指定 `HEFRA_NVCC`、`HEFRA_PTXAS`、`CUDA_HOME`。不要让编译机的新版工具链生成部署驱动不能加载的镜像。下例输出目录必须为空：
+
+```bash
+HEFRA_TEST_NATIVE=1 python tests/test_stage2_sync_host_buffers.py --export pack --sm 70 --ranks 2 --preregister --p2p
+# 8 卡改为 --sm 80 --ranks 8；无全互联 peer access 时去掉 --p2p，不冒充已验收。
+# 将可信的 pack 和 standalone runtime 源码分别送到目标机，在分配的 GPU 内：
+cmake -S runtime -B build -DHEFRA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j8
+ctest --test-dir build --output-on-failure
+python3 -IS pack/_sync_host_buffers_runner.py --verify pack --runtime-lib build/libhefra_runtime.so --repeat 5
+```
+
+`--preregister` 额外生成一个 `registered.so`，只用于预注册用例。嵌入用例不使用该文件，默认导出也不包含任何独立作者镜像。独立 runner 使用标准库并复用 `test_m2_multigpu_golden.py` 的 ctypes 声明，不导入 Hefra 编译器、pytest 或 oracle 包。
+
+## 真机记录
+
+| 环境 | 验收内容 | 结果 |
+|---|---|---|
+| `188Server`，V100 SM70 | 以完整 UUID 限定物理卡 1、2，单卡另用物理卡 2，未使用物理卡 0 | CUDA CTest 10/10；单卡 5 例，双卡 6 例及反向 UUID 全通过 |
+| `A800_XN`，A800 SM80 | Slurm `dzagexclu12`，`--gres=gpu:8`，`gpu9`，作业 `6902202` | `COMPLETED`，CUDA CTest 10/10；8 卡 6 例及反向 UUID 全通过 |
+
+每种绑定在同一 Session 用变化的输入执行 6 次。双卡 u64 为 3 个 limb，八卡 u64/u32 分别为 9/10 个 limb；另有单 limb 空 rank。逐字比较回调实际输入、跨 limb 整数 oracle、所有公开输出及 padding。连续两站点共观察 12 次调用，单站点 6 次，与卡数无关。`rescale-p2p` 验证两个真实广播、有非零 P2P 字节、回调输入正确且后续加法正确。额外一次故障注入只进入第一站点，后继 dispatch 与下载均未发生，Session 被隔离，关闭后无存活分配。
+
+测试作者自行通过 CUDA Driver API 中转有效行；这不是零拷贝性能测试。框架的 H2D/D2H 计数仅有公开 I/O。另用同一 `.s1` 在 V100 对比设备→设备、旧视图→旧视图、设备→旧视图、设备→借用、借用→设备，实际宿主调用数分别为 0/2/1/1/1。该例公开 I/O 每向 384 字节；旧视图混合路径为 768 字节，借用混合路径仍为 384 字节。还用构建的 wheel 和独立 CUDA Runtime 复测了双卡公开 Python runner 自动识别环度数。
+
+验收用的静态 CUDA 核采用 CUDA 12.2 编译 PTX，12.9 `ptxas` 离线汇编；本机 CUDA 13.5 的 SM80 镜像曾在该 A800 驱动上报 `CUDA_ERROR_INVALID_IMAGE`，不是加载失败后自动降级。测试不覆盖跨进程、异构放置、异步作者返回或非 CUDA 硬件。
