@@ -7,8 +7,10 @@
 #endif
 #ifdef __cplusplus
 #define HEFRA_STATIC_ASSERT static_assert
+#define HEFRA_RT_NOEXCEPT noexcept
 #else
 #define HEFRA_STATIC_ASSERT _Static_assert
+#define HEFRA_RT_NOEXCEPT
 #endif
 /* Use the identical SDK declarations if building a host extension. The
  * standalone runtime needs neither an SDK checkout nor a compiler install. */
@@ -101,6 +103,51 @@ typedef struct HefraHostExportTable {
 typedef const HefraHostExportTable *(*HefraHostQueryLibraryFn)(void);
 const HefraHostExportTable *hefra_host_executable_query_v1(void);
 #endif
+#ifndef HEFRA_BUFFER_CALL_ABI_VERSION
+/* V2 uses the same export table with version 2, reserved=0, U32/U64 dtype
+ * and signature {0, 2, [LIST, LIST], 0, 0, NULL}. */
+#define HEFRA_BUFFER_CALL_ABI_VERSION 2u
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL "hefra_host_executable_query_v2"
+const HefraHostExportTable *hefra_host_executable_query_v2(void);
+#define HEFRA_BUFFER_CPU 1u
+#define HEFRA_BUFFER_CUDA 2u
+/* data already includes the offset. CPU address or CUDA device address in
+ * the borrowed CUcontext; logical_rank is not a physical device ordinal.
+ * For component c and local limb j, only ring_degree residues at byte offset
+ * c*component_stride_bytes + j*limb_stride_bytes are valid, never padding.
+ * limb_indices[j] indexes basis (call-local IDs) and moduli (arithmetic
+ * moduli). Empty ranks have NULL buffer/data and zero limb_count/span_bytes. */
+typedef struct HefraBufferShard {
+ const HefraVmRef *buffer;
+ void *data, *context;
+ int32_t device_ordinal;
+ uint32_t logical_rank, device_kind, is_writable, limb_count;
+ const uint32_t *limb_indices;
+ uint64_t span_bytes, component_stride_bytes, limb_stride_bytes;
+} HefraBufferShard;
+/* Check version and sizeof(HefraBufferCallContext) before casting base.
+ * ref_args[0] (RO) and [1] (writable destination) are immutable List<Buffer>
+ * in plan order, length rank_count. No integers/results. Only ref_type_of
+ * and get_shard are provided. Pass this call's context and either list:
+ * returns 1 even for empty ranks, 0 on invalid arguments. Never retain,
+ * release or cache borrowed refs/pointers. The author handles transfers,
+ * restores the calling thread's context and completes all borrowed-memory
+ * work before returning, including on error. No exceptions across the ABI. */
+typedef struct HefraBufferCallContext {
+ HefraHostCallContext base;
+ uint32_t ncomp, ring_degree, basis_count, dtype, rank_count;
+ const uint64_t *basis; /* ordered Stage 1 prime IDs, not local positions */
+ const uint64_t *moduli;
+ int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef *list,
+                      uint32_t rank_index, HefraBufferShard *out);
+} HefraBufferCallContext;
+/* Copies the user import name; code and user_data must outlive calls. Same
+ * name/fn/dtype keeps first user_data. Returns NULL or static error text.
+ * No implicit authorization or direct VM access. */
+const char *hefra_register_buffer_fn(const char *name, HefraHostFn fn, uint32_t dtype,
+                                     void *user_data) HEFRA_RT_NOEXCEPT;
+#endif
+#undef HEFRA_RT_NOEXCEPT
 #define HEFRA_LAYOUT(T,N,F,O) HEFRA_STATIC_ASSERT(sizeof(T)==(N) && offsetof(T,F)==(O),#T " layout")
 HEFRA_STATIC_ASSERT(sizeof(void*)==8,"64-bit pointers required");
 HEFRA_LAYOUT(HefraCpuDispatchState,64,binding_ptrs,40);
@@ -115,6 +162,11 @@ HEFRA_LAYOUT(HefraHostCallContext,56,alloc_host_view,48);
 HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
 HEFRA_LAYOUT(HefraHostExport,56,dtype,48);
 HEFRA_LAYOUT(HefraHostExportTable,24,exports,16);
+HEFRA_STATIC_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION==2u,"buffer call ABI version");
+HEFRA_LAYOUT(HefraBufferShard,80,limb_indices,48);
+HEFRA_LAYOUT(HefraBufferShard,80,limb_stride_bytes,72);
+HEFRA_LAYOUT(HefraBufferCallContext,104,base,0);
+HEFRA_LAYOUT(HefraBufferCallContext,104,get_shard,96);
 /* Standalone session API, version 1 (distinct from both extension ABIs).
  * Inputs, including bundle bytes, must be immutable during open. Native code
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.

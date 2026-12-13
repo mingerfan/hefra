@@ -10,10 +10,14 @@
 
 #ifdef __cplusplus
 extern "C" {
+#define HEFRA_HOST_NOEXCEPT noexcept
+#else
+#define HEFRA_HOST_NOEXCEPT
 #endif
 
-// Initialize abi_version fields to this constant and struct_size to sizeof(type).
+// Select the version explicitly; v1 view callbacks keep the original layout.
 #define HEFRA_HOST_CALL_ABI_VERSION 1u
+#define HEFRA_BUFFER_CALL_ABI_VERSION 2u
 
 typedef enum HefraStatusCode {
   HEFRA_STATUS_OK = 0,
@@ -120,7 +124,7 @@ typedef struct HefraHostFnSignature {
 } HefraHostFnSignature;
 
 // Standalone research host executable ABI. A Linux DSO exports just the C
-// query below (default visibility); neither registration nor a Hefra runtime
+// query for its ABI (default visibility); neither registration nor a Hefra runtime
 // dependency is needed. The query and the table/strings/arrays it returns
 // must remain valid until dlclose. No constructors may register callbacks.
 // Each unique entry_name is a path-free export identifier (1..255 bytes),
@@ -138,12 +142,67 @@ typedef struct HefraHostExport {
   uint32_t dtype, reserved; // reserved=0
 } HefraHostExport;
 typedef struct HefraHostExportTable {
-  uint32_t abi_version, struct_size; // HEFRA_HOST_CALL_ABI_VERSION, sizeof(table)
+  uint32_t abi_version, struct_size; // selected ABI version, sizeof(table)
   uint32_t export_count, reserved;   // 1..64, zero
   const HefraHostExport* exports;
 } HefraHostExportTable;
 typedef const HefraHostExportTable* (*HefraHostQueryLibraryFn)(void);
 const HefraHostExportTable* hefra_host_executable_query_v1(void);
+
+// The v2 query returns the SAME table layout with version 2, U32/U64 dtype,
+// reserved fields zero and signature {0, 2, [LIST, LIST], 0, 0, NULL}.
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL "hefra_host_executable_query_v2"
+const HefraHostExportTable* hefra_host_executable_query_v2(void);
+
+#define HEFRA_BUFFER_CPU 1u
+#define HEFRA_BUFFER_CUDA 2u
+// data includes the subspan offset. It is a CPU address or a CUDA device
+// address in the borrowed CUcontext (context). device_ordinal is NOT inferred
+// from logical_rank. Only ring_degree consecutive residues at byte offset
+// c * component_stride_bytes + j * limb_stride_bytes for c < ncomp and
+// j < limb_count are payload. Never access padding or exceed span_bytes.
+// For k = limb_indices[j], basis[k] is a call-local ID and moduli[k] is the
+// full arithmetic modulus. Neither array has more than basis_count entries.
+// An empty rank has limb_count=span_bytes=0 and NULL buffer and data.
+typedef struct HefraBufferShard {
+  const HefraVmRef* buffer;
+  void* data;
+  void* context;
+  int32_t device_ordinal;
+  uint32_t logical_rank, device_kind, is_writable, limb_count;
+  const uint32_t* limb_indices;
+  uint64_t span_bytes, component_stride_bytes, limb_stride_bytes;
+} HefraBufferShard;
+
+// Check base.abi_version and base.struct_size == sizeof(HefraBufferCallContext)
+// before casting the callback context. Only ref_type_of and get_shard are
+// available; ownership and host-view callbacks are NULL. ref_args[0] (read
+// only) and [1] (preallocated writable output) are immutable List<Buffer>,
+// each with rank_count elements in plan order. No integers or results.
+// get_shard returns 1 (including empty ranks) or 0 on invalid arguments;
+// pass the original context and one of these two lists, not a buffer ref.
+// All refs, pointers and contexts are borrowed for this one synchronous call.
+// Never retain, release or cache them. The author performs any transfers,
+// restores the calling thread's context and completes all work using borrowed
+// memory before returning, even on error. No exceptions may cross this ABI.
+typedef struct HefraBufferCallContext {
+  HefraHostCallContext base;
+  uint32_t ncomp, ring_degree, basis_count, dtype, rank_count;
+  // Ordered Stage 1 IDs may exceed 32 bits. Native catalogs use the prime
+  // itself as the ID; use moduli (not limb_indices) for arithmetic.
+  const uint64_t* basis;
+  const uint64_t* moduli;
+  int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef* list,
+                       uint32_t rank_index, HefraBufferShard* out);
+} HefraBufferCallContext;
+
+// Process-wide alternative to a v2 DSO. Copies the non-builtin import name;
+// code and user_data must outlive all calls. Same name/fn/dtype keeps the
+// first user_data. Returns NULL on success or static error text. Registration
+// neither authorizes an import nor makes this function directly VM-callable.
+const char* hefra_register_buffer_fn(const char* name, HefraHostFn fn, uint32_t dtype,
+                                     void* user_data) HEFRA_HOST_NOEXCEPT;
+#undef HEFRA_HOST_NOEXCEPT
 
 #ifdef __cplusplus
 } // extern "C"
@@ -156,6 +215,7 @@ const HefraHostExportTable* hefra_host_executable_query_v1(void);
   HEFRA_HOST_ASSERT(offsetof(type, field) == (offset), #type "." #field)
 
 HEFRA_HOST_ASSERT(HEFRA_HOST_CALL_ABI_VERSION == 1u, "host call ABI version");
+HEFRA_HOST_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION == 2u, "buffer call ABI version");
 HEFRA_HOST_ASSERT(sizeof(void*) == 8, "64-bit pointers required");
 HEFRA_HOST_ASSERT(sizeof(HefraStatusCode) == 4, "status code ABI");
 HEFRA_HOST_ASSERT(sizeof(HefraHostDType) == 4, "host dtype ABI");
@@ -207,6 +267,31 @@ HEFRA_HOST_FIELD(HefraHostExport, signature, 16);
 HEFRA_HOST_FIELD(HefraHostExport, dtype, 48);
 HEFRA_HOST_ASSERT(sizeof(HefraHostExportTable) == 24, "host export table size");
 HEFRA_HOST_FIELD(HefraHostExportTable, exports, 16);
+
+HEFRA_HOST_ASSERT(sizeof(HefraBufferShard) == 80, "HefraBufferShard size");
+HEFRA_HOST_FIELD(HefraBufferShard, buffer, 0);
+HEFRA_HOST_FIELD(HefraBufferShard, data, 8);
+HEFRA_HOST_FIELD(HefraBufferShard, context, 16);
+HEFRA_HOST_FIELD(HefraBufferShard, device_ordinal, 24);
+HEFRA_HOST_FIELD(HefraBufferShard, logical_rank, 28);
+HEFRA_HOST_FIELD(HefraBufferShard, device_kind, 32);
+HEFRA_HOST_FIELD(HefraBufferShard, is_writable, 36);
+HEFRA_HOST_FIELD(HefraBufferShard, limb_count, 40);
+HEFRA_HOST_FIELD(HefraBufferShard, limb_indices, 48);
+HEFRA_HOST_FIELD(HefraBufferShard, span_bytes, 56);
+HEFRA_HOST_FIELD(HefraBufferShard, component_stride_bytes, 64);
+HEFRA_HOST_FIELD(HefraBufferShard, limb_stride_bytes, 72);
+
+HEFRA_HOST_ASSERT(sizeof(HefraBufferCallContext) == 104, "HefraBufferCallContext size");
+HEFRA_HOST_FIELD(HefraBufferCallContext, base, 0);
+HEFRA_HOST_FIELD(HefraBufferCallContext, ncomp, 56);
+HEFRA_HOST_FIELD(HefraBufferCallContext, ring_degree, 60);
+HEFRA_HOST_FIELD(HefraBufferCallContext, basis_count, 64);
+HEFRA_HOST_FIELD(HefraBufferCallContext, dtype, 68);
+HEFRA_HOST_FIELD(HefraBufferCallContext, rank_count, 72);
+HEFRA_HOST_FIELD(HefraBufferCallContext, basis, 80);
+HEFRA_HOST_FIELD(HefraBufferCallContext, moduli, 88);
+HEFRA_HOST_FIELD(HefraBufferCallContext, get_shard, 96);
 
 #undef HEFRA_HOST_FIELD
 #undef HEFRA_HOST_ASSERT
