@@ -248,7 +248,11 @@ class NativeBuildTests(unittest.TestCase):
             with mock.patch.dict(sys.modules), mock.patch.object(
                 loader.importlib, "import_module", return_value=fake_reg,
             ) as imp:
+                # Simulate a fresh bootstrap even when an earlier native test
+                # loaded the real profile. patch.dict restores it on exit.
                 sys.modules.pop("hefra._mlir", None)
+                sys.modules.pop("hefra._mlir._mlir_libs._hefraRegistration", None)
+                sys.modules.pop("hefra._mlir._mlir_libs._mlir", None)
                 loaded = loader.load_native()
                 self.assertIs(loaded, fake_reg)
                 imp.assert_called_once_with("hefra._mlir._mlir_libs._hefraRegistration")
