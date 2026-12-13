@@ -12,6 +12,8 @@ publisher inputs. No compiler, site-packages, or other source files are used
 by the verifier. Each session is opened once with one warmup and --repeat
 checked steady invocations (default 1). JSON includes samples and medians for
 execution (including output gathers) and end-to-end time (including downloads).
+With --phase-timing at verification time, a second Session using a BUILD_TESTING
+runtime drains after the upload prefix to measure resident-input computation.
 """
 import argparse
 from array import array
@@ -346,8 +348,30 @@ def _output_layouts(row):
     return layouts
 
 
-def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None):
+def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None, phase_timing=False):
+    result, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths)
+    if phase_timing:
+        # Re-open the SAME artifact. Do not change the normal invocation's
+        # overlap or create partial exports that bypass complete-result checks.
+        uploads = _phase_prefix(root, row)
+        reference = list(result) if isinstance(result, tuple) else [result]
+        _, probe = _measure(lib, root, row, uuids, inputs, repeat, reference, mount_paths, uploads)
+        for key in (*_TRAFFIC, 'steady_bytes', 'dispatch_submissions', 'parameter_loads', 'file_bytes_read'):
+            assert stats[key] == probe[key], (row['bundle'], key, stats[key], probe[key])
+        for phase in ('upload', 'compute', 'download'):
+            stats[phase + '_samples_ms'] = samples = probe[phase + '_samples_ms']
+            stats[phase + '_ms'] = median(samples)
+    return result, stats
+
+
+def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploads=0):
     """Upload argument-first, then rank. Read one complete HOST_VIEW per declared result."""
+    if uploads:
+        probe = getattr(lib, 'hefra_test_invoke_phased', None)
+        if probe is None:
+            raise ValueError('--phase-timing requires a BUILD_TESTING runtime')
+        probe.restype, probe.argtypes = _Status, [H, U, P(_Args), U, P(L)]
+        upload_ns, upload, compute, download = L(), [], [], []
     code, tag = _WORD[row['residue_format']]
     width = array(code).itemsize
     layouts = _output_layouts(row)
@@ -372,7 +396,11 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
                 ct.memmove(view.data, v.buffer_info()[0], view.byte_length)
             reference, samples, wall_samples = expected, [], []
             for n in range(1, repeat+2):
-                _check(lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args)), 'invoke ' + row['bundle'])
+                if uploads:
+                    status = probe(session, row['export_ordinal'], ct.byref(args), uploads, ct.byref(upload_ns))
+                else:
+                    status = lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args))
+                _check(status, 'invoke ' + row['bundle'])
                 actual = []
                 for i, handle in enumerate(out):
                     view = _View()
@@ -397,6 +425,13 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
                 if n > 1:  # exclude the first invocation and Session creation
                     samples.append(exec_ns / 1e6)
                     wall_samples.append(wall_ns / 1e6)
+                    if uploads:
+                        # Three boundaries of ONE diagnostic call: HAL drained
+                        # after uploads, compute awaited, terminal result D2H.
+                        assert 0 < upload_ns.value < exec_ns
+                        upload.append(upload_ns.value / 1e6)
+                        compute.append((exec_ns - upload_ns.value) / 1e6)
+                        download.append((wall_ns - exec_ns) / 1e6)
                 assert after.dispatch_submissions > previous.dispatch_submissions
                 if row.get('suite') == 'async_overlap':
                     assert after.parameter_loads - previous.parameter_loads >= row['slab_count'] > 1
@@ -418,6 +453,9 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
     stats.update(execution_ns=execution, end_to_end_ns=closed.invocation_wall_ns,
                  steady_exec_ms=median(samples), steady_samples_ms=samples, steady_bytes=traffic,
                  steady_end_to_end_ms=median(wall_samples), steady_end_to_end_samples_ms=wall_samples)
+    stats.update(invoke_ms=median(wall_samples), invoke_samples_ms=wall_samples)
+    if uploads:
+        stats.update(upload_samples_ms=upload, compute_samples_ms=compute, download_samples_ms=download)
     return (actual[0] if len(actual) == 1 else tuple(actual)), stats
 
 
@@ -483,7 +521,7 @@ def _metrics(name, seg, stats):
           f"{stats['reserved_vram_bytes']:14d} {traffic}  {comparison}", flush=True)
 
 
-def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
+def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_timing=False):
     segments = row['segments']
     assert len(segments) == (7 if row['suite'] == 'b3' else 1)
     slots = row['input']
@@ -502,7 +540,8 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
             # P02: encrypt the *actual* previous decryption, not the plaintext reference.
             encrypted = client.encrypt(slots, basis, scale, nonce=i)
             actual, stats = _run_session(lib, root, exe, _gpus(seg['target_sm'], seg['ranks']),
-                                         [encrypted], mount_paths=paths, repeat=repeat)
+                                         [encrypted], mount_paths=paths, repeat=repeat, phase_timing=phase_timing)
+            stats['ciphertext_sha256'] = sha256(actual).hexdigest()
             slots = client.decrypt(actual, out_basis, out_scale, ncomp=2)
         finally:
             client.close()
@@ -522,6 +561,10 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat):
                    steady_end_to_end_ms=sum(s['steady_end_to_end_ms'] for s in results),
                    reserved_vram_bytes=max(s['reserved_vram_bytes'] for s in results),
                    steady_bytes={k: sum(s['steady_bytes'][k] for s in results) for k in _TRAFFIC})
+    summary['invoke_ms'] = summary['steady_end_to_end_ms']
+    if phase_timing:
+        for key in ('upload_ms', 'compute_ms', 'download_ms'):
+            summary[key] = sum(s[key] for s in results)
     if row['suite'] == 'b3':
         # CIFAR-10: ignore padding if the publisher supplies the entire
         # zero-padded reference vector rather than just the ten logits.
@@ -562,7 +605,7 @@ def _m2_expected(root, row):
     return results
 
 
-def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, repeat=1):
+def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, repeat=1, phase_timing=False):
     if not __debug__:
         raise RuntimeError('verification requires enabled assertions; do not use -O')
     root, runtime_lib = Path(root).resolve(strict=True), str(Path(runtime_lib).resolve(strict=True))
@@ -591,14 +634,15 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
                 code = _WORD[row['residue_format']][0]
                 inputs = [array(code, _pack_path(root, p).read_bytes()) for p in row['inputs']]
                 expected = _m2_expected(root, row)
-                _, stats = _run_session(lib, root, row, uuids, inputs, expected=expected, repeat=repeat)
+                _, stats = _run_session(lib, root, row, uuids, inputs, expected=expected, repeat=repeat,
+                                        phase_timing=phase_timing)
                 _metrics(row['name'], row, stats)
                 report['cases'].append(dict(stats, name=row['name'], suite=suite, target_sm=row['target_sm'],
                                             residue_format=row['residue_format']))
             elif suite in ('b1', 'b2', 'b3'):
                 if ckks is None:
                     ckks = _ckks_module(root)
-                report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat))
+                report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_timing))
             else:
                 raise ValueError(f'unknown golden suite: {suite!r}')
     m2 = next((row for row in rows if row['suite'] == 'm2'), None)
@@ -1075,6 +1119,42 @@ def _m2_sites(hds, ranks):
     return sites if version == 3 else [sites[i] for i in order]
 
 
+def _check_upload_fanout(calls, ranks, inputs):
+    """Prove the upload-only prefix and its entry fence; ignore scratch slot reuse later."""
+    clocks, local = {0: set()}, [set() for _ in range(ranks)]
+    for pc, (name, args) in enumerate(calls):
+        if name == 'hal.fence_join':
+            dst, lhs, rhs = args
+            clocks[dst] = clocks[lhs] | clocks[rhs]
+        elif name == 'hal.upload_rank':
+            rank, _, _, wait, signal = args
+            assert signal and clocks[wait] == local[rank], 'input upload waits on the wrong rank or version'
+            local[rank] = clocks[signal] = clocks[wait] | {pc}
+        else:
+            break
+    assert all(len(uploads) == inputs for uploads in local)
+    assert clocks[1] == set.union(*local), 'entry fence does not cover every input'
+    assert sum(op == 'hal.upload_rank' for op, _ in calls) == ranks * inputs
+
+
+def _phase_prefix(root, row):
+    """Only support the verifier's single-plan straight-line CUDA fixtures."""
+    image = _pack_path(root, row['bundle']).read_bytes()
+    assert sha256(image).hexdigest() == row['bundle_sha256']
+    offset, count = struct.unpack_from('<QI', image, 16)
+    sections = {}
+    for kind, _, start, size, *_ in struct.iter_unpack('<IIQQII32s', image[offset:offset+64*count]):
+        if kind in (3, 4):  # VM_CODE, IMPORTS
+            assert kind not in sections
+            sections[kind] = image[start:start+size]
+    calls = list(_m2_calls(sections[3], sections[4]))
+    ranks, inputs = row['ranks'], len(row['input_limbs'])
+    _check_upload_fanout(calls, ranks, inputs)
+    terminal = 'hal.download_results' if row.get('output_spans') else 'hal.download_like_rank'
+    assert calls[-1][0] == terminal and all(not name.startswith('hal.download') for name, _ in calls[:-1])
+    return ranks * inputs
+
+
 def _m2_compute_windows(calls, sites, ranks, transport, broadcasts):
     """Static fork/join witness, distinct from both prefetch and measured overlap."""
     clocks, deps, adds = {0: set()}, {}, [[] for _ in range(ranks)]
@@ -1238,7 +1318,7 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
     views = [(_WORD[row['residue_format']][1], layout.words) for layout in layouts]
     calls = list(_m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']],
                            outputs=views if record['output_spans'] else None, input_count=uploads))
-    assert [a[0] for op, a in calls if op == 'hal.upload_rank'] == list(range(ranks)) * len(row['inputs'])
+    _check_upload_fanout(calls, ranks, len(row['inputs']))
     downloads = [(op, a) for op, a in calls if op.startswith('hal.download')]
     if record['output_spans']:
         assert downloads == [('hal.download_results', (1,))] and calls[-1] == downloads[0]
@@ -1356,6 +1436,20 @@ def test_m2_abi_and_fail_closed_compile(tmp_path):
         assert not out.exists(), 'rejected mesh must not publish a fallback plan'
 
 
+def test_phase_upload_dependencies():
+    import pytest
+    upload = 'hal.upload_rank'
+    prefix = [(upload, (0, 0, 0, 0, 1)), (upload, (0, 0, 8, 1, 1)),
+              (upload, (1, 0, 0, 0, 2)), (upload, (1, 0, 8, 2, 2)), ('hal.fence_join', (1, 1, 2))]
+    _check_upload_fanout(prefix, 2, 2)
+    with pytest.raises(AssertionError, match='wrong rank'):
+        _check_upload_fanout([*prefix[:2], (upload, (1, 0, 0, 1, 2)), *prefix[3:]], 2, 2)
+    with pytest.raises(AssertionError, match='entry fence'):
+        _check_upload_fanout(prefix[:-1], 2, 2)
+    with pytest.raises(AssertionError):
+        _check_upload_fanout([*prefix, ('param.load_slot_async', ()), prefix[0]], 2, 2)
+
+
 def test_m2_wide_handoff_offline(tmp_path):
     import subprocess
     import pytest
@@ -1378,6 +1472,7 @@ def test_m2_wide_handoff_offline(tmp_path):
         verify_bundle((root / row['bundle']).read_bytes(), row['residue_format'])
         assert row['logical_ranks'] == list(range(row['ranks'])) and row['output_limbs'] >= row['ranks']
         assert len(_m2_expected(root, row)) == 1  # complete view, CPU and Oracle byte-for-byte
+        assert _phase_prefix(root, row) == row['ranks'] * len(row['inputs'])
         if row['suite'] == 'm2_params' and row['ranks'] == 8:
             assert 8192 < row['hvm1_instructions'] <= 262144
         if row['suite'] == 'm2_compute':
@@ -1404,6 +1499,7 @@ def test_m2_outputs_handoff_offline(tmp_path, monkeypatch):
                 assert row['suite'] == 'm2_outputs' and row['N'] == 8 and row['output_limbs'] == levels
                 assert row['logical_ranks'] == list(range(ranks))
                 assert [s['rank'] for s in row['output_spans']] == [i % ranks for i in range(6)]
+                assert _phase_prefix(root, row) == ranks * len(row['inputs'])
                 results = _m2_expected(root, row)
                 assert results[0].tobytes() == (root / row['inputs'][0]).read_bytes()
                 assert [len(y) for y in results] == [2 * n * 8 for n in levels]
@@ -1502,8 +1598,10 @@ def test_m2_gpu_golden_multigpu(tmp_path):
                     '--target-sm', str(sm), '--wrong-sm', str(150-sm), '--m2-outputs'], check=True,
                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
     result = tmp_path / 'report.json'
+    phases = ['--phase-timing'] if hasattr(_library(lib), 'hefra_test_invoke_phased') else []
     subprocess.run([sys.executable, '-IS', script, '--verify-exported', pack, '--runtime-lib', lib,
-                    '--repeat', '2', '--report-json', str(result)], check=True, env=dict(os.environ, PATH='', PYTHONPATH=''))
+                    '--repeat', '2', '--report-json', str(result), *phases], check=True,
+                   env=dict(os.environ, PATH='', PYTHONPATH=''))
     report = json.loads(result.read_bytes())
     for suite in ('m2', 'm2_outputs'):
         expected = {(fmt, ranks, t) for fmt in (U64, U32) for ranks in (2, 3) for t in (1, 2)}
@@ -1514,8 +1612,12 @@ def test_m2_gpu_golden_multigpu(tmp_path):
     for r in report['cases']:
         assert r['invocations_completed'] == 3
         assert len(r['steady_samples_ms']) == len(r['steady_end_to_end_samples_ms']) == 2
-        assert 0 < r['steady_exec_ms'] < r['steady_end_to_end_ms']
+        assert 0 < r['steady_exec_ms'] < r['steady_end_to_end_ms'] == r['invoke_ms']
         assert 0 < r['execution_ns'] < r['end_to_end_ns'] == r['invocation_wall_ns']
+        if phases:
+            for name in ('upload', 'compute', 'download'):
+                samples = r[name + '_samples_ms']
+                assert len(samples) == 2 and 0 < median(samples) == r[name + '_ms']
     assert {r['name'] for r in report['cases'] if r['suite'] == 'async_overlap'} == {'async_overlap_1x', 'async_overlap_2x'}
     assert set(report['negatives']) == {'wrong_sm', 'digest', 'tamper', 'dup_uuid', 'bad_uuid', 'allowlist'}
 
@@ -1687,6 +1789,8 @@ def _main():
                    help='also export independent compute + rescale broadcasts at N=16384')
     p.add_argument('--m2-outputs', action='store_true',
                    help='also export six ordered ciphertexts at three levels, including a duplicate')
+    p.add_argument('--phase-timing', action='store_true',
+                   help='verify again with a synchronized input boundary (requires a BUILD_TESTING runtime)')
     p.add_argument('--case', help='verify only this exact case name, without negative opens (for profiling)')
     p.add_argument('--repeat', type=int, default=1, help='checked steady invokes per Session after warmup (report median)')
     p.add_argument('--catalogs', choices=('single', 'dual', 'both'), default='both')
@@ -1707,10 +1811,11 @@ def _main():
         os.environ['PATH'] = ''
         if args.repeat < 1:
             p.error('--repeat must be positive')
-        _verify(args.verify_exported, args.runtime_lib, args.evk_cache_dir, args.report_json, args.case, args.repeat)
+        _verify(args.verify_exported, args.runtime_lib, args.evk_cache_dir, args.report_json, args.case, args.repeat,
+                args.phase_timing)
     else:
-        if args.case or args.repeat != 1:
-            p.error('--case and --repeat require --verify-exported')
+        if args.case or args.repeat != 1 or args.phase_timing:
+            p.error('--case, --repeat and --phase-timing require --verify-exported')
         known = ['m2', 'b1', 'b2', 'b3']
         suites = known if args.suite == 'all' else args.suite.split(',')
         if set(suites) - set(known) or len(suites) != len(set(suites)):

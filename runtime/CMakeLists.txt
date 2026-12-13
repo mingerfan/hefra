@@ -46,6 +46,8 @@ if(HEFRA_ENABLE_CUDA)
 endif()
 
 if(BUILD_TESTING)
+  # Private probe for the standalone golden verifier, never a deployment requirement.
+  target_compile_definitions(hefra_runtime PRIVATE HEFRA_TEST_PHASE_TIMING=1)
   function(hefra_test name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE hefra_runtime Threads::Threads)

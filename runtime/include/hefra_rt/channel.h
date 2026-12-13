@@ -154,9 +154,10 @@ HefraStatus run_cuda(CudaChannel &, const HefraCollective &, size_t width, Hefra
                      std::atomic<bool> &poisoned);
 HefraStatus destroy_cuda(CudaChannel *&);
 // Session-only P2P path. The aliasing channel owner also pins every operand
-// and descriptor. HAL retains it until the last rank retires (or quarantines).
+// and descriptor, including the running byte totals (not a stack output).
+// HAL retains it until the last rank retires (or quarantines).
 HefraStatus queue_p2p(HalRuntime &, const std::shared_ptr<HefraChannel> &, const HefraCollective &,
-                      const std::vector<QueueTarget> &, std::vector<HefraFence> &, HefraChannelBytes &);
+                      const std::vector<QueueTarget> &, std::vector<HefraFence> &, HefraChannelBytes &totals);
 HefraStatus validate_cuda(const CudaChannel &, const HefraCollective &);
 HefraStatus enqueue_cuda(const CudaChannel &, const HefraCollective &, size_t width, HefraChannelBytes &,
                          const std::vector<detail::NativeStream *> &);
