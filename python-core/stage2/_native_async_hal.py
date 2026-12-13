@@ -3,7 +3,7 @@ from collections import defaultdict
 import heapq
 
 from ..mlir import inspect_attr, ir
-from ._native_async_schedule import Collective, collective
+from ._native_async_schedule import Collective, check_buffer_call, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
 from ._native_mlir import _block, _constant, _host, _integer, _new_host_stage, _number, _op
@@ -98,7 +98,7 @@ def _to_hal(stream, queue_count):
     def buffer(value):
         if value not in env:
             view = value.owner
-            require(view.name == 'stream.resource_subview', 'unresolved collective buffer')
+            require(view.name == 'stream.resource_subview', 'unresolved physical buffer')
             a = view.attributes
             env[value] = _op('hal.buffer_subspan', [env[view.operands[0]], scalar(int(a['checked_abs_offset'])),
                                                     scalar(int(a['length']))], [buf]).result
@@ -153,6 +153,11 @@ def _to_hal(stream, queue_count):
                 cbv = _command_buffer(op, device, cb, slots, env, scalar)
                 _op('hal.command_buffer_finalize', [cbv])
                 env[op.result] = _op('hal.device_queue_execute', [device, wait, cbv], [fence], queue=q).result
+            elif op.name == 'stream.sync_buffer_call':
+                require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
+                views = [buffer(v) for v in op.operands[:2*n]]
+                env[op.result] = _op('hal.sync_buffer_call', [*views, env[op.operands[-1]]], [fence],
+                                     site_id=a['site_id'], operandSegmentSizes=a['operandSegmentSizes']).result
             elif op.name == 'stream.cmd_collective':
                 require(len(op.results) == n > 1, 'collective rank count mismatch')
                 if channel is None:
@@ -214,15 +219,17 @@ def _span(value, device):
     op = value.owner
     if op.name == 'hal.buffer_subspan':
         root, off, length = op.operands
-        op, off = root.owner, _number(off)
+        op, off, length = root.owner, _number(off), _number(length)
     else:
-        off, length = 0, op.operands[1]
-    require(op.name == 'hal.allocator_allocate' and op.operands[0] == device, 'nonlocal collective buffer')
-    return int(op.attributes['hefra.resource']), 0, off, _number(length)
+        off, length = 0, _number(op.operands[1])
+    require(op.name == 'hal.allocator_allocate' and op.operands[0] == device, 'nonlocal physical buffer')
+    require(off >= 0 and length >= 0 and off + length <= _number(op.operands[1]), 'physical buffer out of bounds')
+    return int(op.attributes['hefra.resource']), 0, off, length
 
 
 def _resolve(hal, *, launches=None, hcg=None, target=None):
-    """Validate transitive waits with a lane per rank, slot version and domain.
+    """Validate transitive waits with lanes for ranks, slot versions, uploads
+    (-1), the communication domain (-2) and synchronous buffer calls (-3).
 
     The immutable HDS/HCG tables are used for validation, not for scheduling.
     Recheck both directions of a fork: compute can be submitted before C
@@ -239,7 +246,15 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
     writes, last_read, site_queues, commands, fills = {}, {}, {}, [], {}
     compute, pending = [0]*n, defaultdict(list)
     occupants, ranges = {}, {}
-    last_compute, next_site, previous, seq = None, None, None, 0
+    last_work, next_site, previous = None, None, None
+    seq = calls = 0
+
+    def complete(deps):
+        return (deps.get(-1) == 1 and deps.get(-2, 0) == seq and deps.get(-3, 0) == calls and
+                all(deps.get(r, 0) == v for r, v in enumerate(compute)))
+
+    def ranked_spans(op, start):
+        return tuple(_span(v, dev) for v, dev in zip(op.operands[start:start+n], devices, strict=True))
 
     def check_overlap(group, rank, access):
         require(not any((w or other_w) and _overlap(b, other) for b, w in access if b[0] < 2
@@ -298,6 +313,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             w, deps = bank.consume(wait)
             require(deps.get(-1) == 1 and deps.get(r, 0) == compute[r],
                     'compute does not wait for previous compute submission or uploads')
+            require(deps.get(-3, 0) == calls, 'compute does not wait for buffer call')
             ca = cb.owner.attributes
             compute[r] += 1
             access = []
@@ -333,12 +349,21 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                 pending[r].append((compute[r], access))
             signal = bank.signal(op.result, {**deps, r: compute[r]})
             commands.append((*cmd, w, signal))
-            last_compute = op.result
+            last_work = op.result
+        elif op.name == 'hal.sync_buffer_call':
+            require(int(a['site_id']) == calls, 'missing or out-of-order buffer call site')
+            require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
+            check_buffer_call(ranked_spans(op, 0), ranked_spans(op, n), n)
+            w, deps = bank.consume(op.operands[-1])
+            require(complete(deps), 'incomplete buffer call wait')
+            calls += 1
+            pending.clear()  # no prior compute can be unordered with a later collective
+            commands.append(('sync.buffers', calls-1, w, bank.signal(op.result, {**deps, -3: calls})))
+            last_work = op.result
         elif op.name == 'hal.channel_collective_group':
             require(len(op.results) == n and int(a['seq_id']) == seq and hcg and seq < len(hcg)
                     and launches is not None and target is not None, 'missing or out-of-order HCG group')
-            sends, recvs = (tuple(_span(v, dev) for v, dev in zip(op.operands[i:i+n], devices, strict=True))
-                            for i in (1, 1+n))
+            sends, recvs = ranked_spans(op, 1), ranked_spans(op, 1+n)
             actual = Collective(seq, a['op'].value, int(a['hefra.root']), sends, recvs)
             require(actual == collective(seq, hcg[seq], n, target.width) and
                     a['elem_format'].value == f'canonical_u{8*target.width}_le' and
@@ -348,6 +373,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             for wait in waits:
                 w, deps = bank.consume(wait)
             require(deps.get(-1) == 1 and deps.get(-2, 0) == seq, 'missing collective upload or sequence dependency')
+            require(deps.get(-3, 0) == calls, 'collective does not wait for buffer call')
             for r in range(n):
                 for version, access in pending[r]:
                     if version > deps.get(r, 0):
@@ -357,8 +383,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             commands.append(('hal.collective_async', seq-1, w, bank.signal(op.results[0], {**deps, -2: seq})))
         elif op.name == 'func.return':
             index, deps = bank.consume(output)
-            require((n > 1 or output == last_compute) and deps.get(-2, 0) == seq and
-                    all(deps.get(r, 0) == v for r, v in enumerate(compute)), 'incomplete terminal await')
+            require((n > 1 or output == last_work) and complete(deps), 'incomplete terminal await')
             require(index == 1 and all(deps.get(s, 0) == v for s, v in writes.items()),
                     'final compute does not cover outstanding parameter loads')
             require(not fills and seq == len(hcg or ()), 'unsubmitted physical fill or HCG group')

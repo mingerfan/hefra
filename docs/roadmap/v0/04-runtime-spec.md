@@ -26,7 +26,7 @@ typedef struct HefraBundleHeader {
 // 固定 64 字节段目录项
 typedef struct HefraTocEntry {
   uint32_t kind;             // PLAN_INDEX | PLAN_META | VM_CODE | IMPORTS |
-                             // RODATA | EXEC_META | CPU_ELF | CUDA_CUBIN | PARAM_INDEX
+                             // RODATA | EXEC_META | CPU_ELF | CUDA_CUBIN | PARAM_INDEX | HOST_ELF
   uint32_t id;               // 段唯一 ID（无重复）
   uint64_t offset;           // 相对文件头的字节偏移
   uint64_t length;           // 字节长度
@@ -38,12 +38,14 @@ typedef struct HefraTocEntry {
 
 - 所有段引用仅使用整数 `id / offset / length`，严禁写入 `void*`、`size_t` 或编译器相关 struct padding；
 - `PLAN_META / EXEC_META / PARAM_INDEX` 采用版本化 UTF-8 canonical JSON（大整数用规范十进制字符串，正有限 `binary64` Scale 统一用 16 字符小写十六进制 `scale_bits` 字符串；二进制格式固定小端 `u64`），显式携带 `feature_bits`（遇未识别/未启用特性如 v1 有理数重缩放或未授权的研究态 `rns.opaque_call` 须 fail-closed 拒载）、Plan 最终数值结论（如受未经数值审批的路线 B 核影响则记录为 `Unknown`）与物理存储格式 `residue_format`（`canonical_u32_le / canonical_u64_le`）；`PARAM_INDEX` 显式区分 4 类参数 scope：`raw`（紧凑原始权重）、`coeff`（`i64[N]` 舍入整数系数）、`pt`（RNS/NTT 明文）与 `evk`（评估密钥），部署包仅交付所选 Plan 实际用到的内容（Fat Bundle 按内容 SHA-256 共享，不强制同时打包三份表示）；
+- 研究态 Plan 可有 `host_imports`：`[{"entry":...,"image_id":...,"import":...}]` 将已授权的 HIM1 名字绑定到包内 `HOST_ELF` 的查询表入口，绝不复用 `EXEC_META`。空数组表示仅使用已注册的同步宿主实现；缺省保持原语义。两种模式都要求独立的整包摘要、研究授权和逐名 allowlist。只有宿主调用而无设备核时不发射 HDS1 或占位设备镜像。
+- `host_buffer_sites` 存在时，`host_imports` 必须存在且全部为 v2；否则保持 v1 单设备行为。按执行顺序记录 `version=2, import, degree, ncomp, basis, src, dst, src_padded, dst_padded`（有序素数及字节偏移为十进制 u64 字符串）。rank 序号 r 拥有 `r::G` 的工作基，分别按公开 I/O 或紧凑 stride 绑定 arena 0 中的非别名 subspan。只在 Session 解析部署 UUID 后绑定地址与上下文，禁止序列化指针。等待相应 fence，成功同步返回才发布已完成信号；失败不提交后继，按原有规则 drain 并隔离该 Session。详见[作者契约](../../black-box-author.md)。
 - S0 单设备 CPU Plan：`EXEC_META.image_id` 引用内嵌 `CPU_ELF`，`cpu_launch_id` 引用专属 `RODATA` 中的小端 `HCL1` 记录（逐字段编码见 `runtime/include/hefra_rt/bundle.h`）。其中的目标指纹、入口名、launch 几何、队列及绑定跨度与 ELF 导出表在打开时校验；无参数挂载时传 `deployments=NULL`。整包可信 SHA-256 与 import allowlist 始终由部署方提供，不从包内推导。
 - S1 单设备 CPU Plan 可改用 `PLAN_META.dispatch_table_id` 引用专属 `RODATA` 中的小端 `HDS1`（不得混用 `HCL1`）：每个 `EXEC_META` 仅加载一次，每个调度点独立校验入口、绑定及长度规则；仍须整包可信 SHA-256，仅允许无部署或仅挂载参数。
 - S2 单设备 CUDA Plan 使用 `HDS1` v2：每个 `EXEC_META.image_id` 指向 `CUDA_CUBIN`，`cuda_meta_id`（与 `cpu_launch_id` 互斥）指向独占的 `HCK1` RODATA。部署只绑定可信整包摘要、import allowlist、所选 Plan 的非零 CUDA UUID 和可选 mounts；`exec_count=0, executables=NULL`。逐个镜像加载一次，校验 ELF64、精确 SM/feature 和紧凑 8 字节参数槽，不走 PTX JIT。
   - `HCK1`（小端、无填充/尾随字节、≤16 MiB）：`<4sIIIII>` = `HCK1,1,0,target_sm,target_feature_flags,kernel_count`（1..16384）。按 ordinal 顺序，每核 `<8I>` = `binding_count,constant_count,fixed_block[3],max_dynamic_shared_bytes,in_place_pair_count,0`；随后依次为逐 binding 的 `u8 access`、`u8 format`、`u32 min_align` 数组、`<2H>` 的 `(RO,RW)` 原位对数组和 `u8` 长度前缀的 ASCII 名。binding/constant/pair 上限分别为 4096/64/4096。
   - `HDS1` v2 头 `<4sIIIQ>` = `HDS1,2,0,site_count,cpu_target_hash`（1..16384 点；CPU 为宿主基线，CUDA 为 0）。每点 `<14I>` = `exec_meta_id,kernel_ordinal,rank=0,queue,grid[3],block[3],shared_bytes,constant_count,binding_count,site_flags`，后接与 v1 相同的绑定和入口名。仅定义 `site_flags & 1` (`init_only`)，拒绝未知位；v1 仍仅支持 CPU 且该字段必须为零。
-  - 多卡或多密文输出的 HDS1 Plan 使用有序 `resources.output_spans`。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
+  - 多卡或多密文输出使用有序 `resources.output_spans`，包括无 HDS1 和设备镜像的纯宿主 Plan。多卡最终输出按需通过 HCG1 `gather_limbs` 归集，与回调内部的数据搬运无关。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
   - `resources.persistent_bytes` 为可选十进制 u64 字符串，默认 `"0"`。正值预留独立清零的根，资源号 `HEFRA_RESOURCE_PERSISTENT=0xFFFFFFFF`。打开时按实际核契约拒绝非 `init_only` 点的 RW 绑定；运行时只允许在 `vm.initializer` 中提交 `init_only` 点。推理只能通过 RO 调度绑定读取常驻表；传输类 builtin 不可寻址该根。
   - `resources.slot_bytes` 可选（1..4096 个正 u64 十进制字符串）；声明时，`2+s` 是容量固定、可按子跨度定型的物理参数槽。受 allowlist 控制的 `param.load_slot(i64 ordinal,i64 slot_idx) -> ()` 检查挂载描述符、槽容量及目标跨度后按序装载。`param.load(i)` 等价于选槽 `i`；未声明数组时保留每个参数一个定型槽。
 - S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（CPU v1 同此上限；v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
@@ -56,7 +58,7 @@ typedef struct HefraTocEntry {
 
 ### 1.2 4 步启动体检（任一步失败绝不发布可用 Session）
 
-1. **控制面格式与字节码验证**：校验文件长度与 Header 全部结构字段、TOC 及小体积控制段（`PLAN_INDEX / PLAN_META / VM_CODE / IMPORTS / RODATA / EXEC_META / CPU_ELF / CUDA_CUBIN / PARAM_INDEX`）的 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
+1. **控制面格式与字节码验证**：校验文件长度与 Header 全部结构字段、TOC 及小体积控制段（`PLAN_INDEX / PLAN_META / VM_CODE / IMPORTS / RODATA / EXEC_META / CPU_ELF / CUDA_CUBIN / PARAM_INDEX / HOST_ELF`）的 SHA-256、无溢出/无越界/无重叠、无重复 ID、必需 feature；静态验证 VM 字节码的指令边界、跳转目标、寄存器索引、先定义后使用、循环/资源上限，拒绝未知 opcode 或越权 import。
 2. **真机探测与逻辑设备绑定**：枚举可见设备，建立逻辑设备 `@gpu0..@gpuN` 到物理 UUID/实例的 1:1 映射（不假定 ordinal 等于 rank）；核对 CPU ISA / CUDA **精确 SM 与 feature suffix**、驱动版本、队列数、domain 成员、NCCL 能力；对要求 P2P 的链路实测 `cudaDeviceCanAccessPeer` 并实际执行 `cudaDeviceEnablePeerAccess`（声称 NVLink 却无法验证则直接跳过该 Plan）。
 3. **I/O、导入函数与参数仓元数据校验（不对 GB 级 payload 重算 SHA-256）**：按 `PARAM_INDEX` 声明的表示类型（`raw / coeff / pt / evk`）逐项校验描述符、`context_id`、`keyset_id`、`encoder_convention`、`basis_at_level` / 有序素数 ID、**物理存储格式 `residue_format`（与全部 Kernel 的 `binding_format` 严格一致，严禁 `u64/u32` 混载）**、level、**比特级精确 `scale_bits`（Runtime 绝不做模糊 Scale 匹配）**、slot 顺序、digit/gadget、EVK 方向、文件存在性、总字节长度及每条 Span 越界——**校验阶段读取大参数 payload 为 0 字节**，不设启动期全盘哈希模式；链接全部 `vm.import` 符号并核对 `HefraHostFnSignature`（缺失外部函数直接链接失败）。
 4. **真机资源预留与初始化表派生**：按候选 Plan 顺序试建 `HefraChannel`、加载 `HefraExecutable`、校验函数属性，**真实分配并预留**每卡 Arena（含在线编码 workspace 与 PT 输出缓冲）、预取槽、库 workspace 和主机 pinned staging 池（不靠 `totalGlobalMem` 估猜）；随后运行 `vm.initializer` 由固定种子/原根派生并校验 FFT/NTT/BaseConv 常驻表。若任一步失败，完整释放该候选 Plan 已占资源，再试下一个离线 Plan（强制指定 `--plan` 时不回退）。

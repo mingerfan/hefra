@@ -66,6 +66,8 @@ void hefra_vm_destroy(HefraVmModule*);
  * non-view refs; user functions are synchronous, inputs inspected read-only,
  * results must be distinct writable views newly allocated by this call. The
  * native callee must honor borrowed/+1 ownership, read-only and lifetime rules.
+ * A Session's v2 buffer import is a scalar adapter (site, wait, signal) -> ();
+ * the actual callback's borrowed List<Buffer> refs never enter VM registers.
  * VM_CODE: "HVM1", n_funcs, initializer ordinal (255=none), n_iglobal,
  * n_rglobal, ref_global_type[n_rglobal], then n_funcs declarations:
  *   exported (0/1), n_iregs, n_rregs, sig, ref_reg_type[n_rregs], u32 body_bytes.
@@ -122,18 +124,32 @@ typedef enum HefraVmOpcode {
 #ifdef __cplusplus
 } // extern "C"
 namespace hefra::rt {
-/* Session-local HAL bindings (integers and host views). Never stored in the
- * global registry. Callee/user_data must outlive the verified module. */
+/* Session-local bindings. Never stored in the global registry. Builtins are
+ * reserved to hal. and param.; rns_dtype marks a REQUIRED non-builtin import
+ * from an embedded host image (unary identical rank-3 RNS views). As for a
+ * registered user function, the VM enforces borrowed inputs / fresh outputs.
+ * buffer_call instead marks a REQUIRED user-named Session adapter with three
+ * i64 inputs, no refs or outputs and rns_dtype=0. Both require allowlisting.
+ * Callee/user_data must outlive the verified module. */
 struct VmBuiltin {
   const char *name;
   uint32_t inputs, outputs;
   HefraHostFn fn;
   void *user_data;
   uint32_t view_inputs = 0, view_outputs = 0;
+  uint32_t rns_dtype = 0;
+  bool buffer_call = false;
   // Optional link-time check for the static rank-one result spans of a plan.
   const uint64_t *view_output_bytes = nullptr;
   uint32_t view_output_dtype = 0;
 };
+// Typed v2 lookup only; NOT_FOUND means absent, not an ABI or dtype conflict.
+HefraStatus lookup_buffer_fn(const char *name, uint32_t dtype, HefraHostFn &fn, void *&data);
+// The Session validates the HAL spans/metadata and synchronizes before this
+// call. src and dst each contain rank_count borrowed descriptors in plan
+// order. The VM supplies layout.base and get_shard for the callback only.
+HefraStatus invoke_buffer_fn(HefraHostFn fn, void *data, const HefraBufferCallContext &layout,
+                             const HefraBufferShard *src, const HefraBufferShard *dst);
 HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imports, size_t imports_size,
                        const uint8_t *rodata, size_t rodata_size, const char *const *allowlist,
                        size_t allow_count, const VmBuiltin *locals, size_t local_count, HefraVmModule **out);

@@ -1,16 +1,21 @@
 """Resolve HAL submissions into HDS1 sites and an executable VM SSA function."""
+from math import prod
+
 from ._native_mlir import _block, _host, _integer, _number, _op
 from ._native_geometry import read_launch_geometry
 from ..mlir import ir
 from ._native_host import host_abi
 from ._native_hal import kernel
 from ._native_math import require
+from ._sync_host import HostSite, LinkedHostEntry, schedule_host_views
 
 
 def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
     host = _host(hal)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
+    has_views = any(isinstance(v, LinkedHostEntry) and not v.buffers for v in (externals or {}).values())
+    accesses, host_sites = [], []
     previous = None
     loaded = {}
     for v in _block(host).operations:
@@ -43,6 +48,23 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             order.append(('param.load_slot', ordinal, r-2) if reusable_slots else ('param.load', ordinal))
             loaded[r] = ordinal
             previous = op.result
+        elif op.name == 'hal.sync_host_call':
+            entry = (externals or {}).get(a['binding'].value)
+            src, dst = (spans[v] for v in args[:2])
+            require(isinstance(entry, LinkedHostEntry) and args[2] == previous and
+                    src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
+                    'invalid sync host call dependency or arena ports')
+            site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
+            host_sites.append(site)
+            if entry.buffers and reusable_slots:
+                # Keep the logical boundary through physical rank planning, without an HDS ordinal.
+                order.append(('sync.buffers', len(sites)))
+                sites.append(site)
+            elif entry.buffers:
+                order.append((entry.symbol, site.index, 0, 0))  # CPU uses the implicit fence chain
+            else:
+                order.append(('sync.host_call', site))
+            previous = op.result
         elif op.name == 'hal.command_buffer_dispatch':
             ordinal, ref = int(a['entry_ordinal']), a['hefra.entry']
             launch = read_launch_geometry(args[2:9], allow_shared=isinstance(ref, ir.FlatSymbolRefAttr))
@@ -64,11 +86,17 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
                     require(all(rr != r or e+l <= off or off+n <= e for rr, _, e, l in bindings),
                             'overlapping writable binding in HAL command')
                 bindings.append((r, fmt, off, n))
-            pending[args[0]] = (ordinal, f'k{ordinal}', *launch, bindings)
+            site = (ordinal, f'k{ordinal}', *launch, bindings)
+            uses = [(r, off, n, bool(w)) for (r, _, off, n), w in
+                    zip(bindings, a['hefra.access'], strict=True)] if has_views else ()
+            pending[args[0]] = site, uses
         elif op.name == 'hal.device_queue_execute':
             require(args[1] == previous and int(a['queue']) == 0, 'nonlinear or nonlocal HAL submit')
             order.append(('hal.dispatch', len(sites)))
-            sites.append(pending.pop(args[2]))
+            site, uses = pending.pop(args[2])
+            sites.append(site)
+            if has_views:
+                accesses.append(uses)
             previous = op.result
         elif op.name == 'hal.fence_await':
             require(args == [previous], 'incorrect final CPU fence')
@@ -78,17 +106,21 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             require(op.name in ('arith.constant', 'hal.device_get', 'hal.command_buffer_create',
                                 'hal.command_buffer_finalize'), f'unsupported HAL op {op.name}')
     require(not pending and results and all(r == 0 for r, _, _ in results), 'incomplete HAL plan')
-    return order, results, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads
+    if has_views:
+        schedule_host_views(order, accesses, results)
+    buffers = [s for s in host_sites if s.impl.buffers]
+    return order, results, [kernels[i][1] for i in range(len(kernels))], sites, roots, loads, buffers
 
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
-    order, results, kernels, sites, roots, loads = _resolve(hal, ctx, params, externals=externals)
+    order, results, kernels, sites, roots, loads, buffers = _resolve(hal, ctx, params, externals=externals)
+    require(all(site.size == prod(site.impl.shape) * width for site in buffers), 'invalid CPU buffer call extent')
     vm, spans = build_vm(hal, width, results, order, pipeline, summary, host_view_contracts)
-    return vm, kernels, sites, roots, loads, spans
+    return vm, kernels, sites, roots, loads, spans, buffers
 
 
 def build_vm(hal, width, results, order, pipeline, summary, host_view_contracts, *, init_order=(),
-             rank_count=1, async_mode=False, input_lengths=None):
+             rank_count=1, async_mode=False, input_lengths=None, buffer_sites=()):
     """Inputs may be striped. Each return is one complete, unpadded HOST_VIEW.
 
     Results are (owner rank, arena offset, bytes); before rank placement all
@@ -156,12 +188,40 @@ def build_vm(hal, width, results, order, pipeline, summary, host_view_contracts,
             small[x] = value
         return value
 
+    shape_ids = {}
+
     def submit(commands):
         # The async scheduler already supplies the complete operand list and
         # range boundaries. Only coalesce legacy zero-constant dispatches.
         i = 0
+        host_values, host_result = {}, None
         while i < len(commands):
             symbol, index, *args = commands[i]
+            if symbol == 'sync.buffers':
+                require(async_mode and 0 <= index < len(buffer_sites), 'invalid scheduled buffer call')
+                symbol = buffer_sites[index].impl.symbol
+            if symbol in ('sync.host_call', 'sync.host_result'):
+                site = index
+                shape = site.impl.shape
+                require(not async_mode and prod(shape)*width == site.size, 'invalid whole-ciphertext host span')
+                sid = shape_ids.setdefault(shape, len(shape_ids))
+                elem = ir.IntegerType.get_unsigned(width*8)
+                typed = ir.TypeAttr.get(ir.RankedTensorType.get(list(shape), elem))
+                if symbol == 'sync.host_result':
+                    host_result = call(f'hal.rns_flatten.{sid}', [host_values[site.index]], [view],
+                                       [typed, contract(site.size)]).result
+                else:
+                    if site.source_site is None:
+                        src = call(f'hal.rns_download.{sid}', list(map(imm, (site.src, width, *shape))),
+                                   [view], [typed]).result
+                    else:
+                        src = host_values[site.source_site]
+                    out = call(site.impl.symbol, [src], [view], [typed, typed]).result
+                    host_values[site.index] = out
+                    if site.upload:
+                        call(f'hal.rns_upload.{sid}', [imm(0), imm(site.dst), out], views=[typed])
+                i += 1
+                continue
             end = i+1
             if symbol == 'hal.dispatch':
                 while end < len(commands) and commands[end] == (symbol, index+end-i):
@@ -171,6 +231,7 @@ def build_vm(hal, width, results, order, pipeline, summary, host_view_contracts,
             else:
                 call(symbol, [imm(index), *map(imm, args)])
             i = end
+        return host_result
 
     if init is not None:
         with ir.InsertionPoint(ir.Block.create_at_start(init.regions[0])):
@@ -201,12 +262,14 @@ def build_vm(hal, width, results, order, pipeline, summary, host_view_contracts,
                         wait = 1
                     else:
                         call('hal.upload', [imm(0), imm(start), arg], views=[contract(n)])
-            submit(order)
+            host_result = submit(order)
             if complete:
                 # One statically typed import handles heterogeneous lengths;
                 # no output-shaped dummy arguments or per-shard return slots.
                 outputs = call('hal.download_results', [imm(int(async_mode))], [view]*nresults,
                                [contract(n) for n in sizes]).results
+            elif host_result is not None:
+                outputs = [host_result]
             else:
                 (_, off, length), = results
                 template = ports[lengths.index(length) if length in lengths else nct]

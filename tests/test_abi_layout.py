@@ -21,7 +21,10 @@ ABI_SOURCE = r'''
 #endif
 
 ABI_ASSERT(HEFRA_DISPATCH_ABI_VERSION == 1);
-ABI_ASSERT(HEFRA_HOST_CALL_ABI_VERSION == 1);
+ABI_ASSERT(HEFRA_HOST_CALL_ABI_VERSION == 1 && HEFRA_BUFFER_CALL_ABI_VERSION == 2);
+ABI_ASSERT(sizeof(HefraBufferCallContext) == 104 && offsetof(HefraBufferCallContext, base) == 0);
+ABI_ASSERT(sizeof(*((HefraBufferCallContext*)0)->basis) == 8);
+ABI_ASSERT(sizeof(HefraBufferShard) == 80 && offsetof(HefraBufferShard, limb_indices) == 48);
 ABI_ASSERT(HEFRA_BINDING_RO == 0 && HEFRA_BINDING_RW == 1);
 ABI_ASSERT(HEFRA_FORMAT_RAW_BYTES == 0 && HEFRA_FORMAT_CANONICAL_U32_LE == 1);
 ABI_ASSERT(HEFRA_FORMAT_CANONICAL_U64_LE == 2 && HEFRA_FORMAT_I64_LE == 3);

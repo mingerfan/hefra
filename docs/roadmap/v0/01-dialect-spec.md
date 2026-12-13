@@ -108,7 +108,7 @@
 | `rns.encode_ckks` | `(%raw: tensor<...>) -> !rns.pt<ctx, basis, ntt, scale>` | 统一表达**常量（源为 `rns.raw_ref`）与动态入参明文**的精确数学编码（`basis` 与正有限 `f64` `scale` 直接承载于返回类型）；Stage 1 仅冻结数学语义，不提前膨胀为 RNS 文件 |
 | `rns.pt_ref` | `() {pt_id: StringAttr, sha256: StringAttr, byte_len: i64} -> !rns.pt` | 仅用于确有的外部预编码明文输入（不再是离线常量的必经形态） |
 | `rns.evk_ref` | `() {key_name: StringAttr, kind, dir, galois_elt?, active_digits, basis} -> !rns.evk` | 声明引用外部 `@evk` 密钥在当前层的合法逻辑视图（Stage 2 按布局展开为多 Span 切片） |
-| `rns.opaque_call` | `(%args: variadic<!rns.ct\|!rns.pt\|!rns.evk>) {callee: StringAttr, contract_sha256: StringAttr, params: DictionaryAttr?} -> (!rns.ct...)` | **研究态 opt-in 逻辑黑盒导入**（`fhe.custom_call` 路线 B 在 Stage 1 落盘的唯一形态：全部端口已冻结具体有序 `#rns.basis`、`domain`、`ncomp`、精确 `scale_bits` 及显式 `%evk`，**零 `flow.*`/路径/SM/设备信息**；Gate 1B 核验契约摘要与授权，Stage 2 链接至 `flow.extern_kernel`；缺失 provider 或非研究态 fail-closed 拒编） |
+| `rns.opaque_call` | `(%args: variadic<!rns.ct\|!rns.pt\|!rns.evk>) {callee: StringAttr, contract_sha256: StringAttr, params: DictionaryAttr?} -> (!rns.ct...)` | **研究态 opt-in 逻辑黑盒导入**（`fhe.custom_call` 路线 B 在 Stage 1 落盘的唯一形态：全部端口已冻结具体有序 `#rns.basis`、`domain`、`ncomp`、精确 `scale_bits` 及显式 `%evk`，**零 `flow.*`/路径/SM/设备信息**；Gate 1B 核验契约摘要与授权，Stage 2 按调用点选择 `flow.extern_kernel` 或显式同步宿主实现；缺失 provider 或非研究态 fail-closed 拒编） |
 
 ---
 
@@ -167,7 +167,8 @@
 | 跨卡传输 | `stream.resource.transfer(%src, %dst, %await_tp) {src_affinity, dst_affinity, route} -> !stream.timepoint` | `host_staged` 路线明确降为 `D2H -> host_chunk_ready -> H2D` 两段异步拷贝，并保活 staging chunk 至 H2D 完成 |
 | 异步命令区域 | `stream.cmd.execute on(#affinity) await(%tp) with(...) { ... } -> !stream.timepoint` | 含 `stream.cmd.dispatch`（带完整 `grid/block/smem` 与只读/读写权限）、`copy`、`fill` |
 | 多卡成组集合通信 | `stream.cmd.collective(%send_bufs..., %recv_bufs..., %await_tps...) {op, domain, seq_id} -> (%out_tps...)` | 同时携带全组 rank 的 send/recv 与前置时间点，返回各 rank 完成点。物理 Stream/HAL 另支持 `gather_limbs`：只向指定 root 收集一个密文分量的有效行，按全局 limb 顺序重排。非根接收及空发送为零长度；不改变逻辑 `rns.ct` 类型。 |
-| 同步宿主外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
+| 同步密文 Buffer 借用 | `stream.sync_buffer_call` → `hal.sync_buffer_call` | 物理 CUDA 调度中一次跨 rank 调用：各 rank 源、目的子区间与一个汇合时间点，返回一个完成时间点。`site_id` 指向 v2 布局；不引入黑盒内部传输。 |
+| 同步宿主视图外调 | `stream.cmd.ext_call @bench_foo(%host_views...) -> (%out_host_views...)` | 编译器强制先完成 D2H 并 `stream.timepoint.await` 后才调用；返回的 `HostView` 保活至后续 H2D 完成 |
 | 时间点同步 | `stream.timepoint.immediate` / `join` / `await` | `join` 表示等待所有输入时间点全部完成（不同流各自保留项，不乱合并成一个标量） |
 
 ---

@@ -10,11 +10,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ._external_cuda import LinkedCudaEntry, LocalCudaCall
-from ._native_cuda_kernels import _ARITH, _ALIGN, _PERSISTENT, _Planner, _sub, plan_cuda_sites, slot_schedule
+from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _U32, _U64, _Planner, _sub,
+                                  plan_cuda_sites, slot_schedule)
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
 from ._native_schedule import pack
 from ._native_wire import FENCE_SLOTS
+from ._sync_host import HostSite
 
 _BROADCAST, _GATHER, _REDUCE, _GATHER_LIMBS = 1, 2, 3, 4
 
@@ -86,19 +88,26 @@ def _analyze(logical, kernels, sites, inputs, results, g):
     external = set(latest.values())
     digits, nodes = {}, []
     sizes, first, last = {}, {}, {}
-    for i, (ordinal, _, _, _, _, bindings) in enumerate(sites):
-        require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
-        entry = kernels[ordinal]
-        if isinstance(entry, LinkedCudaEntry):
-            op = entry.placement
-            require(isinstance(op, LocalCudaCall) and len(bindings) == 2 and
-                    logical.length(op.port_type) == entry.byte_length, 'missing ranked CUDA port contract')
-            ins = outs = (op.port_type,)
-            route = None
-            reads, writes = (bindings[0],), (bindings[1],)
+    for i, site in enumerate(sites):
+        if isinstance(site, HostSite):
+            op, route = site, None
+            ins = outs = (site.impl.port_type,)
+            require(logical.length(ins[0]) == site.size, 'invalid buffer host port span')
+            reads, writes = ((0, logical.fmt, site.src, site.size),), ((0, logical.fmt, site.dst, site.size),)
         else:
-            op, route, reads, writes = logical.logical_ports(entry, bindings)
-            ins, outs = entry[1:3]
+            ordinal, *_, bindings = site
+            require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
+            entry = kernels[ordinal]
+            if isinstance(entry, LinkedCudaEntry):
+                op = entry.placement
+                require(isinstance(op, LocalCudaCall) and len(bindings) == 2 and
+                        logical.length(op.port_type) == entry.byte_length, 'missing ranked CUDA port contract')
+                ins = outs = (op.port_type,)
+                route = None
+                reads, writes = (bindings[0],), (bindings[1],)
+            else:
+                op, route, reads, writes = logical.logical_ports(entry, bindings)
+                ins, outs = entry[1:3]
         require(all(r[0] != 0 or _addr(r) in latest for r in reads), 'arena read without reaching definition')
         uses = tuple(latest.get(_addr(r)) for r in reads)
         defs = tuple((i, j) for j in range(len(writes)))
@@ -433,6 +442,22 @@ def _local_external(s, site, entry, image, ranks, host_defs, cmds):
     owner.flush(cmds)
 
 
+def _buffer_call(s, ranks, external, commands):
+    """Physical spans must agree with the compact cyclic site descriptor."""
+    site, ty = s.op, s.inputs[0]
+    site.src_padded, site.dst_padded = s.uses[0] in external, s.defs[0] in external
+    reads, writes = [], []
+    for p in ranks:
+        local = p.basis(ty)
+        require(local == p.logical.basis(ty)[p.rank::p.g], 'unsupported non-cyclic buffer call layout')
+        src = p.local_span(s.reads[0], ty, site.src_padded)
+        dst = p.local_span(s.writes[0], ty, site.dst_padded)
+        # The public gather consumes only valid rows; padding is never exported.
+        reads.append(src if local else (*src[:3], 0))
+        writes.append(dst if local else (*dst[:3], 0))
+    commands.append(('buffer_call', site.index, tuple(reads), tuple(writes)))
+
+
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
                     *, tile_mappings=None, external_images=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
@@ -449,12 +474,25 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         # Same specialized NVPTX/static kernel selection as the v2 planner,
         # but with rank-0 slab subviews and the v3 dispatch table capacity.
         rebased = []
-        for i, (*prefix, bindings) in enumerate(sites):
+        for i, site in enumerate(sites):
+            if isinstance(site, HostSite):
+                continue
+            *prefix, bindings = site
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span
                   for j, span in enumerate(bindings)]
             rebased.append((*prefix, bs))
-        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images)
-        return ([[('launch', 0, x) for x in group] for group in plan.groups],
+        plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images,
+                               host_boundaries=len(rebased) != len(sites))
+        launches = iter(plan.groups)
+        groups = []
+        for site in sites:
+            if isinstance(site, HostSite):
+                fmt = _U32 if width == 4 else _U64
+                groups.append([('buffer_call', site.index, ((0, fmt, site.src, site.size),),
+                                ((0, fmt, site.dst, site.size),))])
+            else:
+                groups.append([('launch', 0, x) for x in next(launches)])
+        return (groups,
                 [('launch', 0, x) for x in plan.init], plan.workspace_bytes, plan.persistent_bytes, [])
 
     images = dict(external_images or {})
@@ -472,7 +510,9 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         cmds = []
         for p in ranks:
             p.scratch.end = reserved  # site-local scratch cannot clobber a live gather
-        if isinstance(s.op, LocalCudaCall):
+        if isinstance(s.op, HostSite):
+            _buffer_call(s, ranks, external, cmds)
+        elif isinstance(s.op, LocalCudaCall):
             site = sites[s.index]
             ordinal = site[0]
             _local_external(s, site, kernels[ordinal], images[ordinal], ranks, external, cmds)
@@ -549,6 +589,9 @@ def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
         if command == 'param.load_slot':
             param, slot = args
             resident[2 + slot] = param
+        elif command == 'sync.buffers':
+            require(args == [len(operands)] and isinstance(sites[args[0]], HostSite), 'invalid buffer call order')
+            operands.append({})
         else:
             require(command == 'hal.dispatch' and args == [len(operands)], 'invalid CUDA submission order')
             operands.append({j: resident[r] for j, (r, *_) in enumerate(sites[args[0]][-1]) if r >= 2})

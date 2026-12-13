@@ -42,7 +42,7 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 
 ### 将手写核链接进 `.hefra`
 
-研究态 `fhe.custom_call` 可以在 Stage 2 通过 Python `kernel_bindings` 选择作者预编译的 CPU `.so` 或单卡 CUDA `.cubin`。不需要改 CMake；部署时加载包内的核，不读取作者目录。支持范围、ABI 和示例见[外部核链接指南](docs/external-kernels.md)。
+研究态 `fhe.custom_call` 可以在 Stage 2 通过 Python `kernel_bindings` 逐调用点选择 `CpuKernel`、`CudaKernel` 或单设备完整密文的 `SyncHostFunction`。无需修改 CMake；设备放置错误不会回退到宿主，部署包内镜像时也不读取作者目录。支持范围、ABI 和示例见[外部核链接指南](docs/external-kernels.md)。
 
 ## 选择 MLIR 组件
 
