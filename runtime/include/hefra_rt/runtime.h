@@ -108,6 +108,7 @@ HEFRA_LAYOUT(HefraHostFnSignature,32,ref_ret_types,24);
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.
  * Options may be NULL: CPU interpreter, no imports, features or sidecars. */
 #define HEFRA_RUNTIME_ABI_VERSION 1u
+#define HEFRA_SESSION_FENCE_SLOTS 512u
 #define HEFRA_RESOURCE_PERSISTENT UINT32_C(0xFFFFFFFF)
 #define HEFRA_SITE_FLAG_INIT_ONLY (UINT32_C(1) << 0)
 #define HEFRA_SITE_FLAG_STATIC_CONSTANTS (UINT32_C(1) << 1)
@@ -261,7 +262,8 @@ HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSes
  * These imports require explicit allowlist grants.
  * The above share a legacy implicit ordering chain. Session-level async
  * dispatch, ranked transfers, async parameter loads and hal.collective_async
- * instead take explicit fence indices (0=empty/discard, 1..63 reusable).
+ * instead take i64 indices into HEFRA_SESSION_FENCE_SLOTS per session
+ * (0=empty/discard, 1..511 reusable across all ranks and queues).
  * param.load_slot_async(rank,entry,slot,wait,signal) uses the copy queue (1
  * when available, else 0); param.load_slot_async_on(rank,entry,slot,queue,wait,signal)
  * uses the specified rank-local queue (0 <= queue < plan.resources.queue_count).

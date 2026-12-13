@@ -14,6 +14,7 @@ from ._native_cuda_kernels import _ARITH, _ALIGN, _PERSISTENT, _Planner, _sub, p
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
 from ._native_schedule import pack
+from ._native_wire import FENCE_SLOTS
 
 _BROADCAST, _GATHER, _REDUCE, _GATHER_LIMBS = 1, 2, 3, 4
 
@@ -519,13 +520,16 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
 def _physical_slots(readers, params, target, num_slots):
     """Separate EVK cache and ping-pong weight slots unless the caller caps the pool."""
     require(num_slots is None or type(num_slots) is int and num_slots >= 1, 'slot count must be positive')
-    groups = [(lambda p: True, min(num_slots, 61))] if num_slots is not None else []
     if num_slots is None:
         max_key = max((p['byte_length'] for p in params if p['scope'] == 'evk'), default=1)
-        # Leave room in the 64-element fence bank for two slab slots, the
-        # compute chain, a scratch fence for cross-rank joins, and fence zero.
+        # Keep the default per-rank EVK cache and VRAM budget unchanged when
+        # the session-wide fence bank grows.
         keys = max(2, min(59, target.limits.memory_bytes // (4 * max_key)))
         groups = [(lambda p: p['scope'] == 'evk', keys), (lambda p: p['scope'] != 'evk', 2)]
+    else:
+        # Leave room for zero, compute and a join. This per-rank heuristic
+        # cannot bound cross-rank prefetches; HAL checks actual live signals.
+        groups = [(lambda p: True, min(num_slots, FENCE_SLOTS - 3))]
     caps, mappings = [], [{} for _ in readers]
     for predicate, limit in groups:
         filtered = [tuple(p for p in row if predicate(params[p])) for row in readers]

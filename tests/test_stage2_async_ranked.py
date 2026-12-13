@@ -6,6 +6,7 @@ import pytest
 
 from hefra.stage2._native_async_schedule import schedule
 from hefra.stage2._native_cuda_kernels import Launch
+from hefra.stage2._native_wire import FENCE_SLOTS
 
 
 # A sends workspace[16:48] on rank 0. Both ranks receive [64:96].
@@ -108,7 +109,7 @@ def test_fork_after_batching_and_fence_reuse(transport, pre):
                 tags = [s[1].name for s in sites[first:first+size]]
             for tag in tags:
                 events.setdefault(tag, []).append((pc, clocks[wait]))
-            assert 0 < signal < 64
+            assert 0 < signal < FENCE_SLOTS
             clocks[signal] = clocks[wait] | {pc}
         assert all(len(events[t]) == count for t in 'ACUB')
         for i in range(count):
@@ -118,6 +119,33 @@ def test_fork_after_batching_and_fence_reuse(transport, pre):
             assert {a, c, u, b} <= clocks[1]
             if i:
                 assert events['C'][i-1][0] in wc
+
+
+@NATIVE
+@pytest.mark.parametrize('slots', [32, 128])
+def test_two_ranks_share_one_fence_bank_during_prefetch(slots):
+    from hefra.mlir import create_context, ir
+    from hefra.stage2._native_async_hal import lower_schedule
+    from hefra.stage2._native_async_stream import scheduled_stream
+    from hefra.stage2._native_multigpu import _physical_slots
+
+    # Both ranks reload after producing their sends, before the gather.
+    # Even 32 slots per rank need 64 simultaneous reload signals.
+    t = target('p2p')
+    params = [dict(scope='evk', key=f'p{i}', byte_length=8) for i in range(2 * slots)]
+    mappings, caps = _physical_slots([range(slots), (), range(slots, 2 * slots)], params, t, slots)
+    reads = [(2 + s, 0, 8, 0) for s in range(slots)]
+    producers = [kernel('produce', r, (1, 16, 32, 1), *reads) for r in range(2)]
+    consumers = [kernel('consume', r, (1, 64, 64, 0), *reads) for r in range(2)]
+    with create_context(), ir.Location.unknown():
+        mod, sites, _ = scheduled_stream([producers, [C], consumers], [], mappings, t, params, caps, hcg=[GATHER])
+        hal, cmds, _ = lower_schedule(mod, queue_count=3, target=t, launches=sites, hcg=[GATHER])
+        assert hal.operation.verify()
+        comm = next(i for i, cmd in enumerate(cmds) if cmd[0] == 'hal.collective_async')
+        reloads = {cmd[-1] for cmd in cmds[:comm] if cmd[0] == 'param.load_slot_async' and cmd[2] >= slots}
+        assert len(reloads) == 2 * slots and 0 not in reloads
+        assert reloads <= {f for cmd in cmds[comm+1:] if cmd[0] == 'hal.fence_join' for f in cmd[2:]}
+        assert cmds[-1][:2] == ('hal.fence_join', 1)
 
 
 @NATIVE

@@ -63,7 +63,7 @@ typedef struct HefraTocEntry {
 
 ### 1.3 Session 调用并发、输出所有权与正常关闭生命周期
 
-**S3a 显式依赖**：以下 builtin 均须按名授权。`State::fences[64]` 以 i64 下标寻址，0 始终为空（写 0 即丢弃信号），1..63 可复用，`wait_f == sig_f` 时先读取旧值。`hal.fence_join(dst_f,a_f,b_f)` 合并向量时钟，`hal.fence_await(f)` 只等该槽。与旧 builtin 的隐式 `last` 链相互独立；编译器必须显式表达跨队列数据依赖。初始化与每次调用结束均 drain 全部队列后清空两套状态。
+**S3a 显式依赖**：以下 builtin 均须按名授权。每个 Session 的所有 rank 和队列共享 `State::fences[512]`（`HEFRA_SESSION_FENCE_SLOTS`），以 i64 下标寻址。0 始终为空（写 0 即丢弃信号），1..511 可复用，`wait_f == sig_f` 时先读取旧值。等待或信号下标越界时在提交前拒绝。槽数独立于 HAL 事件池容量和 VM 寄存器数；使用 64..511 号槽的包需部署支持相应下标的 Runtime。`hal.fence_join(dst_f,a_f,b_f)` 合并向量时钟，`hal.fence_await(f)` 只等该槽。与旧 builtin 的隐式 `last` 链相互独立；编译器必须显式表达跨队列数据依赖。初始化与每次调用结束均 drain 全部队列后清空两套状态。
 
 | builtin（`r` 为 rank 下标；`w/s` 为等待/信号槽） | 队列与完成语义 |
 |---|---|

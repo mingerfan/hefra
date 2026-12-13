@@ -5,6 +5,7 @@ from ..cache import canonical_json
 
 PLAN_INDEX, PLAN, CODE, IMPORTS, DISPATCH_TABLE, EXEC, ELF, PARAM_INDEX = 1, 2, 3, 4, 5, 6, 7, 9
 RESIDUES = {'canonical_u32_le': 1, 'canonical_u64_le': 2}  # HefraBindingFormat
+FENCE_SLOTS = 512  # HEFRA_SESSION_FENCE_SLOTS in hefra_rt/runtime.h, including slot zero
 
 
 # HEFRA_FEATURE_OPAQUE_CALL_RESEARCH in hefra_rt/bundle.h. This policy is

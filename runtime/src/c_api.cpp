@@ -207,7 +207,7 @@ struct State {
   std::unique_ptr<HefraVmModule, decltype(&hefra_vm_destroy)> vm{nullptr, hefra_vm_destroy};
   std::vector<Dispatch> sites; // HDS1 global site IDs, independent of logical rank names
   uint32_t queue_count = 1;
-  std::array<HefraFence, 64> fences{};
+  std::array<HefraFence, HEFRA_SESSION_FENCE_SLOTS> fences{};
   HefraFence last; // implicit chain used by legacy builtins only
   HefraSessionInspection info{};
   HefraSessionStats &stats = info.stats;

@@ -1,11 +1,13 @@
 """Lower physical Stream SSA to HAL and resolve its edges, without rescheduling."""
 from collections import defaultdict
+import heapq
 
 from ..mlir import inspect_attr, ir
 from ._native_async_schedule import Collective, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
 from ._native_mlir import _block, _constant, _host, _integer, _new_host_stage, _number, _op
+from ._native_wire import FENCE_SLOTS
 
 
 def _nat(attrs, name):
@@ -173,7 +175,8 @@ def _to_hal(stream, queue_count):
 class _Fences:
     """Map live HAL SSA fences to the runtime bank, including in-place last uses."""
     def __init__(self, upload, output):
-        self.free = set(range(2, 64))  # 0 = immediate/discard; 1 initially holds the input uploads
+        # Min-heap: 0 is immediate/discard, 1 initially holds the input uploads.
+        self.free = list(range(2, FENCE_SLOTS))
         self.output = output
         self.live = {}
         self.bind(upload, 1, {-1: 1})
@@ -188,7 +191,7 @@ class _Fences:
         if remaining == 1:
             del self.live[value]
             if i:
-                self.free.add(i)
+                heapq.heappush(self.free, i)
         else:
             self.live[value] = i, clock, remaining - 1
         return i, clock
@@ -198,12 +201,11 @@ class _Fences:
         if not uses:
             return 0  # no consumer; the submit itself still executes
         if value == self.output:
-            require(1 in self.free, 'output fence would clobber a live dependency')
-            index = 1
-        else:
-            require(self.free, 'physical schedule exceeds 64-entry VM fence bank')
-            index = min(self.free)
-        self.free.remove(index)
+            require(self.free and self.free[0] == 1, 'output fence would clobber a live dependency')
+        if not self.free:
+            raise ValueError(f'physical schedule exceeds {FENCE_SLOTS}-entry VM fence bank: '
+                             f'{FENCE_SLOTS - 1} signals still live across all ranks; slot 0 is reserved')
+        index = heapq.heappop(self.free)
         self.live[value] = index, clock, uses
         return index
 

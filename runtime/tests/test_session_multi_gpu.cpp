@@ -368,6 +368,7 @@ struct Body : Bytes {
 };
 // Q == queue_count, a wide i64 that narrows to Q0, and signed -1.
 constexpr uint64_t invalid_queues[]{3, UINT64_C(1) << 32, UINT64_MAX};
+constexpr unsigned last_fence = HEFRA_SESSION_FENCE_SLOTS - 1;
 constexpr unsigned bad_group = 4 + std::size(invalid_queues), probe_fn = bad_group + 4;
 Bytes program(const Layout &l) {
   const unsigned n = l.ranks;
@@ -394,8 +395,8 @@ Bytes program(const Layout &l) {
       else if (pass == 1) run.call(LoadOn, {r, param, 1, 0, 0, sig});
       else run.call(LoadOn, {r, param, 0, 2, 4, sig});
     });
-    run.call(Join, {3, pass ? 3 + pass : 1, 2});
-    run.call(Range, {pass * n, n, 3, 4 + pass});
+    run.call(Join, {last_fence, pass ? 3 + pass : 1, 2});
+    run.call(Range, {pass * n, n, last_fence, 4 + pass});
   }
   unsigned next_ref = n;
   if (l.domain()) {
@@ -438,7 +439,7 @@ Bytes program(const Layout &l) {
     for (unsigned i = 0; i < 4; ++i) {
       Body bad;
       if (i == 3) bad.call(Collective, {0, 0, 0}); // accepted, no VM signal, still must drain on error
-      bad.call(Collective, {i == 0 ? 3u : 0u, i == 1 ? 64u : 0u, i >= 2 ? 64u : 0u});
+      bad.call(Collective, {i == 0 ? 3u : 0u, i == 1 ? 512u : 0u, i >= 2 ? 512u : 0u});
       func(bad, true, 0, 0);
     }
   }
@@ -861,7 +862,7 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
         "lost reservation or cumulative counters at close");
 }
 // Reuse the S1 write_id export unchanged. This short program mixes static and
-// dynamic sites, uses slot 63 in-place, and checks first-use grouping Q2,Q1,Q2.
+// dynamic sites, uses the last fence in-place, and checks first-use grouping Q2,Q1,Q2.
 void legacy_image_test(const Bytes &elf) {
   Layout l{1, 8, 0, HEFRA_PLAN_TRANSPORT_NONE};
   auto hds = hds_header(l, 3, 4);
@@ -891,12 +892,12 @@ void legacy_image_test(const Bytes &elf) {
   Body body;
   body.call(SyncSite, {1});
   body.call(SyncRange, {2, 1}); // await the implicit chain before switching to explicit fences
-  body.call(Fill, {0, 1, 0, 32, 42, 0, 63});
-  body.call(Dynamic, {0, 5, 63, 63});
-  body.call(AsyncSite, {1, 63, 63});
-  body.call(Batch, {1, 3, 63, 63});
-  body.call(Copy, {0, 0, 8, 1, 8, 8, 63, 63});
-  body.call(Await, {63});
+  body.call(Fill, {0, 1, 0, 32, 42, 0, last_fence});
+  body.call(Dynamic, {0, 5, last_fence, last_fence});
+  body.call(AsyncSite, {1, last_fence, last_fence});
+  body.call(Batch, {1, 3, last_fence, last_fence});
+  body.call(Copy, {0, 0, 8, 1, 8, 8, last_fence, last_fence});
+  body.call(Await, {last_fence});
   body.call(Read, {1, 0}, {8});
   body.call(Read, {1, 8}, {9});
   body.call(Read, {0, 24}, {10});
