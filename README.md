@@ -27,6 +27,18 @@ uv run --locked hefra --build-only path/to/run.py  # 预构建该脚本对应的
 直接调用 `uv run python` 不会在脚本启动前构建，但首次使用 `hefra.mlir` 或扩展子包会自动触发默认 Profile 的构建检查。Ninja 在
 没有改动时不重复编译，构建失败不启动程序或加载旧扩展。`HEFRA_JOBS` 可设置并行度（默认 2）。
 
+### 采集 Runtime 时间线
+
+在脚本或目录前加 `profile`，自动准备带插桩的 Runtime，在子进程执行原程序，检查采集完整性并生成可离线打开的 `index.html`：
+
+```bash
+uv run --locked hefra profile benchmarks/bsgs_conv_block --backend cpu --small
+uv run --locked hefra profile --segment stage2a benchmarks/resnet20_staged --backend cuda --target targets/2x_v100_pcie.toml
+uv run --locked hefra profile view capture.pftrace  # 仅离线转换，无需 GPU 或 Trace Processor
+```
+
+Profiler 选项放在目标前；目标后仍是原参数。B1–B3 默认排除预热，完整 B3 自动分七段。仅执行 MLIR Pass 或 `plain` 模拟不会产生 Runtime Trace。详见[采集模式、独立部署与时间线操作](docs/runtime-profiler.md)。
+
 ### 初始化和锁文件
 
 - `./scripts/init` 调用 CMake 下载并校验官方归档，解包所需源码到 `.deps/llvm-project-23.1.6/`，
@@ -158,6 +170,7 @@ B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`�
 
 - **无 MLIR 层**：不设置 `HEFRA_TEST_NATIVE`。Oracle、硬件配置、缓存、CLI 参数/路径、打包及单轨静态守卫无需构建 LLVM。
 - **原生编译器层**：初始化后运行默认 Profile，设置 `HEFRA_TEST_NATIVE=1`；验证真实 Dialect/Pass、Stage 1 字节码、CPU/CUDA/多卡离线 AOT 和原生 VM 结果。
+- **[Runtime Profiler](docs/runtime-profiler.md)**：`hefra profile` 采集 C++ 调度事件与可选 CUPTI 设备活动，输出原生 Perfetto Trace 和离线交互时间线；普通构建默认裁剪插桩。
 - **GPU 黄金验收层**：设置 `HEFRA_TEST_M1_GPU=1` / `HEFRA_TEST_M2_GPU=1` / `HEFRA_TEST_M2_MULTIGPU=1` 及 `HEFRA_RUNTIME_LIB=/path/to/libhefra_runtime.so`，或使用 `--export-multigpu` / `--verify-exported` 跨主机离线验证。
 
 ```bash

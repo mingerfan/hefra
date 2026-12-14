@@ -1,6 +1,7 @@
 // Integrated HFR0 loader. A candidate owns its entire runtime:
 // neither VM globals nor queue errors can leak across fallback or sessions.
 #include "hefra_rt/bundle.h"
+#include "../profiler/trace.h"
 #define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
 #include "hefra_rt/param_store.h"
@@ -267,6 +268,7 @@ struct BoundBufferCall {
   std::vector<HefraBufferShard> inputs, outputs;
 };
 struct State {
+  HEFRA_TRACE(std::vector<int32_t> trace_ordinals;)
   std::unique_ptr<HalRuntime> hal;
   std::map<std::string, BufferImport> buffer_imports;
   std::vector<BoundBufferCall> buffer_calls;
@@ -376,6 +378,7 @@ void dispatch_site(const HefraHostCallContext *, const HefraHostCallArgs *a, voi
     const auto *i = a->i64_args;
     require(uint64_t(i[0]) < s.site_count(), "dispatch site out of range");
     const auto &op = s.site_at(i[0]);
+    HEFRA_TRACE(profile::Site site(i[0]);)
     const auto end = a->num_i64_args - (async ? 2 : 0);
     require(end == 1 || !op.has_static_constants, "cannot override static site constants");
     std::vector<uint64_t> dynamic(i + 1, i + end);
@@ -421,6 +424,7 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
         auto [it, fresh] = indices.try_emplace({op.rank, op.queue}, batches.size());
         if (fresh) batches.push_back({op.rank, op.queue, op.rank->begin()});
         auto &batch = batches[it->second];
+        HEFRA_TRACE(profile::Site site(i);)
         op.record(batch.cb, op.static_constants);
         ++batch.sites;
       }
@@ -434,6 +438,7 @@ void dispatch_range(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
     } else {
       for (uint64_t i = start; i < start + count; ++i) {
         const auto &op = s.site_at(i);
+        HEFRA_TRACE(profile::Site site(i);)
         submit_dispatch(op, op.static_constants);
         // Surface even a workgroup failure before admitting the next legacy site.
         must(s.hal->await(s.last));
@@ -470,10 +475,12 @@ HefraFence host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host
                      uint32_t q, const HefraFence &wait) {
   require(off <= b->byte_length && n <= b->byte_length - off, "host transfer outside buffer");
   auto &session = *s.session;
+  HEFRA_TRACE(profile::describe(upload ? "Input" : "Output");)
   auto p = static_cast<uint8_t *>(b->device_ptr) + off;
   if (!s.device->is_cuda()) {
     must(session.hal->await(wait));
     if (!n) return {};
+    HEFRA_TRACE(profile::Span copy(profile::Kind::Copy, "CPU copy", n, profile::host, profile::host);)
     if (upload)
       std::memcpy(p, host.get(), n);
     else
@@ -486,7 +493,10 @@ HefraFence host_copy(Rank &s, Buffer b, uint64_t off, std::shared_ptr<void> host
   must(cb->callback([host, b, p, n, upload, transfers = s.transfers](void *stream) {
     const auto dev = reinterpret_cast<CUdeviceptr>(p);
     auto st = static_cast<CUstream>(stream);
+    HEFRA_TRACE(profile::Activity copy(profile::Kind::Copy, upload ? "H2D" : "D2H", n,
+                                       profile::host, profile::host);)
     auto rc = upload ? cuMemcpyHtoDAsync(dev, host.get(), n, st) : cuMemcpyDtoHAsync(host.get(), dev, n, st);
+    HEFRA_TRACE(if (rc != CUDA_SUCCESS) copy.failed();)
     if (rc != CUDA_SUCCESS) return status(HEFRA_STATUS_DEVICE_ERROR, "CUDA host transfer failed");
     (upload ? transfers->h2d : transfers->d2h) += n;
     return status();
@@ -638,6 +648,13 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
     auto edge = async ? FenceEdge(s, args[0], args[1]) : FenceEdge(s);
     require(i < s.params.size() && slot < rank.slot_count(), "parameter ordinal or slot out of range");
     const auto &param = s.params[i];
+    HEFRA_TRACE(if (profile::current.store) {
+      const auto &scope = param.descriptor.scope;
+      const auto &direction = param.descriptor.evk_direction;
+      profile::record(profile::Kind::Info, scope == "evk" ? "EVK" : scope == "pt" ? "Plaintext" :
+                      scope == "coeff" ? "Coefficient" : "Raw", i, slot,
+                      direction == "s2-to-s" ? 1 : direction == "s-to-inv_sigma_s" ? 2 : 0);
+    })
     auto dst = rank.root(2 + slot);
     require(param.slot_bytes <= dst->byte_length, "parameter exceeds slot capacity");
     for (const auto &span : param.spans)
@@ -692,6 +709,10 @@ void run_collective(Group &g, const FenceEdge *edge = nullptr) {
   auto &domain = *s.domain;
   auto call = g.call; // immutable snapshot; the same group can be enqueued again before completion
   call.seq_id = domain.next_sequence;
+  HEFRA_TRACE(profile::describe(call.op == HEFRA_COLLECTIVE_BROADCAST ? "Broadcast" :
+      call.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD ? "AllReduceMod" :
+      call.op == channel::scatter_mod ? "ReduceScatterMod" :
+      call.op == HEFRA_COLLECTIVE_ALL_GATHER ? "AllGather" : "GatherLimbs", call.seq_id);)
   HefraChannelBytes b{};
   HefraFence done;
   if (edge && s.info.transport == HEFRA_PLAN_P2P) {
@@ -743,6 +764,8 @@ void transfer_async(const HefraHostCallContext *, const HefraHostCallArgs *a, vo
     require(transfer, "transfer import requires a transfer record");
     FenceEdge edge(s, i[1], i[2]);
     const auto &call = transfer->call;
+    HEFRA_TRACE(profile::record(profile::Kind::Info, "PointToPoint", i[0],
+                                (uint64_t(call.src_rank) << 32) | call.dst_rank, call.bytes);)
     HefraFence done;
     if (s.info.transport == HEFRA_PLAN_P2P) {
       // Only the destination stream issues DMA. The compiler supplies both
@@ -1356,6 +1379,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
         link_group(*s, std::get<Group>(record), cg ? cg->collective(i) : mapping->collectives[i], fmt);
     }
   }
+  HEFRA_TRACE(s->trace_ordinals = ordinals;)
   bind_buffer_calls(*s, v, topology, ordinals, HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
   load_host_code(*s, v, p.residue_format);
@@ -1465,6 +1489,8 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
     require(!s->closing && s->state && !s->state->stats.quarantined, "session closed or quarantined",
             HEFRA_STATUS_DEVICE_ERROR);
     auto &st = *s->state;
+    HEFRA_TRACE(profile::Capture capture(st.stats.device_kind == HEFRA_PLAN_CUDA, st.stats.plan_id,
+                                         st.info.reserved_vram_bytes, st.trace_ordinals);)
 #ifdef HEFRA_TEST_PHASE_TIMING
     st.profile_uploads = uploads;
 #else
@@ -1502,6 +1528,7 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
     st.reset_fences();
     auto elapsed = std::chrono::steady_clock::now() - start;
     st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    HEFRA_TRACE(capture.finish(vm_status.code ? vm_status.code : hw_status.code);)
     if (vm_status.code || hw_status.code) {
       st.stats.quarantined = 1;
       for (auto *r : rr) hefra_vm_ref_release(r);

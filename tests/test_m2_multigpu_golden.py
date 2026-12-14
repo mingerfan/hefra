@@ -352,8 +352,9 @@ def _output_layouts(row):
     return layouts
 
 
-def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None, phase_timing=False):
-    result, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths)
+def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None, phase_timing=False,
+                 trace_path=None):
+    result, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, trace_path=trace_path)
     if phase_timing:
         # Re-open the SAME artifact. Do not change the normal invocation's
         # overlap or create partial exports that bypass complete-result checks.
@@ -368,7 +369,7 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
     return result, stats
 
 
-def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploads=0):
+def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploads=0, *, trace_path=None):
     """Arguments are ciphertext-major; VM uploads are rank-major. Read one view per result."""
     if uploads:
         probe = getattr(lib, 'hefra_test_invoke_phased', None)
@@ -404,6 +405,12 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
             for n in range(1, repeat+2):
                 if uploads:
                     status = probe(session, row['export_ordinal'], ct.byref(args), uploads, ct.byref(upload_ns))
+                elif n == 2 and trace_path is not None:
+                    os.environ['HEFRA_TRACE_FILE'] = str(trace_path)
+                    try:
+                        status = lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args))
+                    finally:
+                        os.environ.pop('HEFRA_TRACE_FILE', None)
                 else:
                     status = lib.hefra_session_invoke(session, row['export_ordinal'], ct.byref(args))
                 _check(status, 'invoke ' + row['bundle'])
@@ -525,7 +532,35 @@ def _metrics(name, seg, stats):
           f"{stats['reserved_vram_bytes']:14d} {traffic}  {comparison}", flush=True)
 
 
-def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_timing=False):
+@contextmanager
+def _profile_exported(row, repeat, phase_timing):
+    # The verifier must still run under python -IS, without importing Hefra.
+    # Capture the first steady invoke per segment, not the synchronized probe.
+    if not os.getenv('_HEFRA_TRACE_MEASURED'):
+        yield {}
+        return
+    wanted = os.getenv('_HEFRA_TRACE_SEGMENT')
+    entries = [(i, s['name']) for i, s in enumerate(row['segments']) if not wanted or s['name'] == wanted]
+    if not entries:
+        raise ValueError(f'no exported segment {wanted!r}')
+    original = os.environ.pop('HEFRA_TRACE_FILE')
+    invoke = os.environ.pop('HEFRA_TRACE_INVOKE', None)
+    try:
+        output = Path(original).parent
+        stride = (repeat + 1) * (2 if phase_timing else 1)
+        plan = [dict(sample=0, segment=name, invoke=i * stride + 2) for i, name in entries]
+        (output / 'segments.json').write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+        os.environ['HEFRA_TRACE_SERIES'] = '1'
+        yield {i: output / ('trace.pftrace' if len(entries) == 1 else f'trace-{k:04d}.pftrace')
+               for k, (i, _) in enumerate(entries, 1)}
+    finally:
+        os.environ['HEFRA_TRACE_FILE'] = original
+        os.environ.pop('HEFRA_TRACE_SERIES', None)
+        if invoke is not None:
+            os.environ['HEFRA_TRACE_INVOKE'] = invoke
+
+
+def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_timing=False, *, traces=None):
     segments = row['segments']
     assert len(segments) == (7 if row['suite'] == 'b3' else 1)
     slots = row['input']
@@ -544,7 +579,8 @@ def _benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_ti
             # P02: encrypt the *actual* previous decryption, not the plaintext reference.
             encrypted = client.encrypt(slots, basis, scale, nonce=i)
             actual, stats = _run_session(lib, root, exe, _gpus(seg['target_sm'], seg['ranks']),
-                                         [encrypted], mount_paths=paths, repeat=repeat, phase_timing=phase_timing)
+                                         [encrypted], mount_paths=paths, repeat=repeat, phase_timing=phase_timing,
+                                         trace_path=traces.get(i) if traces else None)
             stats['ciphertext_sha256'] = sha256(actual).hexdigest()
             slots = client.decrypt(actual, out_basis, out_scale, ncomp=2)
         finally:
@@ -625,6 +661,8 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
         rows = [row for row in rows if row['name'] == case]
         if len(rows) != 1:
             raise ValueError(f'expected exactly one exported case named {case!r}')
+    if os.getenv('_HEFRA_TRACE_MEASURED') and len(rows) != 1:
+        raise ValueError('profiling a multi-case pack requires --case NAME or an explicit --invoke')
     lib = _library(runtime_lib)
     report = dict(version=1, cases=[], negatives=[])
     print('Case                         Target                 Ranks Transport   Catalog          '
@@ -651,7 +689,9 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
             elif suite in ('b1', 'b2', 'b3'):
                 if ckks is None:
                     ckks = _ckks_module(root)
-                report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat, phase_timing))
+                with _profile_exported(row, repeat, phase_timing) as traces:
+                    report['cases'].append(_benchmark_verify(root, row, lib, runtime_lib, cache, ckks, repeat,
+                                                              phase_timing, traces=traces))
             else:
                 raise ValueError(f'unknown golden suite: {suite!r}')
     m2 = next((row for row in rows if row['suite'] == 'm2'), None)

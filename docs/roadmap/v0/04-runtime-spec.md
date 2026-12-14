@@ -221,6 +221,12 @@ public:
 
 ---
 
+### 2.5 可选 Runtime Profiler（实验）
+
+`HEFRA_ENABLE_PROFILER` 与 `HEFRA_ENABLE_CUPTI` 默认均关闭。开启采集不改变部署 ABI、Bundle、Fence 语义或提交顺序约束，不为计时额外插入设备同步。默认每个进程只选一次已准入的调用。显式 `HEFRA_TRACE_SERIES=1` 允许串行驱动逐次提供新的输出路径；只在设置路径时采集，每次独立分配、关联并导出。拒绝同时采集和复用路径，不承诺并发 Session 的 CUPTI 隔离。记录 VM import、任务、物理票据、等待和传输，通过已有 drain 确认记录者退出，再关联并导出 Perfetto。硬件活动只在显式请求时通过 CUPTI 获取。记录丢失和导出失败属于诊断错误，不作为计算失败或成功的证据。当前原型同步导出，导出在 `invocation_wall_ns` 计时之外、C API 返回之前。字段、限制和复现命令见 [Runtime Profiler](../../runtime-profiler.md)。
+
+---
+
 ## 三、单进程多卡 `HefraChannel` 与成组提交协议
 
 **当前实现：Session P2P**。P2P Plan 只要链接了 `hal.collective_async` 或 `hal.transfer_async`，即使没有 HDS1，也在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时按最大成组提交宽度检查事件池：完整组为域大小，纯 Transfer 为 1。Session 按内嵌表非空收发范围并集探测并租用 `dst → src` peer 权限；旧 sidecar 及公开通道仍使用全连接契约。公开 C API `hefra_channel_collective` 仍是同步接口。

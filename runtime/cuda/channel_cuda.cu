@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
+#include "../profiler/trace.h"
 
 #include <algorithm>
 #include <map>
@@ -21,6 +22,12 @@ HefraStatus checked(cudaError_t e, const char *op) {
   return s;
 }
 #define CUDA_TRY(expr) do { auto e_ = (expr); if (e_ != cudaSuccess) return checked(e_, #expr); } while (0)
+// One record per accepted copy, not per logical collective or per rank.
+#define COPY_TRY(route, bytes, src, dst, expr) do { \
+  HEFRA_TRACE(profile::Activity copy(profile::Kind::Copy, route, bytes, src, dst);) \
+  auto rc_ = (expr); \
+  if (rc_ != cudaSuccess) { HEFRA_TRACE(copy.failed();) return checked(rc_, #expr); } \
+} while (0)
 void keep_first(HefraStatus &s, HefraStatus next) {
   if (s.code == HEFRA_STATUS_OK)
     s = next;
@@ -82,6 +89,7 @@ HefraStatus release(Link link) {
   return result();
 }
 struct Rank {
+  HEFRA_TRACE(uint32_t logical = 0;)
   int device = -1;
   CUcontext context = nullptr;
   cudaStream_t stream = nullptr;
@@ -164,6 +172,7 @@ HefraStatus init(CudaChannel &h, uint32_t n, const int32_t *ordinals, const uint
   }
   for (uint32_t i = 0; i < n; ++i) {
     auto &r = h.ranks[i];
+    HEFRA_TRACE(r.logical = i;)
     r.device = ordinals[i];
     CUDA_TRY(cudaSetDevice(r.device));
     CUDA_TRY(cudaStreamCreateWithFlags(&r.stream, cudaStreamNonBlocking));
@@ -288,26 +297,36 @@ HefraStatus scatter_rank(const HefraCollective &c, size_t width, HefraChannelByt
   args.local_q = gather_limb_rows(args.q, args.ranks, dst);
   std::copy_n(c.moduli, c.limbs, args.moduli);
   const auto rows = scatter_rows(args.q, args.limbs, args.ranks, dst);
+  const auto bytes_per_peer = 2 * rows * c.coeffs * width;
+  HEFRA_TRACE(uint64_t remote = 0;)
   for (uint32_t src = 0; src < args.ranks; ++src) {
     if (!c.ranks[src].send) continue;
     args.sources[args.count++] = c.ranks[src].send;
-    if (src != dst) m.p2p += 2 * rows * c.coeffs * width;
+    if (src != dst) {
+      m.p2p += bytes_per_peer;
+      HEFRA_TRACE(remote |= UINT64_C(1) << src;)
+    }
   }
   const dim3 grid((args.coeffs + 255) / 256, rows, 2);
+  // Remote reads are operands of this kernel, not CUDA memcpy activities.
+  HEFRA_TRACE(profile::Activity launch(profile::Kind::Scatter, "ReduceScatterMod", bytes_per_peer, remote, dst);)
   if (width == 4)
     scatter_partial<<<grid, 256, 0, stream>>>(args, static_cast<uint32_t *>(c.ranks[dst].recv));
   else
     scatter_partial<<<grid, 256, 0, stream>>>(args, static_cast<uint64_t *>(c.ranks[dst].recv));
-  CUDA_TRY(cudaGetLastError());
-  return result();
+  const auto rc = cudaGetLastError();
+  HEFRA_TRACE(if (rc != cudaSuccess) launch.failed();)
+  return checked(rc, "cudaGetLastError()");
 }
 HefraStatus device_copy(const Rank &dst, void *to, const Rank &src, const void *from, size_t bytes,
                         HefraChannelBytes &m) {
   if (src.device == dst.device) {
-    CUDA_TRY(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, dst.stream));
+    COPY_TRY("D2D", bytes, src.logical, dst.logical,
+             cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, dst.stream));
     m.local_d2d += bytes;
   } else {
-    CUDA_TRY(cudaMemcpyPeerAsync(to, dst.device, from, src.device, bytes, dst.stream));
+    COPY_TRY("P2P", bytes, src.logical, dst.logical,
+             cudaMemcpyPeerAsync(to, dst.device, from, src.device, bytes, dst.stream));
     m.p2p += bytes;
   }
   return result();
@@ -385,7 +404,8 @@ HefraStatus peer_group(const CudaChannel &h, const HefraCollective &c, size_t wi
 // overwritten by the next D2H. Forced staging takes this path even on PIX.
 HefraStatus download(const Rank &r, void *host, const void *device, size_t len, HefraChannelBytes &m) {
   CUDA_TRY(cudaSetDevice(r.device));
-  CUDA_TRY(cudaMemcpyAsync(host, device, len, cudaMemcpyDeviceToHost, r.stream));
+  COPY_TRY("D2H", len, r.logical, profile::host,
+           cudaMemcpyAsync(host, device, len, cudaMemcpyDeviceToHost, r.stream));
   CUDA_TRY(cudaStreamSynchronize(r.stream));
   m.d2h += len;
   return result();
@@ -397,7 +417,8 @@ HefraStatus staged_copy(const CudaChannel &h, const Transfer &t, HefraChannelByt
     auto s = download(h.ranks[t.src_rank], h.pinned, static_cast<const unsigned char *>(t.src) + pos, len, m);
     if (s.code) return s;
     CUDA_TRY(cudaSetDevice(dst.device));
-    CUDA_TRY(cudaMemcpyAsync(static_cast<unsigned char *>(t.dst) + pos, h.pinned, len,
+    COPY_TRY("H2D", len, profile::host, dst.logical,
+             cudaMemcpyAsync(static_cast<unsigned char *>(t.dst) + pos, h.pinned, len,
                              cudaMemcpyHostToDevice, dst.stream));
     CUDA_TRY(cudaStreamSynchronize(dst.stream));
     m.h2d += len;
@@ -409,7 +430,8 @@ HefraStatus distribute(const CudaChannel &h, const HefraCollective &c, size_t of
   for (uint32_t dst = 0; dst < c.rank_count; ++dst) {
     const Rank &r = h.ranks[dst];
     CUDA_TRY(cudaSetDevice(r.device));
-    CUDA_TRY(cudaMemcpyAsync(output(c, dst, off), h.pinned, len, cudaMemcpyHostToDevice, r.stream));
+    COPY_TRY("H2D", len, profile::host, r.logical,
+             cudaMemcpyAsync(output(c, dst, off), h.pinned, len, cudaMemcpyHostToDevice, r.stream));
     m.h2d += len;
   }
   for (const Rank &r : h.ranks) {

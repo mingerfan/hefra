@@ -1,4 +1,5 @@
 #include "hefra_rt/vm.h"
+#include "../profiler/trace.h"
 
 #include <algorithm>
 #include <array>
@@ -260,6 +261,7 @@ struct Import {
   Binding host;
   bool user;
   std::vector<Shape> in, out;
+  HEFRA_TRACE(std::string trace_name{};)
 };
 std::vector<Shape> shapes(Reader& r, const Bytes& ts) {
   std::vector<Shape> out(ts.size());
@@ -330,6 +332,7 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     }
     verify(sig == host.sig, "import signature mismatch");
     out.push_back({std::move(host), !builtin(name), shapes(r, sig.ra), shapes(r, sig.ro)});
+    HEFRA_TRACE(out.back().trace_name = name;)
     if (local && local->view_output_bytes) {
       for (size_t j = 0; j < out.back().out.size(); ++j) {
         const auto &view = out.back().out[j];
@@ -1028,8 +1031,10 @@ void run(HefraVmModule& m, unsigned fn, Budget& budget, const int64_t* integers,
       Slots out; // distinct, zeroed result scratch
       if (ins.op == HEFRA_VM_CALL)
         run(m, unsigned(ins.imm), budget, in.i.data(), in.r.data(), out);
-      else
+      else {
+        HEFRA_TRACE(hefra::rt::profile::Import call(m.imports[ins.imm].trace_name.c_str(), fn, pc);)
         call_host(m.imports[ins.imm], budget, in, out);
+      }
       commit(frame, g, out);
       break;
     }

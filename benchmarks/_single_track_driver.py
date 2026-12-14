@@ -208,7 +208,46 @@ def prepare_segment(args, cache_dir, name, model, slots, depth, *, input_bound=2
                            compile_s=s1_seconds + (perf_counter() - start))
 
 
-def invoke_segment(args, segment, flat_input):
+def _profile_segments(args, models, samples):
+    """Opt in only for `hefra profile`. Explicit --invoke bypasses this policy."""
+    if not os.getenv('_HEFRA_TRACE_MEASURED'):
+        return None
+    output = Path(os.environ['HEFRA_TRACE_FILE']).parent
+    wanted = os.getenv('_HEFRA_TRACE_SEGMENT')
+    captures = [(sample, i, name) for sample in range(len(samples))
+                for i, (name, _) in enumerate(models) if wanted is None or name == wanted]
+    if not captures:
+        raise ValueError(f'unknown segment {wanted!r}; expected one of: ' + ', '.join(n for n, _ in models))
+    # Use numeric filenames, never a model-supplied name. Publish the complete
+    # expected set so a failed or missing segment cannot look like a full run.
+    paths = {}
+    plan = []
+    for k, (sample, i, name) in enumerate(captures, 1):
+        path = output / ('trace.pftrace' if len(captures) == 1 else f'trace-{k:04d}.pftrace')
+        paths[sample, i] = path
+        plan.append(dict(sample=sample, segment=name, invoke=(sample * len(models) + i + 1) * (args.warmup + 1)))
+    (output / 'segments.json').write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+    return paths
+
+
+@contextmanager
+def _measured_call(paths, sample, index):
+    if paths is None:
+        yield None
+        return
+    # The driver is serial. Leave warmups and non-selected segments untouched
+    # computationally; switch recording only outside native calls.
+    original = os.environ.pop('HEFRA_TRACE_FILE')
+    try:
+        if len(paths) > 1:
+            os.environ['HEFRA_TRACE_SERIES'] = '1'
+        yield paths.get((sample, index))
+    finally:
+        os.environ.pop('HEFRA_TRACE_SERIES', None)
+        os.environ['HEFRA_TRACE_FILE'] = original
+
+
+def invoke_segment(args, segment, flat_input, *, trace_path=None):
     """Run warmups, then return only the last invocation's words and counters."""
     from hefra.stage2._native_runtime import (CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle,
                                               run_cuda_bundle, run_multigpu_bundle)
@@ -237,7 +276,9 @@ def invoke_segment(args, segment, flat_input):
                        runtime_lib=getattr(args, 'runtime_lib', None), output_words=count,
                        ncomp_in=segment.ncomp_in, ncomp_out=segment.ncomp_out, poly_degree=n)
 
-    for _ in range(warmup + 1):
+    for iteration in range(warmup + 1):
+        if iteration == warmup and trace_path is not None:
+            os.environ['HEFRA_TRACE_FILE'] = str(trace_path)
         # The runtime helpers open/invoke/close; invocation_wall_ns does not
         # include session construction, host encryption, decryption or warmup.
         result = run(segment.bundle, flat_input, **options)
@@ -269,6 +310,8 @@ def benchmark_mode(parser, args):
         if args.cache_dir:
             cmd.extend(['--evk-cache-dir', str(args.cache_dir)])
         return subprocess.run(cmd, env=dict(os.environ, PATH='')).returncode
+    if os.getenv('_HEFRA_TRACE_MEASURED') and (args.export_dir or args.backend == 'plain'):
+        parser.error('Runtime profiling needs --backend cpu or --backend cuda, not plain simulation or export only')
     if args.export_dir:
         if args.backend == 'cpu':
             parser.error('--export-dir publishes standalone CUDA packs; select --backend cuda')
@@ -403,6 +446,7 @@ def run_compiled(args, suite, slots, models, samples, publish=None):
     """
     import numpy as np
 
+    trace_paths = _profile_segments(args, models, samples) if publish is None and not args.export_dir else None
     with ExitStack() as stack:
         cache = args.cache_dir or stack.enter_context(tempfile.TemporaryDirectory(prefix='hefra-bench-'))
         if args.export_dir:
@@ -432,7 +476,8 @@ def run_compiled(args, suite, slots, models, samples, publish=None):
             for i, (s, ref) in enumerate(zip(prepared, refs, strict=True)):
                 # Initial encryption, or host refresh from the ACTUAL previous segment output.
                 ct = s.client.encrypt(slots_in, s.input_basis, s.input_scale, nonce=j*len(prepared)+i)
-                out, info, compile_s, meta = invoke_segment(args, s, ct)
+                with _measured_call(trace_paths, j, i) as path:
+                    out, info, compile_s, meta = invoke_segment(args, s, ct, trace_path=path)
                 slots_in = np.asarray(s.client.decrypt(out, s.output_basis, s.output_scale, ncomp=s.ncomp_out))
                 error = float(np.max(np.abs(slots_in - ref)))  # also checks imaginary error and padding
                 if not np.isfinite(error):

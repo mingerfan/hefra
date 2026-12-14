@@ -148,8 +148,12 @@ def _build_native(
 
     build_root = ROOT / "build"
     project_build = build_root / "release"
+    # A profiled CPU program must use the bundle's own Runtime so that host
+    # registrations and VM objects never cross DSOs. Keep normal builds clean.
+    trace_cpu = os.environ.get("HEFRA_ENABLE_PROFILER") == "1"
     is_custom_profile = (
-        dialects is not None
+        trace_cpu
+        or dialects is not None
         or passes is not None
         or extensions is not None
         or script_extension is not None
@@ -163,6 +167,8 @@ def _build_native(
         llvm_build = layout.llvm_build
         if is_custom_profile or profile != "default":
             key = (_registration_filename(), dialects, passes, cmake_extensions, tuple(selected_exts))
+            if trace_cpu:
+                key += ("runtime-profiler",)
             if profile != "default":
                 key += (layout.fingerprint,)
             project_build = build_root / "profiles" / hashlib.sha256(repr(key).encode()).hexdigest()[:16]
@@ -176,6 +182,7 @@ def _build_native(
             f"-DHEFRA_DIALECTS={dialects or ''}",
             f"-DHEFRA_PASSES={passes or ''}",
             f"-DHEFRA_EXTENSIONS={cmake_extensions}",
+            f"-DHEFRA_ENABLE_PROFILER={'ON' if trace_cpu else 'OFF'}",
         ])
         command("[2/3] Building required MLIR targets", [
             "cmake", f"-DLLVM_BUILD_DIR={llvm_build}", f"-DHEFRA_BUILD_DIR={project_build}", f"-DJOBS={jobs}",

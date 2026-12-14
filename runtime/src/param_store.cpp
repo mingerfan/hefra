@@ -1,4 +1,5 @@
 #include "hefra_rt/param_store.h"
+#include "../profiler/trace.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -163,6 +164,7 @@ struct Source {
     }
     // Bounds against fstat(st_size) were checked before the first transfer.
     // Use the mounted fd, never re-open a path on a loader/worker thread.
+    HEFRA_TRACE(profile::Span read_span(profile::Kind::Read, "pread", n, off);)
     while (n) {
       ssize_t got = pread(fd, dst, std::min(n, size_t(1) << 30), static_cast<off_t>(off));
       if (got < 0 && errno == EINTR) continue;
@@ -224,11 +226,14 @@ HefraStatus transfer(void *stream, const uint8_t *src, const Buffer &dst, uint64
                      [[maybe_unused]] Meters &meters) {
   auto p = reinterpret_cast<uintptr_t>(dst->device_ptr) + off;
   if (!dst->owner_device->is_cuda()) {
+    HEFRA_TRACE(profile::Span move(profile::Kind::Copy, "CPU copy", n, profile::host, profile::host);)
     std::memmove(reinterpret_cast<void *>(p), src, n);
     return status();
   }
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
+  HEFRA_TRACE(profile::Activity copy(profile::Kind::Copy, "H2D", n, profile::host, profile::host);)
   auto st = driver(cuMemcpyHtoDAsync(p, src, n, static_cast<CUstream>(stream)), "cuMemcpyHtoDAsync");
+  HEFRA_TRACE(if (st.code) copy.failed();)
   if (!st.code) meters.h2d.fetch_add(n, std::memory_order_relaxed);
   return st;
 #else
@@ -438,7 +443,10 @@ HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const 
           auto &reader = s.readers[i];
           // Host-side refill, so a queue wait alone would NOT suffice. Await
           // only this chunk's previous reader, not the whole ring/device.
-          PARAM_TRY(s.runtime->await(reader));
+          {
+            HEFRA_TRACE(profile::Span refill(profile::Kind::HostWait, "Staging reuse", i);)
+            PARAM_TRY(s.runtime->await(reader));
+          }
           uint8_t *p = s.slab->base + i * s.chunk_bytes;
           PARAM_TRY(h->read(src, p, n, *s.meters));
           PARAM_TRY(submit(

@@ -121,7 +121,7 @@ class BundleManifestTest(unittest.TestCase):
         selected_exts = extensions.resolve_and_load_extensions(root, selection="packaged")
         selected_comps = components.select_components(components.read_manifest(), dialects="arith", passes="cse")
 
-        rendered = generate.render_bundle_manifest(selected_comps, selected_exts)
+        rendered = generate.render_bundle_manifest(selected_comps, selected_exts, runtime_profiler=True)
         self.assertNotIn(str(root), rendered)
 
         bundle_dir = root / "staged_pkg"
@@ -129,6 +129,7 @@ class BundleManifestTest(unittest.TestCase):
         manifest_path.parent.mkdir(parents=True)
         manifest_path.write_text(rendered, encoding="utf-8")
 
+        self.assertTrue(bundle_manifest.read_bundle_manifest_raw(bundle_dir)["runtime_profiler"])
         loaded_comps, loaded_exts = bundle_manifest.read_bundle_manifest(bundle_dir)
         self.assertEqual(list(loaded_comps["dialects"]), ["arith"])
         self.assertEqual(list(loaded_comps["passes"]), ["cse"])
@@ -156,7 +157,9 @@ class BundleManifestTest(unittest.TestCase):
             "packaged": True,
             "derived_from": None,
         }
+        self.assertFalse(bundle_manifest.validate_bundle_manifest_payload(base, "legacy")["runtime_profiler"])
         bad_payloads = [
+            {**base, "runtime_profiler": "false"},
             {**base, "schema": 2},
             {**base, "python": {}},
             # Mismatched py_tag/abi_tag vs version/ext_suffix:
