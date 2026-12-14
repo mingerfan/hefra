@@ -31,6 +31,8 @@ class Timeline {
   std::map<Point, size_t> published, completed;
   std::map<uint32_t, size_t> origins, wake, imports;
   std::map<uint64_t, size_t> apis;
+  struct Input { uint64_t copy_end = 0, observed = 0; };
+  std::map<uint32_t, Input> inputs;
   uint64_t flows = 0, unmatched = 0;
 
   void link(size_t from, size_t to) {
@@ -133,7 +135,13 @@ class Timeline {
       case Kind::Import:
         r.track = "01 VM";
         imports[e.call] = id;
+        // RNS callback writebacks also use host_copy, but are not inputs.
+        if (purpose(e) == "Input" && std::string_view(e.name).find("hal.upload") == 0)
+          inputs.emplace(e.call, Input{});
         arg(r, "fn", e.a); arg(r, "pc", e.b);
+        break;
+      case Kind::Download:
+        r.track = "05 Phases";
         break;
       case Kind::HostWait:
         r.track = "02 Host waits";
@@ -202,7 +210,11 @@ class Timeline {
           }
         } else {
           if (e.kind == Kind::Publish) { published[point] = id; ++inflight[point.first]; }
-          else { completed[point] = id; --inflight[point.first]; }
+          else {
+            completed[point] = id;
+            --inflight[point.first];
+            if (auto it = inputs.find(e.call); it != inputs.end()) it->second.observed = e.start;
+          }
           if (!s.dropped) counters.push_back({"51 Pending " + q, e.start, inflight[point.first]});
         }
         break;
@@ -225,6 +237,7 @@ class Timeline {
       case Kind::Copy: {
         if (!e.a) continue;
         r.track = "40 Transfers " + lane(e);
+        if (r.name == "CPU copy" && inputs.count(e.call)) inputs[e.call].copy_end = e.end;
         r.name += " / " + purpose(e);
         arg(r, "bytes", e.a);
         transfers.push_back({"53 Submitted bytes / " + r.name, e.end, int64_t(e.a)});
@@ -298,6 +311,8 @@ class Timeline {
       if (!api) {
         arg(r, "context", g.context); arg(r, "device", g.device); arg(r, "stream", g.stream);
         if (g.kind == GpuKind::Copy) {
+          if (auto it = inputs.find(event.call); it != inputs.end())
+            it->second.copy_end = std::max(it->second.copy_end, g.end_ns);
           arg(r, "bytes", g.bytes);
           if (event.kind != Kind::Copy) text(r, "transport", g.name);
         }
@@ -307,6 +322,38 @@ class Timeline {
       link(!api && api_row ? api_row : it->second, rows.size() - 1);
       if (api) api_row = rows.size() - 1;
     }
+  }
+  // Consecutive uploads (possibly joined across ranks) form one batch.
+  // Resolve after drain: publication and the return of an async import are
+  // NOT completion. A host-only Complete is an upper bound, never a GPU time.
+  void input_phases(const std::vector<const Event *> &events) {
+    arg(rows.front(), "input_calls", inputs.size());
+    if (inputs.empty()) return;
+    uint64_t begin = s.start, end = 0, count = 0;
+    bool observed = false;
+    auto flush = [&] {
+      if (count)
+        rows.push_back({"05 Phases", "Input upload", begin, end,
+                        {{"source", observed ? "completion" : "copy"}, {"calls", to_string(count)}}});
+      begin = end = count = 0;
+      observed = false;
+    };
+    for (auto *e : events) {
+      if (e->kind != Kind::Import) continue;
+      auto it = inputs.find(e->call);
+      if (it == inputs.end()) {
+        if (std::string_view(e->name) != "hal.fence_join") flush();
+        continue;
+      }
+      const auto &input = it->second;
+      const auto tail = input.copy_end ? input.copy_end : input.observed;
+      if (tail < e->start || tail > s.end) return; // no evidence for this batch
+      if (!begin) begin = e->start;
+      end = std::max(end, tail);
+      observed |= !input.copy_end;
+      ++count;
+    }
+    flush();
   }
 public:
   explicit Timeline(const Store &store) : s(store) {}
@@ -322,8 +369,16 @@ public:
     }
     std::stable_sort(events.begin(), events.end(), [](auto a, auto b){return a->start < b->start;});
     rows.push_back({"00 Session", "Invoke", s.start, s.end});
+    if (s.startup.end) {
+      const auto &init = s.startup;
+      rows.push_back({"05 Phases", "Session open", init.begin, init.end});
+      rows.push_back({"05 Phases", "VM initialization", init.initializer, init.initialized});
+      arg(rows.front(), "phase_version", 1);
+      arg(rows.front(), "download_ns", s.download_ns);
+    }
     host_rows(events);
     gpu_rows();
+    if (s.startup.end) input_phases(events);
     Row &summary = rows.front();
     arg(summary, "invocation", s.invocation); arg(summary, "plan", s.plan);
     arg(summary, "status", s.status); arg(summary, "runtime_dropped", s.dropped);

@@ -48,7 +48,7 @@ def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=Fa
         if html.suffix == '.pftrace' or (html.exists() and html.samefile(trace)):
             raise ValueError('HTML output must not overwrite a trace')
         profile_report.write_html(data, html, title)
-    summary = dict(trace=trace.name, invocation_ns=invoke['d'], session=args,
+    summary = dict(trace=trace.name, invocation_ns=invoke['d'], session=args, phases=data['phases'],
                    events=sum(len(lane['events']) for lane in data['lanes']),
                    kernels=data['counts']['kernel'], copies=data['counts']['copy'],
                    copy_bytes=int(data['bytes']), p2p_submitted_bytes=int(data['p2pSubmitted']),

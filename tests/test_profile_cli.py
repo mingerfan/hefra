@@ -156,6 +156,31 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
             self.assertTrue(Path(name + '.html').is_file())
 
     @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
+    def test_session_phase_timing_matches_second_inspection_delta(self):
+        from hefra._native.profile_trace import read_trace
+
+        build = ROOT / os.environ['HEFRA_TRACE_TEST_BUILD']
+        trace = self.root / 'trace.pftrace'
+        env = dict(os.environ, HEFRA_TRACE_FILE=str(trace), HEFRA_TRACE_INVOKE='2', HEFRA_TRACE_GPU='0',
+                   HEFRA_TRACE_SERIES='0', HEFRA_TRACE_EVENTS='8192')
+        output = subprocess.check_output([build / 'test_session_multi_gpu', build / 'libtest_multi_cpu_image.so',
+                                          '--profile-phases'], env=env)
+        execution, wall = map(int, output.split())
+        self.assertEqual(cli.main(['view', '.']), 0, self.err.getvalue())
+        capture, = json.loads(Path('summary.json').read_text())['captures']
+        p = capture['phases']
+        self.assertEqual((p['execution']['ns'], p['invoke']['ns']), (execution, wall))
+        self.assertEqual(p['download']['ns'], wall - execution)
+        self.assertLessEqual(p['vm_initialization']['ns'], p['initialization']['ns'])
+        self.assertLess(p['initialization']['ranges'][0][1], p['invoke']['ranges'][0][0])
+        events = [e for lane in read_trace(trace)['lanes'] for e in lane['events']]
+        inputs = [e for e in events if e['name'] == 'CPU copy / Input']
+        self.assertEqual(len(inputs), 3)
+        self.assertEqual(p['upload']['ranges'], [[p['invoke']['ranges'][0][0], max(e['t'] + e['d'] for e in inputs)]])
+        self.assertEqual(sum(e['name'] == 'Download' for e in events), 15)
+        self.assertEqual(p['compute']['ns'] + p['upload']['ns'], execution)
+
+    @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
     def test_history_selection_integrity_and_output_safety(self):
         build = ROOT / os.environ['HEFRA_TRACE_TEST_BUILD']
         out = cli._destination(None, cli._key(self.script))

@@ -1071,7 +1071,7 @@ void run_vm(const Session &s, const Layout &l, unsigned iteration) {
     }
 }
 void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank> &ranks,
-                  bool missing_link = false) {
+                  bool missing_link = false, bool profile_phases = false) {
   const unsigned n = l.ranks, b = l.bytes();
   std::fprintf(stderr, "%s sm%u, %u ranks, u%u, transport %u, HDS1 v%u\n", l.sm ? "CUDA" : "CPU", l.sm, n,
                l.width * 8, l.transport, l.indexed ? 4u : 3u);
@@ -1105,6 +1105,17 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     must(hefra_session_open(file.data(), file.size(), &options, &s));
     return Session(s, hefra_session_destroy);
   };
+  if (profile_phases) {
+    // Independent oracle for the second Invoke, not a cumulative measurement.
+    auto s = open();
+    uint64_t exec0, wall0, exec1, wall1;
+    run_vm(s, l, 0);
+    must(hefra_session_inspect_timing(s.get(), &exec0, &wall0));
+    run_vm(s, l, 1);
+    must(hefra_session_inspect_timing(s.get(), &exec1, &wall1));
+    std::printf("%llu %llu\n", (unsigned long long)(exec1 - exec0), (unsigned long long)(wall1 - wall0));
+    return;
+  }
   auto reject = [&](const char *why) {
     HefraSession *s = nullptr;
     auto st = hefra_session_open(file.data(), file.size(), &options, &s);
@@ -1375,12 +1386,17 @@ int main(int argc, char **argv) try {
   transfer_wire_tests(elf);
   scatter_wire_tests();
   indexed_wire_tests(elf);
-  if (std::string(argv[2]) != "-") legacy_image_test(image(argv[2]));
+  const bool profile_phases = std::string(argv[2]) == "--profile-phases";
+  if (!profile_phases && std::string(argv[2]) != "-") legacy_image_test(image(argv[2]));
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   std::vector<HefraSessionRank> ranks(3);
   for (unsigned r = 0; r < 3; ++r) {
     ranks[r].logical_rank = logical[r];
     ranks[r].uuid[0] = r + 1;
+  }
+  if (profile_phases) {
+    session_test({3, 4, 0, HEFRA_PLAN_HOST_STAGED}, elf, ranks, false, true);
+    return 0;
   }
   for (unsigned width : {4, 8}) {
     transfer_session({3, width, 0, HEFRA_PLAN_HOST_STAGED}, ranks, false);

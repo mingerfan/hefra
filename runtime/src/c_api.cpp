@@ -268,7 +268,8 @@ struct BoundBufferCall {
   std::vector<HefraBufferShard> inputs, outputs;
 };
 struct State {
-  HEFRA_TRACE(std::vector<int32_t> trace_ordinals;)
+  HEFRA_TRACE(std::vector<int32_t> trace_ordinals;
+              profile::Startup startup;)
   std::unique_ptr<HalRuntime> hal;
   std::map<std::string, BufferImport> buffer_imports;
   std::vector<BoundBufferCall> buffer_calls;
@@ -517,8 +518,15 @@ void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
   });
 }
 using Clock = std::chrono::steady_clock;
-uint64_t elapsed_ns(Clock::time_point start) {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+void account_download(State &s, Clock::time_point start) {
+  const auto end = Clock::now();
+  s.download_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+  // Reuse the inspection API's boundaries. The VM import includes the wait
+  // for preceding work; that wait must stay in Execution, not Download.
+  HEFRA_TRACE(if (auto *event = profile::record(profile::Kind::Download, "Download")) {
+    event->start = profile::timestamp(start);
+    event->end = profile::timestamp(end);
+  })
 }
 // All result spans are already complete in their owners' arenas. Wait for
 // computation (especially remote gathers) BEFORE starting transfer accounting.
@@ -545,7 +553,7 @@ void download_results(const HefraHostCallContext *ctx, const HefraHostCallArgs *
                             span.byte_length, false, s.copy_queue(), {});
       must(s.hal->await(next));
     }
-    s.download_ns += elapsed_ns(start);
+    account_download(s, start);
   });
 }
 template <bool upload, bool ranked = false, bool rns = false>
@@ -579,7 +587,7 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     auto next = host_copy(rank, root, offset, std::shared_ptr<void>(lease, view.data), view.byte_length,
                           upload, ranked ? s.copy_queue() : 0, edge.wait);
     if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
-    if (!upload && !s.initializing) s.download_ns += elapsed_ns(start);
+    if (!upload && !s.initializing) account_download(s, start);
     edge.publish(std::move(next));
 #ifdef HEFRA_TEST_PHASE_TIMING
     if constexpr (upload && ranked) {
@@ -1383,6 +1391,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   bind_buffer_calls(*s, v, topology, ordinals, HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
   load_host_code(*s, v, p.residue_format);
+  HEFRA_TRACE(s->startup.initializer = profile::timestamp();)
   {
     struct InitializeScope {
       State &s;
@@ -1392,6 +1401,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     must(vm_initialize(s->vm.get()));
   }
   must(s->hal->drain());
+  HEFRA_TRACE(s->startup.initialized = profile::timestamp();)
   s->reset_fences();
   // Only the CUDA multi-rank inference path needs parallel submission. The
   // initializer, single-device plans and legacy synchronous HAL stay direct.
@@ -1414,6 +1424,7 @@ struct HefraSession {
 extern "C" uint32_t hefra_runtime_abi_version() { return HEFRA_RUNTIME_ABI_VERSION; }
 extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
                                           HefraSession **out) {
+  HEFRA_TRACE(const auto open_start = profile::timestamp();)
   if (out) *out = nullptr;
   return guard([&] {
     require(out, "missing session output", HEFRA_STATUS_INVALID_ARGUMENT);
@@ -1474,6 +1485,8 @@ extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const 
       });
       if (!last.code) {
         session->state->stats.candidates_tried = attempts;
+        HEFRA_TRACE(session->state->startup.begin = open_start;
+                    session->state->startup.end = profile::timestamp();)
         *out = session.release();
         return;
       }
@@ -1490,7 +1503,8 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
             HEFRA_STATUS_DEVICE_ERROR);
     auto &st = *s->state;
     HEFRA_TRACE(profile::Capture capture(st.stats.device_kind == HEFRA_PLAN_CUDA, st.stats.plan_id,
-                                         st.info.reserved_vram_bytes, st.trace_ordinals);)
+                                         st.info.reserved_vram_bytes, st.trace_ordinals);
+                const auto download_before = st.download_ns;)
 #ifdef HEFRA_TEST_PHASE_TIMING
     st.profile_uploads = uploads;
 #else
@@ -1526,9 +1540,10 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
     st.reset_fences();
-    auto elapsed = std::chrono::steady_clock::now() - start;
-    st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    HEFRA_TRACE(capture.finish(vm_status.code ? vm_status.code : hw_status.code);)
+    const auto end = Clock::now();
+    st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    HEFRA_TRACE(capture.finish(vm_status.code ? vm_status.code : hw_status.code, &st.startup,
+                               profile::timestamp(start), profile::timestamp(end), st.download_ns - download_before);)
     if (vm_status.code || hw_status.code) {
       st.stats.quarantined = 1;
       for (auto *r : rr) hefra_vm_ref_release(r);

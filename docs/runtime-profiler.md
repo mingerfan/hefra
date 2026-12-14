@@ -74,6 +74,24 @@ python3 scripts/profile_report.py build/trace/workers.pftrace \
 HEFRA_TRACE_TEST_BUILD=build/trace uv run --locked python -m unittest discover -s tests -p 'test_profile*.py'
 ```
 
+## 选择统计范围
+
+打开报告默认定位到**完整 Invoke**，不是整份 Trace 的跨度。顶部切换阶段，或框选时间线后点「按当前窗口统计」；也可点「输入区间…」，输入相对首条记录的起止纳秒（限定在 Invoke 内，左闭右开）。选定后统计范围固定，定位 Job、放大、平移和「全览」只改视图；再点「完整 Invoke」恢复。灰色区间不计入所选范围。
+
+| 范围 | 计时边界 |
+| --- | --- |
+| 初始化 | 从 `hefra_session_open` 入口到成功交付 Session 前，包括校验、候选尝试、分配和初始化。仅记录主机时间；「VM 初始化」是成功候选执行 `vm_initialize` 至已有 `drain` 返回的**子区间**。不含应用侧准备、外部加解密或预热。 |
+| 完整 Invoke | 与 `hefra_session_inspect_timing()` 的 `end_to_end_ns` 单次增量相同，包含上传、计算、等待、最终下载和收尾，不含 Profiler 启停和导出。 |
+| 输入上传 | 连续 `hal.upload` / `hal.upload_rank` 及其间的 `hal.fence_join` 为一批。调用开头的批次从 Invoke 开始，后续批次从该批首个上传调用开始。取所有相关 CPU 拷贝或 CUPTI H2D 的最晚结束；没有设备记录时取对应票据 `Complete`，只表示**主机观察上界**。不使用提交返回或 `Publish`。不含参数传输和 RNS 回写。 |
+| 结果下载 | `hal.download_results` 在已有 `await` 和 `drain` 后、`hal.download_like[_rank]` 在等待前驱后开始，起点表示主机已确认结果就绪。包括输出分配、拷贝及等待拷贝完成。一次调用有多次结果下载时取各段并集，不吞掉中间执行。 |
+| Execution | 完整 Invoke 减去上述下载区间，与 `execution_ns` 单次增量相同。**等待计算和 Gather 完成仍属于 Execution**，不能减去整个下载 import。 |
+| 去上传 / 下载 | Execution 再去掉上传区间，仍可能包含参数读取、传输、调度、等待与收尾，不是纯 Kernel 时间。若其他卡已经开始计算，上传区间中的 Kernel 也被排除，报告另列其并集时长。 |
+
+- 顶部按所选区间并集重算 Kernel、Transfer、重叠、并行度、各卡覆盖和空白等统计。时长按边界裁剪，同一条设备记录跨多段只数一次；字节只计完整落入范围且字节数已知的拷贝，不按时间比例猜测。仅有主机记录时显示 VM、等待、CPU 和读取的时间并集。初始化没有设备采集，**不计作 GPU 空白**。
+- 「窗口并行度」取所选范围与可见窗口的交集；「最长完整气泡」只在所选范围内查找两端都保留的气泡。原始事件、调度依赖和「传输与调度分析 · 全程」保留完整上下文，便于追到范围外的前驱。
+- 新 Trace 的 `05 Phases` 轨道包含 `Session open`、`VM initialization`、`Input upload` 和 `Download`。同一 Session 多次采集会引用同一次初始化，**不要重复累加**；初始化与 Invoke 间的空档可能有预热、其他调用和采集准备，不代表空闲。`summary.json` 的 `captures[].phases` 保存每个范围的 `ranges`、`ns`、`source`，下载的 `result_ready_ns` 为各次就绪位置，时间坐标均相对首条记录。`runtime` 表示 Runtime 计时边界，`copy` 表示上传按拷贝完成划界，`completion` 表示用了主机观察上界。自定义范围仅存在于当前 HTML 页面。
+- **旧 Trace 仅提供观测范围**（`legacy_copy`）：只扣除可关联到输入或结果调用的实际 CPU / GPU 拷贝并集，不能还原分配、提交、同步等主机开销，不等于 Runtime 的 Execution 或下载计时。缺少证据时相应按钮不可用；不会补造初始化、就绪点或上传完成点。失败、丢记录或设备归因异常时不推导 I/O 阶段。用 `hefra profile view` 即可离线重建，无需重跑模型。
+
 ## 操作时间线
 
 | 操作 | 鼠标 / 触控板 | 键盘 |
@@ -85,7 +103,7 @@ HEFRA_TRACE_TEST_BUILD=build/trace uv run --locked python -m unittest discover -
 
 - 「调度细节」显示票据、等待和 API。点选 Job 查看 FIFO 排队、等前驱发布、就绪到出队的分解。**橙色箭头**仅标记把队首就绪时间推迟到最后的 Publish；灰色虚线表示更早满足的发布依赖。它们不是端到端关键路径。
 - 「传输与调度分析」显示流量、队列水位、VM 调用和参数加载耗时；点击聚合行定位时长最长的一次。选中 `param.load_slot_async` 可同时高亮同一 Call 的读取、Issue 和设备传输，查看各分块大小。`Transfer Submit` 是主机提交，与 `GPU` 下的 `Transfer` 分开。
-- 右上角下拉框切换重叠口径，粉色时间带和「定位最长重叠」随之更新。全局、同卡、仅跨卡的百分比分母均为**所有设备传输的时间并集**；指定 GPU 时分母仅用该卡传输时间。「读取 ∩ 计算」是 `pread` 与任意设备 Kernel 的交集，分母为读取时间并集。数据卡统计整次采集，不受缩放影响。
+- 右上角下拉框切换重叠口径，粉色时间带和「定位最长重叠」随之更新。全局、同卡、仅跨卡的百分比分母均为**所有设备传输的时间并集**；指定 GPU 时分母仅用该卡传输时间。「读取 ∩ 计算」是 `pread` 与任意设备 Kernel 的交集，分母为读取时间并集。分子和分母都裁剪到顶部所选统计范围，不受单独缩放影响。
 
 ### A 为什么现在才执行？
 
@@ -100,9 +118,9 @@ HEFRA_TRACE_TEST_BUILD=build/trace uv run --locked python -m unittest discover -
 
 ### 看并行度、查气泡
 
-- 「设备视图」收起统计卡片与主机轨道。横向缩放或平移会重算「窗口并行度」；均值是按时间加权的活动数量，峰值只计正时长区间。曲线按像素取最大值保留窄峰，悬停显示光标处的实际值。「定位峰值」放大当前窗口达到峰值的最长连续区间。上方原有统计卡仍按全程计算。
+- 「设备视图」收起统计卡片与主机轨道。横向缩放或平移会重算「窗口并行度」；均值是按时间加权的活动数量，峰值只计正时长区间。曲线按像素取最大值保留窄峰，悬停显示光标处的实际值。「定位峰值」放大当前窗口达到峰值的最长连续区间。上方统计卡仍按选定的范围计算。
 - 「计算卡数」只看有 Kernel 的不同 GPU；「并发 Kernel」按实际 Kernel 条数，不去重同卡；「活跃卡数」还计入 Transfer。「就绪待取队首」只数 `[T_ready, Take)` 内的 Worker 队首，不等于 DAG 中可并行任务数。`≥2 Kernel` 是窗口内至少两个 Kernel 同时执行的时间占比（可跨卡）；「全卡空白」指所有卡都没有记录到 Kernel 或 Transfer 的时间。窗口均限于 Invoke 内，区间左闭右开。
-- **点击 GPU 轨道中的空白**，或选卡后点「最长气泡」「下一处」，按全程时长排序定位。气泡是同卡所有流的 Kernel / Transfer 并集的两个相邻区间之间的空白，排除首尾。黄色高亮区间以右侧首次活动为分析对象，色条只分解气泡内的时间；上方 Job 排队数仍是完整 Job。若该 Job 尚未入队，列出其间重叠最多的宿主读取或等待，点击跳到最长重叠实例；时间重合不证明因果。
+- **点击 GPU 轨道中的空白**，或选卡后点「最长完整气泡」「下一处」，按所选范围内的完整气泡时长排序定位。气泡是同卡所有流的 Kernel / Transfer 并集的两个相邻区间之间的空白，排除首尾。黄色高亮区间以右侧首次活动为分析对象，色条只分解气泡内的时间；上方 Job 排队数仍是完整 Job。若该 Job 尚未入队，列出其间重叠最多的宿主读取或等待，点击跳到最长重叠实例；时间重合不证明因果。
 - 「传输与调度分析」中可看各卡计算覆盖、含首尾的空白、最长气泡，以及计算均衡度（各卡 Kernel 时间并集长度的均值 / 最大值）。`summary.json` 的 `captures[].parallelism` 给出全程指标与 `per_gpu` 分项。缺设备数据或检测到丢记录、归因失败等异常时不推导并行度和气泡。展示时可在单份时间线的文件名后加 `#devices`、`#bubble-longest` 或 `#wait-longest` 直接进入对应视图。
 
 ## 独立 Runtime：手工 CUDA 采集
@@ -132,7 +150,7 @@ python3 scripts/profile_report.py model.pftrace --processor "$HEFRA_TRACE_PROCES
 | `HEFRA_TRACE_EVENTS` | 默认 262144 个 64 B 记录（16 MiB），向上取整到 256 的倍数，上限 8388608。跨线程共享容量，线程各自领块。耗尽后丢记录，不阻塞计算。 |
 | `HEFRA_TRACE_GPU=1` | 仅 CUDA Plan 且显式请求时 `dlopen` CUPTI；启动失败退回主机记录，检查 stderr 与 `Invoke.debug.gpu_error`。CPU 构建不需要 CUDA 头文件或库。 |
 
-**边界**：CUPTI Activity 是进程级的。请在独占 CUDA 采集的进程中运行，不与 Nsight、其他 CUPTI 客户端或无关的 CUDA 提交者并用。只捕获选中调用，既不覆盖初始化也不覆盖外部加解密。使用与构建时相匹配的 Toolkit；在 CUDA 12.2 和 13.5 上验证过。回调使用 256 × 1 MiB 的有界原始缓冲区；结束后 flush、解码并 `cuptiFinalize`。使用已有 drain，不插入额外 CUDA 同步、计时 Event 或依赖。**当前导出在调用线程内同步完成**，启动和导出在 `invocation_wall_ns` 之外，但在 C API 返回之前。导出期间会分配额外内存；不要按采集缓冲大小估算整个进程的峰值。原型不适合长时间连续录制。
+**边界**：CUPTI Activity 是进程级的。请在独占 CUDA 采集的进程中运行，不与 Nsight、其他 CUPTI 客户端或无关的 CUDA 提交者并用。设备活动只捕获选中调用，不覆盖初始化或外部加解密。Session 打开时只保存四个主机时间戳，选中调用时一并导出；不会为了分段在上传后插入 `drain`。使用与构建时相匹配的 Toolkit；在 CUDA 12.2 和 13.5 上验证过。回调使用 256 × 1 MiB 的有界原始缓冲区；结束后 flush、解码并 `cuptiFinalize`。使用已有 drain，不插入额外 CUDA 同步、计时 Event 或依赖。**当前导出在调用线程内同步完成**，启动和导出在 `invocation_wall_ns` 之外，但在 C API 返回之前。导出期间会分配额外内存；不要按采集缓冲大小估算整个进程的峰值。原型不适合长时间连续录制。
 
 ## 如何解释 Trace
 

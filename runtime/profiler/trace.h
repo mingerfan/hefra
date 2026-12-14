@@ -6,6 +6,7 @@
 #else
 #define HEFRA_TRACE(...) __VA_ARGS__
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -37,7 +38,17 @@ struct Bind {
 enum class Kind : uint8_t {
   Import, Info, Job, Issue, Take, Need, Submit, CpuExecute, Publish, Complete, Retire,
   Cancel, Failure, StreamWait, HostWait, AwaitPoint, PoolWait, PoolFree,
-  Launch, Scatter, Fill, Copy, Read
+  Launch, Scatter, Fill, Copy, Read, Download
+};
+
+using Clock = std::chrono::steady_clock;
+inline uint64_t timestamp(Clock::time_point time = Clock::now()) noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+}
+// Session open precedes capture selection (and potentially many warmups).
+// Retain only host timestamps, never pointers into a Store or a live CUPTI session.
+struct Startup {
+  uint64_t begin = 0, initializer = 0, initialized = 0, end = 0;
 };
 struct Event {
   uint64_t start, end, a, b, c;
@@ -75,7 +86,8 @@ class Capture {
 public:
   Capture(bool cuda, uint32_t plan, uint64_t reserved_bytes,
           const std::vector<int32_t> &ordinals) noexcept;
-  void finish(uint32_t status) noexcept;
+  void finish(uint32_t status, const Startup *startup = nullptr, uint64_t begin = 0,
+              uint64_t end = 0, uint64_t download_ns = 0) noexcept;
   ~Capture();
 };
 

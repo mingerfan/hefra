@@ -105,6 +105,106 @@ class ReportTest(unittest.TestCase):
         self.assertIsNone(data['parallelism'])
         self.assertEqual(data['levels'], [])
 
+    @staticmethod
+    def phase_data():
+        lanes = {}
+        sid = 0
+
+        def add(lane, name, start, end, **args):
+            nonlocal sid
+            events = lanes.setdefault(lane, dict(name=lane, depth=0, events=[]))['events']
+            events.append(dict(id=sid, name=name, t=start, d=end-start, args=args, sources=[]))
+            sid += 1
+
+        add('00 Session', 'Invoke', 100, 200, phase_version='1', download_ns='15', input_calls='2')
+        add('05 Phases', 'Session open', 0, 20)
+        add('05 Phases', 'Input upload', 100, 130, calls='2', source='copy')
+        add('05 Phases', 'Download', 170, 180)
+        add('05 Phases', 'Download', 190, 195)
+        add('01 VM', 'hal.upload_rank', 101, 103, call='1')
+        add('01 VM', 'hal.upload_rank', 103, 105, call='2')
+        add('01 VM', 'hal.rns_upload.0', 140, 144, call='3')
+        add('01 VM', 'hal.download_results', 150, 181, call='4')
+        add('02 Host waits', 'Await', 151, 170, call='4')
+        add('30 GPU 0 / S1', 'H2D', 110, 120, kind='copy', purpose='Input', call='1', bytes='12')
+        add('30 GPU 0 / S1', 'H2D', 125, 130, kind='copy', purpose='Input', call='2', bytes='15')
+        add('30 GPU 0 / S1', 'H2D', 140, 144, kind='copy', purpose='Input', call='3', bytes='8')
+        add('30 GPU 0 / S1', 'D2H', 172, 175, kind='copy', purpose='Output', call='4', bytes='4')
+        add('30 GPU 1 / S1', 'work', 115, 170, kind='kernel')
+        return dict(title='phases', file='run', span=200, incomplete=0, waterlines=[], lanes=list(lanes.values()))
+
+    def test_phase_masks_preserve_await_and_cleanup(self):
+        data = self.phase_data()
+        report.summarize(data)
+        p = data['phases']
+        self.assertEqual(p['initialization']['ns'], 20)
+        self.assertEqual(p['invoke']['ns'], 100)  # excludes initialization and the warmup gap
+        self.assertEqual(p['upload']['kernel_overlap_ns'], 15)
+        self.assertEqual(p['download']['result_ready_ns'], [170, 190])
+        self.assertEqual(p['execution']['ranges'], [[100, 170], [180, 190], [195, 200]])
+        self.assertEqual(p['execution']['ns'] + p['download']['ns'], p['invoke']['ns'])
+        self.assertEqual(p['compute']['ns'], 55)
+        self.assertEqual(data['parallelism']['average_compute_gpus'], .55)
+        data['lanes'][1]['events'][1]['args']['source'] = 'completion'
+        report.summarize(data)
+        self.assertEqual(data['phases']['compute']['source'], 'completion')
+        args = data['lanes'][0]['events'][0]['args']
+        args['input_calls'] = '3'  # missing one tail, don't imply input readiness
+        report.summarize(data)
+        self.assertNotIn('upload', data['phases'])
+        self.assertNotIn('compute', data['phases'])
+        args['download_ns'] = '16'
+        with self.assertRaisesRegex(ValueError, 'inconsistent Runtime download'):
+            report.summarize(data)
+        args['runtime_dropped'] = '1'
+        report.summarize(data)
+        self.assertEqual(set(data['phases']), {'invoke', 'initialization'})
+
+    def test_legacy_io_observations_exclude_callback_and_wait(self):
+        data = self.phase_data()
+        del data['lanes'][1]
+        data['lanes'][0]['events'][0]['args'].clear()
+        report.summarize(data)
+        p = data['phases']
+        self.assertNotIn('initialization', p)
+        self.assertEqual(p['upload']['ranges'], [[110, 120], [125, 130]])
+        self.assertEqual(p['download']['ranges'], [[172, 175]])
+        self.assertNotIn('result_ready_ns', p['download'])
+        self.assertEqual(p['execution']['ns'], 97)
+        self.assertEqual(p['compute']['ns'], 82)
+        for key in ('upload', 'download', 'execution', 'compute'):
+            self.assertEqual(p[key]['source'], 'legacy_copy')
+        data['lanes'] = data['lanes'][:3]  # VM import and waits alone cannot time I/O
+        report.summarize(data)
+        self.assertEqual(set(data['phases']), {'invoke'})
+
+    @unittest.skipUnless(os.getenv('HEFRA_TRACE_CHROMIUM'), 'requires a headless Chromium executable')
+    def test_browser_phase_and_window_accounting(self):
+        self.run_browser(self.phase_data(), '''<script>
+        function check(ok,msg) { if (!ok) throw Error(msg); }
+        try {
+          check(start===100 && windowNs===100,'initial view');
+          phaseButtons.get('initialization').click();
+          check(!hasDeviceTime && !scopedLevels.length && !peakRun && start===0,'no GPU data during init');
+          phaseButtons.get('execution').click();
+          check(total(mask)===85 && total(scopedLevels)===85 && total(clip(data.copy))===19,'execution');
+          check(rankedGaps[0].d===10,'exclude gap crossing download boundary');
+          phaseButtons.get('compute').click();
+          check(total(mask)===55 && total(clip(data.kernel))===40 && total(ranges)===4,'compute');
+          view(115,15);$('useWindow').click();
+          check(total(mask)===15 && total(clip(data.copy))===10 && total(ranges)===10,'custom');
+          check(rankedGaps.length===1 && rankedGaps[0].d===5,'custom gaps');
+          check(byteCard.title==='15 B' && byteCard.textContent.includes('1 条跨界'),'partial bytes');
+          check(overlapCard.textContent.includes('100.00%'),'clipped denominator');
+          view(130,10);check(total(mask)===15 && !peakRun,'fixed snapshot');
+          $('editWindow').click();$('fromNs').value=170;$('toNs').value=188;$('bounds').requestSubmit();
+          check(start===170 && windowNs===18 && total(scopedLevels)===18 && !peakRun,'manual input');
+          check(total(clip(data.kernel))===0 && byteCard.title==='4 B','half open');
+          custom(42,160);check($('boundsError').textContent && total(mask)===18,'reject warmup');
+          document.body.textContent='navigation-ok';
+        } catch(error) { document.body.textContent=String(error); }
+        </script>''')
+
     def test_transfer_only_and_host_only(self):
         data = {'span': 40, 'lanes': [{'name': '30 GPU 3 / S1', 'events': [
             dict(t=10, d=20, args={'kind': 'copy', 'bytes': '42'})]}]}

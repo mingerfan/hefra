@@ -1,7 +1,6 @@
 #include "store.h"
 
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,10 +14,6 @@ namespace {
 std::atomic_flag capturing = ATOMIC_FLAG_INIT;
 uint64_t generation = 0, series_calls = 0;
 
-uint64_t now() noexcept {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 uint32_t option(const char *name, uint32_t fallback, uint32_t maximum) {
   const char *text = std::getenv(name);
   if (!text) return fallback;
@@ -49,7 +44,7 @@ Event *record(Kind kind, const char *name, uint64_t a, uint64_t b, uint64_t c) n
     limit = cursor + Store::block;
   }
   auto &e = s->events[cursor++];
-  const auto t = now();
+  const auto t = timestamp();
   e = {t, t, a, b, c, name, cursor, current.call, current.job, kind};
   return &e;
 }
@@ -63,7 +58,7 @@ Context job(const char *mode, uint32_t queue, uint32_t rank, uint64_t width) noe
   e->job = e->id;
   return {current.store, current.call, e->id};
 }
-Span::~Span() { if (event) event->end = now(); }
+Span::~Span() { if (event) event->end = timestamp(); }
 Import::Import(const char *name, uint32_t fn, uint32_t pc) noexcept : Span(Kind::Import, name, fn, pc) {
   if (event) current.call = event->call = event->id;
 }
@@ -131,7 +126,7 @@ Capture::Capture(bool cuda, uint32_t plan, uint64_t reserved_bytes,
 #endif
       if (!s->gpu) std::fprintf(stderr, "hefra profile: host only: %s\n", s->gpu_error.c_str());
     }
-    s->start = now();
+    s->start = timestamp();
     data_ = std::move(s);
     current = {data_.get(), 0, 0};
   } catch (const std::exception &e) {
@@ -139,11 +134,19 @@ Capture::Capture(bool cuda, uint32_t plan, uint64_t reserved_bytes,
     std::fprintf(stderr, "hefra profile: capture not started: %s\n", e.what());
   }
 }
-void Capture::finish(uint32_t status) noexcept {
+void Capture::finish(uint32_t status, const Startup *startup, uint64_t begin, uint64_t end,
+                     uint64_t download_ns) noexcept {
   if (!data_) return;
   current = saved_;
   auto s = std::move(data_);
-  s->end = now();
+  if (startup) {
+    s->startup = *startup;
+    s->start = begin;
+    s->end = end;
+    s->download_ns = download_ns;
+  } else {
+    s->end = timestamp();
+  }
   s->status = status;
   try {
 #ifdef HEFRA_ENABLE_CUPTI
