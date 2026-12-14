@@ -4,7 +4,7 @@ from html import escape
 import json
 from pathlib import Path
 
-from . import profile_report
+from . import _profile_m3e, profile_report
 from .loader import status
 
 
@@ -20,7 +20,15 @@ def _read(path, processor):
     return read_trace(path)
 
 
-def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=False) -> dict:
+def render(
+    trace: Path,
+    html: Path | None,
+    title: str,
+    processor=None,
+    *,
+    gpu: bool = False,
+    segment_nav: dict | None = None,
+) -> dict:
     """Read one invocation at a time; never keep a whole multi-segment model in memory."""
     data = _read(trace, processor)
     invokes = [e for lane in data['lanes'] if lane['name'] == '00 Session'
@@ -47,7 +55,7 @@ def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=Fa
     if html:
         if html.suffix == '.pftrace' or (html.exists() and html.samefile(trace)):
             raise ValueError('HTML output must not overwrite a trace')
-        profile_report.write_html(data, html, title)
+        profile_report.write_html(data, html, title, segment_nav=segment_nav)
     summary = dict(trace=trace.name, invocation_ns=invoke['d'], session=args, phases=data['phases'],
                    events=sum(len(lane['events']) for lane in data['lanes']),
                    kernels=data['counts']['kernel'], copies=data['counts']['copy'],
@@ -84,10 +92,10 @@ def _bandwidth_table(groups):
         rows.append(f'<tr><td>{label} · {code}</td><td>{amount(size)}</td><td>{group["count"]:,}</td>'
                     f'<td>{amount(group["total_bytes"])}</td><td>{duration / 1e3:,.3f} µs</td>'
                     f'<td>{duration / group["count"] / 1e3:,.3f} µs</td><td><b>{group["avg_gb_s"]:.4g} GB/s</b></td></tr>')
-    return f'''<h2>传输带宽 · 全部分段</h2>
-<p>只计完整且字节数、耗时均为正的设备拷贝。平均带宽 = 总字节数 ÷ 各次设备耗时之和，非分段速率的算术平均。</p>
-<table><tr><th>方向</th><th>单次传输量</th><th>次数</th><th>累计传输量</th><th>累计耗时</th><th>平均耗时</th><th>平均带宽</th></tr>
-{''.join(rows)}</table>'''
+    return f'''<h2><icon:swap_horiz>传输带宽 · 全部分段</h2>
+<p class="segNote">只计完整且字节数、耗时均为正的设备拷贝。平均带宽 = 总字节数 ÷ 各次设备耗时之和，非分段速率的算术平均。</p>
+<div class="sheet"><table><tr><th>方向</th><th>单次传输量</th><th>次数</th><th>累计传输量</th><th>累计耗时</th><th>平均耗时</th><th>平均带宽</th></tr>
+{''.join(rows)}</table></div>'''
 
 
 def _index(title, reports, bandwidth):
@@ -99,27 +107,27 @@ def _index(title, reports, bandwidth):
     for i, record in enumerate(reports, 1):
         ns = record['invocation_ns']
         label = escape(record['segment'])
-        state = '记录不完整' if record['problems'] else '查看时间线 →'
+        bad = bool(record['problems'])
+        state = '记录不完整' if bad else '查看时间线 →'
+        cls = ' class="incomplete"' if bad else ''
         p = record['parallelism']
         concurrency = f"{p['average_compute_gpus']:.2f} / {len(p['per_gpu'])}" if p else '—'
         rows.append(f'<tr><td>{record["sample"] + 1}</td><td><b>{label}</b></td><td>#{record["invoke"]}</td>'
-                    f'<td>{ns/1e6:,.3f} ms<div><i style="width:{100*ns/peak:.2f}%"></i></div></td>'
+                    f'<td>{ns/1e6:,.3f} ms<div class="segBar"><i style="width:{100*ns/peak:.2f}%"></i></div></td>'
                     f'<td>{100*ns/(total or 1):.1f}%</td><td>{record["kernels"]:,}</td><td>{record["copies"]:,}</td>'
-                    f'<td>{concurrency}</td><td><a href="trace-{i:04d}.html">{state}</a></td></tr>')
-    return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';base-uri 'none'">
-<title>{escape(title)}</title><style>
-body{{max-width:1240px;margin:5vh auto;padding:0 24px;font:15px/1.6 system-ui;background:#f0f4f9;color:#17243c}}
-section,table{{border-radius:12px;overflow:hidden;width:100%;border-collapse:collapse;background:white;font-variant-numeric:tabular-nums}}
-section{{display:flex;justify-content:space-around;padding:18px 0;margin-bottom:20px;color:#536580}}
-strong{{display:block;font-size:25px;color:#17243c}}th,td{{padding:14px 18px;text-align:left;border-bottom:1px solid #dce4ef}}
-th{{background:#e4ecfb}}td div{{min-width:145px;background:#e9eff8;margin-top:4px}}i{{display:block;height:5px;background:#4774cc}}
-a{{color:#3854c8;text-decoration:none}}a:hover{{text-decoration:underline}}tr:hover{{background:#f6f9ff}}p{{color:#526682}}</style>
-<h1>{escape(title)}</h1><p>每行对应一次实测 Invoke，不含预热、段间刷新或报告导出。点击查看独立时间线。</p>
-<section><span>已采集 Invoke<strong>{len(reports):,}</strong></span><span>Invoke 耗时合计<strong>{total/1e6:,.3f} ms</strong></span>
-<span>GPU Kernel<strong>{kernels:,}</strong></span><span>GPU Transfer<strong>{copies:,}</strong></span></section>
-<table><tr><th>样本</th><th>Segment</th><th>Invoke</th><th>调用耗时</th><th>占合计</th><th>Kernel</th><th>Transfer</th><th>平均计算卡数</th><th>报告</th></tr>
-{''.join(rows)}</table>{_bandwidth_table(bandwidth)}</html>'''
+                    f'<td>{concurrency}</td><td><a href="trace-{i:04d}.html"{cls}>{state}</a></td></tr>')
+    safe_title = escape(title)
+    body = f'''<div class="seg">
+<div class="segTitle"><h1>{safe_title}</h1><p>点击分段打开独立执行时间线；总览耗时合计不含段间刷新，不等于端到端推理延迟。</p></div>
+<section class="segMetrics" aria-label="分段汇总指标">
+  <div class="segCard tone3"><span>已采集 Invoke</span><strong>{len(reports):,}</strong></div>
+  <div class="segCard tone4"><span>Invoke 耗时合计</span><strong>{total/1e6:,.3f} ms</strong></div>
+  <div class="segCard tone1"><span>GPU Kernel</span><strong>{kernels:,}</strong></div>
+  <div class="segCard tone2"><span>GPU Transfer</span><strong>{copies:,}</strong></div>
+</section>
+<div class="sheet"><table><tr><th>样本</th><th>Segment</th><th>Invoke</th><th>调用耗时</th><th>占合计</th><th>Kernel</th><th>Transfer</th><th>平均计算卡数</th><th>报告</th></tr>
+{''.join(rows)}</table></div>{_bandwidth_table(bandwidth)}</div>'''
+    return _profile_m3e.render_overview_page(f'{safe_title} · Hefra Profiler', body)
 
 
 def process(directory: Path, title: str, processor=None, *, metadata: dict, trace_only=False) -> bool:
@@ -140,8 +148,9 @@ def process(directory: Path, title: str, processor=None, *, metadata: dict, trac
             if selected and row['segment'] != selected:
                 raise ValueError(f'expected segment {selected!r}, got {row["segment"]!r}')
     reports = []
+    multi = len(plan) > 1
     for i, segment in enumerate(plan, 1):
-        name = 'trace' if len(plan) == 1 else f'trace-{i:04d}'
+        name = 'trace' if not multi else f'trace-{i:04d}'
         trace = directory / (name + '.pftrace')
         if not trace.is_file() or not trace.stat().st_size:
             raise ValueError(f'no trace at {trace}. Check the invoke number and that the program invoked a '
@@ -149,8 +158,21 @@ def process(directory: Path, title: str, processor=None, *, metadata: dict, trac
         label = title
         if segmented:
             label += f" · {segment['segment']} / sample {segment['sample'] + 1}"
-        html = directory / ('index.html' if len(plan) == 1 else name + '.html')
-        summary = render(trace, None if trace_only else html, label, processor, gpu=metadata.get('mode') == 'full')
+        html = directory / ('index.html' if not multi else name + '.html')
+        nav = (
+            {
+                'index': 'index.html',
+                'pos': f'{i} / {len(plan)}',
+                'prev': f'trace-{i - 1:04d}.html' if i > 1 else None,
+                'next': f'trace-{i + 1:04d}.html' if i < len(plan) else None,
+            }
+            if multi
+            else None
+        )
+        summary = render(
+            trace, None if trace_only else html, label, processor,
+            gpu=metadata.get('mode') == 'full', segment_nav=nav,
+        )
         expected = metadata.get('invoke')
         if expected is not None and summary['session'].get('invocation') != str(expected):
             raise ValueError(f'{trace}: expected invocation #{expected}')

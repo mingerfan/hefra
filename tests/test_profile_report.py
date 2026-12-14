@@ -372,6 +372,47 @@ class ReportTest(unittest.TestCase):
         </script>'''
         self.run_browser(data, checks)
 
+    def test_columnar_pack_round_trip_and_segment_nav(self):
+        data = self.bandwidth_data()
+        report.summarize(data)
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "packed.html"
+            nav = {"index": "index.html", "pos": "2 / 7", "prev": "trace-0001.html", "next": "trace-0003.html"}
+            report.write_html(data, out, "Hefra · Packed", segment_nav=nav)
+            raw_html = out.read_text(encoding="utf-8")
+            self.assertIn("Google Sans Flex", raw_html)
+            self.assertIn("Material Symbols Rounded", raw_html)
+            payload = raw_html.split('<script type="application/json" id="data">', 1)[1].split("</script>", 1)[0]
+            packed = json.loads(payload)
+            self.assertEqual(packed["_v"], 1)
+            self.assertEqual(packed["segment_nav"], nav)
+            self.assertTrue(all("cols" in lane and "events" not in lane for lane in packed["lanes"]))
+            # Original Python dict must not be destructively mutated by write_html.
+            self.assertTrue(all("events" in lane for lane in data["lanes"]))
+            if os.getenv("HEFRA_TRACE_CHROMIUM"):
+                checked = Path(temp) / "packed_check.html"
+                checks = '''<script>
+                try {
+                  function check(ok, msg) { if (!ok) throw Error(msg); }
+                  check(!('cols' in data.lanes[0]) && data.lanes[1].events.length === 9, 'unpacked lanes');
+                  check($('bwRows').rows.length === 5 && $('bwRows').rows[3].cells[6].textContent === '5.00 GB/s', 'bw');
+                  check(!$('segNav').hidden && $('segNav').textContent.includes('2 / 7'), 'segment nav');
+                  const h0 = $('scroller').clientHeight;
+                  $('foldStats').click();
+                  check(document.body.classList.contains('compactStats') && $('scroller').clientHeight >= h0, 'fold');
+                  $('density').click();
+                  check(denseRows && rowH <= 18, 'dense rows');
+                  document.body.textContent = 'navigation-ok';
+                } catch (e) { document.body.textContent = String(e); }
+                </script>'''
+                checked.write_text(raw_html.replace("</html>", checks + "</html>"), encoding="utf-8")
+                result = subprocess.run(
+                    [os.environ["HEFRA_TRACE_CHROMIUM"], "--headless", "--disable-gpu",
+                     f"--user-data-dir={temp}/profile", "--dump-dom", checked.as_uri()],
+                    check=True, capture_output=True, text=True, timeout=25,
+                )
+                self.assertRegex(result.stdout[-500:], r'<body[^>]*>navigation-ok\s*</body>')
+
     def run_browser(self, data, checks):
         report.summarize(data)
         with tempfile.TemporaryDirectory() as temp:

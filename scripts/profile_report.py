@@ -11,6 +11,7 @@ summarize = _report["summarize"]
 merge = _report["merge"]
 intersection = _report["intersection"]
 subtract = _report["subtract"]
+write_html = _report["write_html"]
 HTML = _report["HTML"]
 
 if __name__ == "__main__":

@@ -100,6 +100,12 @@ class ProfileTraceTest(unittest.TestCase):
                          [(0, "Invoke", 10), (0, "outer", 4), (1, "inner", 2),
                           (0, "crossing", 3), (0, "b", 0), (0, "a", 0)])
 
+    def test_queue_waterlines_use_numeric_order(self):
+        data = (TRACKS + descriptor(3, "50 FIFO Q10", True) + descriptor(4, "50 FIFO Q2", True)
+                + BEGIN + event(11, 3, 4, payload=number(30, 7))
+                + event(12, 4, 4, payload=number(30, 3)) + END)
+        self.assertEqual(self.read(data)["waterlines"], [["50 FIFO Q2", 3, 3], ["50 FIFO Q10", 7, 7]])
+
     def test_truncation_at_every_byte_including_packet_boundaries(self):
         data = TRACKS + BEGIN + event(11, 2, 3, "wait") + END
         for cut in range(len(data)):
