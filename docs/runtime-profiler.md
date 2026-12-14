@@ -45,7 +45,7 @@ hefra profile view results/b3                 # 整个目录（包括 --trace-on
 hefra profile view model.pftrace -o model.html
 ```
 
-默认写入 `profiles/<层>/<目标>/<UTC 时间>/`，独立脚本和外部命令分别归在 `scripts/`、`commands/`。`-o` 指定新目录或空目录，不覆盖旧结果。直接双击 `index.html` 即可，无需再次转换；`--open` 可自动打开。单次报告只需分享该 HTML，多段请同时保留同目录各 `trace-0001.html` 等文件。`trace.pftrace`（多段为 `trace-0001.pftrace` 等）是原始数据，`metadata.json` 记录运行状态，`segments.json` 是可选的采集计划，`summary.json` 含分段纳秒数、拷贝字节、事件数、重叠和完整性。`--trace-only` 仍会逐段解析、校验并生成 JSON，只跳过 HTML。
+默认写入当前工作目录下的 `build/profiler/<层>/<目标>/<UTC 时间>/`，独立脚本和外部命令分别归在 `scripts/`、`commands/`。`list` 与按目标执行的 `view` 也从这里查找。清理 `build/` 前请备份需要保留的报告，或用 `-o` 指定其他新目录或空目录，不覆盖旧结果。直接双击 `index.html` 即可，无需再次转换；`--open` 可自动打开。单次报告只需分享该 HTML，多段请同时保留同目录各 `trace-0001.html` 等文件。`trace.pftrace`（多段为 `trace-0001.pftrace` 等）是原始数据，`metadata.json` 记录运行状态，`segments.json` 是可选的采集计划，`summary.json` 含分段纳秒数、拷贝字节、事件数、重叠和完整性。`--trace-only` 仍会逐段解析、校验并生成 JSON，只跳过 HTML。
 
 默认阅读器只接受 Hefra 写出的 Perfetto 子集，纯标准库，不下载工具。可用 `--processor /path/to/trace_processor_shell` 改走官方 SQL 导入路径。应用失败会保留已有 Trace 并传播退出码；缺段、没有实际调用、选错调用、丢事件、未关联设备活动或 CUPTI 失败均不会报成功。转换出错可修正后用 `view` 重试；单段缺失时可独立打开已有 `.pftrace`。Runtime 记录不足用 `--events N` 增大容量；它不改变 CUPTI 缓冲。Trace、HTML 和 JSON 含执行结构、操作名称、时间与字节数，请按诊断数据保管。
 

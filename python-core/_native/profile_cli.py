@@ -19,6 +19,9 @@ from .manifest import read_bundle_manifest_raw
 from .profile_outputs import process, render, write_json
 
 
+_REPORT_ROOT = Path('build/profiler')
+
+
 def _parser():
     p = argparse.ArgumentParser(
         prog='hefra profile', allow_abbrev=False,
@@ -26,7 +29,8 @@ def _parser():
               '       %(prog)s view TRACE|DIRECTORY | list TARGET | doctor',
         description='Profile Hefra Runtime invocations. Place launcher flags BEFORE the target. '
                     'Directories run their run.py via the normal Hefra extension launcher.')
-    p.add_argument('-o', '--output', type=Path, help='new or empty result directory (default: profiles/<target>/<time>)')
+    p.add_argument('-o', '--output', type=Path,
+                   help=f'new or empty result directory (default: {_REPORT_ROOT}/<target>/<time>)')
     p.add_argument('--mode', choices=('auto', 'runtime', 'full'), default='auto',
                    help='auto: CUPTI for CUDA, host only for CPU; runtime: host only; full: request CUPTI')
     p.add_argument('--device', choices=('cpu', 'cuda'), help='backend hint for programs without --backend/--plan')
@@ -79,7 +83,7 @@ def _key(script):
 def _destination(output, key):
     if output is None:
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%fZ')
-        output = Path('profiles') / key / stamp
+        output = _REPORT_ROOT / key / stamp
     output = output.expanduser().absolute()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError(f'use a new or empty output directory, not {output}')
@@ -202,7 +206,7 @@ def _run(args):
 
 
 def _history(target):
-    root = Path('profiles') / _key(_script(target))
+    root = _REPORT_ROOT / _key(_script(target))
     paths = sorted(root.glob('*/summary.json'), reverse=True)
     if not paths:
         raise ValueError(f'no reports under {root}')

@@ -99,6 +99,13 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
         subprocess.run([sys.executable, '-IS', '-c', code, str(verifier)], env=env, check=True)
         self.assertEqual(json.loads(Path('segments.json').read_bytes()), [dict(sample=0, segment='head', invoke=10)])
 
+    def test_default_report_directory_and_history(self):
+        out = cli._destination(None, cli._key(self.script))
+        self.assertEqual(out.parent, self.root / 'build/profiler/benchmarks/custom')
+        (out / 'summary.json').write_text('{}')
+        self.assertEqual(cli._history(self.script.parent), [out.relative_to(self.root)])
+        self.assertEqual(cli._destination(Path('custom-output'), cli._key(self.script)), self.root / 'custom-output')
+
     def test_no_trace_child_failure_and_stale_output(self):
         out = self.root / 'capture'
         args = ['profile', '-o', str(out), '--', sys.executable, '-c']
