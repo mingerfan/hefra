@@ -147,12 +147,76 @@ def subtract(intervals, covered):
     return out
 
 
+def _parallelism(data, devices, kernels, ready, invoke):
+    """Count distinct devices, raw kernels and ready FIFO heads in half-open intervals."""
+    data['parallelism'], data['levels'] = None, []
+    args = invoke['args'] if invoke else {}
+    if (not devices or data.get('incomplete') or data['unknown'] or args.get('gpu_error')
+            or any(args.get(k, '0') != '0' for k in ('status', 'runtime_dropped', 'gpu_dropped', 'gpu_unattributed'))):
+        return  # Missing activities would manufacture bubbles and misleading bottlenecks.
+    start = invoke['t'] if invoke else 0
+    end = start + invoke['d'] if invoke else data.get('span', 0)
+    if end <= start:
+        return
+    # Include completely quiet ranks only if the device numbering agrees.
+    ordinals = {int(v) for k, v in args.items() if re.fullmatch(r'rank_\d+_ordinal', k) and v.isdecimal()}
+    ids = ordinals if ordinals.issuperset(devices) else set(devices)
+    changes = []
+
+    def add(column, ranges):
+        for a, b in ranges:
+            changes.append((a, column, 1))
+            changes.append((b, column, -1))
+
+    def clip(ranges):
+        return [[max(start, a), min(end, b)] for a, b in ranges if max(start, a) < min(end, b)]
+
+    per_gpu = {}
+    for gpu in sorted(ids):
+        device = devices.get(gpu, {'kernel': [], 'copy': []})
+        compute = merge(clip(device['kernel']))
+        busy = merge(compute + clip(device['copy']))
+        add(0, compute)
+        add(2, busy)
+        gaps = [right[0] - left[1] for left, right in zip(busy, busy[1:])]
+        per_gpu[gpu] = dict(kernel_ns=sum(b-a for a, b in compute),
+                            idle_ns=end-start-sum(b-a for a, b in busy),
+                            bubbles=len(gaps), longest_bubble_ns=max(gaps, default=0))
+    add(1, clip(kernels))
+    add(3, clip(ready))
+    changes.append((end, 0, 0))
+    # Do not sample at boundaries: simultaneous starts/ends cannot create a peak.
+    levels, current, last = data['levels'], [0, 0, 0, 0], start
+    for t, column, change in sorted(changes):
+        if last < t:
+            if levels and levels[-1][2:] == current:
+                levels[-1][1] = t
+            else:
+                levels.append([last, t, *current])
+            last = t
+        current[column] += change
+    work = [g['kernel_ns'] for g in per_gpu.values()]
+    data['parallelism'] = dict(
+        start_ns=start, end_ns=end, per_gpu=per_gpu, average_compute_gpus=sum(work)/(end-start),
+        compute_balance=sum(work)/(len(work)*max(work)) if max(work) else None,
+        peak_compute_gpus=max(r[2] for r in levels), peak_kernels=max(r[3] for r in levels),
+        concurrent_kernel_ns=sum(b-a for a, b, _, n, _, _ in levels if n >= 2),
+        all_idle_ns=sum(b-a for a, b, _, _, n, _ in levels if not n),
+        peak_ready_heads=max(r[5] for r in levels) if ready else None)
+
+
 def summarize(data: dict) -> None:
     intervals = {"kernel": [], "copy": []}
-    devices, reads = {}, []
+    devices, reads, ready = {}, [], []
+    invoke = None
     byte_count = missing_bytes = unknown = 0
     p2p_submitted = peer_operands = 0
     for lane in data["lanes"]:
+        if lane['name'] == '00 Session':
+            invoke = next((e for e in lane['events'] if e['name'] == 'Invoke'), None)
+        if lane['name'].startswith('21 Take '):
+            ready.extend((e['t'] - int(e['args']['ready_to_take_ns']), e['t']) for e in lane['events']
+                         if e['name'] == 'Take' and 'ready_to_take_ns' in e['args'])
         # Match the Runtime communication budget at submission. API and GPU
         # records repeat the origin's annotations; never add those copies here.
         if lane["name"].startswith("25 Launch "):
@@ -206,6 +270,7 @@ def summarize(data: dict) -> None:
     reads = merge(reads)
     data["readNs"] = sum(b - a for a, b in reads)
     data["readCompute"] = intersection(reads, data["kernel"])
+    _parallelism(data, devices, intervals['kernel'], ready, invoke)
 
 
 HTML = r'''<!doctype html>
@@ -250,6 +315,26 @@ summary{padding:11px 18px;color:#3655b1;font-weight:600;cursor:pointer}
 #scope{height:22px;max-width:100%;padding:0 3px;color:inherit;background:transparent;border:1px solid #eabdd1}
 #breakdown{background:#f6f9ff;color:#384d73;padding:6px 17px;font-size:12px;border-bottom:1px solid #dce5fb;line-height:1.75}
 #breakdown strong{color:#9d5700}
+#parallel,#why{font-size:12px;border-bottom:1px solid var(--line);padding:7px 17px;line-height:1.7}
+#parallel,.whyLine,#parts,#evidence{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+#parallel{background:#f6fafb;color:#254d53}
+#parallel strong{font-size:14px}#windowStats{flex:1;min-width:310px}
+#parallel button,#parallel select,#why button{height:25px;padding:0 8px}
+#why{background:#fafbfe;color:#384d73}
+#why button{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#why button[data-cause],#bubble{color:#995106;border-color:#f1ca97;background:#fffbf4}
+#whyTitle{font-size:13px;color:#213975}#whyTitle span{color:#9d5700}
+#bar{height:6px;background:#edf0f8;display:flex;border-radius:6px;overflow:hidden;margin:5px 0}
+#parts span{white-space:nowrap}#parts i{margin-right:5px;width:8px;height:8px}
+#evidence:not(:empty){margin:5px 0 1px;max-height:64px;overflow:auto}
+#ancestors{max-height:154px;overflow:auto;margin-top:5px;border-top:1px solid var(--line)}
+#ancestors div{display:flex;align-items:center;gap:8px;padding:3px 0}
+#ancestors button{flex-shrink:0}#ancestors div+div{border-top:1px solid #edf1f7}
+#loadStats{padding:0 18px 12px;color:#455672}#loadStats div{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;margin-top:5px}
+#loadStats b{min-width:65px}#loadStats span{min-width:132px}
+#loadStats button{height:25px}#loadStats meter{width:140px;accent-color:#02877c}
+.deviceView #stats,.deviceView #diagnosis{display:none}
+.deviceView header{margin-bottom:8px}.deviceView .bar{min-height:44px;padding-block:6px}
 #range{float:right;color:#40547c;font-weight:600}
 #tracks:focus-visible{outline:2px solid #7894d2;outline-offset:-2px}
 #jump{display:flex;position:relative;gap:4px}
@@ -319,20 +404,33 @@ footer{justify-content:space-between;align-items:flex-start;padding:11px 2px 0;g
     <div><strong>参数加载 · 宿主侧拆分</strong><small>分块准备在 VM 线程进行；不把 GPU 传输时间加进来。</small><div id="loadCosts"></div></div>
     <div><strong>如何阅读依赖</strong><p>Issue 入队 → Take 出队 → Submit 提交 → Publish 发布票据。下游此时可以提交，不必等 GPU 完成。</p><p>选中任务查看排队分解。橙色标出决定队首就绪时间的发布，灰色虚线是更早满足的依赖。等待不等于 GPU 空闲或端到端损失。</p></div>
   </div>
+  <div id="loadStats" hidden></div>
 </details>
 <section class="card">
   <div class="bar">
     <strong>执行时间线</strong><div id="keys" class="grow"></div>
     <div class="tools">
+      <button id="devicesOnly" hidden aria-pressed="false" title="收起概览卡片和主机轨道，便于比较多卡">设备视图</button>
       <button id="details" aria-pressed="false" title="显示或隐藏队列、发布、CUDA API 和传输提交轨道">调度细节</button>
+      <button id="longWait" hidden title="定位等前驱发布最久的队首 Job">最长等发布</button>
       <button id="peak" title="按右上角所选口径放大最长连续重叠区间">定位最长重叠</button>
       <button id="minus" aria-label="缩小">−</button><span id="zoom"></span>
       <button id="plus" aria-label="放大">+</button><button id="reset">全览</button>
     </div>
   </div>
+  <div id="parallel" hidden>
+    <strong>窗口并行度</strong><select id="measure" aria-label="并行度轨道"><option value="2">计算卡数</option><option value="3">并发 Kernel</option><option value="4">活跃卡数</option></select>
+    <span id="windowStats"></span><button id="busyPeak">定位峰值</button>
+    <select id="gapScope" aria-label="选择气泡设备"><option value="all">全部 GPU</option></select>
+    <button id="bubble" title="按时长定位卡上两次活动之间没有 Kernel 或 Transfer 的区间">最长气泡</button><button id="nextBubble" title="下一处较短的气泡">下一处</button>
+  </div>
   <div id="selection" hidden><span class="grow" id="selected"></span><select id="links" aria-label="关联事件"></select>
-    <button id="focus">聚焦</button><button id="jobFocus">完整 Job</button><button id="clear">取消选择 ×</button></div>
+    <button id="historyBack">返回上一步</button><button id="focus">聚焦</button><button id="jobFocus">完整 Job</button><button id="clear">取消选择 ×</button></div>
   <div id="breakdown" hidden></div>
+  <div id="why" hidden>
+    <div class="whyLine"><strong class="grow" id="whyTitle"></strong><button id="chain" aria-expanded="false">上游依赖</button></div>
+    <div id="bar"></div><div id="parts"></div><div id="evidence"></div><div id="ancestors" hidden></div>
+  </div>
   <canvas id="axis" aria-label="全程活动概览与时间刻度"></canvas>
   <div id="scroller"><canvas id="tracks" tabindex="0" aria-describedby="hint" aria-label="主机、调度与 GPU 流时间线"></canvas><div id="spacer"></div></div>
   <div id="hint"><span id="range"></span>框选或 Ctrl / ⌘ + 滚轮缩放 · 放大后 Shift + 滚轮、触控板横滑或 ← → 平移 · 双击全览 · Esc 取消选择</div>
@@ -603,10 +701,19 @@ function diagnosis() {
 const axis = $('axis'), tracks = $('tracks'), scroller = $('scroller'), tip=$('tip');
 const font = getComputedStyle(document.body).fontFamily;
 const overviewImage=document.createElement('canvas');
-const margin=15, rulerY=49, groupH=29, axisH=gpu ? 108 : 82;
+const parallel = data.parallelism;
+const margin=15, rulerY=49, groupH=29, axisH=parallel ? 150 : gpu ? 108 : 82;
 const hasPrimary=data.lanes.some(l=>primary.has(l.code));
 let left, width, height, rowH, rows=[], ticks=[], start=0, windowNs=span;
-let details=false, selected=null, related=new Set(), edges=[], drag=null, cursor=null;
+let details=false, deviceView=false, selected=null, related=new Set(), edges=[], drag=null, cursor=null;
+function devicesOnly(value) {
+  deviceView=value;
+  document.body.classList.toggle('deviceView',value);
+  $('devicesOnly').setAttribute('aria-pressed',value);
+  $('devicesOnly').textContent=value?'退出设备视图':'设备视图';
+}
+$('devicesOnly').hidden=!gpu;
+$('devicesOnly').onclick=()=>{devicesOnly(!deviceView);scroller.scrollTop=0;layout()};
 const x = t => left+(t-start)*width/windowNs;
 const mini = t => left+t*width/span;
 const timeAt = px => start+(px-left)*windowNs/width;
@@ -622,6 +729,7 @@ function layout() {
   const groups = new Map();
   for (const lane of data.lanes) {
     lane.row=null;
+    if (deviceView && !lane.device) continue;
     if (lane.code==='00' && data.lanes.length>1) continue;
     if (hasPrimary && !details && (!primary.has(lane.code) || (lane.code==='02' && lane.depth)) && !lane.events.some(e=>related.has(e))) continue;
     if (!groups.has(lane.group)) groups.set(lane.group,[]);
@@ -631,7 +739,7 @@ function layout() {
   axis.style.height=axisH+'px';
   const available=Math.max(280,Math.floor(innerHeight-scroller.getBoundingClientRect().top-92));
   const n=[...groups.values()].reduce((a,g)=>a+g.length,0);
-  rowH=clamp(Math.floor((available-groups.size*groupH)/(n || 1)),26,46);
+  rowH=clamp(Math.floor((available-groups.size*groupH)/(n || 1)),deviceView?19:26,46);
   let top=0; rows=[];
   for (const [group,lanes] of groups) {
     const label = group==='HOST' ? '主机调用与提交' : group==='QUEUE' ? '队列与票据' : '设备实测';
@@ -681,6 +789,108 @@ function paintOverview(c) {
   if (!gpu) for (const lane of data.lanes) if (lane.code!=='00') for (const e of lane.events)
     rect(c,color[e.kind],mini(e.t),14,Math.max(1,e.d*width/span),20);
 }
+// Device gaps are across ALL streams. The preceding stream operation is
+// instead keyed by CUDA context + stream, not by Perfetto slice depth.
+const measure=$('measure'), gapScope=$('gapScope');
+const bubbles=new Map(), allGaps=[];
+let peakRun, rankedGaps=[], selectedGap=null;
+const endOf=e=>e.t+e.d;
+function indexDevices() {
+  if (!parallel) return;
+  $('parallel').hidden=$('loadStats').hidden=false;
+  if (parallel.peak_ready_heads!==null) el(measure,'option','就绪待取队首').value='5';
+  const duration=parallel.end_ns-parallel.start_ns;
+  const balance=parallel.compute_balance;
+  el($('loadStats'),'strong',`全程负载 · 计算均衡度 ${balance===null?'—':(100*balance).toFixed(1)+'%'}（各卡计算时间均值 / 最大值）`);
+  el($('loadStats'),'small','　空白只表示未记录到 Kernel / Transfer，含调用首尾；气泡只取两次活动之间。计算覆盖率不是 SM 利用率。');
+  const byGpu=new Map();
+  for (const lane of data.lanes) if (lane.device) {
+    if (!byGpu.has(lane.gpu)) byGpu.set(lane.gpu,[]);
+    const entries=byGpu.get(lane.gpu);
+    for (const e of lane.events) if (e.d>0 && e.t<parallel.end_ns && endOf(e)>parallel.start_ns) entries.push(e);
+  }
+  for (const [id,stats] of Object.entries(parallel.per_gpu)) {
+    el(gapScope,'option',`GPU ${id}`).value=id;
+    const gaps=[], streams=new Map();
+    let tail;
+    for (const e of (byGpu.get(+id)||[]).sort((a,b)=>a.t-b.t || a.id-b.id)) {
+      const key=(e.args.context??'')+'/'+e.lane.stream, prev=streams.get(key);
+      if (prev && endOf(prev)<=e.t) e.previous=prev;
+      if (!prev || endOf(prev)<=endOf(e)) streams.set(key,e);
+      if (tail && endOf(tail)<e.t) {
+        const gap={id,a:endOf(tail),b:e.t,before:tail,after:e,d:e.t-endOf(tail)};
+        gaps.push(gap);allGaps.push(gap);
+      }
+      if (!tail || endOf(tail)<=endOf(e)) tail=e;
+    }
+    bubbles.set(+id,gaps);
+    const row=el($('loadStats'),'div','');el(row,'b',`GPU ${id}`);
+    const bar=el(row,'meter','');bar.value=stats.kernel_ns/duration;
+    el(row,'span',`计算覆盖 ${(100*bar.value).toFixed(1)}%`);
+    el(row,'span',`空白 ${time(stats.idle_ns)}`);el(row,'span',`${count(stats.bubbles)} 处内部气泡`);
+    if (gaps.length) el(row,'button',`最长 ${time(stats.longest_bubble_ns)} →`).onclick=()=>{
+      $('diagnosis').open=false;gapScope.value=id;chooseGaps();openGap(rankedGaps[0]);
+    };
+  }
+  allGaps.sort((a,b)=>b.d-a.d || a.a-b.a);
+  chooseGaps();
+}
+function chooseGaps() {
+  rankedGaps=gapScope.value==='all'?allGaps:allGaps.filter(g=>g.id===gapScope.value);
+  $('bubble').disabled=!rankedGaps.length;$('nextBubble').disabled=rankedGaps.length<2;
+  $('bubble').textContent=rankedGaps.length?`最长气泡 ${time(rankedGaps[0].d)}`:'无内部气泡';
+}
+function openGap(g) {
+  if (!g) return;
+  select(g.after,g);focus(g.a,g.b);
+}
+gapScope.onchange=chooseGaps;
+$('bubble').onclick=()=>openGap(rankedGaps[0]);
+$('nextBubble').onclick=()=>openGap(rankedGaps[(rankedGaps.indexOf(selectedGap)+1)%rankedGaps.length]);
+measure.onchange=()=>drawAxis();
+$('busyPeak').onclick=()=>{if (peakRun) {select(null);focus(...peakRun)}};
+function levelAt(px,py) {
+  if (!parallel || py<108 || px<left || px>=left+width) return;
+  const t=Math.floor(timeAt(px)),r=data.levels[firstAfter(data.levels,t+1,r=>r[1])];
+  if (r && r[0]<=t) return r;
+}
+// Window statistics use exact intervals, even at full zoom-out. Only the
+// graph uses the maximum value in each screen pixel to preserve short peaks.
+function drawConcurrency(c) {
+  const col=+measure.value,label=measure.selectedOptions[0].textContent;
+  const runs=data.levels,from=firstAfter(runs,start+1,r=>r[1]),right=start+windowNs;
+  const bins=new Float64Array(Math.ceil(width));
+  let area=0,length=0,peak=0,concurrent=0,idle=0,segment;
+  peakRun=null;
+  for (let i=from;i<runs.length && runs[i][0]<right;i++) {
+    const r=runs[i],a=Math.max(start,r[0]),b=Math.min(right,r[1]),n=r[col];
+    area+=n*(b-a);length+=b-a;
+    if (r[3]>=2) concurrent+=b-a;
+    if (!r[4]) idle+=b-a;
+    if (n>peak) {peak=n;peakRun=null;segment=null}
+    if (!n || n!==peak) segment=null;
+    else {
+      if (segment) segment[1]=b;else segment=[a,b];
+      if (!peakRun || segment[1]-segment[0]>peakRun[1]-peakRun[0]) peakRun=segment;
+    }
+    for (let j=Math.floor(x(a)-left),end=Math.ceil(x(b)-left);j<end;j++) bins[j]=Math.max(n,bins[j]);
+  }
+  $('busyPeak').disabled=!peakRun;
+  $('windowStats').textContent=length ? `平均 ${(area/length).toFixed(2)} · 峰值 ${peak}　≥2 Kernel ${(100*concurrent/length).toFixed(1)}%　全卡空白 ${time(idle)}` : '窗口在 Invoke 之外';
+  const max=col===2 || col===4 ? Object.keys(parallel.per_gpu).length : Math.max(1,peak);
+  rect(c,'#f1f7f7',0,108,axis.clientWidth,42);text(c,label,17,128,'#245451',13,600);
+  text(c,`0–${max}`,left-14,128,'#395f64',12,500,'right');
+  for (let i=0;i<bins.length;i++) if (bins[i]) {
+    const h=32*bins[i]/max;rect(c,col===5?'#8067c4':'#26847e',left+i,145-h,1,h);
+  }
+}
+function gapAt(px,py) {
+  if (!parallel || px<left || px>=left+width) return;
+  const lane=rows.find(r=>r.top<=py+scroller.scrollTop && r.top+r.h>py+scroller.scrollTop)?.lane;
+  if (!lane?.device) return;
+  const gs=bubbles.get(lane.gpu),t=Math.floor(timeAt(px)),g=gs[firstAfter(gs,t+1,g=>g.b)];
+  return g && g.a<=t ? g : null;
+}
 function drawAxis() {
   const c=axis.getContext('2d');
   rect(c,'#fff',0,0,axis.clientWidth,axisH);
@@ -711,6 +921,7 @@ function drawAxis() {
       rect(c,color.overlap,p,89,Math.max(1,Math.min(left+width,x(b))-p),12);
     }
   }
+  if (parallel) drawConcurrency(c);
   rect(c,'#dbe4f0',0,axisH-1,axis.clientWidth,1);
 }
 function firstAfter(items,t,end) {
@@ -737,7 +948,7 @@ function drawEvent(c,e,cy,h,next) {
     if (w>=8) {
       c.fillStyle=fill;c.beginPath();c.roundRect(x0,cy-h/2,w-gap,h,3);c.fill();
     } else rect(c,fill,x0,cy-h/2,Math.max(1,w-gap),h);
-    if (w>35) {
+    if (w>35 && h>=14) {
       c.font=`600 12px ${font}`;
       const compact=e.kind==='copy' && c.measureText(e.label).width>w-12;
       const label=compact ? e.name.split(' ')[0] : e.label;
@@ -764,6 +975,10 @@ function drawRows() {
       continue;
     }
     const lane=row.lane;
+    if (selectedGap && lane.gpu===+selectedGap.id) {
+      const a=Math.max(left,x(selectedGap.a)),b=Math.min(left+width,x(selectedGap.b));
+      if (a<b) rect(c,'#ffebc5',a,y,b-a,row.h-1);
+    }
     rect(c,'#f8fafd',0,y,left,row.h);rect(c,'#e7edf5',0,y+row.h-1,tracks.clientWidth,1);
     rect(c,'#dce4f0',left-1,y,1,row.h);
     for (const px of ticks) rect(c,'#e1e8f2',px,y,1,row.h-1);
@@ -822,7 +1037,7 @@ function hit(px,py) {
   return best;
 }
 function overlapAt(px,py) {
-  if (py<82 || px<left || px>left+width) return;
+  if (py<82 || py>=108 || px<left || px>left+width) return;
   const t=timeAt(px),item=ranges[firstAfter(ranges,t,r=>r[1])];
   if (item && item[0]<=t && t<item[1]) return item;
 }
@@ -872,6 +1087,218 @@ function showTip(ev,name,lines) {
   tip.style.left=clamp(ev.clientX+16,6,innerWidth-tip.offsetWidth-8)+'px';
   tip.style.top=(ev.clientY+18+tip.offsetHeight>innerHeight?Math.max(5,ev.clientY-tip.offsetHeight-12):ev.clientY+18)+'px';
 }
+// Keep scheduling evidence separate from the raw Perfetto flows. In particular
+// a FIFO predecessor is not a data producer, and Publish is not GPU completion.
+const schedule=new Map(), callJobs=new Map(), hostSpans=[], trail=[];
+function indexSchedule() {
+  const takes=[];
+  let longest;
+  for (const [job,items] of jobs) {
+    const take=items.find(e=>e.lane.code==='21' && e.name==='Take');
+    const submit=items.find(e=>['10','11'].includes(e.lane.code));
+    const issue=take?.from.find(e=>e.name==='Issue');
+    const gate=take||submit;
+    if (!gate) continue;
+    const deps=gate.from.filter(e=>e.lane.code==='20' && e.name==='Publish').sort((a,b)=>b.t-a.t);
+    const tickets=items.filter(e=>e.lane.code==='20' && e.name==='Publish');
+    const waits=items.filter(e=>e.lane.code==='24');
+    const activity=items.filter(e=>e.lane.device).sort((a,b)=>a.t-b.t);
+    const pool=items.find(e=>e.lane.code==='23' && ['Pool exhausted','Comm priority'].includes(e.name));
+    const node={job,gate,take,submit,issue,deps,tickets,waits,activity,pool};
+    schedule.set(job,node);
+    if (gate.args.call) {
+      if (!callJobs.has(gate.args.call)) callJobs.set(gate.args.call,[]);
+      callJobs.get(gate.args.call).push(node);
+    }
+    if (take) {
+      takes.push(node);
+      if (+take.args.wait_publish_ns>(longest?+longest.take.args.wait_publish_ns:0)) longest=node;
+    }
+  }
+  const previous=new Map();
+  for (const node of takes.sort((a,b)=>a.take.t-b.take.t || a.take.id-b.take.id)) {
+    const {take,issue}=node, key=take.lane.name, prev=previous.get(key);
+    if (prev && issue && +take.args.fifo_ns>0 && prev.t===issue.t+Number(take.args.fifo_ns)) node.fifo=prev;
+    previous.set(key,take); // includes the shared Comm FIFO, not just its first queue
+  }
+  for (const lane of data.lanes) if (['02','03'].includes(lane.code) && !lane.depth)
+    for (const e of lane.events) hostSpans.push(e);
+  if (longest) {
+    $('longWait').hidden=false;
+    $('longWait').onclick=()=>{select(longest.activity[0]||longest.gate);fitEvents(jobs.get(longest.job))};
+  }
+}
+function ticket(p) {return `Q${p.args.queue} #${p.args.epoch}`}
+function sourcesOf(node) {
+  const links=node.deps.map(p=>({event:p,role:dependency(p,node.gate)==='last'?'最后发布':'发布依赖',
+    detail:`${ticket(p)} · ${time(p.t)}`,delay:dependency(p,node.gate)==='last'?+node.take.args.wait_publish_ns:0}));
+  if (node.fifo) links.push({event:node.fifo,role:'同 FIFO 前项',detail:`出队 ${time(node.fifo.t)}`,delay:+node.take.args.fifo_ns});
+  return links.sort((a,b)=>b.delay-a.delay);
+}
+function navigate(e) {
+  trail.push({e:selected,g:selectedGap,start,windowNs,deviceView});
+  select(e,null,true);
+  if (e.t<start || e.t>start+windowNs) view(e.t-windowNs/2,windowNs);
+}
+$('historyBack').onclick=()=>{
+  const last=trail.pop();devicesOnly(last.deviceView);select(last.e,last.g,true);view(last.start,last.windowNs);
+};
+function jumpButton(parent,event,label,cause=false) {
+  const b=el(parent,'button',label+' ↗');b.title=describe(event)+' · '+time(event.t);
+  if (cause) b.dataset.cause='1';
+  b.onclick=()=>navigate(event);
+}
+// Breadth first, without a recursion limit. Expand each upstream Job only once
+// but retain every incoming ticket, even at a fork/join or a multi-rank Job.
+function* upstreamRows(root) {
+  const seen=new Set([root.job]), queue=[{node:root,level:1}];
+  for (const {node,level} of queue) for (const edge of sourcesOf(node)) {
+    const parent=schedule.get(edge.event.args.job);
+    yield {node,level,edge,parent};
+    if (parent && !seen.has(parent.job)) {
+      seen.add(parent.job);queue.push({node:parent,level:level+1});
+    }
+  }
+}
+function showChain(node) {
+  const box=$('ancestors');box.replaceChildren();
+  const rows=upstreamRows(node);
+  function page() {
+    for (let i=0;i<50;i++) {
+      const {value,done}=rows.next();if (done) {layout();return}
+      const {node:to,level,edge,parent}=value, p=edge.event;
+      const line=el(box,'div','');
+      el(line,'b',`第 ${level} 层 · Job ${to.job} ←`);
+      jumpButton(line,p,`${edge.role} · Job ${p.args.job} / ${p.args.purpose||p.name}`,edge.delay>0);
+      el(line,'span',edge.detail+(edge.delay?` · 该段 ${time(edge.delay)}`:''));
+      if (parent?.activity.length) jumpButton(line,parent.activity[0],`首个设备活动 · ${time(parent.activity[0].t)}`);
+    }
+    const more=el(box,'button','继续展开上游…');more.onclick=()=>{more.remove();page()};layout();
+  }
+  page();
+}
+// An observed activity tail is a lower bound, not the Event timestamp. Never
+// borrow another rank's GPU work for a multi-ticket or multi-stream job.
+function singleStream(node) {
+  if (!node?.tickets || node.tickets.length!==1 || !node.activity.length || Number(node.submit?.args.width)>1) return false;
+  const first=node.activity[0];
+  return node.activity.every(e=>e.lane.gpu===first.lane.gpu && e.args.context===first.args.context && e.lane.stream===first.lane.stream);
+}
+function waitEvidence(node,e) {
+  if (!singleStream(node)) return [];
+  const waits=[];
+  for (const wait of node.waits) {
+    const a=wait.args;
+    if (a.dst_queue!==node.tickets[0].args.queue || wait.t>e.t) continue;
+    const p=node.deps.find(p=>p.args.queue===a.src_queue && p.args.epoch===a.src_epoch);
+    const src=p && schedule.get(p.args.job);
+    if (!singleStream(src)) continue;
+    const tail=src.activity.reduce((a,b)=>endOf(a)>endOf(b)?a:b);
+    if (endOf(tail)<=e.t) waits.push(tail);
+  }
+  return waits.sort((a,b)=>endOf(b)-endOf(a));
+}
+// Partition a *measured* span once. End the API portion at device start if
+// the GPU got going before the host returned. Overlapping predecessors are
+// constraints on the same interval and must not be charged independently.
+function delayParts(node,e,gap,api,waits) {
+  const {take,issue,submit}=node, begin=issue||submit||api;
+  const parts=[];
+  if (!begin || !api || api.t>e.t || begin.t>api.t) return parts;
+  let cursor=gap?gap.a:begin.t;
+  function until(t,label,ink) {
+    const end=Math.min(e.t,t);
+    if (cursor<end) {parts.push({label,ink,a:cursor,b:end,d:end-cursor});cursor=end}
+  }
+  until(begin.t,issue?'尚未入队':submit?'尚未提交':'发射调用前',color.vm);
+  if (take && issue && take.args.fifo_ns!==undefined) {
+    const head=issue.t+Number(take.args.fifo_ns);
+    until(head,'FIFO',color.ticket);
+    until(head+Number(take.args.wait_publish_ns),'等前驱发布','#d47b1f');
+    until(take.t,'就绪待取','#ac72b9');
+  }
+  if (node.pool && endOf(node.pool)<=api.t) {
+    until(node.pool.t,'预留前',color.submit);
+    until(endOf(node.pool),node.pool.name==='Comm priority'?'通信优先':'事件池不足',color.wait);
+  }
+  until(api.t,node.pool?'预留后至发射':take?'出队至发射':'提交至发射',color.submit);
+  until(endOf(api),api.lane.code==='26'?'API 内':'发射调用内','#467dbf');
+  const stream=e.previous?endOf(e.previous):0, fence=waits.length?endOf(waits[0]):0;
+  until(Math.min(stream,fence),'同流与跨流前驱重叠','#317b7d');
+  until(stream,'同流前项未结束',color.kernel);
+  until(fence,'跨流前驱活动未结束','#bf602e');
+  until(e.t,'未解释间隙',color.other);
+  return parts;
+}
+function why(e) {
+  // Host-staged copies can have a real launch but no Scheduler Job.
+  const node=schedule.get(e.args.job) || (e.lane.device?{deps:[],waits:[]}:null);
+  const children=e.lane.code==='01' && callJobs.get(e.args.call);
+  if (!node && !children) return;
+  const title=$('whyTitle'),box=$('evidence'),bar=$('bar'),parts=$('parts'),chain=$('chain');
+  $('why').hidden=false;
+  $('ancestors').hidden=true;chain.setAttribute('aria-expanded','false');chain.hidden=true;
+  box.replaceChildren();parts.replaceChildren();bar.replaceChildren();bar.hidden=true;
+  if (!node) {
+    title.textContent=`本次调用 · ${children.length} 个 Job`;
+    for (const child of children) jumpButton(box,child.activity[0]||child.gate,`Job ${child.job}`);
+    return;
+  }
+  const links=sourcesOf(node);
+  title.textContent=`调度前驱 · Job ${node.job} · ${node.deps.length} 张发布票据`;
+  if (links.length) {
+    chain.hidden=false;chain.textContent=`展开上游依赖 (${links.length})`;
+    chain.onclick=()=>{
+      const open=$('ancestors').hidden;$('ancestors').hidden=!open;
+      chain.setAttribute('aria-expanded',open);chain.textContent=open?'收起上游':`展开上游依赖 (${links.length})`;
+      if (open) showChain(node);else layout();
+    };
+  }
+  for (const {event,role,delay} of links.slice(0,4)) {
+    const q=event.name==='Publish'?` · Q${event.args.queue}`:'';
+    jumpButton(box,event,`${role} · Job ${event.args.job}${q}`,delay>0);
+  }
+  if (links.length>4) el(box,'span',`另 ${links.length-4} 项见上游依赖`);
+  if (!e.lane.device) {
+    if (node.activity.length) jumpButton(box,node.activity[0],`分析首个设备活动 · ${time(node.activity[0].t)}`);
+    return;
+  }
+  if (!parallel) {el(box,'span','记录不完整，未推导设备间隙');return}
+  const api=e.from.find(v=>['26','25','40'].includes(v.lane.code) && v.args.job===e.args.job && v.args.origin===e.args.origin);
+  const waits=waitEvidence(node,e),gap=selectedGap;
+  const slices=delayParts(node,e,gap,api,waits);
+  const identity=node.job?`Job ${node.job}`:'无 Job 的直接发射';
+  title.textContent=gap?`GPU ${gap.id} 气泡 ${time(gap.d)} · 至右侧首次活动`:`为什么此时执行？ · ${identity}`;
+  if (gap) jumpButton(box,gap.before,'气泡左端');
+  if (e.previous) jumpButton(box,e.previous,`同流前项 · Job ${e.previous.args.job||'—'} · 结束 ${time(endOf(e.previous))}`);
+  if (waits.length) jumpButton(box,waits[0],`跨流前驱 · Job ${waits[0].args.job} · 观测活动至 ${time(endOf(waits[0]))}`);
+  if (node.waits.length>waits.length) el(box,'span',`另 ${node.waits.length-waits.length} 次流等待未唯一匹配设备活动`);
+  if (!slices.length) {el(box,'span','缺少可匹配的发射区间或跨度为零，仅展示依赖');return}
+  const duration=e.t-slices[0].a;
+  if (!gap) title.append(` · ${node.issue?'入队':node.submit?'提交':'发射'}至启动 ${time(duration)}`);
+  const biggest=slices.reduce((a,b)=>a.d>=b.d?a:b);
+  el(title,'span',`　最大区间：${biggest.label} ${time(biggest.d)}`);
+  bar.hidden=false;
+  for (const s of slices) {
+    const item=el(parts,'span',''),key=el(item,'i','');key.style.background=s.ink;
+    item.append(`${s.label} ${time(s.d)}`);
+    const part=el(bar,'div','');part.style.background=s.ink;part.style.width=100*s.d/duration+'%';
+    part.title=item.title=`${s.label} · ${time(s.a)} → ${time(s.b)} · ${count(s.d)} ns`;
+  }
+  if (gap && node.issue && gap.a<node.issue.t) {
+    const spans=new Map();
+    for (const h of hostSpans) {
+      const d=Math.min(endOf(h),node.issue.t)-Math.max(h.t,gap.a);
+      if (d<=0) continue;
+      if (!spans.has(h.name)) spans.set(h.name,{sum:0,peak:0});
+      const s=spans.get(h.name);s.sum+=d;
+      if (d>s.peak) {s.best=h;s.peak=d}
+    }
+    for (const s of [...spans.values()].sort((a,b)=>b.sum-a.sum).slice(0,2))
+      jumpButton(box,s.best,`入队前重叠 · ${s.best.name} 共 ${time(s.sum)}`);
+  }
+  el(parts,'small','实测区间，非可消除延迟');
+}
 function explain(e,jobEvents) {
   const box=$('breakdown');box.replaceChildren();
   const load=loads.get(e.args.call);
@@ -893,7 +1320,10 @@ function explain(e,jobEvents) {
   }
   box.hidden=!box.textContent;
 }
-function select(e) {
+function select(e,gap=null,following=false) {
+  if (!following) trail.length=0;
+  selectedGap=gap;$('why').hidden=true;$('historyBack').hidden=!trail.length;
+  if (e && !e.lane.device && deviceView) devicesOnly(false);
   tip.hidden=true;cursor=null;selected=e;related=new Set();edges=[];
   $('breakdown').hidden=true;
   $('selection').hidden=!e;
@@ -904,6 +1334,7 @@ function select(e) {
     for (const v of jobEvents) related.add(v);
     $('jobFocus').hidden=!jobEvents.length;
     explain(e,jobEvents);
+    why(e);
     // Follow actual flows upstream through launch/API and scheduling records,
     // stopping at the job boundary. A shared job alone never creates an edge.
     const links=$('links');links.replaceChildren();
@@ -932,10 +1363,13 @@ function select(e) {
   if (e?.lane.row) {
     const y=e.lane.row.top;
     if (y<scroller.scrollTop || y+rowH>scroller.scrollTop+height) scroller.scrollTop=y-height/2;
+    const bottom=scroller.getBoundingClientRect().top+y-scroller.scrollTop+rowH;
+    if (bottom>innerHeight) $('parallel').parentElement.scrollIntoView({block:'start'});
   }
 }
-$('links').onchange=()=>{const id=$('links').value;if (id!=='') {const e=events.get(+id);select(e);if (e.t<start || e.t>start+windowNs) view(e.t-windowNs/2,windowNs)}};
-$('details').onclick=()=>{details=!details;$('details').setAttribute('aria-pressed',details);layout()};
+$('links').onchange=()=>{const id=$('links').value;if (id!=='') navigate(events.get(+id))};
+$('details').onclick=()=>{if (deviceView) {devicesOnly(false);details=false}
+  details=!details;$('details').setAttribute('aria-pressed',details);layout()};
 $('peak').onclick=()=>{select(null);focus(...longest)};
 $('minus').onclick=()=>zoom(2);$('plus').onclick=()=>zoom(.5);$('reset').onclick=()=>view(0,span);
 $('clear').onclick=()=>select(null);$('focus').onclick=()=>focus(selected.t,selected.t+selected.d);
@@ -989,8 +1423,17 @@ for (const canvas of [tracks,axis]) {
     }
     if (canvas===tracks) {
       cursor=ev.offsetX>=left && ev.offsetX<=left+width ? px : null;
-      tooltip(ev,hit(ev.offsetX,ev.offsetY));drawRows();
+      const g=gapAt(ev.offsetX,ev.offsetY), e=hit(ev.offsetX,ev.offsetY);
+      if (!e && g) showTip(ev,`GPU ${g.id} · 气泡 ${time(g.d)}`,[`${time(g.a)} → ${time(g.b)}`,'未记录到 Kernel / Transfer','点击分析右侧首次活动']);
+      else tooltip(ev,e);
+      drawRows();
     } else {
+      const level=levelAt(ev.offsetX,ev.offsetY);
+      if (level) {
+        showTip(ev,'窗口并行度 · 光标处',[`${time(level[0])} → ${time(level[1])}`,`计算 GPU ${level[2]} · Kernel ${level[3]} · 活跃 GPU ${level[4]}`,
+          parallel.peak_ready_heads===null?'无 Worker 就绪数据':`发布就绪待取队首 ${level[5]}（非设备就绪）`,'每像素显示峰值 · 点击放大']);
+        return;
+      }
       const r=overlapAt(ev.offsetX,ev.offsetY);
       if (!r) tip.hidden=true;
       else showTip(ev,activeMode.label,[activeMode.definition,
@@ -1005,9 +1448,11 @@ for (const canvas of [tracks,axis]) {
       const scale=mode==='overview'?span:windowNs;
       view((mode==='overview'?0:start)+(Math.min(a,b)-left)*scale/width,Math.abs(a-b)*scale/width);
     } else if (mode==='overview') view((a-left)*span/width-windowNs/2,windowNs);
-    else if (canvas===tracks) select(hit(ev.offsetX,ev.offsetY));
-    else {
-      const r=overlapAt(ev.offsetX,ev.offsetY);
+    else if (canvas===tracks) {
+      const e=hit(ev.offsetX,ev.offsetY),g=!e && gapAt(ev.offsetX,ev.offsetY);
+      if (g) openGap(g);else select(e);
+    } else {
+      const r=levelAt(ev.offsetX,ev.offsetY)||overlapAt(ev.offsetX,ev.offsetY);
       if (r) focus(...r); else draw();
     }
   };
@@ -1048,8 +1493,13 @@ window.onkeydown=ev=>{
   ev.preventDefault();
 };
 window.onresize=layout;
+indexDevices();
+indexSchedule();
 diagnosis();
+if (gpu && location.hash==='#devices') devicesOnly(true);
 layout();
+if (parallel && location.hash==='#bubble-longest') openGap(rankedGaps[0]);
+if (location.hash==='#wait-longest') $('longWait').click();
 </script>
 </html>
 '''

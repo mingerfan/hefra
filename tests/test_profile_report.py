@@ -76,6 +76,97 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(data["readNs"], 8)
         self.assertEqual(data["readCompute"], [[3, 10]])
 
+    def test_parallelism_distinct_gpus_half_open_boundaries_and_bubbles(self):
+        def event(a, b, kind):
+            return dict(t=a, d=b-a, args=dict(kind=kind, bytes='5'))
+
+        invoke = dict(name='Invoke', t=10, d=100, args={'rank_2_ordinal': '2', 'rank_1_ordinal': '1',
+                                                      'rank_0_ordinal': '0'})
+        data = {'lanes': [
+            {'name': '00 Session', 'events': [invoke]},
+            {'name': '30 GPU 0 / S1', 'events': [event(0, 30, 'kernel'), event(70, 80, 'kernel')]},
+            {'name': '30 GPU 0 / S2', 'events': [event(20, 40, 'kernel'), event(45, 65, 'copy')]},
+            {'name': '30 GPU 1 / S1', 'events': [event(30, 50, 'kernel'), event(80, 120, 'copy')]},
+            {'name': '21 Take Comm', 'events': [dict(t=30, name='Take', args={'ready_to_take_ns': '10'}),
+                                                 dict(t=40, name='Take', args={'ready_to_take_ns': '10'})]},
+        ]}
+        report.summarize(data)
+        p = data['parallelism']
+        self.assertEqual((p['peak_compute_gpus'], p['peak_kernels'], p['peak_ready_heads']), (2, 2, 1))
+        self.assertEqual((p['average_compute_gpus'], p['compute_balance']), (0.6, 0.5))
+        self.assertEqual((p['concurrent_kernel_ns'], p['all_idle_ns']), (20, 5))
+        self.assertEqual(p['per_gpu'][0], dict(kernel_ns=40, idle_ns=40, bubbles=2, longest_bubble_ns=5))
+        self.assertEqual(p['per_gpu'][2], dict(kernel_ns=0, idle_ns=100, bubbles=0, longest_bubble_ns=0))
+        self.assertIn([20, 30, 1, 2, 1, 1], data['levels'])
+        self.assertIn([30, 40, 2, 2, 2, 1], data['levels'])
+        self.assertEqual(sum(b-a for a, b, *_ in data['levels']), 100)
+        invoke['args']['gpu_dropped'] = '1'
+        report.summarize(data)
+        self.assertIsNone(data['parallelism'])
+        self.assertEqual(data['levels'], [])
+
+    def test_transfer_only_and_host_only(self):
+        data = {'span': 40, 'lanes': [{'name': '30 GPU 3 / S1', 'events': [
+            dict(t=10, d=20, args={'kind': 'copy', 'bytes': '42'})]}]}
+        report.summarize(data)
+        p = data['parallelism']
+        self.assertIsNone(p['compute_balance'])
+        self.assertIsNone(p['peak_ready_heads'])
+        self.assertEqual((p['peak_kernels'], p['all_idle_ns'], p['per_gpu'][3]['bubbles']), (0, 20, 0))
+        data['lanes'].clear()
+        report.summarize(data)
+        self.assertIsNone(data['parallelism'])
+
+    @unittest.skipUnless(os.getenv('HEFRA_TRACE_CHROMIUM'), 'requires a headless Chromium executable')
+    def test_browser_blockers_concurrency_and_gap_navigation(self):
+        lanes = {}
+
+        def add(lane, sid, name, t, d, job, sources=(), **args):
+            events = lanes.setdefault(lane, dict(name=lane, depth=0, events=[]))['events']
+            events.append(dict(id=sid, name=name, t=t, d=d, args=dict(job=str(job), **args), sources=sources))
+
+        # A direct producer on a different GPU waits on an earlier ticket. Its
+        # observed activity outlasts both Publish and the consumer's own API.
+        add('10 Direct R1', 1, 'Input', 1, 9, 1, width='1')
+        add('20 Q1 tickets', 2, 'Publish', 10, 0, 1, [1], queue='1', epoch='8')
+        add('10 Direct R1', 3, 'Dispatch', 20, 70, 2, [2], width='1')
+        add('20 Q1 tickets', 4, 'Publish', 90, 0, 2, [3], queue='1', epoch='9')
+        add('30 GPU 1 / S1', 5, 'source', 95, 80, 2, kind='kernel')
+        add('21 Take Q0', 6, 'Take', 60, 0, 3, queue='0')
+        add('30 GPU 0 / S1', 7, 'previous', 80, 80, 3, kind='kernel')
+        add('20 Q0 tickets', 8, 'Issue', 50, 0, 4, queue='0', epoch='2')
+        add('21 Take Q0', 9, 'Take', 100, 0, 4, [8, 4], queue='0', fifo_ns='10',
+            wait_publish_ns='30', ready_to_take_ns='10')
+        add('10 Submit R0', 10, 'Dispatch', 101, 35, 4, [9], width='1')
+        add('24 Stream waits R0', 11, 'StreamWaitEvent', 104, 2, 4, src_queue='1', src_epoch='9', dst_queue='0')
+        add('26 CUDA API R0', 12, 'cuLaunchKernel', 110, 20, 4, origin='42')
+        add('20 Q0 tickets', 13, 'Publish', 135, 0, 4, [10], queue='0', epoch='2')
+        add('30 GPU 0 / S1', 14, 'consumer', 200, 20, 4, [12], kind='kernel', origin='42')
+        add('30 GPU 0 / S2', 15, 'H2D', 140, 30, 5, kind='copy', bytes='8')
+        data = dict(title='test', file='test', span=240, incomplete=0, waterlines=[], lanes=list(lanes.values()))
+        self.run_browser(data, '''<script>
+        function check(ok, msg) { if (!ok) throw Error(msg); }
+        try {
+          $('longWait').click();
+          const n=schedule.get('4'), api=events.get(12), deps=waitEvidence(n,selected);
+          check(selected.id===14 && selected.previous.id===7 && deps[0].id===5,'source / stream');
+          const parts=()=>delayParts(n,selected,selectedGap,api,deps).map(s=>s.d).join();
+          check(parts()==='10,30,10,10,20,30,15,25','partition: '+parts());
+          check($('why').textContent.includes('等前驱发布') && $('why').textContent.includes('未解释间隙'),'labels');
+          api.d=100; check(parts()==='10,30,10,10,90','API ends after GPU start');api.d=20;
+          schedule.get('2').tickets.push(events.get(2));
+          check(!waitEvidence(n,selected).length,'ambiguous multi-ticket tail');
+          $('chain').click();check($('ancestors').innerText.includes('第 2 层') && $('ancestors').innerText.includes('同 FIFO 前项'),'ancestry');
+          $('ancestors').querySelector('button').click();check(selected.id===4,'last publisher');
+          $('historyBack').click();check(selected.id===14,'history');
+          $('bubble').click();check(selectedGap.a===170 && selectedGap.b===200 && parts()==='5,25','device union');
+          view(95,65);check($('windowStats').textContent.includes('平均 2.00'),'window');
+          $('devicesOnly').click();check(rows.every(r=>!r.lane || r.lane.device),'device view');
+          $('busyPeak').click();check(peakRun && peakRun[1]>peakRun[0],'peak');
+          document.body.textContent='navigation-ok';
+        } catch (error) { document.body.textContent=String(error); }
+        </script>''')
+
     @unittest.skipUnless(os.getenv("HEFRA_TRACE_CHROMIUM"), "requires a headless Chromium executable")
     def test_browser_navigation(self):
         # Exercise the actual HTML handlers without a server, CUDA, or an npm dependency.
@@ -87,7 +178,6 @@ class ReportTest(unittest.TestCase):
                     {"id": 2, "name": "Issue", "args": {"call": "13", "job": "17"},
                      "t": 460000, "d": 0, "sources": [1]},
                 ]}]}
-        report.summarize(data)
         checks = '''<script>
         function check(ok, msg) { if (!ok) throw Error(msg); }
         function wheel(node, args) {
@@ -112,6 +202,10 @@ class ReportTest(unittest.TestCase):
           document.body.textContent='navigation-ok';
         } catch (error) { document.body.textContent=String(error); }
         </script>'''
+        self.run_browser(data, checks)
+
+    def run_browser(self, data, checks):
+        report.summarize(data)
         with tempfile.TemporaryDirectory() as temp:
             html = report.HTML.replace("__TRACE__", json.dumps(data)).replace("</html>", checks + "</html>")
             path = Path(temp) / "browser.html"
@@ -119,7 +213,7 @@ class ReportTest(unittest.TestCase):
             result = subprocess.run([os.environ["HEFRA_TRACE_CHROMIUM"], "--headless", "--disable-gpu",
                                      f"--user-data-dir={temp}/profile", "--dump-dom", path.as_uri()],
                                     check=True, capture_output=True, text=True, timeout=25)
-            self.assertRegex(result.stdout[-500:], r"<body>navigation-ok\s*</body>")
+            self.assertRegex(result.stdout[-500:], r'<body[^>]*>navigation-ok\s*</body>')
 
     @unittest.skipUnless(os.getenv("HEFRA_TRACE_TEST_BUILD"), "requires standalone CTest traces and Perfetto")
     def test_worker_round_trip(self):

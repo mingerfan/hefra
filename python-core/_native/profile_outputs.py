@@ -52,7 +52,7 @@ def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=Fa
                    events=sum(len(lane['events']) for lane in data['lanes']),
                    kernels=data['counts']['kernel'], copies=data['counts']['copy'],
                    copy_bytes=int(data['bytes']), p2p_submitted_bytes=int(data['p2pSubmitted']),
-                   remote_operand_bytes=int(data['peerOperands']), problems=problems)
+                   remote_operand_bytes=int(data['peerOperands']), parallelism=data['parallelism'], problems=problems)
     for key, field in [('kernel', 'kernel'), ('copy', 'copy'), ('overlap', 'overlap'),
                        ('sameDevice', 'same_device'), ('crossOnly', 'cross_only'), ('readCompute', 'read_compute')]:
         summary[field + '_ns'] = sum(b - a for a, b in data[key])
@@ -75,10 +75,12 @@ def _index(title, reports):
         ns = record['invocation_ns']
         label = escape(record['segment'])
         state = '记录不完整' if record['problems'] else '查看时间线 →'
+        p = record['parallelism']
+        concurrency = f"{p['average_compute_gpus']:.2f} / {len(p['per_gpu'])}" if p else '—'
         rows.append(f'<tr><td>{record["sample"] + 1}</td><td><b>{label}</b></td><td>#{record["invoke"]}</td>'
                     f'<td>{ns/1e6:,.3f} ms<div><i style="width:{100*ns/peak:.2f}%"></i></div></td>'
                     f'<td>{100*ns/(total or 1):.1f}%</td><td>{record["kernels"]:,}</td><td>{record["copies"]:,}</td>'
-                    f'<td><a href="trace-{i:04d}.html">{state}</a></td></tr>')
+                    f'<td>{concurrency}</td><td><a href="trace-{i:04d}.html">{state}</a></td></tr>')
     return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';base-uri 'none'">
 <title>{escape(title)}</title><style>
@@ -91,7 +93,7 @@ a{{color:#3854c8;text-decoration:none}}a:hover{{text-decoration:underline}}tr:ho
 <h1>{escape(title)}</h1><p>每行对应一次实测 Invoke，不含预热、段间刷新或报告导出。点击查看独立时间线。</p>
 <section><span>已采集 Invoke<strong>{len(reports):,}</strong></span><span>Invoke 耗时合计<strong>{total/1e6:,.3f} ms</strong></span>
 <span>GPU Kernel<strong>{kernels:,}</strong></span><span>GPU Transfer<strong>{copies:,}</strong></span></section>
-<table><tr><th>样本</th><th>Segment</th><th>Invoke</th><th>调用耗时</th><th>占合计</th><th>Kernel</th><th>Transfer</th><th>报告</th></tr>
+<table><tr><th>样本</th><th>Segment</th><th>Invoke</th><th>调用耗时</th><th>占合计</th><th>Kernel</th><th>Transfer</th><th>平均计算卡数</th><th>报告</th></tr>
 {''.join(rows)}</table></html>'''
 
 
