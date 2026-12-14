@@ -36,6 +36,74 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(data["crossOnly"], [[9, 10]])
         self.assertEqual(data["perGpu"][0], {"kernelNs": 8, "copyNs": 0, "overlap": []})
 
+    @staticmethod
+    def bandwidth_data():
+        lanes = []
+
+        def lane(name, *entries):
+            events = []
+            for title, t, d, args in entries:
+                events.append(dict(id=100*len(lanes)+len(events), name=title, t=t, d=d, args=args, sources=[]))
+            lanes.append(dict(name=name, depth=0, events=events))
+
+        lane('00 Session', ('Invoke', 10, 100, {}))
+        lane('30 GPU 0 / S1', ('P2P 0->1', 10, 10, dict(kind='copy', bytes='100')),
+             ('D2D', 20, 10, dict(kind='copy', bytes='100')),
+             ('D2H', 30, 20, dict(kind='copy', bytes='100', purpose='PointToPoint')),
+             ('H2D', 50, 5, dict(kind='copy', bytes='100', purpose='PointToPoint')),
+             ('H2D', 55, 10, dict(kind='copy', bytes='200')),
+             ('H2D', 65, 0, dict(kind='copy', bytes='100')),
+             ('H2D', 70, 1, dict(kind='copy')),
+             ('H2D', 75, 2, dict(kind='copy', bytes='0')),
+             ('H2D', 105, 10, dict(kind='copy', bytes='100')))
+        lane('30 GPU 1 / S2', ('P2P 1->0', 10, 30, dict(kind='copy', bytes='100')),
+             ('scatter', 45, 20, dict(kind='kernel', remote_bytes='100')))
+        lane('40 Transfers Comm', ('P2P', 10, 2, dict(transport='P2P', bytes='100')))
+        lane('26 CUDA API Comm', ('cuMemcpy', 10, 1, dict(kind='api', bytes='100')))
+        return dict(title='rates', file='run', span=115, incomplete=0, waterlines=[], lanes=lanes)
+
+    def test_device_bandwidth_uses_physical_sizes_and_summed_durations(self):
+        data = self.bandwidth_data()
+        report.summarize(data)
+        copies = data['lanes'][1]['events']
+        self.assertEqual(copies[0]['bandwidth_gb_s'], 10)
+        self.assertEqual([e['bandwidth_gb_s'] for e in copies[5:8]], [None] * 3)
+        self.assertEqual(copies[8]['bandwidth_gb_s'], 10)  # visible, but crosses Invoke end
+        for lane in data['lanes'][3:]:
+            self.assertNotIn('bandwidth_gb_s', lane['events'][0])
+        rows = {(r['direction'], r['size_bytes']): r for r in data['bandwidth_by_size']}
+        self.assertEqual({k: r['avg_gb_s'] for k, r in rows.items()}, {
+            ('H2D', 100): 20, ('H2D', 200): 20, ('D2H', 100): 5, ('D2D', 100): 10, ('P2P', 100): 5})
+        # Simultaneous copies, not an arithmetic mean of rates or a time union.
+        p2p = rows['P2P', 100]
+        self.assertEqual((p2p['count'], p2p['duration_ns'], p2p['total_bytes']), (2, 40, 200))
+        data['lanes'] = data['lanes'][3:]
+        report.summarize(data)
+        self.assertEqual(data['bandwidth_by_size'], [])
+
+    @unittest.skipUnless(os.getenv('HEFRA_TRACE_CHROMIUM'), 'requires a headless Chromium executable')
+    def test_browser_bandwidth_details_and_path_filter(self):
+        self.run_browser(self.bandwidth_data(), '''<script>
+        function check(ok,msg) { if (!ok) throw Error(msg); }
+        try {
+          const rows=$('bwRows').rows;
+          check(rows.length===5 && rows[3].cells[6].textContent==='5.00 GB/s','pooled rate');
+          check($('bwNote').textContent.includes('跳过 3 次'),'invalid samples');
+          rows[3].cells[2].querySelector('button').click();
+          check(rows[4].querySelectorAll('.sample').length===2,'expanded copies');
+          rows[4].querySelector('.sample button').click();
+          check(selected.id===200 && $('breakdown').textContent.includes('3.33 GB/s'),'select slowest');
+          tooltip({clientX:10,clientY:10},selected);
+          check(tip.textContent.includes('GPU 1 → GPU 0 · 有效带宽 3.33 GB/s'),'event tooltip');
+          bwPath.value='GPU 0 → GPU 1';bwPath.onchange();
+          check(rows.length===1 && rows[0].cells[6].textContent==='10.00 GB/s','directed path');
+          bwPath.value='';custom(15,55);
+          check(rows.length===3 && !$('bwSummary').textContent.includes('P2P'),'no partial copies');
+          custom(16,19);check(!rows.length && $('bwScroll').hidden,'no valid samples');
+          document.body.textContent='navigation-ok';
+        } catch(error) { document.body.textContent=String(error); }
+        </script>''')
+
     def test_scatter_peer_operands_are_not_memcpy_or_counted_per_activity(self):
         launch = {'purpose': 'ReduceScatterMod', 'remote_sources': 'R0,R2', 'dst': 'R1', 'remote_bytes': '8192'}
         transfer = {'purpose': 'PointToPoint', 'transport': 'P2P', 'bytes': '512', 'transfer_id': '7'}

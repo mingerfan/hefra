@@ -51,7 +51,8 @@ def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=Fa
     summary = dict(trace=trace.name, invocation_ns=invoke['d'], session=args, phases=data['phases'],
                    events=sum(len(lane['events']) for lane in data['lanes']),
                    kernels=data['counts']['kernel'], copies=data['counts']['copy'],
-                   copy_bytes=int(data['bytes']), p2p_submitted_bytes=int(data['p2pSubmitted']),
+                   copy_bytes=int(data['bytes']), bandwidth_by_size=data['bandwidth_by_size'],
+                   p2p_submitted_bytes=int(data['p2pSubmitted']),
                    remote_operand_bytes=int(data['peerOperands']), parallelism=data['parallelism'], problems=problems)
     for key, field in [('kernel', 'kernel'), ('copy', 'copy'), ('overlap', 'overlap'),
                        ('sameDevice', 'same_device'), ('crossOnly', 'cross_only'), ('readCompute', 'read_compute')]:
@@ -65,7 +66,31 @@ def render(trace: Path, html: Path | None, title: str, processor=None, *, gpu=Fa
     return summary
 
 
-def _index(title, reports):
+def _bandwidth_table(groups):
+    if not groups:
+        return ''
+
+    def amount(n):
+        for shift, unit in ((30, 'GiB'), (20, 'MiB'), (10, 'KiB')):
+            if n >= 1 << shift:
+                return f'<span title="{n:,} B">{n / (1 << shift):,.4g} {unit}</span>'
+        return f'{n:,} B'
+
+    rows = []
+    for group in groups:
+        code, size = group['direction'], group['size_bytes']
+        label = profile_report.DIRECTIONS[code]
+        duration = group['duration_ns']
+        rows.append(f'<tr><td>{label} · {code}</td><td>{amount(size)}</td><td>{group["count"]:,}</td>'
+                    f'<td>{amount(group["total_bytes"])}</td><td>{duration / 1e3:,.3f} µs</td>'
+                    f'<td>{duration / group["count"] / 1e3:,.3f} µs</td><td><b>{group["avg_gb_s"]:.4g} GB/s</b></td></tr>')
+    return f'''<h2>传输带宽 · 全部分段</h2>
+<p>只计完整且字节数、耗时均为正的设备拷贝。平均带宽 = 总字节数 ÷ 各次设备耗时之和，非分段速率的算术平均。</p>
+<table><tr><th>方向</th><th>单次传输量</th><th>次数</th><th>累计传输量</th><th>累计耗时</th><th>平均耗时</th><th>平均带宽</th></tr>
+{''.join(rows)}</table>'''
+
+
+def _index(title, reports, bandwidth):
     rows = []
     total = sum(r['invocation_ns'] for r in reports)
     peak = max(r['invocation_ns'] for r in reports) or 1
@@ -94,7 +119,7 @@ a{{color:#3854c8;text-decoration:none}}a:hover{{text-decoration:underline}}tr:ho
 <section><span>已采集 Invoke<strong>{len(reports):,}</strong></span><span>Invoke 耗时合计<strong>{total/1e6:,.3f} ms</strong></span>
 <span>GPU Kernel<strong>{kernels:,}</strong></span><span>GPU Transfer<strong>{copies:,}</strong></span></section>
 <table><tr><th>样本</th><th>Segment</th><th>Invoke</th><th>调用耗时</th><th>占合计</th><th>Kernel</th><th>Transfer</th><th>平均计算卡数</th><th>报告</th></tr>
-{''.join(rows)}</table></html>'''
+{''.join(rows)}</table>{_bandwidth_table(bandwidth)}</html>'''
 
 
 def process(directory: Path, title: str, processor=None, *, metadata: dict, trace_only=False) -> bool:
@@ -136,10 +161,15 @@ def process(directory: Path, title: str, processor=None, *, metadata: dict, trac
     if metadata.get('exit_code', 0) != 0:
         status('The profiled program failed; its trace is diagnostic only.')
         ok = False
-    write_json(directory / 'summary.json', dict(complete=ok, captures=reports))
+    overview = dict(complete=ok, captures=reports)
+    if len(reports) > 1:
+        overview['bandwidth_by_size'] = profile_report.bandwidth_by_size(
+            (row['direction'], row['size_bytes'], row['count'], row['duration_ns'])
+            for report in reports for row in report['bandwidth_by_size'])
+    write_json(directory / 'summary.json', overview)
     if not trace_only:
         index = directory / 'index.html'
         if len(reports) > 1:
-            profile_report.write_output(index, _index(title, reports))
+            profile_report.write_output(index, _index(title, reports, overview['bandwidth_by_size']))
         status(f'Report: {index}')
     return ok

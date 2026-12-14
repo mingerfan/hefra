@@ -202,6 +202,26 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
         self.assertEqual(cli.main(['view', str(trace), '-o', 'alias.html']), 1)
         self.assertEqual(trace.read_bytes(), original)
 
+    def test_segment_bandwidth_pools_bytes_and_device_time(self):
+        from hefra._native import profile_outputs
+
+        def capture(i):
+            args = dict(invocation=str(i), status='0', runtime_dropped='0', gpu_dropped='0', gpu_unattributed='0')
+            return dict(file='trace', span=100, incomplete=0, waterlines=[], lanes=[
+                dict(name='00 Session', events=[dict(name='Invoke', t=0, d=100, args=args)]),
+                dict(name='30 GPU 0 / S1', events=[dict(name='H2D', t=0, d=10*i, args=dict(kind='copy', bytes='120'))])])
+
+        Path('segments.json').write_text(json.dumps([dict(segment='part', sample=i-1, invoke=i) for i in (1, 2)]))
+        for i in (1, 2):
+            Path(f'trace-{i:04d}.pftrace').write_bytes(b'trace')
+        with mock.patch.object(profile_outputs, '_read', side_effect=[capture(1), capture(2)]):
+            self.assertTrue(profile_outputs.process(Path('.'), 'test', metadata={}))
+        summary = json.loads(Path('summary.json').read_text())
+        self.assertEqual([r['bandwidth_by_size'][0]['avg_gb_s'] for r in summary['captures']], [12, 6])
+        row, = summary['bandwidth_by_size']
+        self.assertEqual((row['count'], row['total_bytes'], row['duration_ns'], row['avg_gb_s']), (2, 240, 30, 8))
+        self.assertIn('8 GB/s', Path('index.html').read_text())
+
     @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
     def test_segment_index_and_missing_trace(self):
         build = ROOT / os.environ['HEFRA_TRACE_TEST_BUILD']

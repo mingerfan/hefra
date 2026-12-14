@@ -105,6 +105,15 @@ HEFRA_TRACE_TEST_BUILD=build/trace uv run --locked python -m unittest discover -
 - 「传输与调度分析」显示流量、队列水位、VM 调用和参数加载耗时；点击聚合行定位时长最长的一次。选中 `param.load_slot_async` 可同时高亮同一 Call 的读取、Issue 和设备传输，查看各分块大小。`Transfer Submit` 是主机提交，与 `GPU` 下的 `Transfer` 分开。
 - 右上角下拉框切换重叠口径，粉色时间带和「定位最长重叠」随之更新。全局、同卡、仅跨卡的百分比分母均为**所有设备传输的时间并集**；指定 GPU 时分母仅用该卡传输时间。「读取 ∩ 计算」是 `pread` 与任意设备 Kernel 的交集，分母为读取时间并集。分子和分母都裁剪到顶部所选统计范围，不受单独缩放影响。
 
+### 按方向和传输量查带宽
+
+在 GPU 轨道上悬停或点选一次 Transfer，可看到路径、字节数、设备执行耗时和**该次有效带宽**。点顶部拷贝量卡片的「带宽表 ↓」，或滚动到时间线下方，按**物理方向 × 单次传输字节数**查看次数、累计传输量、累计与平均耗时、平均带宽。可筛选具体路径（如 `CPU → GPU 0`、`GPU 1 → GPU 0`），点次数展开逐次明细，按耗时从长到短列出；点速率跳回该次拷贝。表格跟随当前统计范围，只有完整落入范围的拷贝参与均值。原有「传输与调度分析 · 全程」另按用途和 P2P 逻辑 Rank 对显示全程平均带宽。
+
+- `H2D` 为 CPU → GPU，`D2H` 为 GPU → CPU，`P2P` 为 GPU 间拷贝，`D2D` 为 GPU 卡内拷贝。按 CUPTI 记录区分，Host Staged 的两个方向分别计入 D2H、H2D，不伪装成直连 P2P。传输量用 KiB / MiB 显示（悬停看精确字节），分组不舍入。
+- 单次有效带宽 = 字节数 ÷ 设备耗时（ns），数值单位为十进制 **GB/s**。组平均 = 总字节数 ÷ 各次设备耗时之和；例如两次 100 B 拷贝分别耗时 10 ns、30 ns，平均为 5 GB/s。即使并发也分别计时，不用时间并集作分母，不是链路总吞吐或硬件峰值。
+- 只使用 `30 GPU` 的实际 Memcpy，缺字节数、零字节或零耗时不计算带宽。不把异步提交、CUDA API、等待、Kernel 远端读取请求当成传输样本。只有主机记录时无法推算 GPU 带宽。已有 CUPTI Trace 重新执行 `hefra profile view` 即可，无需重跑。
+- `summary.json` 的 `captures[].bandwidth_by_size` 保存完整 Invoke 的分组，字段为 `direction`、`size_bytes`、`count`、`total_bytes`、`duration_ns` 和 `avg_gb_s`。多段报告的总览页和 JSON 顶层 `bandwidth_by_size` 按全部样本的字节数和耗时重新合并，不平均各段的速率。
+
 ### A 为什么现在才执行？
 
 旧 `.pftrace` 用 `hefra profile view` 重新生成即可，不改采集协议。要看设备启动时间必须有 CUPTI；仅主机记录也能查 Job 的提交依赖。

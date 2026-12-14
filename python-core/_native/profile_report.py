@@ -46,6 +46,9 @@ WHERE substr(t.name, 1, 3) IN (
 GROUP BY s.id ORDER BY s.ts, s.id
 """
 GPU = re.compile(r"30 GPU (\d+) / S(\d+)")
+COPY_DIRECTION = re.compile(r'(H2D|D2H|P2P|D2D|H2H)\b')
+DIRECTIONS = {'H2D': 'CPU → GPU', 'D2H': 'GPU → CPU', 'P2P': '跨卡 GPU → GPU',
+              'D2D': 'GPU 卡内', 'H2H': 'CPU → CPU', 'Other': '其他拷贝'}
 
 
 def read_trace(trace: Path, processor: str) -> dict:
@@ -296,15 +299,34 @@ def _parallelism(data, devices, kernels, ready, invoke):
         peak_ready_heads=max(r[5] for r in levels) if ready else None)
 
 
+def bandwidth_by_size(samples):
+    """Pool samples or segments by exact size. Bytes/ns = decimal GB/s.
+
+    Sum individual device durations even for concurrent copies. A union
+    would measure aggregate throughput instead of per-copy bandwidth.
+    """
+    groups = {}
+    for direction, size, count, duration in samples:
+        group = groups.setdefault((direction, size), [0, 0])
+        group[0] += count
+        group[1] += duration
+    order = {key: i for i, key in enumerate(DIRECTIONS)}
+    rows = []
+    for direction, size in sorted(groups, key=lambda key: (order[key[0]], key[1])):
+        count, duration = groups[direction, size]
+        rows.append(dict(direction=direction, size_bytes=size, count=count, total_bytes=size * count,
+                         duration_ns=duration, avg_gb_s=size * count / duration))
+    return rows
+
+
 def summarize(data: dict) -> None:
     intervals = {"kernel": [], "copy": []}
-    devices, reads, ready = {}, [], []
-    invoke = None
+    devices, reads, ready, samples = {}, [], [], []
+    invoke = next((e for lane in data['lanes'] if lane['name'] == '00 Session'
+                   for e in lane['events'] if e['name'] == 'Invoke'), None)
     byte_count = missing_bytes = unknown = 0
     p2p_submitted = peer_operands = 0
     for lane in data["lanes"]:
-        if lane['name'] == '00 Session':
-            invoke = next((e for e in lane['events'] if e['name'] == 'Invoke'), None)
         if lane['name'].startswith('21 Take '):
             ready.extend((e['t'] - int(e['args']['ready_to_take_ns']), e['t']) for e in lane['events']
                          if e['name'] == 'Take' and 'ready_to_take_ns' in e['args'])
@@ -331,11 +353,22 @@ def summarize(data: dict) -> None:
             intervals[kind].append(interval)
             device[kind].append(interval)
             if kind == "copy":
-                value = e["args"].get("bytes")
-                if value is not None and value.isdecimal():
-                    byte_count += int(value)
-                else:
+                # Trust CUPTI's physical direction, not the logical request:
+                # host staging has two distinct legs, neither of which is P2P.
+                route = COPY_DIRECTION.match(e.get('name', ''))
+                e['direction'] = route[1] if route else 'Other'
+                value = e['args'].get('bytes', '')
+                size = int(value) if value and value.isascii() and value.isdecimal() else None
+                if size is None:
                     missing_bytes += 1
+                else:
+                    byte_count += size
+                e['bandwidth_gb_s'] = size / e['d'] if size and e['d'] > 0 else None
+                if e['bandwidth_gb_s'] is not None and (not invoke or (
+                        invoke['t'] <= interval[0] and interval[1] <= invoke['t'] + invoke['d'])):
+                    samples.append((e['direction'], size, 1, e['d']))
+    data['directions'] = DIRECTIONS
+    data['bandwidth_by_size'] = bandwidth_by_size(samples)
     data["counts"] = {key: len(rows) for key, rows in intervals.items()}
     data["bytes"] = str(byte_count)
     data["p2pSubmitted"] = str(p2p_submitted)
@@ -404,6 +437,19 @@ small,#source,footer{font-size:12px;color:var(--muted)}
 #phaseNote[data-observed]{color:#925309}#phaseLoad{color:#205e5a;padding:7px 16px;background:#f2f9f8}
 #stats{display:grid;grid-template-columns:repeat(5,1fr);border-top:1px solid var(--line)}
 #diagnosis{margin-bottom:12px;font-size:13px}
+#bandwidth{margin-top:12px;font-size:13px}
+#bandwidth .bar{min-height:44px}#bwScope{color:#526682;font-size:12px}
+#bwSummary{display:flex;gap:8px;flex-wrap:wrap;padding:0 16px 10px}
+#bwSummary span{border-radius:6px;background:#eff4ff;padding:5px 10px;color:#364963}
+#bwSummary b,#bwRows b{color:#2154a4}#bwNote{margin:9px 17px;color:#526682;font-size:12px}
+#bwScroll{max-height:440px;overflow:auto}#bandwidth table{width:100%;border-collapse:collapse;white-space:nowrap}
+#bandwidth th,#bandwidth td{padding:7px 12px;text-align:right;border-top:1px solid #e5ebf3}
+#bandwidth th{position:sticky;top:0;background:#f4f7fc;color:#526682}
+#bandwidth :is(th,td):first-child{text-align:left;padding-left:17px}
+#bandwidth tbody tr:hover{background:#f6f9ff}#bandwidth td button,#bwJump{height:24px;color:#3558b2;padding:0 7px}
+#bwRows button[aria-expanded=false]::after{content:' ▾'}#bwRows button[aria-expanded=true]::after{content:' ▴'}
+#bwRows .sample{display:grid;grid-template-columns:1.1fr 1.2fr 1fr 1fr .9fr 1fr;gap:10px;align-items:center;
+  background:#f3f6fb;padding:4px 10px;font-size:12px;color:#41526d}#bwRows .sample span{overflow:hidden;text-overflow:ellipsis}
 summary{padding:11px 18px;color:#3655b1;font-weight:600;cursor:pointer}
 #signals{margin-left:22px;color:#3c506c;font-weight:500}
 .panels{display:grid;grid-template-columns:1.24fr 1fr 1fr;gap:28px;padding:15px 18px;border-top:1px solid var(--line)}
@@ -551,6 +597,15 @@ footer{justify-content:space-between;align-items:flex-start;padding:11px 2px 0;g
   <div id="scroller"><canvas id="tracks" tabindex="0" aria-describedby="hint" aria-label="主机、调度与 GPU 流时间线"></canvas><div id="spacer"></div></div>
   <div id="hint"><span id="range"></span>框选或 Ctrl / ⌘ + 滚轮缩放 · 放大后 Shift + 滚轮、触控板横滑或 ← → 平移 · 双击全览 · Esc 取消选择</div>
 </section>
+<section class="card" id="bandwidth">
+  <div class="bar"><strong>传输带宽</strong><span class="grow" id="bwScope"></span>
+    <select id="bwPath" aria-label="按传输路径筛选"><option value="">全部路径</option></select>
+    <button id="backToRange">返回统计范围 ↑</button>
+  </div>
+  <p id="bwNote"></p><div id="bwSummary"></div>
+  <div id="bwScroll"><table><thead><tr><th>方向</th><th>单次传输量</th><th>次数 / 明细</th><th>累计传输量</th>
+    <th>累计耗时</th><th>平均耗时</th><th>平均带宽</th><th>定位最慢一次</th></tr></thead><tbody id="bwRows"></tbody></table></div>
+</section>
 <footer><span id="definition"></span>
   <span>时间相对首条记录 · 窄事件最小显示 1 px</span></footer>
 </main>
@@ -573,6 +628,24 @@ function bytes(n) {
   let value = Number(n), u = 0;
   while (value >= 1024 && u < 5) {value /= 1024; u++}
   return `${+value.toFixed(2)} ${['B','KiB','MiB','GiB','TiB','PiB'][u]}`;
+}
+function rate(n) {
+  if (n==null) return '—';
+  return (n<.01?n.toPrecision(3):n.toFixed(2))+' GB/s';
+}
+function copyPath(e) {
+  const device=`GPU ${e.lane.gpu}`;
+  switch (e.direction) {
+    case 'H2D':return `CPU → ${device}`;
+    case 'D2H':return `${device} → CPU`;
+    case 'D2D':return `${device} 卡内`;
+    case 'P2P': {
+      const pair=/^P2P (\d+)->(\d+)$/.exec(e.name);
+      if (pair) return `GPU ${pair[1]} → GPU ${pair[2]}`;
+      if (e.args.src && e.args.dst) return `P2P ${e.args.src} → ${e.args.dst}`;
+    }
+  }
+  return data.directions[e.direction];
 }
 function el(parent,tag,text,cls) {
   const node = document.createElement(tag);
@@ -602,7 +675,7 @@ const phases = new Map([
 ]);
 const jobs = new Map(), calls = new Map(), loads = new Map();
 const events = new Map(), devices = new Set(), streams = new Set(), primary = new Set(['01','02','03','04','05','10','11','12','30']);
-const session = [], warnings = [], gpuCounts = new Map();
+const session = [], warnings = [], gpuCounts = new Map(), copyPaths=new Set();
 for (const lane of data.lanes) {
   lane.code = lane.name.slice(0,2);
   lane.label = lane.name.slice(3).replace(/^Transfers /,'Transfer Submit ');
@@ -637,9 +710,8 @@ for (const lane of data.lanes) {
              ['20','21'].includes(lane.code) ? 'ticket' : 'vm';
     e.label = phases.has(e.name) ? `${e.name} · ${phases.get(e.name).split('：')[0]}` : e.name;
     if (lane.device) {
-      // Direction is reported by CUPTI, not inferred from the logical purpose.
-      const route=e.name.match(/^(H2D|D2H|P2P|D2D|H2H)\b/)?.[1];
-      const tag=e.kind==='kernel' ? 'Kernel' : e.kind==='copy' ? route || '其他传输' : '未分类';
+      const route=e.direction==='Other'?'其他传输':e.direction;
+      const tag=e.kind==='kernel' ? 'Kernel' : e.kind==='copy' ? route : '未分类';
       const counts=gpuCounts.get(lane.group);
       counts.set(tag,(counts.get(tag)||0)+1);
     }
@@ -648,7 +720,10 @@ for (const lane of data.lanes) {
                 'Download':'结果就绪 → 下载结束'})[e.name] || e.name;
       if (e.name==='Input upload' || e.name==='Download') e.kind='phase';
     }
-    if (lane.device && e.kind==='copy') e.label += [e.args.purpose,e.args.evk,e.args.bytes && bytes(e.args.bytes)].filter(Boolean).map(x=>' · '+x).join('');
+    if (e.kind==='copy') {
+      e.path=copyPath(e);copyPaths.add(e.path);
+      e.label=[e.name,e.args.bytes && bytes(e.args.bytes),rate(e.bandwidth_gb_s),e.args.purpose,e.args.evk].filter(Boolean).join(' · ');
+    }
     if (e.kind==='kernel') e.label = e.name.replace(/^hefra_/, '');
     if (e.kind==='kernel' && e.args.remote_bytes) e.label = `ReduceScatterMod · ${e.args.dst} · 远端读取 ${bytes(e.args.remote_bytes)}`;
     if (lane.code==='03') e.label = `${e.args.purpose || 'Read'} · ${bytes(e.args.bytes)}`;
@@ -693,6 +768,9 @@ function clip(items, portions=mask) {
 }
 const durationCard=metric(null,''), kernelCard=metric('kernel','Kernel · 各卡并集');
 const copyCard=metric('copy','Transfer · 各卡并集'), byteCard=metric(null,'Transfer · 拷贝量');
+const bwJump=el(byteCard.firstElementChild,'button','带宽表 ↓');bwJump.id='bwJump';bwJump.hidden=!gpu;
+bwJump.onclick=()=>$('bandwidth').scrollIntoView({block:'start'});
+$('backToRange').onclick=()=>{if (deviceView) {devicesOnly(false);layout()}$('accounting').scrollIntoView()};
 function setCard(card,value,detail,title='') {
   const node=card.querySelector('b'), [n,suffix]=value.split(' ');
   node.textContent=n;if (suffix) el(node,'em',' '+suffix);
@@ -751,6 +829,9 @@ function diagnosis() {
     const row=map.get(label);
     row.n++; row.value+=value;
     if (e.d>row.peak.d) row.peak=e;
+    if (e.kind==='copy' && e.bandwidth_gb_s!=null) {
+      row.timedBytes=(row.timedBytes||0)+value;row.ns=(row.ns||0)+e.d;
+    }
   }
   for (const e of events.values()) {
     if (e.lane.code==='01') add(vm,e.name,e.d,e);
@@ -762,10 +843,10 @@ function diagnosis() {
     if (gpu ? e.kind!=='copy' : e.lane.code!=='40') continue;
     const a=e.args, n=Number(a.bytes);
     if (!Number.isFinite(n)) continue;
-    const route=a.transport || e.name, purpose=a.purpose || '其他';
+    const route=gpu?e.direction:a.transport || e.name, purpose=a.purpose || '其他';
     add(transfers,[route,purpose,a.evk].filter(Boolean).join(' · '),n,e);
     if (purpose==='EVK' && route==='H2D') evk+=n;
-    if (route==='P2P') {p2p+=n;add(peers,`${a.src} → ${a.dst}`,n,e)}
+    if (route==='P2P') {p2p+=n;if (a.src && a.dst) add(peers,`${a.src} → ${a.dst}`,n,e)}
   }
   function gauge(parent,label,value,fraction,fill) {
     const row=el($(parent),'div','','gauge');
@@ -777,12 +858,13 @@ function diagnosis() {
     const rows=[...map.values()].sort((a,b)=>b.value-a.value);
     if (!rows.length) el($(parent),'small','无记录');
     for (const r of rows) {
-      const node=gauge(parent,r.label,`${count(r.n)} 次　${format(r.value)}`,r.value/(rows[0].value||1),fill);
+      const speed=r.ns?`　${rate(r.timedBytes/r.ns)}`:'';
+      const node=gauge(parent,r.label,`${count(r.n)} 次　${format(r.value)}${speed}`,r.value/(rows[0].value||1),fill);
       node.dataset.focus=r.peak.id;node.title=`定位 ${describe(r.peak)} · ${time(r.peak.d)}`;
       node.onclick=()=>{ $('diagnosis').open=false;select(r.peak);focus(r.peak.t,r.peak.t+r.peak.d); };
     }
   }
-  $('routeTitle').textContent=gpu?'GPU 拷贝 · 实测字节':'主机传输 · 记录字节（非 GPU 实测）';
+  $('routeTitle').textContent=gpu?'GPU 拷贝 · 实测字节与平均带宽':'主机传输 · 记录字节（非 GPU 实测）';
   drawTable('routes',transfers,bytes,color.copy);drawTable('waits',waits,time,color.wait);drawTable('peers',peers,bytes,color.copy);
   if (remoteReads.size) {
     $('remotePanel').hidden=false;
@@ -995,6 +1077,93 @@ $('bubble').onclick=()=>openGap(rankedGaps[0]);
 $('nextBubble').onclick=()=>openGap(rankedGaps[(rankedGaps.indexOf(selectedGap)+1)%rankedGaps.length]);
 measure.onchange=()=>drawAxis();
 $('busyPeak').onclick=()=>{if (peakRun) {select(null);focus(...peakRun)}};
+// Keep whole device samples only. Clipping a memcpy would require guessing
+// how many bytes had already moved at the boundary of the selected window.
+const bwPath=$('bwPath');
+for (const path of [...copyPaths].sort()) el(bwPath,'option',path).value=path;
+bwPath.hidden=!copyPaths.size;bwPath.onchange=drawBandwidth;
+let samples=[], partialCopies=0;
+function locateCopy(parent,e) {
+  const button=el(parent,'button',`${rate(e.bandwidth_gb_s)} ↗`);
+  button.title=`${e.path} · ${time(e.d)} · ${describe(e)}`;
+  button.onclick=()=>{select(e);focus(e.t,endOf(e));$('selection').scrollIntoView({block:'start'})};
+}
+// A dense trace can have thousands of identical-size copies in a single row.
+// Expand on demand so even sub-pixel events can be selected individually.
+function copyDetails(tr,items) {
+  const toggle=el(el(tr,'td',''),'button',count(items.length));
+  toggle.setAttribute('aria-expanded',false);toggle.title='按耗时从长到短查看每次拷贝';
+  let detail;
+  toggle.onclick=()=>{
+    if (detail) {detail.remove();detail=null;toggle.setAttribute('aria-expanded',false);return}
+    toggle.setAttribute('aria-expanded',true);
+    detail=document.createElement('tr');tr.after(detail);
+    const cell=el(detail,'td','');cell.colSpan=8;
+    items.sort((a,b)=>b.d-a.d || a.t-b.t);
+    let i=0;
+    function more() {
+      const limit=Math.min(i+50,items.length);
+      for (;i<limit;i++) {
+        const e=items[i],line=el(cell,'div','','sample');
+        el(line,'span',`开始 ${time(e.t)}`).title=`${count(e.t)} ns`;
+        el(line,'span',e.path);el(line,'span',e.args.purpose||e.name);
+        el(line,'span',e.args.job?`Job ${e.args.job}`:`Stream ${e.lane.stream}`);
+        el(line,'span',time(e.d));locateCopy(line,e);
+      }
+      if (i<items.length) {
+        const next=el(cell,'button',`继续显示 · 剩余 ${count(items.length-i)} 次`);
+        next.onclick=()=>{next.remove();more()};
+      }
+    }
+    more();
+  };
+}
+function drawBandwidth() {
+  const rows=$('bwRows'), summary=$('bwSummary'), groups=new Map();
+  rows.replaceChildren();summary.replaceChildren();
+  let valid=0,missing=0;
+  function add(row,e) {
+    row.ns+=e.d;row.bytes+=BigInt(e.args.bytes);
+  }
+  for (const e of samples) {
+    if (bwPath.value && e.path!==bwPath.value) continue;
+    if (e.bandwidth_gb_s==null) {missing++;continue}
+    valid++;
+    const dir=e.direction,size=BigInt(e.args.bytes);
+    if (!groups.has(dir)) groups.set(dir,{ns:0,bytes:0n,sizes:new Map()});
+    const group=groups.get(dir);
+    if (!group.sizes.has(size)) group.sizes.set(size,{ns:0,bytes:0n,items:[],slowest:e});
+    const row=group.sizes.get(size);
+    add(group,e);add(row,e);row.items.push(e);
+    if (row.slowest.d<e.d) row.slowest=e;
+  }
+  const observed=data.phases[currentPhase]?.source==='legacy_copy'?'观测 · ':'';
+  $('bwScope').textContent=`${observed}${phaseNames[currentPhase]} · ${count(valid)} 次有效拷贝`;
+  const notes=[];
+  if (!hasDeviceTime) notes.push('未采集该范围的 GPU 拷贝；不能用主机提交耗时推算设备带宽。');
+  else {
+    if (!valid) notes.push('所选范围和路径没有可计算带宽的完整拷贝。');
+    notes.push('平均带宽 = 总字节数 ÷ 各次设备耗时之和（GB/s，十进制）。并发拷贝分别计时，不代表链路总吞吐。');
+    if (partialCopies) notes.push(`全部路径排除 ${count(partialCopies)} 次跨界拷贝。`);
+    if (missing) notes.push(`所选路径跳过 ${count(missing)} 次字节数或耗时无效的拷贝。`);
+    if (warnings.length) notes.push('记录不完整，仅统计可用样本。');
+  }
+  $('bwNote').textContent=notes.join(' ');$('bwScroll').hidden=summary.hidden=!valid;
+  for (const [code,label] of Object.entries(data.directions)) {
+    const group=groups.get(code);if (!group) continue;
+    const title=`${label} · ${code}`;
+    el(el(summary,'span',title+'　'),'b',rate(Number(group.bytes)/group.ns));
+    for (const [size,row] of [...group.sizes].sort(([a],[b])=>a<b?-1:a>b?1:0)) {
+      const tr=el(rows,'tr','');
+      el(tr,'td',title);el(tr,'td',bytes(size)).title=`${count(size)} B`;
+      copyDetails(tr,row.items);el(tr,'td',bytes(row.bytes)).title=`${count(row.bytes)} B`;
+      el(tr,'td',time(row.ns)).title=`${count(row.ns)} ns`;el(tr,'td',time(row.ns/row.items.length));
+      el(el(tr,'td',''),'b',rate(Number(row.bytes)/row.ns));
+      locateCopy(el(tr,'td',''),row.slowest);
+    }
+  }
+  $('bwScroll').scrollTop=0;
+}
 // Snapshot the range explicitly: following links and zooming to a bottleneck
 // must not silently change the accounting denominator.
 const phaseNames={invoke:'完整 Invoke',initialization:'初始化',vm_initialization:'VM 初始化',
@@ -1027,17 +1196,25 @@ function account(key,selection) {
   durationCard.firstElementChild.textContent=phaseNames[key]+' · 时长';
   setCard(durationCard,time(ns),selection.source==='legacy_copy'?'旧 Trace · 观测范围':`${count(mask.length)} 段 · 墙钟时间`,`${count(ns)} ns`);
   let amount=0n, known=0, partial=0;
+  samples=[];
   const counts={kernel:0,copy:0};
   if (hasDeviceTime) for (const lane of data.lanes) if (lane.device) {
     let i=0;
     for (const e of lane.events) {
       while (i<mask.length && mask[i][1]<=e.t) i++;
       if (i===mask.length) break;
-      if (endOf(e)<=mask[i][0] || !e.d) continue;
+      if (!e.d) {
+        if (e.kind==='copy' && e.t>=mask[i][0]) samples.push(e);
+        continue;
+      }
+      if (endOf(e)<=mask[i][0]) continue;
       counts[e.kind]++;
       if (e.kind!=='copy') continue;
       if (e.t<mask[i][0] || endOf(e)>mask[i][1]) partial++;
-      else if (/^\d+$/.test(e.args.bytes)) {amount+=BigInt(e.args.bytes);known++}
+      else {
+        samples.push(e);
+        if (/^\d+$/.test(e.args.bytes)) {amount+=BigInt(e.args.bytes);known++}
+      }
     }
   }
   for (const [kind,card] of [['kernel',kernelCard],['copy',copyCard]]) {
@@ -1046,6 +1223,7 @@ function account(key,selection) {
   }
   const byteDetail=partial?`不含 ${count(partial)} 条跨界拷贝`:`${count(known)} 条完整且字节已知`;
   setCard(byteCard,known?bytes(amount):'—',hasDeviceTime?byteDetail:'未采集设备活动',`${count(amount)} B`);
+  partialCopies=partial;drawBandwidth();
   updateOverlap();chooseGaps();
   scopedLevels=mask===full?data.levels:clip(data.levels);
   const load=$('phaseLoad');load.hidden=!scopedLevels.length;
@@ -1208,7 +1386,7 @@ function drawEvent(c,e,cy,h,next) {
     if (w>35 && h>=14) {
       c.font=`600 12px ${font}`;
       const compact=e.kind==='copy' && c.measureText(e.label).width>w-12;
-      const label=compact ? e.name.split(' ')[0] : e.label;
+      const label=compact ? `${e.name.split(' ')[0]} · ${rate(e.bandwidth_gb_s)}` : e.label;
       text(c,fit(c,label,w-12),x0+6,cy,'white',12,600);
     }
   }
@@ -1334,6 +1512,7 @@ function tooltip(ev,e) {
   if (!e) {tip.hidden=true;return}
   const lines=[e.lane.code==='40'?e.lane.label:e.lane.name.slice(3),`开始   ${time(e.t)}   ·   ${count(e.t)} ns`,
     e.d ? `时长   ${time(e.d)}   ·   ${count(e.d)} ns` : '瞬时事件'];
+  if (e.kind==='copy') lines.push(`${e.path} · 有效带宽 ${rate(e.bandwidth_gb_s)}`);
   if (phases.has(e.name)) lines.push(phases.get(e.name));
   const load=loads.get(e.args.call);
   if (load && load.event===e) lines.push(loadSummary(load));
@@ -1574,6 +1753,10 @@ function explain(e,jobEvents) {
     // Highlight the same call without inventing a flow from a read to a copy.
     for (const v of load.reads) related.add(v);
     for (const v of load.transfers) if (gpu ? v.kind==='copy' : v.lane.code==='40') related.add(v);
+  }
+  else if (e.kind==='copy') {
+    const size=/^\d+$/.test(e.args.bytes)?bytes(e.args.bytes):'未知字节数';
+    box.textContent=`${e.path} · ${size} · 有效带宽 ${rate(e.bandwidth_gb_s)}`;
   }
   else if (phases.has(e.name)) box.textContent=phases.get(e.name);
   const take=jobEvents.find(v=>v.name==='Take' && v.lane.code==='21');
