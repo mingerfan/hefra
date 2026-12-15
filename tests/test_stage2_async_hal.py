@@ -111,6 +111,12 @@ class AsyncHALTest(unittest.TestCase):
         self.assertEqual(sites, {3: 1, 4: 0, 5: 0, 6: 1})
         self.assertEqual([cmd[4] for cmd in commands if cmd[0] == 'param.load_slot_async_on'], [2, 0, 2])
 
+    def test_initializer_slot_cannot_be_overwritten(self):
+        from hefra.stage2._native_async_hal import _resolve
+        hal, _, _ = self.compile(example())
+        with self.assertRaisesRegex(ValueError, 'overwrite of an initialized parameter slot'):
+            _resolve(hal, initialized={(0, 0): 4})
+
     def test_reject_missing_edges_or_unfaithful_ranges(self):
         text = example()
         for old, new, error in (

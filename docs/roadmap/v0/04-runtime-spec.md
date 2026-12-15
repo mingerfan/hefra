@@ -275,6 +275,8 @@ public:
 
 ## 四、外部参数仓 `HefraParamStore`（多 Scope + 多 Span + 单一所有权预取）
 
+**CUDA 参数常驻。** 专用槽与普通槽使用相同的挂载和分配 ABI。编译器把常驻参数的加载写入 `vm.initializer`，异步模式复用初始化私有 Fence 1 串接加载并在返回前等待。Session 在初始化后 drain、重置 Fence，推理只读这些槽，不引用初始化 Fence。每次新开 Session 都会重新加载；挂载、加载、初次调用和重复调用须分开计量。`file_bytes_read`、`parameter_loads`、`h2d_bytes` 是累计值，计算每次推理的流量须取相邻快照之差，参数常驻不消除输入密文上传或通信。
+
 **CUDA EVK 投影。** `PARAM_INDEX` 的 `byte_length`、摘要和有序坐标始终描述完整挂载文件。单卡使用 `spans`；多卡按需以 `rank_spans` 替代它，按 domain 序号（非设备 UUID 或物理编号）给出每卡的 span 数组。二者互斥，均不参与逻辑身份。`rank_spans` 仅适用于带物理槽的多卡 CUDA EVK；每卡目标必须从 0 连续写入，空数组禁止该卡加载，`slot_bytes` 等于最大目标前缀。旧 `spans` 包仍按原规则加载，新字段需要支持它的 Runtime；不认识该字段的旧 Runtime 拒载。
 
 **内容与参数身份分离。** `content_id = SHA256(payload)` 只寻址物理内容，仍按 `<scope>/<content_id>.bin` 发布。逻辑身份是完整 `HefraParamDescriptor`（含 scope、content_id、字节长度和该表示的全部类型字段），不含 `slot_bytes`、`spans`、路径或槽号。相同文件可供多个精确 `scale_bits` 不同的参数使用；重复的完整逻辑身份拒绝。计划与受信挂载目录按完整描述符匹配，不要求顺序相同。Stream、HAL 和 VM 引用所选表的序号，不从内容摘要反查唯一参数。CUDA 打包仅在物理布局一致时复用只读切片。无需第二个持久化摘要；旧包兼容，新包若有同内容多描述符，旧 Runtime 会拒绝。

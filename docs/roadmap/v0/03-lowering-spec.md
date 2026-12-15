@@ -184,6 +184,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 1. **队列划分**：每卡分配 `0=compute`、`1=copy`、`2=comm`（可映射到独立流或串行流）。
 2. **显式静态 N 槽预取环（覆盖 `@evk` 与 `@raw/@coeff/@pt`）**：
    - CUDA 在简化后按真实 KeySwitch 读操作，按完整密钥身份和 `digit_id % G` 的 owner 汇总所需 digit 及有序目标基。嵌套 Q 链取该卡该 key 实际使用的最高层，保留完整 P；不按输出 Q 的分片位置截断目标基。以原始 digit、素数的目录顺序紧凑加载，对每个调用点重映射 digit、limb 下标及 stride。无活动 digit 的卡不加载该 key。`slot_bytes` 约束投影后的最大单卡字节数，不约束完整 EVK 文件；CPU 仍使用全量布局。
+   - `compile_stage2_cuda(..., parameter_residency="streaming")` 保留默认流式预取策略。`"resident"` 在投影和打包后为每个参数保留专用只读槽，仅在实际读取该参数的 rank 上于 Session 初始化时加载一次，不在推理图中加载或覆写。适用于单队列 HDS1 v2 和异步 v3/v4。槽数受 `num_slots` 和 4096 格式上限约束，单槽受 `slot_bytes` 约束，所有槽的每卡容量之和受可选的 `parameter_budget_bytes` 及目标显存剩余预算约束（不包括主机 staging）。显式常驻超限拒编，不静默改变策略。
    - 编译器根据每卡显存预算分配固定 $K$ 个 `!stream.resource<slot>`；
    - 每个 `stream.param.load(%dst_slot, %await_tp)` 显式绑定目标槽，其 `%await_tp` 必须 `join` 上一轮读取该槽的**全部**读者完成点（例如在线编码输入槽必须等最后一个读它的 encode dispatch 完才能覆写；PT 输出缓冲必须等所有密文消费者完才能复用）；
    - 在合法前提下将 `stream.param.load` 提前 1~2 步发射到 copy 队列 `[1]`，与 compute 队列 `[0]` 重叠。

@@ -639,6 +639,8 @@ def parameter_uses(order, sites, kernels, planner, ranks):
         if command == 'param.load_slot':
             param, slot = args
             resident[2 + slot] = param
+        elif command in ('sync.host_call', 'sync.host_result'):
+            continue  # v2 host views do not have a logical device site
         elif command == 'sync.buffers':
             require(args == [len(operands)] and isinstance(sites[args[0]], HostSite), 'invalid buffer call order')
             operands.append({})
@@ -673,10 +675,16 @@ def parameter_uses(order, sites, kernels, planner, ranks):
     return operands, evks
 
 
-def bind_parameters(operands, sites, planner, target, num_slots, pack_slabs):
+def bind_parameters(operands, sites, planner, target, num_slots, pack_slabs, *, dedicated=False):
     index, slices = planner.finalize_cuda((p for row in operands for p in row.values()), len(target.devices), pack_slabs)
     readers = [tuple(index[p] for p in row.values()) for row in operands]
-    mappings, caps = _physical_slots(readers, planner.parameters, target, num_slots)
+    if dedicated:
+        # Keep packed ordinals as resource IDs through rank expansion. No
+        # eviction, spare ping-pong slot or inference fence per resident key.
+        mappings = [{p: p for p in row} for row in readers]
+        caps = [slot_size(p) for p in planner.parameters]
+    else:
+        mappings, caps = _physical_slots(readers, planner.parameters, target, num_slots)
     views = {(i, j): [(2 + mapping[index[p]], sites[i][-1][j][1], off, n) for off, n in slices[p]]
              for i, (row, mapping) in enumerate(zip(operands, mappings, strict=True)) for j, p in row.items()}
     return views, mappings, caps

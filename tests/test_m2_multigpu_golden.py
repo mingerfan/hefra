@@ -394,6 +394,8 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
         _, records = _wire_schedule(image, row)
         planned = _communication_bytes(records, row)
         previous, prev_exec = _inspect(lib, session, row, 0)
+        init_bytes, init_loads = previous.file_bytes_read, previous.parameter_loads
+        assert previous.h2d_bytes == init_bytes  # no ciphertext or collective transfers at open
         try:
             for i, v in enumerate(vectors):
                 view = _View()
@@ -433,6 +435,11 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                 assert 0 < exec_ns < wall_ns, (row['bundle'], 'final download not excluded', exec_ns, wall_ns)
                 traffic = {k: getattr(after, k) - getattr(previous, k) for k in _TRAFFIC}
                 assert min(traffic['h2d_bytes'], traffic['d2h_bytes']) > 0
+                param_bytes = after.file_bytes_read - previous.file_bytes_read
+                input_bytes = sum(len(v) * width for v in vectors[:len(inputs)*row['ranks']])
+                assert traffic['h2d_bytes'] == input_bytes + traffic['collective_h2d_bytes'] + param_bytes
+                if row.get('parameter_residency') == 'resident':
+                    assert init_loads > 0 and not param_bytes and after.parameter_loads == init_loads
                 # Staged communication is charged to both collective and total traffic.
                 assert traffic['d2h_bytes'] - traffic['collective_d2h_bytes'] == sum(v.words for v in layouts) * width
                 if n > 1:  # exclude the first invocation and Session creation
@@ -460,7 +467,8 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
         assert (execution, closed.invocation_wall_ns) == (prev_exec, previous.invocation_wall_ns)
     stats = {k: getattr(closed, k) for k, _ in closed._fields_}
     stats.update(execution_ns=execution, end_to_end_ns=closed.invocation_wall_ns,
-                 steady_exec_ms=median(samples), steady_samples_ms=samples, steady_bytes=traffic,
+                 initialization_parameter_bytes=init_bytes, initialization_parameter_loads=init_loads,
+                 steady_parameter_bytes=param_bytes, steady_exec_ms=median(samples), steady_samples_ms=samples, steady_bytes=traffic,
                  steady_end_to_end_ms=median(wall_samples), steady_end_to_end_samples_ms=wall_samples)
     # Per-invocation HCG records, not DMA transaction or CUDA kernel counts.
     stats.update(invoke_ms=median(wall_samples), invoke_samples_ms=wall_samples,
@@ -674,7 +682,7 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
             suite = row['suite']
             if suite in ('m2', 'm2_compute', 'm2_params', 'm2_outputs', 'async_overlap'):
                 if row['ranks'] == 1:
-                    assert suite in ('async_overlap', 'm2_outputs') and row['transport'] == 0
+                    assert suite in ('async_overlap', 'm2_outputs', 'm2') and row['transport'] == 0
                 else:
                     assert row['ranks'] in _M2_RANKS and row['transport'] in (1, 2)
                 uuids = _gpus(row['target_sm'], row['ranks'])
@@ -694,7 +702,7 @@ def _verify(root, runtime_lib, evk_cache_dir=None, report_json=None, case=None, 
                                                               phase_timing, traces=traces))
             else:
                 raise ValueError(f'unknown golden suite: {suite!r}')
-    m2 = next((row for row in rows if row['suite'] == 'm2'), None)
+    m2 = next((row for row in rows if row['suite'] == 'm2' and row['ranks'] > 1), None)
     if m2 is not None and case is None:
         wrong = manifest['wrong_sm']
         faults = ['tamper', 'digest', 'dup_uuid', 'bad_uuid', 'allowlist']
@@ -1057,8 +1065,8 @@ def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False, pa
     return s1, options, mounts, row
 
 
-def _m2_calls(code, him, *, outputs=None, input_count=None):
-    """Decode actual import calls in the exported body, including integer register reuse."""
+def _m2_calls(code, him, *, outputs=None, input_count=None, initializer=False):
+    """Decode actual import calls in one HVM1 body, including integer register reuse."""
     import struct
     assert him[:4] == b'HIM1'
     pos, imports = 5, []
@@ -1098,7 +1106,9 @@ def _m2_calls(code, him, *, outputs=None, input_count=None):
         functions.append((length, oi+ore))
         pos += 4
     assert pos + sum(n for n, _ in functions) == len(code)
-    ordinal = 0 if code[4] == 1 else 1 - code[5]
+    if initializer and code[4] == 1:
+        return
+    ordinal = code[5] if initializer else (0 if code[4] == 1 else 1 - code[5])
     pos += sum(n for n, _ in functions[:ordinal])
     end = pos + functions[ordinal][0]
     regs, uploads = {}, []
@@ -1608,7 +1618,8 @@ def _check_arithmetic(prefix, row, descriptors, order, calls):
     return levels
 
 
-def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_queue=None, ir_dump_dir=None):
+def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_queue=None, ir_dump_dir=None,
+                residency='streaming'):
     from hefra.stage2 import compile_stage2_cuda, inspect_bundle
     s1, options, mounts, row = fixture
     out = root / name
@@ -1620,7 +1631,7 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
                         slot_bytes=128 if overlap else None, cache_dir=args.cache_dir or work / 'cache',
                         kernel_dir=os.environ.get('HEFRA_CUDA_KERNEL_DIR', ROOT / 'runtime/cuda'),
                         fuse_pointwise_nvptx=not args.no_fuse, param_store_dir=store, param_copy_queue=copy_queue,
-                        ir_dump_dir=ir_dump_dir, **options)
+                        ir_dump_dir=ir_dump_dir, parameter_residency=residency, **options)
     record = _publish_wire(root, bundle, store, mounts, row['residue_format'])
     assert (record['ranks'], record['target_sm'], record['transport']) == (
         ranks, sm, {None: 0, 'host_staged': 1, 'p2p': 2}[transport])
@@ -1660,7 +1671,15 @@ def _m2_variant(root, work, args, fixture, sm, ranks, transport, name, *, copy_q
     else:
         # These checks deliberately exclude final result materialization.
         load = 'param.load_slot_async_on' if ranks == 1 else 'param.load_slot_async'
-        assert {op for op, _ in calls if op.startswith('param.load_slot')} == {load}
+        init = list(_m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']], initializer=True))
+        init_loads = [a[:3] for op, a in init if op == load]
+        infer_loads = [a[:3] for op, a in calls if op == load]
+        if residency == 'resident':
+            record['parameter_residency'] = residency
+            assert not infer_loads and len(set(init_loads)) == len(init_loads) > 0
+            assert {p for _, p, _ in init_loads} == set(range(len(record['mounts'])))
+        else:
+            assert not init_loads and infer_loads
         if row['suite'] == 'm2_params':
             entries = plan['param_index']['entries']
             assert all(e['scope'] == 'coeff' and e['content_id'] != sha256(bytes(64)).hexdigest() for e in entries)
@@ -1703,6 +1722,12 @@ def _publish_m2(root, work, args, manifest):
                     name = f'{prefix}_{fmt.split("_")[1]}_{ranks}x_{transport}'
                     row = _m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name)
                     manifest['cases'].append(row)
+                    if args.m2_residency and prefix == 'm2_01':
+                        manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, ranks,
+                                                             transport, name + '_resident', residency='resident'))
+            if args.m2_residency and prefix == 'm2_01':
+                manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, 1, None,
+                                                     f'{prefix}_{fmt}_1x_resident', residency='resident'))
             if fmt == fmts[0] and prefix == 'm2_01' and args.wrong_sm is not None:
                 manifest['wrong_sm'] = _m2_variant(root, work, args, fixture, args.wrong_sm,
                                                    sizes[0], transports[0], 'wrong_sm')
@@ -2126,6 +2151,7 @@ def _main():
     p.add_argument('--m2-transports', nargs='+', choices=_M2_TRANSPORTS,
                    help='export just these M2 transports (default both)')
     p.add_argument('--m2-params', action='store_true', help='also exercise typed aliases and nonlinear DSL (u64)')
+    p.add_argument('--m2-residency', action='store_true', help='also check initializer-only parameter loads')
     p.add_argument('--m2-compute', action='store_true',
                    help='also export independent compute + rescale broadcasts at N=16384')
     p.add_argument('--m2-outputs', action='store_true',
@@ -2143,7 +2169,8 @@ def _main():
     p.add_argument('--evk-cache-dir', type=Path)
     p.add_argument('--report-json', type=Path)
     args = p.parse_args()
-    m2_options = args.m2_ranks or args.m2_transports or args.m2_compute or args.m2_params or args.m2_outputs
+    m2_options = (args.m2_ranks or args.m2_transports or args.m2_compute or args.m2_params or args.m2_outputs
+                  or args.m2_residency)
     if args.verify_exported:
         if m2_options:
             p.error('--m2-* options select cases at export time; use --case for verification')

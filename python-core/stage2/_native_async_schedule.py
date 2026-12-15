@@ -211,7 +211,7 @@ def _minimal_waits(order, terminal):
     return reduce(terminal)[0]
 
 
-def _prefetch(order):
+def _prefetch(order, initialized):
     """Prefetch immediately after the old version's actual last reader.
 
     First-use staging can block on the pinned ring: admit preceding compute
@@ -221,6 +221,9 @@ def _prefetch(order):
     for i, task in enumerate(order):
         for slot, param in sorted(task.slots.items()):
             key = task.rank, slot
+            if key in initialized:
+                require(initialized[key] == param, 'overwrite of an initialized parameter slot')
+                continue
             prev = resident.get(key)
             if prev is None or prev[0] != param:
                 pos = i
@@ -236,7 +239,7 @@ def _prefetch(order):
     return [node for i, task in enumerate(order) for node in (*loads[i], task)]
 
 
-def schedule(groups, init, mappings, target, parameters, caps, hcg):
+def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initialized=None):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
     ranks = len(target.devices)
     check_links(target, hcg)
@@ -315,7 +318,7 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
     require(collectives == len(hcg), 'unsubmitted HCG groups')
     order, terminal = _order(windows, boundaries, bool(hcg) and target.transport == 'host_staged')
     terminal = _transfer_edges(order, terminal, hcg)
-    order = _prefetch(order)
+    order = _prefetch(order, initialized or {})
 
     # A batch can consume a single-use FIFO edge, never an exported signal
     # or a new wait. Assign immutable site numbers only in this final order.

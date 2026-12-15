@@ -130,16 +130,26 @@ def placed_transfer_stream(flow, placements, target):
     return stream, records
 
 
-def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=()):
+def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=(), initialized=None):
     """Emit the actual, post-packing inference program, plus HDS and initializer."""
     require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
     queues = cuda_queue_count(target)
     if copy_queue is None:
         copy_queue = int(queues > 1)
     require(type(copy_queue) is int and 0 <= copy_queue < queues, 'unavailable CUDA copy queue')
-    batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg)
+    batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg,
+                                               initialized=initialized)
     require(len(sites) <= _hds.MAX_SCHEDULE_SITES, 'too many HDS1 schedule sites')
     init_order = list(_init_ranges(init))
+    # Reuse the initializer's one signal, including when there are no table
+    # kernels. build_vm awaits it before returning; Session then drains and
+    # resets the bank. No inference fence depends on an initializer fence.
+    for (rank, slot), param in (initialized or {}).items():
+        wait = int(bool(init_order))
+        if len(target.devices) > 1 and copy_queue == int(queues > 1):
+            init_order.append(('param.load_slot_async', rank, param, slot, wait, 1))
+        else:
+            init_order.append(('param.load_slot_async_on', rank, param, slot, copy_queue, wait, 1))
     module = ir.Module.create()
     tp = ir.Type.parse('!stream.timepoint')
     owners = [ir.FlatSymbolRefAttr.get(name) for name in target.devices]

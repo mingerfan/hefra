@@ -241,7 +241,7 @@ def _span(value, device):
     return int(op.attributes['hefra.resource']), 0, off, length
 
 
-def _resolve(hal, *, launches=None, hcg=None, target=None):
+def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
     """Validate transitive waits with lanes for ranks, slot versions, uploads
     (-1), the communication domain (-2) and synchronous buffer calls (-3).
 
@@ -259,7 +259,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
     n = len(devices)
     writes, last_read, site_queues, commands, fills = {}, {}, {}, [], {}
     compute, pending = [0]*n, defaultdict(list)
-    occupants, ranges = {}, {}
+    initialized = initialized or {}
+    occupants, ranges = dict(initialized), {}
     last_work, next_site, previous = None, None, None
     seq = ordinal = calls = 0
     transfers = {}
@@ -317,6 +318,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
             r = ranks[device]
             s = int(dst.owner.attributes['hefra.resource']) - 2
             slot = r, s
+            require(slot not in initialized, 'overwrite of an initialized parameter slot')
             w, deps = bank.consume(wait)
             require(deps.get(r, 0) >= last_read.get(slot, 0), 'slot overwrite does not wait for last reader')
             version = writes.get(slot, 0)
@@ -355,7 +357,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
                             [occupants.get((r, s)) for s in slots], 'wrong physical parameter slot occupant')
                 for s in slots:
                     slot = r, s
-                    require(slot in writes and deps.get(slot, 0) == writes[slot], 'compute does not wait for slot load')
+                    require(slot in initialized or slot in writes and deps.get(slot, 0) == writes[slot],
+                            'compute does not wait for slot load')
                     last_read[slot] = compute[r]
                 first, count = int(ca['hefra.first']), int(ca['hefra.count'])
                 require(next_site is None or next_site == first, 'noncontiguous physical dispatch ranges')
@@ -450,9 +453,9 @@ def _resolve(hal, *, launches=None, hcg=None, target=None):
     return commands, site_queues
 
 
-def lower_schedule(stream, *, queue_count, launches=None, hcg=None, target=None):
+def lower_schedule(stream, *, queue_count, launches=None, hcg=None, target=None, initialized=None):
     """Return verified HAL SSA, asynchronous VM commands and HDS site queue assignments."""
     require(type(queue_count) is int and 1 <= queue_count <= 3, 'invalid physical CUDA queue count')
     hal = _to_hal(stream, queue_count)
-    commands, site_queues = _resolve(hal, launches=launches, hcg=hcg, target=target)
+    commands, site_queues = _resolve(hal, launches=launches, hcg=hcg, target=target, initialized=initialized)
     return hal, commands, site_queues
