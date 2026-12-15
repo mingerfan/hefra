@@ -158,7 +158,7 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
                  parameter_residency, parameter_budget_bytes):
-    from ._native_residency import check_slots, initialized_slots
+    from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
     from ._native_cuda_kernels import plan_cuda_sites
@@ -209,11 +209,17 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                                               len(launches), *site.constants))
         launches.append((is_init, site))
     vm_options, wire_options = {}, {}
-    resident = parameter_residency == 'resident'
-    budget = target.limits.memory_bytes if parameter_budget_bytes is None else parameter_budget_bytes
+    dedicated = parameter_residency != 'streaming'
+
+    def slot_budget(workspace, persistent):
+        remaining = target.limits.memory_bytes - roots[0] - workspace - persistent
+        if remaining < 0:
+            raise ValueError('arena, workspace and persistent tables exceed GPU memory capacity')
+        return remaining if parameter_budget_bytes is None else min(parameter_budget_bytes, remaining)
+
     if use_async:
         packed = plain > 8 if pack_slabs is None else pack_slabs
-        views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed, dedicated=resident)
+        views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed, dedicated=dedicated)
         fn = _block(_host(flow))
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
@@ -227,8 +233,20 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         # Stream determines inference submissions, for one or many ranks.
         from ._native_async_stream import scheduled_stream
         from ._native_async_hal import lower_schedule
+        budget = slot_budget(workspace, persistent)
+        permanent = range(len(params.parameters)) if dedicated else ()
+        if parameter_residency == 'auto':
+            placement = auto_slots(mappings, params.parameters, num_slots, budget)
+            if placement is not None:
+                selected, caps, permanent = placement
+                for group, old, new in zip(groups, mappings, selected, strict=True):
+                    if old != new:
+                        for i, cmd in enumerate(group):
+                            if cmd[0] == 'launch':
+                                group[i] = ('launch', cmd[1], rebind(cmd[2], old, new))
+                mappings = selected
         check_slots(caps, num_slots, budget)
-        initialized = initialized_slots(groups, mappings, range(len(params.parameters))) if resident else {}
+        initialized = initialized_slots(groups, mappings, permanent) if permanent else {}
         scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
                                                      caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized)
         if dump_dir is not None:
@@ -250,24 +268,39 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     else:
         for site in plan.init:
             append(site, True)
-        for command in order:
-            if command[0] == 'hal.dispatch':
-                for site in plan.groups[command[1]]:
-                    append(site, False)
-            elif resident and command[0] == 'param.load_slot':
-                init.append(command)
-            else:
-                infer.append(command)
-        # v2 keeps the logical LRU assignment but only reserves the largest
-        # projected load that actually occupies each slot.
+        # v2 uses the implicit fence chain. In auto mode the logical sites
+        # start with dedicated slots, so their original roots are unambiguous.
+        workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
+        budget = slot_budget(workspace, persistent)
         caps = [0] * sum(r >= 2 for r in roots)
         for p, slot in loads:
             caps[slot] = max(caps[slot], wire.slot_size(params.parameters[p]))
         params.check_capacity(max(caps, default=0))
+        placement = None
+        if parameter_residency == 'auto':
+            slots = dict(loads)
+            original = [{p: slots[p] for p in row.values()} for row in operands]
+            placement = auto_slots(original, params.parameters, num_slots, budget)
+            if placement is not None:
+                selected, caps, fixed = placement
+                init.extend(('param.load_slot', p, slot) for p, slot in fixed.items())
+                occupants = {s: p for p, s in fixed.items()}
         check_slots(caps, num_slots, budget)
-        workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
-    if roots[0] + workspace + persistent + sum(caps) > target.limits.memory_bytes:
-        raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
+        for command in order:
+            if command[0] == 'hal.dispatch':
+                i = command[1]
+                if placement is not None:
+                    for p, slot in selected[i].items():
+                        if occupants.get(slot) != p:
+                            infer.append(('param.load_slot', p, slot))
+                            occupants[slot] = p
+                for site in plan.groups[i]:
+                    append(rebind(site, original[i], selected[i]) if placement is not None else site, False)
+            elif dedicated and command[0] == 'param.load_slot':
+                if placement is None:
+                    init.append(command)
+            else:
+                infer.append(command)
     vm, output_spans = build_vm(hal, width, results, infer, pipeline, summary, host_views, init_order=init, **vm_options)
     used = sorted({row[1].image for row in launches})
     sources = dict(provider_images)
@@ -341,7 +374,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     single CUDA device and opts into async scheduling. Invalid queues are rejected.
     parameter_residency='streaming' (default) loads in inference. 'resident'
     gives each packed parameter a dedicated slot and uploads once per reading
-    rank at Session open. parameter_budget_bytes optionally caps the sum of
+    rank at Session open. 'auto' chooses full residency if it fits, otherwise
+    keeps hot parameters and streams the rest using a static slot schedule.
+    parameter_budget_bytes optionally caps the sum of
     physical slot capacities per GPU, in addition to the target memory limit.
     ir_dump_dir optionally receives the logical Stream and, for async CUDA,
     the post-packing Stream and HAL schedules in target rank order.
@@ -356,8 +391,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     width, ctx = widths[residue_format], artifact.context
     target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain)
     cuda = target.backend == 'cuda'
-    if parameter_residency not in ('streaming', 'resident'):
-        raise ValueError('parameter_residency must be streaming or resident')
+    if parameter_residency not in ('streaming', 'resident', 'auto'):
+        raise ValueError('parameter_residency must be streaming, resident or auto')
     if parameter_budget_bytes is not None and (type(parameter_budget_bytes) is not int or parameter_budget_bytes <= 0):
         raise ValueError('parameter_budget_bytes must be a positive integer')
     if not cuda and (parameter_residency != 'streaming' or parameter_budget_bytes is not None):
