@@ -61,7 +61,7 @@ llvm::Expected<Catalog> readCatalog(ModuleOp input, int width) {
       auto dict = dyn_cast<DictionaryAttr>(a);
       auto id = integer(dict ? dict.get("id") : a);
       auto q = integer(dict ? dict.get("value") : a);
-      int64_t limit = INT64_C(1) << (width == 4 ? 30 : 60);
+      int64_t limit = INT64_C(1) << (width == 4 ? 32 : 60);
       if (id < 0 || q <= 2 || q >= limit || !(q & 1) || !isPrime(q) ||
           !catalog.primes.try_emplace(id, q).second || !moduli.insert(q).second)
         return llvm::createStringError(

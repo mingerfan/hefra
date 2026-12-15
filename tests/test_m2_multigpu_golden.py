@@ -792,20 +792,40 @@ def _m2_wide_fields(fmt, n):
     return n, q, p, levels, tuple((m,) for m in q)
 
 
-def _m2_trace(s1, fmt, overlap, *, wide=False):
+_U32_PROFILES = ('lazy30', 'fast31', 'full32', 'wide_p')
+
+
+def _u32_fields(profile, n=1024):
+    from benchmarks._native_dsl_engine import _ntt_primes
+    # N=1024 exercises both tile launches. In full32 include Poseidon ConvBN
+    # primes, a mixed middle pair and a last divisor above INT64_MAX. In
+    # wide_p only auxiliary limbs need full-width arithmetic.
+    bits = {'lazy30': 30, 'fast31': 31, 'full32': 32, 'wide_p': 30}[profile]
+    q = _ntt_primes(n, bits, 7)
+    if profile == 'full32':
+        q = (4267442177, 4266393601, 4265476097, 2147352577, 1073479681, *q[-2:])
+    p = _ntt_primes(n, 32 if profile in ('full32', 'wide_p') else 29, 3)
+    return n, q, p, (q[:3], q[:5], q), tuple(q[i:i+2] for i in range(0, len(q), 2))
+
+
+def _m2_trace(s1, fmt, overlap, *, wide=False, u32_profile=None):
     import struct
     from hefra.dsl.native import fhe, fhe_func
     from hefra.stage1.native import CryptoContext, Profile, compile_stage1
     from test_m0_golden import WEIGHTS, _divisor
     from test_m1_gpu_golden import U32, _fields
-    fields = _m2_wide_fields(fmt, 8) if wide else _fields('x4_u32' if fmt == U32 else 'x4_u64')
+    if u32_profile:
+        assert not overlap and fmt == U32
+        fields = _u32_fields(u32_profile)
+    else:
+        fields = _m2_wide_fields(fmt, 8) if wide else _fields('x4_u32' if fmt == U32 else 'x4_u64')
     # Even on the original single-prime catalog all THREE ranks own nonempty
     # digits during the top-level switch. Use full RLWE switch keys for both.
     if not wide and fmt != U32:
         fields = (*fields[:-1], tuple((q,) for q in fields[1]))
     masks = _m2_masks(overlap)
 
-    @fhe_func(logN=3, input_bounds={'x': .5})
+    @fhe_func(logN=fields[0].bit_length()-1, input_bounds={'x': .5})
     def program(x: fhe.Ciphertext):
         z = x if overlap else fhe.rotate(x * x, -1)
         for i, weights in enumerate(masks):
@@ -992,7 +1012,8 @@ def _m2_outputs(s1, fmt):
     return fields, [_flatten(x.components)], tuple(_flatten(y.components) for y in results)
 
 
-def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False, params=False, outputs=False):
+def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False, params=False, outputs=False,
+                u32_profile=None):
     """Compile M0 once per logical case, not once per target. Never use GPU answers as goldens."""
     from hashlib import sha256
     from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
@@ -1000,7 +1021,7 @@ def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False, pa
     from test_m1_gpu_golden import _words
     assert sum((overlap, compute, params, outputs)) <= 1
     kind = 'outputs' if outputs else 'params' if params else 'compute' if compute else 'overlap' if overlap else 'keyswitch'
-    stem = kind + '-' + fmt
+    stem = kind + '-' + (u32_profile or fmt)
     src = work / stem
     src.mkdir(parents=True)
     s1 = src / 'program.s1'
@@ -1015,7 +1036,7 @@ def _m2_fixture(root, work, fmt, *, overlap=False, wide=False, compute=False, pa
         fields, inputs, expected = _m2_compute(s1, fmt)
         keys = []
     else:
-        fields = _m2_trace(s1, fmt, overlap, wide=wide)
+        fields = _m2_trace(s1, fmt, overlap, wide=wide, u32_profile=u32_profile)
         x, expected, keys = _m2_vectors(fields, overlap)
         inputs = [x]
     ids, mounts = {}, {}
@@ -1731,6 +1752,14 @@ def _publish_m2(root, work, args, manifest):
             if fmt == fmts[0] and prefix == 'm2_01' and args.wrong_sm is not None:
                 manifest['wrong_sm'] = _m2_variant(root, work, args, fixture, args.wrong_sm,
                                                    sizes[0], transports[0], 'wrong_sm')
+    if args.m2_u32_profiles:
+        if U32 not in fmts:
+            raise ValueError('--m2-u32-profiles requires the dual u32 catalog')
+        for profile in _U32_PROFILES:
+            fixture = _m2_fixture(root, work, U32, u32_profile=profile)
+            for ranks, transport in [(1, None), *((r, t) for r in sizes for t in transports)]:
+                name = f'u32_{profile}_{ranks}x' + (f'_{transport}' if transport else '')
+                manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name))
     if args.m2_params:
         if U64 not in fmts:
             raise ValueError('--m2-params requires the single-prime u64 catalog')
@@ -1745,6 +1774,14 @@ def _publish_m2(root, work, args, manifest):
     for ranks, transport in ((1, None), (2, 'p2p')):
         manifest['cases'].append(_m2_variant(root, work, args, fixture, args.target_sm, ranks, transport,
                                              f'async_overlap_{ranks}x'))
+
+
+def test_u32_profiles_cpu_oracle(tmp_path):
+    import pytest
+    if os.environ.get('HEFRA_TEST_NATIVE') != '1':
+        pytest.skip('set HEFRA_TEST_NATIVE=1 for CPU AOT')
+    for profile in _U32_PROFILES:
+        _m2_fixture(tmp_path, tmp_path / 'compiler', U32, u32_profile=profile)
 
 
 def test_m2_abi_and_fail_closed_compile(tmp_path):
@@ -2028,7 +2065,7 @@ def test_ckks_client_matches_oracle(tmp_path, monkeypatch):
     slots = (.125 + .375j, -.25, .5 - .25j, -.1875j, .4375)
     coeffs = tuple(x % 3 - 1 for x in shake_256(f'hefra:ckks:sk:v1:{seed}:{n}'.encode()).digest(n))
     for fmt, catalog, code in [('canonical_u64_le', 'single', 'Q'), ('canonical_u32_le', 'dual', 'I')]:
-        _, q, p, levels, digits = _catalog(fmt)
+        _, q, p, levels, digits = _u32_fields('full32', n) if fmt == U32 else _catalog(fmt)
         ctx = OracleContext(n, q, p, levels, digits)
         native = CryptoContext(n, q, p, levels, digits, catalog, 'test-only-ternary')
         spec = context_spec_dict(native)
@@ -2156,6 +2193,7 @@ def _main():
                    help='also export independent compute + rescale broadcasts at N=16384')
     p.add_argument('--m2-outputs', action='store_true',
                    help='also export six ordered ciphertexts at three levels, including a duplicate')
+    p.add_argument('--m2-u32-profiles', action='store_true', help='also check 30/31/32-bit and wide-P-only KeySwitch')
     p.add_argument('--phase-timing', action='store_true',
                    help='verify again with a synchronized input boundary (requires a BUILD_TESTING runtime)')
     p.add_argument('--case', help='verify only this exact case name, without negative opens (for profiling)')
@@ -2170,7 +2208,7 @@ def _main():
     p.add_argument('--report-json', type=Path)
     args = p.parse_args()
     m2_options = (args.m2_ranks or args.m2_transports or args.m2_compute or args.m2_params or args.m2_outputs
-                  or args.m2_residency)
+                  or args.m2_residency or args.m2_u32_profiles)
     if args.verify_exported:
         if m2_options:
             p.error('--m2-* options select cases at export time; use --case for verification')

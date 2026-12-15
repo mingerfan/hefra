@@ -3,6 +3,7 @@
 #define HEFRA_RNS_IMPLEMENTATION
 #define HEFRA_RNS_CERTIFY
 #include "hefra_rt/rns_kernels.h"
+#include "rns_u32.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -121,13 +122,9 @@ template <class T> __device__ __forceinline__ T mont(T a, T b, Mod<T> m) {
   T r = h + v;
   return (r < h || r >= m.q) ? r - m.q : r;
 }
-// Route B uses real 32-bit residues and a widening product. For q < 2^30,
-// ab + kq < 2^60 + 2^62, so even the complete REDC numerator fits in u64.
+// Unlike AOT images, this binary accepts arbitrary mixtures of u32 primes.
 template <> __device__ __forceinline__ u32 mont(u32 a, u32 b, Mod<u32> m) {
-  u64 ab = u64(a) * b;
-  u32 k = u32(ab) * m.neg_inv;
-  u32 r = u32((ab + u64(k) * m.q) >> 32);
-  return r >= m.q ? r - m.q : r;
+  return hefra_u32::mont<32>(a, b, m.q, m.neg_inv);
 }
 template <class T> __device__ __forceinline__ T reduce(T x, T q) { return x < q ? x : x % q; }
 template <class T> using Product = std::conditional_t<sizeof(T) == 4, u64, u128>;
@@ -204,7 +201,7 @@ template <class T> void init_tables(HefraCudaRnsContext &c, const HefraRnsContex
   std::vector<BaseChange<T>> base(size_t(l) * l);
   for (unsigned i = 0; i < l; ++i) {
     T q = qs[i];
-    require(q == qs[i] && q > 2 && (q & 1) && (sizeof(T) != 4 || q < (u64(1) << 30)));
+    require(q == qs[i] && q > 2 && (q & 1)); // no narrowing of the verified CPU basis
     const u64 r = (Product<T>(1) << (8 * sizeof(T))) % q;
     auto to_mont = [=](u64 x) { return T(Product<T>(x) * r % q); };
     T inv_q = 1;

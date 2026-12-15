@@ -1197,7 +1197,7 @@ template <class T> constexpr uint32_t format = sizeof(T) == 4 ? HEFRA_FORMAT_CAN
 template <class T> constexpr Basis basis() {
   // Distinct NTT primes, all 1 mod 131072. High limbs distinguish u64 from
   // truncation; the moduli differ enough to expose a swapped limb basis.
-  return sizeof(T) == 4 ? Basis{1073479681, 1071513601}
+  return sizeof(T) == 4 ? Basis{1073479681, 4267442177}
                         : Basis{1152921504598720513ULL, 288230376147386369ULL};
 }
 
@@ -1249,7 +1249,8 @@ template <class T> void bad_descriptors() {
   bad([](auto &c, auto *) { c.op = HEFRA_COLLECTIVE_BROADCAST; c.root = 2; });
   bad([&](auto &c, auto *) { c.moduli = q.data(); });
   bad([](auto &c, auto *) { c.op = HEFRA_COLLECTIVE_ALL_REDUCE_MOD; });
-  for (uint64_t value : {UINT64_C(1), UINT64_C(4), (UINT64_C(1) << (sizeof(T) == 4 ? 30 : 60)) + 1}) {
+  // Use an odd low word >2 so narrowing before validation cannot pass unnoticed.
+  for (uint64_t value : {UINT64_C(1), UINT64_C(4), (UINT64_C(1) << (sizeof(T) == 4 ? 32 : 60)) + 17}) {
     auto wrong = q;
     wrong.back() = value;
     bad([&](auto &c, auto *) { c.op = HEFRA_COLLECTIVE_ALL_REDUCE_MOD; c.moduli = wrong.data(); });

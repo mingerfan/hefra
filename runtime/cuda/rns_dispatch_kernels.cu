@@ -7,8 +7,9 @@
  * descriptors. At most four u64 constants. Blocks are ALWAYS (256,1,1), grid.z=1. Default grid is
  * (ceil(N/256), L, 1), L = number of OUTPUT limbs. Shared bytes always zero
  * except NTT. T = canonical word (4/8 bytes), N = 2^k, 1<=k<=16, and
- * 1<=L<=65535. The basis primes are distinct, 1 mod 2N, and <2^30 (u32)
- * or <2^60 (u64). Arrays are tightly packed, LE, limb-major; a polynomial
+ * 1<=L<=65535. The basis primes are distinct, 1 mod 2N, and <2^32 (u32)
+ * or <2^60 (u64). AOT may specialize the entire u32 image to a verified
+ * 30- or 31-bit Q||P bound. Arrays are tightly packed, LE, limb-major; a polynomial
  * span is (#rows)*N*sizeof(T) bytes. Source/EVK spans cover every referenced
  * row; all extents, indices and constants must be proved by the trusted planner.
  * Sidecar specifies exact access, formats, alignments and permitted aliases.
@@ -96,6 +97,12 @@
 #include <cuda_runtime.h>
 #define HEFRA_RNS_CERTIFY
 #include "../include/hefra_rt/rns_kernels.h"
+#include "rns_u32.h"
+
+#ifndef HEFRA_U32_BITS
+#define HEFRA_U32_BITS 32
+#endif
+static_assert(HEFRA_U32_BITS >= 30 && HEFRA_U32_BITS <= 32, "invalid u32 profile");
 
 namespace {
 using u32 = uint32_t;
@@ -117,19 +124,19 @@ template <class T> struct Pair { T radix, inverse; };
 static_assert(sizeof(Mod<u64>) == 32 && sizeof(Mod<u32>) == 16 &&
               sizeof(Pair<u64>) == 16 && sizeof(Pair<u32>) == 8, "persistent record layout");
 
-template <class T> DEVICE T add(T a, T b, T q) { T s = a + b; return s >= q ? s - q : s; }
-template <class T> DEVICE T sub(T a, T b, T q) { return a < b ? a + q - b : a - b; }
-// Exact Montgomery REDC from rns_cuda.cu. Canonical inputs and profile
-// prime bounds (q<2^60 or q<2^30) leave headroom for the carry and sums.
+template <class T> DEVICE T add(T a, T b, T q) {
+  T s = a + b;
+  return ((sizeof(T) == 4 && HEFRA_U32_BITS == 32 && s < a) || s >= q) ? s - q : s;
+}
+template <class T> DEVICE T sub(T a, T b, T q) { return a < b ? a - b + q : a - b; }
+// For u64 the verified q < 2^60 leaves room for the high-half sum.
 DEVICE u64 mont(u64 a, u64 b, Mod<u64> m) {
   u64 lo = a * b, k = lo * m.neg_inv;
   u64 r = __umul64hi(a, b) + __umul64hi(k, m.q) + (lo != 0);
   return r >= m.q ? r - m.q : r;
 }
 DEVICE u32 mont(u32 a, u32 b, Mod<u32> m) {
-  u64 ab = u64(a) * b;
-  u32 k = u32(ab) * m.neg_inv, r = u32((ab + u64(k) * m.q) >> 32);
-  return r >= m.q ? r - m.q : r;
+  return hefra_u32::mont<HEFRA_U32_BITS>(a, b, m.q, m.neg_inv);
 }
 template <class T> DEVICE T pow_mont(T x, u64 e, Mod<T> m) {
   T y = mont(T(1), m.r2, m);
@@ -145,9 +152,10 @@ template <class T> DEVICE T canonical(R p, u64 k, T q) {
   require(x < q);
   return x;
 }
-template <class T> DEVICE void init_mod(W out, u64 n, T q) {
+template <class T> DEVICE void init_mod(W out, u64 n, u64 modulus) {
   if (threadIdx.x) return;
-  T inv = 1, r2 = 1;
+  require(modulus < (u64(1) << (sizeof(T) == 4 ? HEFRA_U32_BITS : 60)));
+  T q = T(modulus), inv = 1, r2 = 1;
   for (unsigned i = 1; i < sizeof(T)*8; i *= 2) inv *= T(2 - q*inv);
   for (unsigned i = 0; i < sizeof(T)*16; ++i) r2 = add(r2, r2, q);
   Mod<T> m = {q, T(0 - inv), r2, 0};
@@ -268,7 +276,22 @@ DEVICE void ntt_tile(R a, R tw, R mods, W out, u32 n) {
     for (u32 b = threadIdx.x; b < size/2; b += blockDim.x) {
       u32 group = b >> shift, j = b + (group << shift);
       T w = ro<T>(tw)[limb+tw_start+group], u = tile[j], v = tile[j+half];
-      if (inverse) {
+      if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
+        // Forward keeps both outputs below 4q. Inverse maintains [0,2q)
+        // so its sum and biased difference are both below 4q. Twiddles
+        // are always canonical, including across the two tile launches.
+        const T twice = 2*m.q;
+        if (inverse) {
+          T sum = u + v;
+          tile[j] = sum >= twice ? sum - twice : sum;
+          tile[j+half] = hefra_u32::mont_lazy(u + twice - v, w, m.q, m.neg_inv);
+        } else {
+          if (u >= twice) u -= twice;
+          v = hefra_u32::mont_lazy(v, w, m.q, m.neg_inv);
+          tile[j] = u + v;
+          tile[j+half] = u + twice - v;
+        }
+      } else if (inverse) {
         tile[j] = add(u, v, m.q);
         tile[j+half] = mont(sub(u, v, m.q), w, m);
       } else {
@@ -282,6 +305,10 @@ DEVICE void ntt_tile(R a, R tw, R mods, W out, u32 n) {
   for (u32 i = threadIdx.x; i < size; i += blockDim.x) {
     u32 j = ((i >> cols) << stride) + (i & mask);
     T x = tile[i];
+    if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
+      if (!inverse && x >= 2*m.q) x -= 2*m.q;
+      if (x >= m.q) x -= m.q;
+    }
     rw<T>(out)[limb+first+j] = inverse && (columns || !high) ? mont(x,m.inv_n,m) : x;
   }
 }

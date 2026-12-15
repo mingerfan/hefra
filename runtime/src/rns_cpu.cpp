@@ -1,6 +1,7 @@
 #define HEFRA_RNS_IMPLEMENTATION
 #define HEFRA_RNS_CERTIFY
 #include "hefra_rt/rns_kernels.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <memory>
@@ -19,7 +20,7 @@ template <typename T> Array<T> allocate(size_t count) {
   return Array<T>(new (std::nothrow) T[count]);
 }
 
-// Operands of add/sub are canonical; all moduli are below 2^60.
+// Canonical sums and a+q can need 33 bits for u32, at most 61 for u64.
 u64 add(u64 a, u64 b, u64 q) { return a + b >= q ? a + b - q : a + b; }
 u64 sub(u64 a, u64 b, u64 q) { return a >= b ? a - b : a + q - b; }
 // Context/table setup can see either profile. Only widen beyond uint64
@@ -95,8 +96,7 @@ int hefra_rns_create(u32 n, u32 limbs, const u64 *primes, u32 format, HefraRnsCo
     return HEFRA_STATUS_INVALID_ARGUMENT;
   for (u32 i = 0; i < limbs; ++i) {
     const u64 q = primes[i];
-    if (q <= 2 || q >= (u64(1) << 60) || q % (2ULL * n) != 1 ||
-        (format == HEFRA_FORMAT_CANONICAL_U32_LE && q >= (u64(1) << 30)) ||
+    if (!hefra::rt::fits_rns_profile(q, format) || q % (2ULL * n) != 1 ||
         std::find(primes, primes + i, q) != primes + i || !isPrime(q))
       return HEFRA_STATUS_INVALID_ARGUMENT;
   }
@@ -255,6 +255,8 @@ template <class T> u64 project(const Digit *digits, size_t count, u64 q, bool ne
   u64 x = negative ? q - 1 : 0;
   while (count) {
     const Digit &d = digits[--count];
+    // x < q and value < radix, so the whole numerator is < q*radix
+    // (below 2^64 for u32 and 2^120 for u64), even for different primes.
     x = (Product<T>(x) * d.radix + d.value) % q;
   }
   return x;

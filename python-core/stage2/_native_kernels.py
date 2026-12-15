@@ -90,7 +90,10 @@ def workspace_size(op, context):
 _CORE = r'''
 // Not every specialized image needs every arithmetic primitive.
 #define HELPER static inline __attribute__((unused))
-HELPER word addm(word a, word b, word q) { return a+b >= q ? a+b-q : a+b; }
+HELPER word addm(word a, word b, word q) {
+  word s=a+b;
+  return (FULL_U32 && s<a) || s>=q ? s-q : s;
+}
 HELPER word subm(word a, word b, word q) { return a>=b ? a-b : a+q-b; }
 HELPER word mulm(word a, word b, word q) { return ((dword)a*b)%q; }
 HELPER size_t reverse_bits(size_t x) {
@@ -441,6 +444,7 @@ class _Image:
         encoder = encoder_source(self.n).replace('neg != (bits>>63)', 'neg != (int)(bits>>63)') if self.raw else ''
         return '\n'.join(['#include <hefra/DispatchABI.h>', '#include <hefra/ExtFunc.h>', '#include <string.h>',
                           f'typedef uint{bits}_t word; typedef {"uint64_t" if bits==32 else "__uint128_t"} dword;',
+                          f'#define FULL_U32 {int(bits == 32 and max(self.catalog.values()) >= 1 << 31)}',
                           f'#define N ((size_t){self.n})', f'#define LOGN {self.n.bit_length()-1}',
                           _CORE, encoder, *decl, *self.entries,
                           'static const HefraCpuKernelMeta kernels[] = {' + ',\n'.join(self.meta) + '};',

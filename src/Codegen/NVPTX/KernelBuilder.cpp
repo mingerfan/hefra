@@ -79,6 +79,11 @@ public:
       U128 r = (U128(1) << (8 * width)) % prime;
       squares.push_back(r * r % prime);
     }
+    // Drops only remap inputs: the output basis determines all arithmetic.
+    // Use one carry-safe path for mixed bases, without a device-side branch.
+    fullU32 = width == 4 && llvm::any_of(qs, [](uint64_t prime) {
+                return prime >= (UINT64_C(1) << 31);
+              });
     q = tableLoad(table(word, qs), word, l);
     negInv = tableLoad(table(word, inverses), word, l);
     r2 = tableLoad(table(word, squares), word, l);
@@ -131,9 +136,20 @@ private:
     return op<LLVM::LoadOp>(elem, ptr);
   }
 
-  Value reduceOnce(Value a) {
-    return op<LLVM::SelectOp>(cmp(LLVM::ICmpPredicate::uge, a, q),
-                              op<LLVM::SubOp>(a, q), a);
+  // The exact sum is < 2q. On overflow the wrapping subtraction restores
+  // the lost word, giving the same canonical result as a wider subtraction.
+  Value reduceOnce(Value a, Value carry = {}) {
+    Value ge = cmp(LLVM::ICmpPredicate::uge, a, q);
+    if (carry)
+      ge = op<LLVM::OrOp>(ge, carry);
+    return op<LLVM::SelectOp>(ge, op<LLVM::SubOp>(a, q), a);
+  }
+  Value add(Value lhs, Value rhs) {
+    Value sum = op<LLVM::AddOp>(lhs, rhs);
+    Value carry;
+    if (fullU32)
+      carry = cmp(LLVM::ICmpPredicate::ult, sum, lhs);
+    return reduceOnce(sum, carry);
   }
   Value neg(Value a) {
     auto zero = op<LLVM::ConstantOp>(word, 0);
@@ -157,14 +173,14 @@ private:
     Value ab = product(a, c);
     Value lo = op<LLVM::TruncOp>(word, ab);
     Value kq = product(op<LLVM::MulOp>(lo, negInv), q);
-    if (width == 4)
+    if (width == 4 && !fullU32)
       return reduceOnce(high(op<LLVM::AddOp>(ab, kq)));
-    // The low halves cancel. Their carry is one iff lo != 0, and the
-    // high-half sum is < 2q, so even 60-bit primes cannot overflow it.
+    // The low halves cancel, with a carry iff lo != 0. For canonical
+    // operands high(ab) <= q-2, so adding this carry cannot wrap. Only
+    // the final sum (< 2q) may need a 33rd bit for full-width u32 primes.
     Value carry = op<LLVM::ZExtOp>(
         word, cmp(LLVM::ICmpPredicate::ne, lo, op<LLVM::ConstantOp>(word, 0)));
-    return reduceOnce(
-        op<LLVM::AddOp>(op<LLVM::AddOp>(high(ab), high(kq)), carry));
+    return add(op<LLVM::AddOp>(high(ab), carry), high(kq));
   }
   Value mul(Value lhs, Value rhs) { return mont(mont(lhs, rhs), r2); }
 
@@ -218,9 +234,9 @@ private:
             [&](auto autom) { return automorphism(autom, l, j); })
         .Case<rns::PolyNegOp>(
             [&](auto n) { return neg(scalar(n.getA(), l, j)); })
-        .Case<rns::PolyAddOp>([&](auto add) {
-          auto [lhs, rhs] = binaryOperands(add, l, j);
-          return reduceOnce(op<LLVM::AddOp>(lhs, rhs));
+        .Case<rns::PolyAddOp>([&](auto inst) {
+          auto [lhs, rhs] = binaryOperands(inst, l, j);
+          return add(lhs, rhs);
         })
         .Case<rns::PolySubOp>([&](auto inst) {
           auto [lhs, rhs] = binaryOperands(inst, l, j);
@@ -233,8 +249,7 @@ private:
         .Case<rns::PolyMaddOp>([&](auto madd) {
           auto [lhs, rhs] = binaryOperands(madd, l, j);
           Value product = mul(lhs, rhs);
-          return reduceOnce(
-              op<LLVM::AddOp>(product, scalar(madd.getC(), l, j)));
+          return add(product, scalar(madd.getC(), l, j));
         })
         .Default([](Operation *) -> Value {
           llvm_unreachable("unsupported op in verified pointwise body");
@@ -263,6 +278,7 @@ private:
   Location loc;
   const Catalog &catalog;
   unsigned width;
+  bool fullU32;
   IntegerType word, wide;
   ConstantPool &pool;
   Block *entry;

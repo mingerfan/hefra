@@ -1,6 +1,7 @@
 #include "hefra_rt/bundle.h"
 #include "hefra_rt/channel.h"
 #include "hefra_rt/param_store.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -528,7 +529,7 @@ void validate_buffer_calls(const Metadata &m) {
   for (const auto &s : m.buffer_sites) {
     names.insert(s.symbol);
     for (auto q : s.basis)
-      check(q > 2 && q < (uint64_t(1) << (width == 4 ? 30 : 60)) && q % (2ull * s.degree) == 1,
+      check(hefra::rt::fits_rns_profile(q, m.fields.residue_format) && q % (2ull * s.degree) == 1,
             "invalid buffer call modulus");
     // ncomp <= 16, limbs <= 4096 and degree is u32, so all products fit u64.
     uint64_t size = width * s.degree * s.basis.size() * s.ncomp;
@@ -911,11 +912,10 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
     check(payload <= uint64_t(PTRDIFF_MAX) / parts, "HCG1 output size overflow");
     if (reduce || scatter) {
       const auto *words = in.take(size_t(g.limbs) * 8);
-      const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
       storage.moduli.resize(g.limbs);
       for (uint32_t l = 0; l < g.limbs; ++l) {
         uint64_t q = le64(words + size_t(l) * 8);
-        check(q > 2 && (q & 1) && q < limit, "invalid HCG1 modulus");
+        check(hefra::rt::fits_rns_profile(q, p.residue_format), "invalid HCG1 modulus");
         storage.moduli[l] = q;
       }
       g.moduli = storage.moduli.data();

@@ -211,8 +211,9 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * these are v1 HOST_VIEW calls on a single device. If present, host_buffer_sites
  * records v2 sites in invocation order (1..8192): {basis:[u64,...], degree:u32,
  * dst:u64, dst_padded:0|1, import:name, ncomp:u32, src:u64, src_padded:0|1,
- * version:2}. Offsets are bytes in each rank's arena 0; rank index r owns
- * ordered basis positions r::rank_count. Padded components stride over
+ * version:2}. Basis moduli must be distinct, >2, 1 mod (2*degree), and below
+ * 2^32 (u32) or 2^60 (u64). Offsets are bytes in each rank's arena 0. Rank
+ * index r owns ordered basis positions r::rank_count. Padded components stride over
  * ceil(basis_count/rank_count) rows, others over the local row count.
  * No image or entry is inferred from an import name. HOST_ELF is not a CPU_ELF and
  * may never be referenced by EXEC_META. A host-only plan needs no HDS1.
@@ -363,7 +364,7 @@ const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_i
  * or trailing bytes. Header (<4sIII>): "HCG1", 1|2, 0, record_count (1..16384).
  * v1 and v2 collective records (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod,
  * 4=gather-limbs), root ordinal (zero for 2 and 3), limbs, reserved=0, coeffs.
- * Reduce adds one LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
+ * Reduce adds one LE u64 modulus per limb: odd, >2, <2^32 (u32) or <2^60 (u64).
  * Then one operand (<IIQQ>) per logical rank in order: send_resource,
  * recv_resource, send_offset, recv_offset. One payload is limbs*coeffs residue
  * elements (both dimensions nonzero); all-gather outputs contain one payload

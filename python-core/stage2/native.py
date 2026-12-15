@@ -34,7 +34,7 @@ __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_c
 _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
-def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
+def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits):
     """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
     from ..cache import ContentStore
     from .._native.cuda_image import audit_cuda_cubin, validate_cuda_sidecar
@@ -62,9 +62,16 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
             raise FileNotFoundError('HEFRA_PTXAS assembler not found')
         tools.append(assembler)
         args = ['--ptx', f'-arch=compute_{sm}', '-O3']
-    versions = [(str(Path(t).resolve()), subprocess.check_output([t, '--version']).decode()) for t in tools]
     includes = root.parent / 'include/hefra_rt'
     inputs = [source, sidecar, includes/'rns_kernels.h', includes/'runtime.h']
+    arithmetic = root / 'rns_u32.h'
+    if arithmetic.is_file():
+        inputs.append(arithmetic)
+        if u32_bits is not None:
+            args.append(f'-DHEFRA_U32_BITS={u32_bits}')
+    elif u32_bits is not None and u32_bits > 30:
+        raise ValueError('31/32-bit primes require an updated CUDA kernel_dir with rns_u32.h')
+    versions = [(str(Path(t).resolve()), subprocess.check_output([t, '--version']).decode()) for t in tools]
     key = sha256(wire.canonical_json([versions, args,
                                       *(sha256(p.read_bytes()).hexdigest() for p in inputs)])).hexdigest()
     cache = Path(cache_dir or Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'hefra') / 'cuda-kernels'
@@ -272,7 +279,10 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     used = sorted({row[1].image for row in launches})
     sources = dict(provider_images)
     if 0 in used:
-        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc)
+        # Specialize once per image, never per thread. Include P even when
+        # only a short working prefix appears at the model's public ports.
+        bits = max(30, max(ctx.working_prime_universe + ctx.ordered_P).bit_length()) if width == 4 else None
+        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits)
     if 1 in used:
         entry_names = list(dict.fromkeys(names.values()))
         image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
