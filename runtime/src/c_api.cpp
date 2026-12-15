@@ -206,6 +206,7 @@ struct Rank {
   struct Transfers { uint64_t h2d = 0, d2h = 0; };
   std::shared_ptr<Transfers> transfers = std::make_shared<Transfers>();
   State *session = nullptr;
+  uint32_t ordinal = 0; // domain position, independent of CUDA device numbering
   Device device;
   std::string suffix;
   std::vector<Buffer> roots; // arena, workspace, physical parameter slots
@@ -665,10 +666,7 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
     })
     auto dst = rank.root(2 + slot);
     require(param.slot_bytes <= dst->byte_length, "parameter exceeds slot capacity");
-    for (const auto &span : param.spans)
-      require(span.dst_byte_offset <= dst->byte_length && span.byte_length <= dst->byte_length - span.dst_byte_offset,
-              "parameter span exceeds slot capacity");
-    // ParamStore validates the destination format too. Type only the required
+    // ParamStore bounds every span by slot_bytes and checks the format. Type only the required
     // prefix: a reusable raw slot can be larger than a whole number of elements.
     if (rank.reusable_slots && dst->format != s.param_formats[i]) {
       Buffer typed;
@@ -676,7 +674,7 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
       dst = std::move(typed);
     }
     HefraFence next;
-    must(s.store.async_load_spans(rank.device, queue, param, edge.wait, dst, next));
+    must(s.store.async_load_spans(rank.device, queue, param, edge.wait, dst, next, rank.ordinal));
     edge.publish(std::move(next));
     ++s.stats.parameter_loads;
   });
@@ -1320,6 +1318,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
     s->ranks[i].session = s.get();
+    s->ranks[i].ordinal = i;
     if (!mapping) continue;
     const auto &rank = mapping->ranks[i];
     require(rank.logical_rank == topology.logical_ranks[i], "logical rank order mismatch");

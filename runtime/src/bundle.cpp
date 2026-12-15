@@ -310,6 +310,22 @@ std::vector<uint32_t> ordered_ids(Json &j) {
   return values;
 }
 
+std::vector<hefra::rt::HefraParamSpan> param_spans(Json &j) {
+  std::vector<hefra::rt::HefraParamSpan> spans;
+  j.array([&] {
+    Fields span(j);
+    span.key("byte_length");
+    uint64_t len = j.u64();
+    span.key("dst_byte_offset");
+    uint64_t dst = j.u64();
+    span.key("src_byte_offset");
+    uint64_t src = j.u64();
+    span.end();
+    spans.push_back({src, dst, len});
+  });
+  return spans;
+}
+
 HefraParamRequirement param_entry(Json &j) {
   HefraParamRequirement r{};
   auto &d = r.descriptor;
@@ -329,6 +345,13 @@ HefraParamRequirement param_entry(Json &j) {
   if (f.opt("keyset_id")) d.keyset_id = name(j);
   if (f.opt("level")) d.level = j.u32();
   if (f.opt("ordered_prime_ids")) d.ordered_prime_ids = ordered_ids(j);
+  if (f.opt("rank_spans")) {
+    j.array([&] {
+      check(r.rank_spans.size() < 64, "too many EVK ranks");
+      r.rank_spans.push_back(param_spans(j));
+    });
+    check(!r.rank_spans.empty(), "empty ranked parameter table");
+  }
   if (f.opt("residue_format")) {
     View format = j.str();
     check(format == "canonical_u32_le" || format == "canonical_u64_le",
@@ -345,18 +368,10 @@ HefraParamRequirement param_entry(Json &j) {
   f.key("slot_bytes");
   r.slot_bytes = j.u64();
   if (f.opt("slot_order")) d.slot_order = name(j);
-  f.key("spans");
-  j.array([&] {
-    Fields span(j);
-    span.key("byte_length");
-    uint64_t len = j.u64();
-    span.key("dst_byte_offset");
-    uint64_t dst = j.u64();
-    span.key("src_byte_offset");
-    uint64_t src = j.u64();
-    span.end();
-    r.spans.push_back({src, dst, len});
-  });
+  if (r.rank_spans.empty()) {
+    f.key("spans");
+    r.spans = param_spans(j);
+  }
   f.end();
   if (auto st = hefra::rt::check_param_requirement(r); st.code) throw st;
   return r;
@@ -1042,7 +1057,14 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
       for (const auto &param : v.params.at(plan.param_index_id))
         check(param.slot_bytes <= capacity, "parameter fits no physical slot");
     }
-    if (plan.param_index_id) compatible(plan.param_index_id);
+    if (plan.param_index_id) {
+      compatible(plan.param_index_id);
+      for (const auto &param : v.params.at(plan.param_index_id))
+        if (!param.rank_spans.empty())
+          check(plan.resources.device_kind == HEFRA_PLAN_CUDA && !slots.empty() &&
+                    param.rank_spans.size() == kv.second.ranks.size(),
+                "ranked EVK requires matching CUDA domain and physical slots");
+    }
     check(!launch_sections.count(plan.rodata_id), "launch metadata reused as VM constants");
     if (kv.second.dispatch_table_id)
       parse_dispatch_table(v, kv.second, v.dispatch_tables[kv.first]);

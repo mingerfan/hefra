@@ -252,15 +252,19 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * schema, in wire order (? = optional unless required by the scope below):
  *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
  *   dtype?:name, encoder_convention?:name, evk_direction?:name, gadget?:name,
- *   keyset_id?:name, level?:u32, ordered_prime_ids?:ids,
+ *   keyset_id?:name, level?:u32, ordered_prime_ids?:ids, rank_spans?:[[span,...],...],
  *   residue_format?:format, scale_bits?:hex16, scope:name, shape?:[u64,...], slot_bytes:u64,
- *   slot_order?:name, spans:[{byte_length:u64,dst_byte_offset:u64,src_byte_offset:u64},...].
+ *   slot_order?:name, spans?:[span,...]. span = {byte_length:u64,dst_byte_offset:u64,src_byte_offset:u64}.
+ * Exactly one of spans or rank_spans. The latter is only for EVK with CUDA
+ * physical slots: 2..64 lists in domain order, one per rank. Each fills a
+ * compact prefix in order; empty means no load allowed. slot_bytes is the
+ * largest prefix. Source identity/length always describe the complete key.
  * A name is 1..255 ASCII letters/digits/_/./- with no leading dot. ids is
  * an ordered array of distinct u32. Hex strings are fixed width, lowercase.
  * content_id is the SHA-256 of the externally supplied content, not a path;
  * the verifier never reads that content. An index may contain the same
  * (scope,content_id) with distinct typed descriptors (e.g. different scales).
- * Each complete decoded descriptor must be unique; slot_bytes and spans are
+ * Each complete decoded descriptor must be unique; slot_bytes, spans and rank_spans are
  * transfer details, not identity. scale_bits denotes a positive finite IEEE
  * binary64 bit pattern (including subnormals), never a rounded JSON value.
  * Spans must be nonempty, positive length, within both byte_length (source)
@@ -436,7 +440,8 @@ struct HefraParamRequirement; // include hefra_rt/param_store.h for its definiti
 /* Decode one verified PARAM_INDEX by its section id. Result owns all strings
  * and arrays and is independent of the bundle. On error out is unchanged.
  * ParamStore type contract: HefraParamRequirement has descriptor, slot_bytes
- * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length}).
+ * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length})
+ * or rank_spans (one such vector per domain rank).
  * The logical mount key is the complete descriptor: all remaining fields
  * with their wire names, including scale_bits decoded to uint64_t. No
  * pointers into source JSON or parameter payloads. */

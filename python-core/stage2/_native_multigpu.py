@@ -17,7 +17,8 @@ from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _U32, _U64, _Pla
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
 from ._native_schedule import pack
-from ._native_wire import FENCE_SLOTS
+from ._native_params import project_evk
+from ._native_wire import FENCE_SLOTS, slot_size
 from ._sync_host import HostSite
 
 
@@ -326,15 +327,13 @@ def _digit_up(s, ranks, cmds, hcg, gathers):
     p.flush(cmds)
 
 
-def _switch(s, ranks, views, cmds, hcg, peer):
+def _switch(s, ranks, views, layouts, cmds, hcg, peer):
     g = len(ranks)
     logical = ranks[0].logical
     active = tuple(_info(s.inputs[-1])['active_digits'])
     owners = {d % g for d in active}
-    E, full = logical.basis(s.outputs[0]), tuple(logical.catalog.values())
-    ndigit = len(_get(logical.ctx, 'digit_partition'))
-    require(len(s.writes) == 2 and all(0 <= d < ndigit for d in active), 'invalid KeySwitch signature')
-    stride = 2*len(full)*logical.row
+    E = logical.basis(s.outputs[0])
+    require(len(s.writes) == 2 and len(layouts) == g, 'invalid KeySwitch signature')
     q = len(E) - len(ranks[0].special)
     scatter = peer and len(owners) > 1 and 0 < q < len(E) <= 128
     sends, recvs = [], []
@@ -348,20 +347,9 @@ def _switch(s, ranks, views, cmds, hcg, peer):
                 cmds.append(('fill', p.rank, send[0], send[2], send[3], 0))
             continue
         evk = _view(views, s.index, len(active), p.rank, g, s.reads[-1])
-        # Full immutable EVK mount, or a rank shard retaining all original
-        # d%G rows, in increasing digit order, each on the FULL catalog basis.
-        whole = evk[3] == ndigit*stride
-        require(whole or evk[3] == len(range(p.rank, ndigit, g))*stride, 'incorrect ranked EVK extent')
-        rows = p.indices(map(full.index, E))
         parts = tuple(_sub(send, c*len(E)*p.row, len(E)*p.row) for c in range(2))
-        acc = 0
-        for span, d in zip(s.reads[:-1], active, strict=True):
-            if d % g != p.rank:
-                continue
-            p.static('key_switch_inner', (span, evk, rows, p.mods(E)), parts,
-                     (p.n, len(full), d if whole else d//g, acc), gy=len(E),
-                     aligns=(p.width, p.width, 4, p.width, p.width, p.width))
-            acc = 1
+        local = [(span, d) for span, d in zip(s.reads[:-1], active, strict=True) if d % g == p.rank]
+        p.key_switch(local, evk, layouts[p.rank], parts, E)
         p.flush(cmds)
     if scatter:
         # Fused ReduceScatterMod(Q) + AllReduceMod(P). Contribution and
@@ -518,7 +506,7 @@ def _buffer_call(s, ranks, external, commands):
 
 
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
-                    *, tile_mappings=None, external_images=None, transport=None):
+                    *, evks, tile_mappings=None, external_images=None, transport=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
 
     groups[i] replaces logical site i. Commands are ('launch', rank, Launch),
@@ -532,16 +520,18 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     if G == 1:
         # Same specialized NVPTX/static kernel selection as the v2 planner,
         # but with rank-0 slab subviews and the static schedule capacity.
-        rebased = []
+        rebased, layouts = [], {}
         for i, site in enumerate(sites):
             if isinstance(site, HostSite):
                 continue
             *prefix, bindings = site
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span
                   for j, span in enumerate(bindings)]
+            if i in evks:
+                layouts[len(rebased)] = evks[i][0]
             rebased.append((*prefix, bs))
         plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images,
-                               host_boundaries=len(rebased) != len(sites))
+                               host_boundaries=len(rebased) != len(sites), evks=layouts)
         launches = iter(plan.groups)
         groups = []
         for site in sites:
@@ -590,7 +580,7 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
             p.ntt(s.reads[0], s.writes[0], logical.basis(s.outputs[0]), False)
             p.flush(cmds)
         elif s.op.name == 'rns.key_switch_inner':
-            _switch(s, ranks, param_views, cmds, hcg, transport == 'p2p')
+            _switch(s, ranks, param_views, evks[s.index], cmds, hcg, transport == 'p2p')
         elif s.op.name in ('rns.rescale_last', 'rns.rescale_basis'):
             _rescale(s, ranks, cmds, hcg)
         else:
@@ -621,7 +611,7 @@ def _physical_slots(readers, params, target, num_slots):
     """Separate EVK cache and ping-pong weight slots unless the caller caps the pool."""
     require(num_slots is None or type(num_slots) is int and num_slots >= 1, 'slot count must be positive')
     if num_slots is None:
-        max_key = max((p['byte_length'] for p in params if p['scope'] == 'evk'), default=1)
+        max_key = max((slot_size(p) for p in params if p['scope'] == 'evk'), default=1)
         # Keep the default per-rank EVK cache and VRAM budget unchanged when
         # the session-wide fence bank grows.
         keys = max(2, min(59, target.limits.memory_bytes // (4 * max_key)))
@@ -642,8 +632,8 @@ def _physical_slots(readers, params, target, num_slots):
     return mappings, caps
 
 
-def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
-    """Resolve logical immutable inputs before merging blobs and reassigning slots."""
+def parameter_uses(order, sites, kernels, planner, ranks):
+    """Resolve immutable identities before packing or reassigning physical slots."""
     resident, operands = {}, []
     for command, *args in order:
         if command == 'param.load_slot':
@@ -655,6 +645,35 @@ def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
         else:
             require(command == 'hal.dispatch' and args == [len(operands)], 'invalid CUDA submission order')
             operands.append({j: resident[r] for j, (r, *_) in enumerate(sites[args[0]][-1]) if r >= 2})
+    # A kernel ordinal or reusable slot can refer to several distinct keys.
+    # Only actual dispatch operands contribute to a key's maximum live basis.
+    uses, keys = defaultdict(set), {}
+    for i, row in enumerate(operands):
+        for j, p in row.items():
+            rec = planner.parameters[p]
+            if rec['scope'] != 'evk':
+                continue
+            op, inputs, outputs, *_ = kernels[sites[i][0]]
+            require(op.name == 'rns.key_switch_inner' and j == len(inputs) - 1 and
+                    sites[i][-1][j][2:] == (0, rec['byte_length']), 'expected a whole logical EVK binding')
+            info = _info(inputs[j])
+            require(info['kind'] == 'rns.evk' and info['basis'] == _info(outputs[0])['basis'],
+                    'EVK and KeySwitch output bases disagree')
+            uses[p].add((tuple(info['basis']), tuple(info['active_digits'])))
+            keys[i] = p
+    for p, live in uses.items():
+        planner.parameters[p]['_layouts'] = project_evk(planner.ctx, planner.word_bytes, ranks, live)
+    evks = {i: planner.parameters[p]['_layouts'] for i, p in keys.items()}
+    if ranks == 1:
+        # Both v2 and scheduled single-GPU sites consume the compact binding.
+        for i, layouts in evks.items():
+            j = len(kernels[sites[i][0]][1]) - 1
+            bindings = sites[i][-1]
+            bindings[j] = _sub(bindings[j], 0, layouts[0].size)
+    return operands, evks
+
+
+def bind_parameters(operands, sites, planner, target, num_slots, pack_slabs):
     index, slices = planner.finalize_cuda((p for row in operands for p in row.values()), len(target.devices), pack_slabs)
     readers = [tuple(index[p] for p in row.values()) for row in operands]
     mappings, caps = _physical_slots(readers, planner.parameters, target, num_slots)

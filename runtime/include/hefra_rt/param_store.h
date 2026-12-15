@@ -36,6 +36,9 @@ struct HefraParamRequirement {
   HefraParamDescriptor descriptor;
   uint64_t slot_bytes = 0;
   std::vector<HefraParamSpan> spans;
+  // Alternative to spans for digit-sharded CUDA EVKs. Indexed by domain
+  // ordinal, not CUDA ordinal. An empty row forbids loading on that rank.
+  std::vector<std::vector<HefraParamSpan>> rank_spans;
 };
 
 // Also used by the wire codec. No payload is accessed by these checks.
@@ -84,7 +87,7 @@ public:
   // drain/quarantine the session: earlier chunks may already be in flight.
   // Caller serializes destruction with member calls (not with DMA).
   HefraStatus async_load_spans(Device device, uint32_t copy_queue_idx, const HefraParamRequirement &,
-                               const HefraFence &wait, Buffer dst_slot, HefraFence &signal);
+                               const HefraFence &wait, Buffer dst_slot, HefraFence &signal, size_t rank = 0);
 
 private:
   struct Impl;

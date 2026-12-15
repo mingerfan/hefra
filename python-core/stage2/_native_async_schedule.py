@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from . import _hds
 from ._native_cuda_kernels import _PERSISTENT, _overlap
 from ._native_math import require
+from ._native_wire import slot_size
 from ._native_communication import Transfer, TransferHazards, check_links, collective
 
 
@@ -304,7 +305,8 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg):
                         s = r-2
                         require(s < len(caps) and s in physical, f'missing CUDA parameter mapping or allocation for slot {s}')
                         p = physical[s]
-                        require(0 <= p < len(parameters) and off + n <= parameters[p]['byte_length'] <= caps[s],
+                        require(0 <= p < len(parameters) and
+                                off + n <= slot_size(parameters[p], rank) <= slot_size(parameters[p]) <= caps[s],
                                 f'parameter or CUDA binding exceeds slot {s} extent')
                         task.slots[s] = p
                     else:

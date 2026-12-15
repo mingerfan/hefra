@@ -340,6 +340,40 @@ void test_descriptors() {
   evk.descriptor.gadget = "g1";
   evk.descriptor.evk_direction = "switch-first";
   evk.descriptor.digit_ids = {5, 4};
+  {
+    auto ranked = evk;
+    ranked.slot_bytes = 16;
+    ranked.spans.clear();
+    ranked.rank_spans = {{{0, 0, 8}}, {{24, 0, 8}, {8, 8, 8}}, {}};
+    OK(check_param_requirement(ranked));
+    auto reject_layout = [&](auto mutate) {
+      auto bad = ranked;
+      mutate(bad);
+      CHECK(check_param_requirement(bad).code);
+    };
+    reject_layout([](auto &r) { r.spans = {{0, 0, 8}}; });
+    reject_layout([](auto &r) { r.rank_spans[1][1].dst_byte_offset = 0; });
+    reject_layout([](auto &r) { r.rank_spans[1][0].src_byte_offset = 32; });
+    reject_layout([](auto &r) { r.rank_spans[0][0].src_byte_offset = 1; });
+    reject_layout([](auto &r) { r.slot_bytes = 24; });
+    reject_layout([](auto &r) { r.descriptor.scope = "pt"; });
+    const uint64_t words[] = {11, 22, 33, 44};
+    HalRuntime runtime(3);
+    Device cpu;
+    OK(runtime.cpu_device(2, cpu));
+    Buffer dst;
+    OK(cpu->allocate(16, 8, HEFRA_BUFFER_USAGE_TRANSFER, HEFRA_FORMAT_CANONICAL_U64_LE, dst));
+    HefraParamStore store;
+    OK(store.mount_memory_entry(ranked.descriptor, words, sizeof(words), false, [](void *) {}, nullptr));
+    OK(store.reserve_staging(runtime, cpu, 1, 8));
+    HefraFence f;
+    CHECK(store.async_load_spans(cpu, 1, ranked, {}, dst, f, 2).code);
+    CHECK(store.async_load_spans(cpu, 1, ranked, {}, dst, f, 3).code);
+    OK(store.async_load_spans(cpu, 1, ranked, {}, dst, f, 1));
+    OK(runtime.await(f));
+    auto *got = static_cast<const uint64_t *>(dst->device_ptr);
+    CHECK(got[0] == 44 && got[1] == 22 && !store.validation_bytes_read());
+  }
   raw.descriptor = {};
   raw.descriptor.scope = "raw";
   raw.descriptor.byte_length = 32;

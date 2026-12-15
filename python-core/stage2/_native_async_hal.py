@@ -139,8 +139,14 @@ def _to_hal(stream, queue_count):
                 _nat(a, 'hefra.param')
                 require(a['hefra.param'].type == ir.IntegerType.get_signless(32), 'expected i32 parameter ordinal')
                 spans = [[int(n) for n in span] for span in a['spans']]
-                require(len(spans) == 1 and spans[0][0] == spans[0][2] == 0,
-                        'physical load must select one full parameter span')
+                if a['scope'].value == 'evk':
+                    end = 0
+                    for _, length, offset in spans:
+                        require(offset == end, 'projected EVK must fill a compact slot prefix')
+                        end += length
+                else:
+                    require(len(spans) == 1 and spans[0][0] == spans[0][2] == 0,
+                            'physical load must select one full parameter span')
                 env[op.result] = _op('hal.device_queue_param_load', [devices[owner], env[dst], env[wait]], [fence],
                                      queue=q, **{k: a[k] for k in ('scope', 'key', 'spans', 'hefra.param')}).result
             elif op.name == 'stream.timepoint_join':

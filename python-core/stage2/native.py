@@ -139,7 +139,8 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
             require(0 <= p < len(params), 'invalid physical parameter ordinal')
             record = params[p]
             require((record['scope'], record['key']) == (a['scope'].value, a['key'].value) and
-                    [[int(x) for x in span] for span in a['spans']] == [[0, record['byte_length'], 0]],
+                    tuple(tuple(map(int, span)) for span in a['spans']) ==
+                    wire.load_spans(record, devices.index(op.operands[0])),
                     'physical load disagrees with parameter table')
         elif op.name == 'hal.command_buffer_create' and 'hefra.first' in a:
             first, count = int(a['hefra.first']), int(a['hefra.count'])
@@ -157,11 +158,11 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir):
     from ._native_kernels import _info
-    from ._native_multigpu import bind_parameters, gather_results, plan_rank_sites
+    from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
     from ._external_cuda import LinkedCudaEntry
-    order, results, kernels, sites, roots, _, buffers = _resolve(
+    order, results, kernels, sites, roots, loads, buffers = _resolve(
         hal, ctx, params.parameters, reusable_slots=True, externals=externals)
     try:
         from .. import mlir as mlir_mod
@@ -169,6 +170,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     except (ImportError, AttributeError):
         fused = False
     ranks = len(target.devices)
+    operands, evks = parameter_uses(order, sites, kernels, params, ranks)
     # NVPTX bakes the full basis into the image. Decompose on a mesh rather
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
@@ -192,7 +194,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
-                               external_images=external_indices,
+                               external_images=external_indices, evks={i: v[0] for i, v in evks.items()},
                                host_boundaries=any(isinstance(e, LinkedHostEntry) for e in externals.values()))
         use_async = not externals and async_queues is None and len(plan.init) + sum(map(len, plan.groups)) > 1024
     launches, init, infer = [], [], []
@@ -207,12 +209,12 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     vm_options, wire_options = {}, {}
     if use_async:
         packed = plain > 8 if pack_slabs is None else pack_slabs
-        views, mappings, caps = bind_parameters(order, sites, params, target, num_slots, packed)
+        views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed)
         fn = _block(_host(flow))
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
-            results, names, tile_mappings=mappings if packed and plain > 32 else None,
+            results, names, evks=evks, tile_mappings=mappings if packed and plain > 32 else None,
             external_images=external_indices, transport=target.transport)
         if ranks > 1:
             results, roots[0] = gather_results(groups, hcg, ranks, results,
@@ -248,7 +250,12 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                     append(site, False)
             else:
                 infer.append(command)
-        caps = [roots[i] for i in sorted(roots) if i >= 2]
+        # v2 keeps the logical LRU assignment but only reserves the largest
+        # projected load that actually occupies each slot.
+        caps = [0] * sum(r >= 2 for r in roots)
+        for p, slot in loads:
+            caps[slot] = max(caps[slot], wire.slot_size(params.parameters[p]))
+        params.check_capacity(max(caps, default=0))
         workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
     if roots[0] + workspace + persistent + sum(caps) > target.limits.memory_bytes:
         raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
@@ -313,7 +320,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 
-    Supply the full immutable EVK digest(s) by logical name. No key payloads,
+    Supply the full immutable EVK digest(s) by logical name. CUDA gathers only
+    each rank's live digit rows at the highest required basis (including P);
+    slot_bytes limits the projected slot, not the mounted key file. No key payloads,
     GPU driver or mounted device are needed to compile. CUDA uses reusable
     physical slots, an open-time table initializer and, when available, the
     native profile's fused pointwise compiler. ``kernel_dir`` designates the
@@ -373,7 +382,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         flow.operation.verify()
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
-        stream = to_stream(flow, ctx, width, params, None if preplan_async else num_slots, slot_bytes, hw=target.limits,
+        # CUDA checks the byte budget after EVK projection, not on logical source files.
+        stream = to_stream(flow, ctx, width, params, None if preplan_async else num_slots,
+                           None if cuda else slot_bytes, hw=target.limits,
                            force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)

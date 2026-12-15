@@ -124,8 +124,8 @@ def _stage2(cache, s1, root_digest, ctx, backend, query, fmt, ids, fuse, options
         # An installed compiler wheel need not have a checkout next to stage2/native.py.
         sdk = options.get('kernel_dir') or os.getenv('HEFRA_CUDA_KERNEL_DIR') or DEFAULT_CUDA_TARGET.parents[1] / 'runtime/cuda'
         options = dict(options, kernel_dir=Path(sdk).resolve())
-    # Replan communication and rank-local buffer hazards, even on a warm cache.
-    schema = 'benchmark-stage2-cuda-v5' if backend == 'cuda' else 'benchmark-stage2-v1'
+    # Older CUDA bundles upload whole keys instead of rank-local EVK projections.
+    schema = 'benchmark-stage2-cuda-v6' if backend == 'cuda' else 'benchmark-stage2-v1'
     key = _key(schema, root_digest, backend, query.fingerprint if query else None,
                fmt, ids, fuse, options, platform.machine(), os.getenv('HEFRA_PROFILE'),
                backend == 'cuda' and mlir.has_nvptx_codegen())
