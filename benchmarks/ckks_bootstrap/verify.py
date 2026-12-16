@@ -17,11 +17,20 @@ def vector(api, root, ref):
 def verify(api, root, row, lib, repeats, phase_timing):
     assert row['residue_format'] == api.U64
     n, level, case = row['N'], row['level'], row['case']
-    assert n in (32768, 65536) and row['input_limbs'] == [level+1]
-    assert row['security_profile'] == '128-bit-ternary' and row['qp_bits'] <= {32768: 881, 65536: 1770}[n]
+    assert row['input_limbs'] == [level+1]
+    strategy = row['suite'] == 'b46_strategy'
+    if not strategy:
+        assert n in (32768, 65536)
+        assert row['security_profile'] == '128-bit-ternary' and row['qp_bits'] <= {32768: 881, 65536: 1770}[n]
     limits = {'c2s': 1e-11, 's2c': 1e-6, 'refresh': 1e-2, 'twice': 1e-2}
-    assert 0 <= row['max_abs_error'] < limits.get(case, 1e-7)
-    if case in limits:
+    assert 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
+    if strategy:
+        count = 1
+        assert n == 8 and row['security_profile'] == 'test-only-ternary' and row['profile'] == 'strategy'
+        assert level == 0 and row['level_out'] == 2 and row['output_limbs'] == [3]
+        assert row['numerical_status'] == 'Unknown' and row['switches'] == 43 and row['pt_bytes'] > 0
+        assert row['keys'] == {'dense': 5, 'chain': 3}[case]
+    elif case in limits:
         count = 3 if case == 'twice' else 1
         assert row['suite'] == 'b45_fft' and n == 65536 and row['numerical_status'] == 'Unknown'
         assert row['profile'] == 'candidate' and row['qp_bits'] == 1767 and row['pt_bytes'] > 0
@@ -55,7 +64,7 @@ def verify(api, root, row, lib, repeats, phase_timing):
     input_bytes = api._ShardLayout(level+1, n, row['ranks']).shard_words * 8 * row['ranks']
     params = b['h2d_bytes'] - b['collective_h2d_bytes'] - input_bytes
     assert params >= 0, 'invalid H2D accounting'
-    if case in limits:
+    if strategy or case in limits:
         stats.update(pt_bytes=row['pt_bytes'], level_out=row['level_out'])
     elif case == 'evalmod':
         stats['max_coefficient_error'] = row['max_coefficient_error']

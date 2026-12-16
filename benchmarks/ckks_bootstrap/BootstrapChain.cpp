@@ -1,0 +1,86 @@
+#include "hefra/Extension.h"
+
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CommandLine.h"
+
+using namespace mlir;
+
+namespace {
+// Share prefixes only within a block: every cached result dominates its reuse.
+void chainRotations(Block &block) {
+  llvm::DenseMap<Value, llvm::SmallVector<Value, 4>> prefixes;
+  for (Operation &op : llvm::make_early_inc_range(block)) {
+    if (op.getName().getStringRef() != "fhe.rotate")
+      continue;
+    int64_t step = op.getAttrOfType<IntegerAttr>("step").getInt();
+    if (step <= 0)
+      continue;
+
+    Value source = op.getOperand(0);
+    auto &prefix = prefixes[source];
+    if (step == 1) {
+      if (prefix.empty())
+        prefix.push_back(op.getResult(0));
+      continue;
+    }
+
+    OpBuilder builder(&op);
+    while (prefix.size() < static_cast<size_t>(step)) {
+      Operation *unit = builder.clone(op);
+      unit->setOperand(0, prefix.empty() ? source : prefix.back());
+      unit->setAttr("step", builder.getI32IntegerAttr(1));
+      prefix.push_back(unit->getResult(0));
+    }
+    op.getResult(0).replaceAllUsesWith(prefix[step - 1]);
+    op.erase();
+  }
+}
+
+class BootstrapChainPass final
+    : public PassWrapper<BootstrapChainPass, OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BootstrapChainPass)
+
+  BootstrapChainPass() = default;
+  BootstrapChainPass(const BootstrapChainPass &other) : PassWrapper(other) {}
+
+  llvm::StringRef getArgument() const override {
+    return "bench-ckks-bootstrap-chain";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Share unit-step rotation chains in the dense CKKS bootstrap";
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    auto phase = module->getAttrOfType<StringAttr>("hefra.bootstrap_phase");
+    if (phase && phase.getValue() == "propose") {
+      Builder b(&getContext());
+      auto proposal = b.getDictionaryAttr({
+          b.getNamedAttr("version", b.getI64IntegerAttr(1)),
+          b.getNamedAttr("template", b.getStringAttr("dense")),
+          b.getNamedAttr("max_abs_input", b.getF64FloatAttr(1.0)),
+      });
+      module->setAttr("hefra.bootstrap_proposal", proposal);
+      return;
+    }
+    if (!phase || phase.getValue() != "rewrite") {
+      module.emitError("expected hefra.bootstrap_phase 'propose' or 'rewrite'");
+      return signalPassFailure();
+    }
+    if (chain)
+      module.walk([](Block *block) { chainRotations(*block); });
+  }
+
+private:
+  Pass::Option<bool> chain{*this, "chain", llvm::cl::init(true),
+                           llvm::cl::desc("Chain positive rotations by one")};
+};
+} // namespace
+
+HEFRA_REGISTER_PASSES(registry) { registry.add<BootstrapChainPass>(); }

@@ -1,4 +1,22 @@
-# B4.5：大环 CKKS 刷新实验
+# CKKS 刷新：策略示例与大环实验
+
+## B4.6.0：共享旋转链的 MLIR Strategy
+
+`BootstrapChain.cpp` 使用自动发现和 `HEFRA_REGISTER_PASSES`，不用修改核心注册表。`strategy_demo.py` 将同一批 N=8 的四个复数槽分别交给 `hefra-bootstrap-dense`、`bench-ckks-bootstrap-chain`。后者在隔离的 FHE 模板内以共享的 `R₁ → R₁ → R₁` 前缀替代同源的 `R₁、R₂、R₃`，保留 43 次 KeySwitch，逻辑 EVK 从 5 把减至 3 把。添加 `{chain=false}` 可关闭改写。外部策略的编译及 `.s1` 重载须显式 `allow_research=True`，但无运行期扩展、黑盒或客户端交互。
+
+```sh
+uv run --locked hefra benchmarks/ckks_bootstrap/strategy_demo.py
+# 可选：按目标 SM 分别在空目录生成部署包，先做 CPU 全槽误差检查。
+uv run --locked hefra benchmarks/ckks_bootstrap/strategy_demo.py \
+  --export-dir /tmp/b46-demo --targets targets/{1x_v100_pcie,2x_v100_pcie,2x_v100_pcie_staged}.toml
+# 部署机上先限定已获授权的空闲 GPU，然后运行：
+python3 -IS /tmp/b46-demo/verify.py --runtime-lib /path/to/libhefra_runtime.so \
+  --repeat 3 --report-json /tmp/demo-results.json
+```
+
+CPU 最大复数槽误差分别 `5.63234e-7`、`5.63311e-7`。两种电路产生的密文不同，各自对拍其 CPU 密文；**密钥更少不代表更快**。真机结果和 [B4.6.0 契约](../../docs/roadmap/boot/B4.6.0-strategy.md) 一并记录。玩具环度、公开确定性测试密钥，数值未认证。
+
+## B4.5：大环 CKKS 刷新实验
 
 `run.py --profile candidate --cases refresh` 执行 **N=65536、32768 个复数槽、非交互式完整刷新**。`twice` 在同一次调用内刷新、计算四次方、再次刷新。两个图均为 Benchmark 私有实验，不是已注册的 `BootstrapProfile`。普通 `fhe.bootstrap` 的准入未改，数值与条件状态均为 `Unknown`。本页的误差、资源和计时来自固定样本，不是证书。
 

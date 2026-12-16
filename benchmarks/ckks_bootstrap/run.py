@@ -141,9 +141,11 @@ def export(root, cache, name, target, fixture):
     case_dir.mkdir(parents=True)
     store = case_dir/'params'
     case = record['case']
-    suite = 'b45_rotation' if case in ROTATIONS else 'b45_evalmod' if case == 'evalmod' else 'b45_fft'
+    strategy = case in ('dense', 'chain')
+    suite = ('b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
+             'b45_evalmod' if case == 'evalmod' else 'b45_fft')
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
-                                 evk_content_ids=ids, param_store_dir=store, async_queues=True,
+                                 evk_content_ids=ids, param_store_dir=store, async_queues=True, allow_research=strategy,
                                  encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins')
     plan, = inspect_bundle(bundle)['plans'].values()
     status = {'Verified': 'Proven Safe', 'Unknown': 'Unknown'}[record['numerical_status']]
