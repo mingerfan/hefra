@@ -56,7 +56,9 @@ class PythonAPITest(unittest.TestCase):
         bindings.ir.DialectRegistry = mock.Mock(side_effect=[registry_a, registry_b])
         bindings.ir.Context = mock.Mock(side_effect=[context_a, context_b])
 
-        self.enterContext(mock.patch.dict(sys.modules, {"hefra._mlir": bindings}))
+        # The upstream builtin dialect is probed separately by hefra.mlir.
+        builtin = ModuleType("hefra._mlir.dialects.builtin")
+        self.enterContext(mock.patch.dict(sys.modules, {"hefra._mlir": bindings, builtin.__name__: builtin}))
         self.enterContext(mock.patch.dict(vars(hefra)))
         sys.modules.pop("hefra.mlir", None)
         load_native = self.enterContext(mock.patch.object(loader, "load_native"))
