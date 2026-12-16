@@ -4,7 +4,7 @@ import heapq
 
 from ..mlir import inspect_attr, ir
 from . import _hds
-from ._native_async_schedule import check_buffer_call
+from ._native_async_schedule import check_buffer_call, check_buffer_segments
 from ._native_communication import Collective, Transfer, TransferHazards, check_links, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
@@ -16,6 +16,13 @@ def _nat(attrs, name):
     require(name in attrs and isinstance(attrs[name], ir.IntegerAttr) and int(attrs[name]) >= 0,
             f'expected nonnegative integer {name}')
     return int(attrs[name])
+
+
+def _buffer_segments(op, ranks):
+    reads, writes, waits = op.attributes['operandSegmentSizes']
+    check_buffer_segments(reads, writes, ranks)
+    require(waits == 1 and reads + writes + 1 == len(op.operands), 'invalid buffer call segments')
+    return reads, writes
 
 
 def _command_buffer(execute, device, cb_type, slots, env, scalar):
@@ -162,8 +169,8 @@ def _to_hal(stream, queue_count):
                 _op('hal.command_buffer_finalize', [cbv])
                 env[op.result] = _op('hal.device_queue_execute', [device, wait, cbv], [fence], queue=q).result
             elif op.name == 'stream.sync_buffer_call':
-                require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
-                views = [buffer(v) for v in op.operands[:2*n]]
+                reads, writes = _buffer_segments(op, n)
+                views = [buffer(v) for v in op.operands[:reads+writes]]
                 env[op.result] = _op('hal.sync_buffer_call', [*views, env[op.operands[-1]]], [fence],
                                      site_id=a['site_id'], operandSegmentSizes=a['operandSegmentSizes']).result
             elif op.name == 'stream.resource_transfer':
@@ -256,7 +263,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
     ranks = {dev: r for r, dev in enumerate(devices)}
     if target is not None:
         require(tuple(devices.values()) == target.devices, 'device order disagrees with CUDA target')
-    n = len(devices)
+    devs = tuple(devices)
+    n = len(devs)
     writes, last_read, site_queues, commands, fills = {}, {}, {}, [], {}
     compute, pending = [0]*n, defaultdict(list)
     initialized = initialized or {}
@@ -277,8 +285,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
                 all(deps.get(key, 0) == v for key, v in transfers.items()) and
                 all(deps.get(r, 0) == v for r, v in enumerate(compute)))
 
-    def ranked_spans(op, start):
-        return tuple(_span(v, dev) for v, dev in zip(op.operands[start:start+n], devices, strict=True))
+    def ranked_spans(op, start, count=n):
+        return tuple(_span(v, devs[i % n]) for i, v in enumerate(op.operands[start:start+count]))
 
     def check_overlap(group, rank, access):
         require(not any((w or other_w) and _overlap(b, other) for b, w in access if b[0] < 2
@@ -387,8 +395,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
             last_work = op.result
         elif op.name == 'hal.sync_buffer_call':
             require(int(a['site_id']) == calls, 'missing or out-of-order buffer call site')
-            require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
-            check_buffer_call(ranked_spans(op, 0), ranked_spans(op, n), n)
+            nreads, nwrites = _buffer_segments(op, n)
+            check_buffer_call(ranked_spans(op, 0, nreads), ranked_spans(op, nreads, nwrites), n)
             w, deps = bank.consume(op.operands[-1])
             require(complete(deps), 'incomplete buffer call wait')
             calls += 1
@@ -403,7 +411,6 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
             t = hcg[ordinal]
             t.check(n, target.width)
             src, dst, wait = op.operands
-            devs = tuple(devices)
             require(a['route'].value == target.transport and _span(src, devs[t.src]) == t.send and
                     _span(dst, devs[t.dst]) == t.recv, 'transfer disagrees with HCG')
             w, deps = bank.consume(wait)

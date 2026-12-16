@@ -10,9 +10,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ._external_cuda import LinkedCudaEntry, LocalCudaCall
+from ._native_async_schedule import check_buffer_call
 from ._native_communication import (BROADCAST as _BROADCAST, GATHER as _GATHER, GATHER_LIMBS as _GATHER_LIMBS,
                                     REDUCE as _REDUCE, SCATTER, append_transfer as _transfer)
-from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _U32, _U64, _Planner, _sub,
+from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _Planner, _sub,
                                   plan_cuda_sites, slot_schedule)
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
@@ -79,6 +80,26 @@ class _Site:
     digit: int | None = None  # full-E digit producer (ModUp or its forward NTT)
 
 
+def _host_ports(logical, site):
+    """Recover whole arena bindings before assigning any rank-local layout."""
+    if not site.impl.v3:
+        types = (site.impl.port_type,)
+        require(logical.length(types[0]) == site.size, 'invalid buffer host port span')
+        return types, types, ((0, logical.fmt, site.src, site.size),), ((0, logical.fmt, site.dst, site.size),)
+
+    def ports(args):
+        for port in args:
+            require((_info(port.type) or {}).get('kind') in ('rns.ct', 'rns.pt') and
+                    port.offset % logical.width == 0 and port.size == logical.length(port.type),
+                    'invalid buffer host port span')
+        return tuple(p.type for p in args), tuple((0, logical.fmt, p.offset, p.size) for p in args)
+
+    inputs, reads = ports(site.inputs)
+    outputs, writes = ports(site.outputs)
+    check_buffer_call(reads, writes, 1)  # shrinking must not conceal a logical output alias
+    return inputs, outputs, reads, writes
+
+
 def _analyze(logical, kernels, sites, inputs, results, g):
     """Recover SSA edges before shrinking spans. Stream.pack gives whole-value
     reads/writes and closed lifetimes, so the last writer of each original
@@ -91,9 +112,7 @@ def _analyze(logical, kernels, sites, inputs, results, g):
     for i, site in enumerate(sites):
         if isinstance(site, HostSite):
             op, route = site, None
-            ins = outs = (site.impl.port_type,)
-            require(logical.length(ins[0]) == site.size, 'invalid buffer host port span')
-            reads, writes = ((0, logical.fmt, site.src, site.size),), ((0, logical.fmt, site.dst, site.size),)
+            ins, outs, reads, writes = _host_ports(logical, site)
         else:
             ordinal, *_, bindings = site
             require(0 <= ordinal < len(kernels), 'unknown logical CUDA kernel ordinal')
@@ -166,7 +185,7 @@ class _Rank(_Planner):
     def local_span(self, span, ty, external):
         rows = len(self.basis(ty))
         info = _info(ty)
-        if info['kind'] == 'rns.ct' and external:
+        if rows and external and info['kind'] in ('rns.ct', 'rns.pt'):
             rows = _ceil(len(self.logical.basis(ty)), self.g)
         n = rows * self.row * info.get('ncomp', 1)
         return _sub(span, 0, n) if n else (*span[:3], 0)
@@ -428,6 +447,8 @@ def _plaintext_tiles(nodes, logical, g, views, mappings, start):
     for s in nodes:
         if s.op.name != 'rns.encode_ckks' or s.route != 'coeff':
             continue
+        # A borrowed PT (even a repeated, non-first operand) must remain
+        # materialized in arena 0. Never redirect its definition into a tile.
         users = uses[s.defs[0]]
         if len(users) != 1 or users[0].op.name != 'rns.pt_unpack':
             continue
@@ -490,19 +511,26 @@ def _local_external(s, site, entry, image, ranks, host_defs, cmds):
 
 
 def _buffer_call(s, ranks, external, commands):
-    """Physical spans must agree with the compact cyclic site descriptor."""
-    site, ty = s.op, s.inputs[0]
-    site.src_padded, site.dst_padded = s.uses[0] in external, s.defs[0] in external
-    reads, writes = [], []
-    for p in ranks:
-        local = p.basis(ty)
-        require(local == p.logical.basis(ty)[p.rank::p.g], 'unsupported non-cyclic buffer call layout')
-        src = p.local_span(s.reads[0], ty, site.src_padded)
-        dst = p.local_span(s.writes[0], ty, site.dst_padded)
-        # The public gather consumes only valid rows; padding is never exported.
-        reads.append(src if local else (*src[:3], 0))
-        writes.append(dst if local else (*dst[:3], 0))
-    commands.append(('buffer_call', site.index, tuple(reads), tuple(writes)))
+    """Emit one call with independent port-major cyclic layouts in each direction."""
+    site = s.op
+    src_pad = tuple(u in external for u in s.uses)
+    dst_pad = tuple(d in external for d in s.defs)
+    if site.impl.v3:
+        for port, padded in zip((*site.inputs, *site.outputs), (*src_pad, *dst_pad), strict=True):
+            port.padded = padded
+    else:
+        site.src_padded, site.dst_padded = src_pad[0], dst_pad[0]
+
+    def expand(types, spans, padding):
+        for ty, span, padded in zip(types, spans, padding, strict=True):
+            basis = ranks[0].logical.basis(ty)
+            for p in ranks:
+                require(p.basis(ty) == basis[p.rank::p.g], 'unsupported non-cyclic buffer call layout')
+                yield p.local_span(span, ty, padded)
+
+    reads = tuple(expand(s.inputs, s.reads, src_pad))
+    writes = tuple(expand(s.outputs, s.writes, dst_pad))
+    commands.append(('buffer_call', site.index, reads, writes))
 
 
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
@@ -517,6 +545,7 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     length); this function does not schedule loads or completion edges.
     """
     require(type(G) is int and 1 <= G <= 64, 'expected 1..64 CUDA ranks')
+    logical = _Planner(ctx, width, v3=True)
     if G == 1:
         # Same specialized NVPTX/static kernel selection as the v2 planner,
         # but with rank-0 slab subviews and the static schedule capacity.
@@ -536,9 +565,12 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         groups = []
         for site in sites:
             if isinstance(site, HostSite):
-                fmt = _U32 if width == 4 else _U64
-                groups.append([('buffer_call', site.index, ((0, fmt, site.src, site.size),),
-                                ((0, fmt, site.dst, site.size),))])
+                _, _, reads, writes = _host_ports(logical, site)
+                if site.impl.v3:
+                    # No sharding: both public and internal values are compact.
+                    for port in (*site.inputs, *site.outputs):
+                        port.padded = False
+                groups.append([('buffer_call', site.index, reads, writes)])
             else:
                 groups.append([('launch', 0, x) for x in next(launches)])
         return (groups,
@@ -547,7 +579,6 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     images = dict(external_images or {})
     require(images.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)},
             'invalid ranked external CUDA image mapping')
-    logical = _Planner(ctx, width, v3=True)
     nodes, external = _analyze(logical, kernels, sites, input_spans, result_spans, G)
     gathers, reserved = _pair_gathers(nodes, logical) if G == 2 and transport == 'p2p' else ({}, 0)
     tiles, skip, exports = {}, set(), {}
