@@ -7,6 +7,7 @@
 #include "staging.h"
 #include "hefra_rt/rns_kernels.h"
 #include "hefra_rt/vm.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -1299,10 +1300,9 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
                        send_bytes, recv_bytes, fmt, fmt, nullptr});
   }
   if (c.moduli) {
-    const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
     for (uint32_t l = 0; l < c.limbs; ++l) {
       auto q = c.moduli[l];
-      require(q > 2 && (q & 1) && q < limit, "invalid collective modulus");
+      require(fits_rns_profile(q, fmt), "invalid collective modulus");
       g.moduli.push_back(q);
     }
   }

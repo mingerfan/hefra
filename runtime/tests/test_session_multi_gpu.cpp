@@ -204,7 +204,7 @@ struct Layout {
     return (rank + start) * bytes();
   }
   uint64_t prime(unsigned limb) const {
-    if (width == 4) return limb ? 1004535809 : 998244353;
+    if (width == 4) return limb ? 4267442177ULL : 998244353; // second row needs a 33-bit sum
     return limb ? (UINT64_C(1) << 58) - 57 : (UINT64_C(1) << 59) - 55;
   }
   uint64_t seed(unsigned rank) const { return (width == 8 ? UINT64_C(1) << 34 : 0) + 13 * rank + 7; }
@@ -795,7 +795,7 @@ void wire_tests(const Bytes &elf) {
     bad(multi, why);
   };
   const size_t q = header + 2 * group_bytes + group;
-  for (uint64_t x : {UINT64_C(1) << 30, (UINT64_C(1) << 30) + 1, UINT64_C(22), UINT64_C(2), UINT64_C(1)})
+  for (uint64_t x : {UINT64_C(1) << 32, (UINT64_C(1) << 32) + 1, UINT64_C(22), UINT64_C(2), UINT64_C(1)})
     corrupt(q + 8, x, 8, "accepted invalid u32 modulus"); // second limb, not just q[0]
   corrupt(header + group + 8, 4, 8, "accepted noncanonical non-root broadcast send offset");
   corrupt(header + group, 1, 4, "accepted noncanonical non-root broadcast send resource");

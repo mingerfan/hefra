@@ -3,7 +3,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ._native_math import require
+from ._native_math import modulus_limit, require
 
 BROADCAST, GATHER, REDUCE, GATHER_LIMBS, TRANSFER, SCATTER = range(1, 7)
 
@@ -61,7 +61,7 @@ def collective(index, record, ranks, width):
         q, mask = extra
         require(not root and 0 < q < limbs <= 128 and n <= 65536 and len(mods) == limbs and 0 < mask < 1 << ranks,
                 'invalid reduce_scatter_mod shape or contributors')
-        limit = 1 << (30 if width == 4 else 60)
+        limit = modulus_limit(width)
         require(all(2 < m < limit and m % 2 for m in mods), 'invalid reduce_scatter_mod modulus')
     else:
         require(not extra and 0 <= root < ranks, 'invalid collective root')

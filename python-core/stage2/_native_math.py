@@ -42,11 +42,15 @@ def root(n, q):
     return pow(g, (q-1)//(2*n), q)
 
 
-def validate_basis(n, basis, word_bytes):
+def modulus_limit(word_bytes):
     require(type(word_bytes) is int and word_bytes in (4, 8), 'expected u32 or u64 residues')
+    return 1 << (32 if word_bytes == 4 else 60)
+
+
+def validate_basis(n, basis, word_bytes):
+    limit = modulus_limit(word_bytes)
     require(basis and len(set(basis)) == len(basis), 'expected distinct ordered primes')
     for q in basis:
-        limit = 1 << (30 if word_bytes == 4 else 60)
         require(type(q) is int and 2 < q < limit, 'modulus outside physical profile')
         root(n, q)
 
