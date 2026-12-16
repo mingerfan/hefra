@@ -541,11 +541,15 @@ class _Fhe:
             info = _ct_info(ct) if ct is not None else {'ctx': 'ctx0', 'keyset': 'ks0'}
             types = [_encoded('ct', info['ctx'], keyset=info['keyset'])]
         else:
-            types = [_port(t, trace.slots) for t in result_types]
-        if not types or any((inspect_type(t) or {}).get('kind') != 'fhe.ct' for t in types):
-            raise TypeError('custom_call results must be ciphertexts')
+            # At a call boundary Plaintext is already encoded. The raw slot
+            # tensor spelling is reserved for function arguments/const_raw.
+            types = [_encoded('pt') if t is Plaintext else _port(t, trace.slots) for t in result_types]
+        kinds = [(inspect_type(t) or {}).get('kind') for t in types]
+        if not kinds or not set(kinds) <= {'fhe.ct', 'fhe.pt'}:
+            raise TypeError('custom_call results must be ciphertexts or encoded plaintexts')
         attrs = dict(callee=ir.FlatSymbolRefAttr.get(callee), **_params(params))
-        return _pack(map(Ciphertext, _op('custom_call', operands, types, attrs).results))
+        results = _op('custom_call', operands, types, attrs).results
+        return _pack(Ciphertext(v) if k == 'fhe.ct' else Plaintext(v) for v, k in zip(results, kinds, strict=True))
 
 
 fhe = _Fhe()

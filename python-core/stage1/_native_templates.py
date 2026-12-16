@@ -8,6 +8,7 @@ from ..mlir import ir, passmanager
 from ._native_contracts import RnsTemplate, _basis_attr, logical_data
 from ._native_data import CryptoContext, Stage1Error, require
 from ._native_mlir import attr, info, unpack
+from ._native_island import inline_planned_islands
 
 
 _ID = 'hefra.template_id'
@@ -68,18 +69,28 @@ def function_layout(module, custom_calls=None):
     return fn, declarations
 
 
-def _evk(operand, requirement, context, cache):
-    t = info(operand.type)
-    kind, basis = requirement.kind, tuple(t['basis'])
-    require(t['kind'] == 'rns.ct' and context.ordered_P and basis in context.basis_at_level, 'invalid custom EVK source')
-    active = list(context.active_digits(basis))
-    bp = _basis_attr((*basis, *context.ordered_P))
+def _logical_evk(t, kind, step, context):
+    basis = tuple(t['basis'])
+    require(t['kind'] in ('fhe.ct', 'rns.ct') and context.ordered_P and basis in context.basis_at_level,
+            'invalid custom EVK source')
     if kind == 'relin':
         g, src, dst = None, 's^2', 's'
     else:
-        g = 2*context.N-1 if kind == 'conj' else pow(5, requirement.step % (context.N//2), 2*context.N)
+        g = 2*context.N-1 if kind == 'conj' else pow(5, step % (context.N//2), 2*context.N)
         src, dst = 's', 'inv_sigma_s'
     key = t['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+    return dict(ctx=t['ctx'], keyset=t['keyset'], key_name=key, kind=kind, galois_elt=g,
+                basis=basis + context.ordered_P, active_digits=list(context.active_digits(basis)),
+                src=src, dst=dst, dir=src+'->'+dst)
+
+
+def _evk(operand, requirement, context, cache):
+    t = info(operand.type)
+    require(t['kind'] == 'rns.ct', 'invalid custom EVK source')
+    kind = requirement.kind
+    desc = _logical_evk(t, kind, requirement.step, context)
+    bp, active = _basis_attr(desc['basis']), desc['active_digits']
+    key, g, src, dst = (desc[k] for k in ('key_name', 'galois_elt', 'src', 'dst'))
     ctx, ks = (ir.FlatSymbolRefAttr.get(t[k]) for k in ('ctx', 'keyset'))
     g_field = '' if g is None else f'galois_elt={g}, '
     ty = ir.Type.parse(f'!rns.evk<ctx={ctx}, keyset={ks}, kind={kind}, {g_field}src="{src}", dst="{dst}", '
@@ -136,6 +147,7 @@ def finish_templates(module, context, custom_calls):
         attrs = module.operation.attributes
         require('rns.crypto_context' in attrs and CryptoContext.from_dict(unpack(attrs['rns.crypto_context'])) == context,
                 'converted module crypto context mismatch')
+        inline_planned_islands(module, context)
         fn, declarations = function_layout(module, custom_calls)
         evks = {}
         block = fn.regions[0].blocks[0]

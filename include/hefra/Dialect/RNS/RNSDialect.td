@@ -113,6 +113,6 @@ def RNS_EvkRefOp : RNS_Op<"evk_ref", (ins StrAttr:$key_name, StrAttr:$kind,
 
 def RNS_OpaqueCallOp : RNS_Op<"opaque_call", (ins Variadic<AnyTypeOf<[RNS_Ct, RNS_Pt, RNS_Evk]>>:$args,
   StrAttr:$callee, StrAttr:$contract_sha256, OptionalAttr<DictionaryAttr>:$params),
-  (outs Variadic<RNS_Ct>:$outputs)>;
+  (outs Variadic<AnyTypeOf<[RNS_Ct, RNS_Pt]>>:$outputs)>;
 
 #endif // HEFRA_DIALECT_RNS_TD

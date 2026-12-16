@@ -20,10 +20,12 @@ from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, verify_fhe_crypto_contract
 from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
-                                NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
+                                NumericalTransfer, InputRule, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
 from ._native_data import (CryptoContext, NumericWarning, PrimeCatalog, Profile, Stage1Error, _ENCODER,
                            _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
+from ._native_island import has_island
 from ._native_mlir import info, unpack
+from ._native_planned import serialize_planned_artifact, verify_planned_artifact, verify_stage1_artifact
 from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
 from ._native_templates import finish_templates
 
@@ -45,7 +47,10 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
         # Rational basis hops are valid mathematical FHE/RNS IR, but M0 has
         # execution kernels only for one- and two-prime drops. Never silently
         # publish a projection for a transition which introduces a prime.
-        for view in _function(module, custom_calls).regions[0].blocks[0].operations:
+        # V2 mixed entries come first; finish_templates proves the island's
+        # converted signature and inlines the checked body before Gate 1B.
+        fn = module.body.operations[0] if has_island(module) else _function(module, custom_calls)
+        for view in fn.regions[0].blocks[0].operations:
             op = view.operation
             if op.name == 'fhe.rescale_next':
                 src = set(context.basis_at_level[info(op.operands[0].type)['level']])
@@ -68,7 +73,7 @@ def _publish(artifact, root, allow_research, hit):
                     os.link(blob, dest/path.name/blob.name)
             else:
                 shutil.copyfile(path, dest/path.name)
-        verified = verify_rns_artifact(dest, allow_research=allow_research)
+        verified = verify_stage1_artifact(dest, allow_research=allow_research)
         dest.rename(root)
         return replace(verified, root=root, cache_hit=hit)
 
@@ -96,12 +101,21 @@ def _native_identity():
 
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
-                   host_pipeline=None, racy_window_ns=2_000_000_000):
+                   host_pipeline=None, racy_window_ns=2_000_000_000, preserve_fhe=False, prelower_neg=False):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
-    must be on the same filesystem for zero-payload-read publication.
+    must be on the same filesystem for hard-linked publication. The default
+    v1 RNS handoff retains stat-only reload. preserve_fhe=True freezes planned
+    v2 bytecode before target selection; prelower_neg=True additionally makes
+    the first negation a typed, verified native RNS island. V2 reload checks
+    raw content and repeats Gate 1A; nonlinear recipes and Route A are not yet
+    portable at that boundary.
     """
+    require(type(preserve_fhe) is bool and type(prelower_neg) is bool and (preserve_fhe or not prelower_neg),
+            'preserve_fhe and prelower_neg must be boolean; prelower_neg requires preserve_fhe=True')
+    verify = verify_planned_artifact if preserve_fhe else verify_rns_artifact
+    planning_version = ('planned-v2-neg' if prelower_neg else 'planned-v2') if preserve_fhe else 'native-v1'
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -163,6 +177,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
+            if preserve_fhe:
+                require(not fingerprints, 'planned artifacts do not support nonlinear recipes')
+                require(all(c.route == 'B' for c in calls), 'planned artifacts do not support Route A templates')
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
                 build, extensions = _native_identity()
@@ -178,13 +195,13 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                      output_budget=profile.manifest(), orchestration_contract=host,
                                      parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
                                      basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
-                                     rel_tol=profile.rel_tol, rn64_version='1', planning_version='native-v1', analysis_version='native-v1',
+                                     rel_tol=profile.rel_tol, rn64_version='1', planning_version=planning_version, analysis_version='native-v1',
                                      encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
                                      custom_calls=[rec['fingerprint'] for rec in contracts],
                                      passes=[dict(name=p, options={}) for p in extra_passes], extensions=extensions, hefra_build_id=build)
                     dest = cache_dir/'stage1'/key
                     if dest.exists():
-                        cached = verify_rns_artifact(dest, allow_research=allow_research)
+                        cached = verify(dest, allow_research=allow_research)
                         require(cached.manifest['cache_key'] == key, 'cached artifact key mismatch')
                         return _publish(cached, root, allow_research, hit=True)
                 try:
@@ -199,15 +216,18 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 _run(module, pipeline)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes)
-            convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research)
+            if not preserve_fhe:
+                convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research)
+            serialize = serialize_planned_artifact if preserve_fhe else serialize_stage1_artifact
+            options = dict(prelower_neg=prelower_neg) if preserve_fhe else {}
             try:
-                result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
-                                                   raw_sources=raw, staged=store, input_names=names, input_records=records,
-                                                   recipes=fingerprints, custom_contracts=contracts, host_pipeline=host,
-                                                   allow_research=allow_research, cache_key=key)
+                result = serialize(module, dest, context=ctx, profile=profile, analysis=analysis, raw_sources=raw,
+                                   staged=store, input_names=names, input_records=records, recipes=fingerprints,
+                                   custom_contracts=contracts, host_pipeline=host, allow_research=allow_research,
+                                   cache_key=key, **options)
             except OSError:
                 if cache_dir is None or not dest.is_dir():
                     raise
-                result = verify_rns_artifact(dest, allow_research=allow_research)
+                result = verify(dest, allow_research=allow_research)
                 require(result.manifest['cache_key'] == key, 'concurrent publication key mismatch')
         return result if cache_dir is None else _publish(result, root, allow_research, hit=False)
