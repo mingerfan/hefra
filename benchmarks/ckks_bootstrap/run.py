@@ -160,12 +160,14 @@ def export(root, cache, name, target, fixture, *, placement=None):
     store = case_dir/'params'
     case = record['case']
     strategy = case in ('dense', 'chain')
-    suite = ('b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
+    matrix = record['profile'] == 'keyswitch'
+    suite = ('b462_ks' if matrix else 'b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
              'b45_evalmod' if case == 'evalmod' else 'b45_fft')
     placement = placement or dict(parameter_residency='streaming')
     start = perf_counter()
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
-                                 evk_content_ids=ids, param_store_dir=store, async_queues=True, allow_research=strategy,
+                                 evk_content_ids=ids, param_store_dir=store, async_queues=True,
+                                 allow_research=strategy or matrix,
                                  encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins',
                                  **placement)
     compile_s = perf_counter()-start
@@ -173,7 +175,7 @@ def export(root, cache, name, target, fixture, *, placement=None):
     status = {'Verified': 'Proven Safe', 'Unknown': 'Unknown'}[record['numerical_status']]
     assert plan['vm_format'] == 'HVM1' and plan['metadata']['numerical_status'] == status
     scopes = {p['scope'] for p in plan['param_index']['entries']}
-    assert scopes == ({'evk'} if case in ROTATIONS else {'evk', 'raw'})
+    assert scopes == ({'evk'} if case in ROTATIONS or matrix and not record['pt_bytes'] else {'evk', 'raw'})
     row = publish_wire(root, bundle, store, mounts, FMT)
     row.update(record, suite=suite,
                name=f'{name}_{target.stem}', residue_format=FMT, placement=placement, cuda_compile_s=compile_s,

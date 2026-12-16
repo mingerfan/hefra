@@ -184,7 +184,7 @@ def fourth_scale(ctx):
     return s
 
 
-def lower_graph(ctx, case, profile):
+def lower_graph(ctx, case, profile, *, switches=None):
     """Check both real FHE boundaries, before binding the lifts and public PTs."""
     from hefra.mlir import ir
     from hefra.stage1 import DEFAULT_CUSTOM_CALLS, convert_fhe_to_rns, verify_fhe_crypto_contract
@@ -236,13 +236,26 @@ def lower_graph(ctx, case, profile):
         fn.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get(
             [a.type for a in block.arguments], [y.type for y in outputs]))
         assert module.operation.verify()
-        analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds)
-        convert_fhe_to_rns(module, ctx, analysis, profile=profile)
+        keys = None
+        if switches is not None:
+            from hefra.cache import canonical_json
+            from hefra.stage1._native_keyswitch_plan import plan_keyswitches
+            from hefra.stage1._native_keyswitch_strategy import candidates
+            from hefra.stage1.native import _native_identity
+            if case != 'refresh':
+                raise ValueError('only a single lifted refresh supports the large-ring strategy probe')
+            passes, _ = candidates(switches, 'compact', True)
+            implementation = sha256(canonical_json(_native_identity())).hexdigest()
+            keys = plan_keyswitches(module, ctx, DEFAULT_CUSTOM_CALLS, None, profile, passes=passes,
+                                    implementation=implementation, allow_research=True)
+        analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, keyswitches=keys,
+                                              allow_research=keys is not None)
+        convert_fhe_to_rns(module, ctx, analysis, profile=profile, keyswitches=keys, allow_research=keys is not None)
         assert module.operation.verify()
-        return module, values, analysis
+        return (module, values, analysis) if keys is None else (module, values, analysis, keys)
 
 
-def compile_probe(work, ctx, case):
+def compile_probe(work, ctx, case, *, switches=None):
     from hefra.mlir import create_context, ir
     from hefra.stage1 import Profile, scale_from_bits, serialize_stage1_artifact, verify_rns_artifact
     from hefra.stage1._native_bootstrap import _lift
@@ -251,7 +264,7 @@ def compile_probe(work, ctx, case):
     profile = Profile(bottom_scale=WORK, drift_band=9.1)
     lift, twice = case != 's2c', case == 'twice'
     with create_context(), ir.Location.unknown():
-        module, values, analysis = lower_graph(ctx, case, profile)
+        module, values, analysis, *planned = lower_graph(ctx, case, profile, switches=switches)
         fn = module.body.operations[0]
         block = fn.regions[0].blocks[0]
         with ir.InsertionPoint(block.operations[0]):
@@ -264,7 +277,8 @@ def compile_probe(work, ctx, case):
                                        f'domain=ntt, scale={WORK:.17e}:f64>')
                 raw = block.add_argument(bottom, ir.Location.unknown())
                 top = block.arguments[0]
-                top.replace_all_uses_with(_lift(raw, top.type))
+                raised = _lift(raw, top.type)
+                top.replace_all_uses_with(raised)
                 block.erase_argument(0)
         if twice:
             # The only source of the second raised argument is the first
@@ -282,10 +296,21 @@ def compile_probe(work, ctx, case):
         # for the new boundary (in particular not the integer carries).
         analysis = replace(analysis, conclusion='Unknown', conditional_conclusion='Unknown',
                            diagnostic='%x: experimental circuit accuracy is not certified')
-        serialize_stage1_artifact(module, work/'fft.s1', context=ctx, profile=profile, analysis=analysis,
+        options = {}
+        if planned:
+            # The old CT argument #0 is now the first ct_pack (the lift).
+            # There is exactly one new CT definition, the bottom-level input.
+            # Gate 1B independently checks the sources in the finished graph.
+            keys, = planned
+            assert not twice and lift and len(block.arguments) == 1 and block.arguments[0] == raw
+            assert next(v.operation.result for v in block.operations if v.operation.name == 'rns.ct_pack') == raised
+            sites = tuple(replace(s, requirement=replace(s.requirement, source_value_id=s.requirement.source_value_id+1))
+                          for s in keys.sites)
+            options = dict(keyswitches=replace(keys, sites=sites), evk_storage='compact', allow_research=True)
+        serialize_stage1_artifact(module, work/'fft.s1', context=ctx, profile=profile, analysis=analysis, **options,
                                   raw_sources=sources, input_names=['x'], recipes=[], custom_contracts=[],
                                   input_records=[dict(max_abs_bound=1., error=profile.E_init)])
-    a = verify_rns_artifact(work/'fft.s1')
+    a = verify_rns_artifact(work/'fft.s1', allow_research=switches is not None)
     m = a.manifest
     assert m['numerical_status'] == m['conditional_status'] == 'Unknown'
     assert not (m['recipes'] or m['raw_blobs'] or m['imports'] or m['research'])
@@ -330,13 +355,13 @@ def lifted_phase(client, ctx, x):
     return list(ckks._centered(phase, wide.primes, N))
 
 
-def run(work, cache, case, root=None, targets=(), *, placement=None):
+def run(work, cache, case, root=None, targets=(), *, placement=None, switches=None):
     from hefra.hw import NativeHwQuery
     from hefra.stage1 import scale_from_bits
     from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
     ctx = context(N, 'candidate')
     start = perf_counter()
-    a = compile_probe(work, ctx, case)
+    a = compile_probe(work, ctx, case, switches=switches)
     s1 = perf_counter()-start
     m = a.manifest
     src, = m['interface']['inputs']
@@ -347,7 +372,8 @@ def run(work, cache, case, root=None, targets=(), *, placement=None):
         start = perf_counter()
         ids, mounts = client.provision_evks(m['evks'], cache/'evk', workers=1)
         provision = perf_counter()-start
-        assert len(ids) == len(mounts) == (10 if case in ('refresh', 'twice') else 8)
+        assert len(ids) == len(mounts) == len({e['key_name'] for e in m['evks']})
+        assert switches is not None or len(ids) == (10 if case in ('refresh', 'twice') else 8)
         start = perf_counter()
         store = work/'params'
         # The double graph exceeds the portable 8 GiB CPU plan. Declare a
@@ -355,7 +381,7 @@ def run(work, cache, case, root=None, targets=(), *, placement=None):
         cpu = ['cpu', 'cpu', ['llvm-cpu'], 0, 'unprofiled', [12 << 30, 1, 1, None]]
         target = NativeHwQuery(json.dumps([1, [cpu], [], [], [], [], []]))
         bundle = compile_stage2_cpu(a.root, work/'fft.hefra', residue_format=FMT, evk_content_ids=ids,
-                                    hw_query=target, param_store_dir=store)
+                                    hw_query=target, param_store_dir=store, allow_research=switches is not None)
         cpu_compile = perf_counter()-start
         rng = np.random.default_rng(41)
         slots = rng.uniform(-.5, .5, SLOTS)+1j*rng.uniform(-.5, .5, SLOTS)
@@ -404,6 +430,10 @@ def run(work, cache, case, root=None, targets=(), *, placement=None):
             error = max(errors)
             report.update(max_slot_error=error, output_errors=errors,
                           rms=float(np.sqrt(np.mean(abs(y-expected[-1])**2))))
+        if switches is not None:
+            from benchmarks.ckks_bootstrap.ks_matrix import describe
+            policy = 'compact' if switches == ['hefra-ks-fixed'] else switches[0].split('{')[0].rsplit('-', 1)[-1]
+            report.update(profile='keyswitch', keyswitch=describe(a, policy))
         report['max_abs_error'] = error
         print(json.dumps(report, allow_nan=False), flush=True)
         if not error < {'c2s': 1e-11, 's2c': 1e-6, 'refresh': 1e-2, 'twice': 1e-2}[case]:

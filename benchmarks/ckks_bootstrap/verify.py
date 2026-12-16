@@ -15,17 +15,54 @@ def vector(api, root, ref):
     return array('Q', data)
 
 
+def _matrix(row):
+    case, n, counts = row['case'], row['N'], row['keyswitch']
+    assert row['profile'] == 'keyswitch' and counts['policy'] in (
+        'full', 'compact', 'digits', 'bytes', 'moddown', 'reuse', 'hoist', 'adaptive')
+    assert 0 < counts['live_mod_up'] <= counts['live_digits'] == sum(counts['digit_histogram'])
+    assert counts['live_digits'] <= counts['planned_digits'] and 0 < counts['schemes'] <= row['keys']
+    tolerance = 1e-5
+    if case == 'refresh':
+        tolerance = 1e-2
+        assert n == 65536 and row['security_profile'] == '128-bit-ternary' and row['qp_bits'] == 1767
+        assert row['input_limbs'] == [1] and row['output_limbs'] == [3] and row['switches'] == 177
+        assert row['numerical_status'] == 'Unknown' and row['pt_bytes'] == 3604480000
+    elif case in ('low', 'mixed'):
+        tolerance = 1e-7
+        assert n == 65536 and row['security_profile'] == '128-bit-ternary' and row['qp_bits'] == 1709
+        assert row['input_limbs'] == ([6] if case == 'low' else [24])
+        assert row['output_limbs'] == ([6] if case == 'low' else [2, 2, 6, 6, 6])
+        assert row['switches'] == (1 if case == 'low' else 8) and row['pt_bytes'] == 0
+    else:
+        assert case in ('dense', 'chain', 'double', 'radix2') and n == (1024 if case == 'radix2' else 8)
+        assert row['security_profile'] == 'test-only-ternary' and row['numerical_status'] == 'Unknown'
+        assert row['output_limbs'] == ([3] if case in ('dense', 'chain') else [3, 1, 2])
+        assert row['input_limbs'] == [1] and row['pt_bytes'] > 0
+    assert counts['fixed'] or row['numerical_status'] == 'Unknown'
+    if 'coverage' in counts:
+        keys = counts['coverage']
+        assert len(keys) == row['keys'] and sum(k['references'] for k in keys.values()) == row['switches']
+        assert sum((k['q']+k['p'])*len(k['digits'])*16*n for k in keys.values()) == row['evk_bytes']
+    assert len(row['output_errors']) == len(row['output_limbs']) == len(row['output_scale_bits'])
+    assert 0 <= min(row['output_errors']) <= max(row['output_errors']) == row['max_abs_error'] < tolerance
+    return len(row['output_limbs'])
+
+
 def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
     assert row['residue_format'] == api.U64
     n, level, case = row['N'], row['level'], row['case']
-    assert row['input_limbs'] == [level+1]
+    matrix = row['suite'] == 'b462_ks'
+    assert matrix or row['input_limbs'] == [level+1]
+    limbs, = row['input_limbs']
     strategy = row['suite'] == 'b46_strategy'
-    if not strategy:
+    if not strategy and not matrix:
         assert n in (32768, 65536)
         assert row['security_profile'] == '128-bit-ternary' and row['qp_bits'] <= {32768: 881, 65536: 1770}[n]
     limits = {'c2s': 1e-11, 's2c': 1e-6, 'refresh': 1e-2, 'twice': 1e-2}
-    assert 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
-    if strategy:
+    assert matrix or 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
+    if matrix:
+        count = _matrix(row)
+    elif strategy:
         count = 1
         assert n == 8 and row['security_profile'] == 'test-only-ternary' and row['profile'] == 'strategy'
         assert level == 0 and row['level_out'] == 2 and row['output_limbs'] == [3]
@@ -54,7 +91,7 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         assert row['keys'] == count and row['output_limbs'] == ([1]*count if count > 1 else [level+1])
     x = vector(api, root, row['input'])
     expected = [vector(api, root, ref) for ref in row['expected']]
-    assert len(x) == 2*n*(level+1) and len(expected) == count
+    assert len(x) == 2*n*limbs and len(expected) == count
     assert [len(y) for y in expected] == [2*n*k for k in row['output_limbs']]
     if __package__:
         from . import placement
@@ -81,10 +118,15 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
     # Subtract padded inputs and HOST_STAGED copies. Parameter traffic
     # includes any PT/coefficient slabs in addition to EVK.
     b = stats['steady_bytes']
-    input_bytes = api._ShardLayout(level+1, n, row['ranks']).shard_words * 8 * row['ranks']
+    input_bytes = api._ShardLayout(limbs, n, row['ranks']).shard_words * 8 * row['ranks']
     params = b['h2d_bytes'] - b['collective_h2d_bytes'] - input_bytes
     assert params == stats['steady_parameter_bytes'] >= 0, 'invalid H2D accounting'
-    if strategy or case in limits:
+    if matrix:
+        work = row['keyswitch']
+        histogram = work['digit_histogram']
+        owners = [sum(histogram[i::row['ranks']]) for i in range(row['ranks'])]
+        stats.update(pt_bytes=row['pt_bytes'], keyswitch=work, owner_digits=owners)
+    elif strategy or case in limits:
         stats.update(pt_bytes=row['pt_bytes'], level_out=row['level_out'])
     elif case == 'evalmod':
         stats['max_coefficient_error'] = row['max_coefficient_error']

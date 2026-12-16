@@ -83,4 +83,11 @@ private:
 };
 } // namespace
 
-HEFRA_REGISTER_PASSES(registry) { registry.add<BootstrapChainPass>(); }
+namespace HEFRA_EXT_NAMESPACE {
+void addKeySwitchPasses(hefra::ext::detail::PassRegistrar &registry);
+}
+
+HEFRA_REGISTER_PASSES(registry) {
+  registry.add<BootstrapChainPass>();
+  HEFRA_EXT_NAMESPACE::addKeySwitchPasses(registry);
+}
