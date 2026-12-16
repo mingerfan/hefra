@@ -47,9 +47,20 @@ int main(int argc, char **argv) try {
     const auto start = Clock::now();
     ensure(argc >= 3 && std::string(argv[1]) == "--research", "usage: run --research FIXTURE MODEL PLAN ORDINAL SHA256 REPEATS");
     std::string mode = "--unsafe-performance-only", profile = "q50-fixed45", dataset = "grid";
+#ifdef HEFRA_R20_SUPEROPT
+    // Our runner controls graph capture, not the application's whole-net switch.
+    setenv("POSEIDON_S2C_CUDA_GRAPH", "0", 1);
+    poseidon::benchmark::s2c_first::apply_default_optimizations();
+    poseidon::gpu::reload_opt_flags();
+#endif
     configure_resnet20_levels(mode);
-    ensure(entry_q == 30 && removed_q_prime == 8 && conv_merged_masks, "expected the Q49 merged-mask chain");
     ReluFixture relu(argv[2]);
+#ifdef HEFRA_R20_SUPEROPT
+    ensure(entry_q == 24 && chain_total_q == 43 && relu.p.size() == 22 && conv_merged_masks,
+           "expected the Q43/P22 Superopt fixture");
+#else
+    ensure(entry_q == 30 && removed_q_prime == 8 && conv_merged_masks, "expected the Q49 merged-mask chain");
+#endif
     const auto image = load_application_network_fixture(0);
     std::cout << "SETUP load_weights_input_reference_ms=" << elapsed(start) << std::endl;
     auto phase = Clock::now();
@@ -72,7 +83,18 @@ int main(int argc, char **argv) try {
         check_logits(s, warm, image, 0);
         warm = CT{};
 #ifndef CAPTURE_ONLY
-        run_comparison(net, s, image, argc, argv);
+        // For a new fixture the client can export and approve a matching
+        // model after seeing PORTS, without regenerating the test keys.
+        if (argc == 4 && std::string(argv[3]) == "--approval-stdin") {
+            std::cout << "Waiting for trusted MODEL PLAN ORDINAL SHA256 REPEATS" << std::endl;
+            std::array<std::string, 5> spec;
+            for (auto &field : spec) ensure(bool(std::cin >> field), "expected approved test arguments");
+            char *live[]{argv[0], argv[1], argv[2], spec[0].data(), spec[1].data(), spec[2].data(),
+                         spec[3].data(), spec[4].data()};
+            run_comparison(net, s, image, std::size(live), live);
+        } else {
+            run_comparison(net, s, image, argc, argv);
+        }
 #endif
         return 0;
     });

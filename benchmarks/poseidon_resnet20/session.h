@@ -7,6 +7,9 @@
 #include <charconv>
 #include <cstring>
 #include <string_view>
+#ifdef HEFRA_R20_SUPEROPT
+#include "graphs.h"
+#endif
 
 namespace {
 void check_status(const HefraStatus &s) { ensure(s.code == HEFRA_STATUS_OK, s.message); }
@@ -34,14 +37,17 @@ struct Adapter {
     Network &net;
     CUcontext primary{};
     DeviceVector<uint32_t> powers;
-    size_t calls = 0;
+    size_t calls = 0, launches = 0;
     std::map<std::string, double> ms;
+#ifdef HEFRA_R20_SUPEROPT
+    LayerGraphs *graphs = nullptr;
+#endif
 
     explicit Adapter(Network &n) : net(n) {
         ensure(cuCtxGetCurrent(&primary) == CUDA_SUCCESS && primary, "no primary CUDA context");
         const auto &context = net.context();
         auto *tables = context.crt_context()->small_ntt_tables();
-        std::array<uint32_t, 31> exponents{};
+        Words exponents(n.layers.front().inputs.front().q_count);
         for (size_t j = 0; j < exponents.size(); ++j)
             exponents[j] = exponent(context.parameters_literal()->q().at(j).value(), tables[j].get_root());
         powers.allocate(exponents.size(), 0);
@@ -69,7 +75,7 @@ struct Adapter {
         return b;
     }
     void convert(uint32_t *to, const uint32_t *from, unsigned limbs, bool into_poseidon) const {
-        ensure(limbs && limbs <= 31, "unsupported limb count");
+        ensure(limbs && limbs <= powers.size(), "unsupported limb count");
         gpu_check_cuda(poseidon_bridge::convert(to, from, limbs*degree, limbs*degree, 16, limbs,
                        powers.data(), into_poseidon, gpu_execution_stream()), "convert NTT coordinates");
     }
@@ -86,6 +92,13 @@ struct Adapter {
                ctx.ring_degree == degree && ctx.rank_count == 1 && ctx.dtype == HEFRA_DTYPE_U32 && ctx.get_shard,
                "unexpected layer, target or arity");
         auto dst = port(ctx, args, true, 0, l.output);
+        // The boundary kernels run on the replay stream but outside capture.
+        // Even when two invocations happen to reuse an arena address, import
+        // every operand anew; in particular the residual uses both VM edges.
+        auto store = [&](const CT &y) {
+            check_ct(y, l.output);
+            convert(static_cast<uint32_t *>(dst.data), y.fields_[0].data(), l.output.q_count, false);
+        };
         Patches in;
         for (unsigned i = 0; i < ctx.input_count; ++i) {
             const auto &m = l.inputs[i];
@@ -93,15 +106,28 @@ struct Adapter {
             auto a = uintptr_t(src.data), b = uintptr_t(dst.data);
             ensure(a < b ? b-a >= 2*src.component_stride_bytes : a-b >= 2*dst.component_stride_bytes,
                    "overlapping imported buffers");
+#ifdef HEFRA_R20_SUPEROPT
+            if (graphs) {
+                auto &x = *graphs->at(calls).inputs.at(i);
+                check_ct(x, m);
+                convert(x.fields_[0].data(), static_cast<const uint32_t *>(src.data), m.q_count, true);
+                continue;
+            }
+#endif
             auto x = std::make_shared<CT>(CT::allocate_single_device(degree, m.q_count, 2, 0));
             x->meta = m;
             convert(x->fields_[0].data(), static_cast<const uint32_t *>(src.data), m.q_count, true);
             in.push_back(std::move(x));
         }
-        auto y = l.kind == "stem" ? net.run_stem(in) : net.evaluate(l.kind, l.index, std::move(*in[0]),
-                                                       in.size() == 2 ? std::move(*in[1]) : CT{});
-        check_ct(y, l.output);
-        convert(static_cast<uint32_t *>(dst.data), y.fields_[0].data(), l.output.q_count, false);
+#ifdef HEFRA_R20_SUPEROPT
+        if (graphs) {
+            store(graphs->at(calls).replay.launch());
+            ++launches;
+            return;
+        }
+#endif
+        store(l.kind == "stem" ? net.run_stem(in) : net.evaluate(l.kind, l.index, std::move(*in[0]),
+                                                       in.size() == 2 ? std::move(*in[1]) : CT{}));
     }
     // Single test Session, one non-concurrent caller. Restore the calling
     // thread's context and drain all borrowed-buffer work even on failure.
@@ -155,7 +181,7 @@ struct Views {
     ~Views() { for (auto *ref : inputs) if (ref) hefra_vm_ref_release(ref); }
     void prepare(Adapter &a, const Patches &patches) {
         for (unsigned i = 0; i < input_count; ++i) {
-            int64_t shape = 2*31*degree;
+            int64_t shape = 2 * a.net.layers.front().inputs.at(i).q_count * degree;
             HefraHostBufferView view{};
             inputs[i] = hefra_vm_alloc_host_view(HEFRA_DTYPE_U32, 1, &shape, &view);
             ensure(inputs[i] && view.is_writable && view.byte_length == 4*uint64_t(shape), "bad input allocation");
@@ -184,6 +210,13 @@ void run_comparison(Network &net, const BaselineSession &s, const ApplicationNet
         ensure(r.ec == std::errc{} && r.ptr == hex.data()+2, "invalid approved digest");
         hex.remove_prefix(2);
     }
+#ifdef HEFRA_R20_SUPEROPT
+    LayerGraphs bank;
+    bank.prepare(net, s);
+    constexpr int modes = 2, warmups = 2;
+#else
+    constexpr int modes = 1, warmups = 1;
+#endif
     Adapter adapter(net);
     if (auto *error = hefra_register_buffer_fn_v3(symbol, Adapter::invoke, HEFRA_DTYPE_U32, &adapter))
         throw std::runtime_error(error);
@@ -215,7 +248,7 @@ void run_comparison(Network &net, const BaselineSession &s, const ApplicationNet
         Views refs;
         refs.prepare(adapter, patches);
         std::cout << "SETUP image=" << id << " prepare_inputs_ms=" << elapsed(start) << std::endl;
-        for (int pass = -1; pass < repeats; ++pass) {
+        for (int pass = -warmups; pass < repeats; ++pass) {
             sync_gpu();
             auto t = Clock::now();
             auto direct = net.forward(patches);
@@ -224,31 +257,44 @@ void run_comparison(Network &net, const BaselineSession &s, const ApplicationNet
             Adapter::check_ct(direct, net.layers.back().output);
             Words expected(2*3*degree);
             adapter.download(direct, expected.data());
-            adapter.calls = 0;
-            adapter.ms.clear();
-            HefraVmRef *result{};
-            HefraHostCallArgs args{nullptr, 0, refs.inputs.data(), input_count + 1, nullptr, 0, &result, 1};
-            t = Clock::now();
-            auto status = hefra_session_invoke(session, ordinal, &args);
-            const double invoke_ms = elapsed(t);
-            std::unique_ptr<HefraVmRef, decltype(&hefra_vm_ref_release)> out(result, hefra_vm_ref_release);
-            if (status.code != HEFRA_STATUS_OK) std::cerr << "completed calls=" << adapter.calls << '\n';
-            check_status(status);
-            HefraHostBufferView v{};
-            ensure(adapter.calls == 66 && hefra_vm_inspect_host_view(result, &v) && v.dtype == HEFRA_DTYPE_U32 &&
-                   v.byte_length == expected.size()*4 && !std::memcmp(v.data, expected.data(), v.byte_length),
-                   "Hefra output differs from direct Poseidon ciphertext");
-            // Exact equality above means one post-timing decrypt checks both outputs.
+            // Alternate AB/BA with the same model, Session, keys and host views.
+            for (int r = 0; r < modes; ++r) {
+                const bool graph = modes == 2 && ((pass + warmups + r + id) % 2);
+#ifdef HEFRA_R20_SUPEROPT
+                adapter.graphs = graph ? &bank : nullptr;
+#endif
+                adapter.calls = adapter.launches = 0;
+                adapter.ms.clear();
+                HefraVmRef *result{};
+                HefraHostCallArgs args{nullptr, 0, refs.inputs.data(), input_count + 1, nullptr, 0, &result, 1};
+                t = Clock::now();
+                auto status = hefra_session_invoke(session, ordinal, &args);
+                const double invoke_ms = elapsed(t);
+                std::unique_ptr<HefraVmRef, decltype(&hefra_vm_ref_release)> out(result, hefra_vm_ref_release);
+                if (status.code != HEFRA_STATUS_OK) std::cerr << "completed calls=" << adapter.calls << '\n';
+                check_status(status);
+                HefraHostBufferView v{};
+                ensure(adapter.calls == 66 && adapter.launches == (graph ? 66u : 0u) &&
+                       hefra_vm_inspect_host_view(result, &v) && v.dtype == HEFRA_DTYPE_U32 &&
+                       v.byte_length == expected.size()*4 && !std::memcmp(v.data, expected.data(), v.byte_length),
+                       "Hefra output differs from direct Poseidon ciphertext");
+                std::cout << (pass < 0 ? "WARMUP" : "SAMPLE") << " image=" << id << " pass=" << pass
+                          << " direct_ms=" << direct_ms << " hefra_ms=" << invoke_ms << " calls=" << adapter.calls
+                          << " graphs=" << adapter.launches;
+                for (auto &[kind, ms] : adapter.ms) std::cout << ' ' << kind << "_ms=" << ms;
+                std::cout << " exact_rns=true" << std::endl;
+            }
+            // All outputs were byte-identical. Decrypt once outside both timers.
             check_logits(s, direct, id ? other : image, id);
-            std::cout << (pass < 0 ? "WARMUP" : "SAMPLE") << " image=" << id << " pass=" << pass
-                      << " direct_ms=" << direct_ms << " hefra_ms=" << invoke_ms << " calls=" << adapter.calls;
-            for (auto &[kind, ms] : adapter.ms) std::cout << ' ' << kind << "_ms=" << ms;
-            std::cout << " exact_rns=true" << std::endl;
         }
     }
     HefraSessionInspection inspection{};
     check_status(hefra_session_inspect_full(session, &inspection));
-    ensure(inspection.stats.invocations_completed == unsigned(2*(repeats+1)), "unexpected invocation count");
+    const uint64_t invokes = 2 * modes * (repeats + warmups);
+    ensure(inspection.stats.invocations_completed == invokes &&
+           inspection.h2d_bytes == invokes*input_count*2*degree*4*net.layers.front().inputs.front().q_count &&
+           inspection.d2h_bytes == invokes*2*degree*4*net.layers.back().output.q_count,
+           "unexpected invocation or transfer count");
     std::cout << "TOTAL invocations=" << inspection.stats.invocations_completed
               << " h2d_bytes=" << inspection.h2d_bytes << " d2h_bytes=" << inspection.d2h_bytes
               << " arena_bytes=" << inspection.stats.arena_bytes << std::endl;

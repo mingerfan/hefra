@@ -1,4 +1,4 @@
-"""Compile the CIFAR-10 Q49 Poseidon application as 66 checked Hefra v3 calls."""
+"""Compile the CIFAR-10 Q49 or Superopt Q43 network as 66 checked Hefra v3 calls."""
 import argparse
 from collections import Counter
 from hashlib import sha256
@@ -12,35 +12,43 @@ Q = (4255252481, 4255645697, 4258922497, 4260364289, 4261675009, 4264427521, 426
      1051721729, 1052508161, 1053818881, 1054212097, 1055260673, 1056178177, 1056440321,
      1060765697, 1062469633, 1062862849, 1064697857, 1065484289, 1068236801, 1070727169,
      1071513601, 1073479681, 2135162881)
+# Q25 prefix of FHE_GPU_Agent be4bc9f's relu_precision_fixture_q43.txt.
+Q_SUPEROPT = Q[:8] + (4215144449, 4216455169, 4216717313, 4217241601, 4221566977, 4222222337,
+                      4224188417, 4224581633, 4230086657, 4231004161, 4233756673, 4237557761,
+                      4238737409, 270794753, 272760833, 4235591681, 2135162881)
 SYMBOL = 'bench_poseidon_resnet20_layer'
 COUNT = dict(stem=1, conv=18, boot=18, relu=19, residual=9, head=1)
-# (input Q counts, output Q count). Residual includes the two Option A shortcuts.
-LAYERS = dict(stem=((31,)*27, 30), conv=((8,), 6), boot=((6,), 30), relu=((30,), 8),
-              residual=((6, 8), 6), head=((8,), 3))
 
 
-def compile_network(root, target):
+def compile_network(root, target, superopt=False):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import (CryptoContext, CustomCall, CustomContract, CustomRegistry, InputRule,
                               OutputRule, compile_stage1)
     from hefra.stage2 import SyncHostFunction, compile_stage2_cuda, inspect_bundle
 
-    ctx = CryptoContext(65536, Q, (4293918721, 4291952641), tuple(Q[:i] for i in range(2, 32)),
-                        (Q,), 'single', 'test-only-ternary')
-    # The real ReLU tail does not yield exactly 2**40. Do not silently
-    # relabel a ciphertext. This scale propagates to Conv, add and the head.
+    basis = Q_SUPEROPT if superopt else Q
+    top = len(basis)
+    refresh = top - 1
+    ctx = CryptoContext(65536, basis, (4293918721, 4291952641), tuple(basis[:i] for i in range(2, top+1)),
+                        (basis,), 'single', 'test-only-ternary')
+    # Use exact binary64 scales from the direct PORTS diagnostic. Never
+    # round a ReLU result to its nearest power of two at the boundary.
+    low = float.fromhex('0x1.000000000370dp+40' if superopt else '0x1.ffffffffe7d5ap+39')
+
     def scale(q):
-        return float(2**40) if q >= 30 else float.fromhex('0x1.ffffffffe7d5ap+39')
+        return float(2**40) if q >= refresh else low
 
     contracts = {}
-    for kind, (inputs, out) in LAYERS.items():
+    layers = dict(stem=((top,)*27, refresh), conv=((8,), 6), boot=((6,), refresh), relu=((refresh,), 8),
+                  residual=((6, 8), 6), head=((8,), 3))
+    for kind, (inputs, out) in layers.items():
         contracts[kind] = CustomContract(f'bench.resnet20.{kind}@1', ('ct2',)*len(inputs),
             (OutputRule.exact(out-2, scale(out)),), input_rules=tuple(InputRule.exact(q-2, scale(q)) for q in inputs))
 
     def layer(kind, i, *args):
         return fhe.custom_call(contracts[kind].semantic_id, *args, params={'index': i})
 
-    port = '!fhe.ct<ctx=@ctx0, keyset=@ks0, ncomp=2, level=29, scale=1099511627776.0 : f64>'
+    port = f'!fhe.ct<ctx=@ctx0, keyset=@ks0, ncomp=2, level={top-2}, scale=1099511627776.0 : f64>'
 
     @fhe_func(logN=16, input_types=[port]*27, input_bounds={f'x{i}': 1. for i in range(27)})
     def resnet20(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13,
@@ -91,12 +99,14 @@ def compile_network(root, target):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--target', type=Path, default=Path('targets/1x_v100_pcie.toml'))
+    parser.add_argument('--target', type=Path)
+    parser.add_argument('--superopt', action='store_true', help='Q43/P22, default target 1x A800')
     parser.add_argument('--export', type=Path, help='write the model and IR to a new directory')
     args = parser.parse_args()
+    target = args.target or Path('targets/1x_a800_pcie.toml' if args.superopt else 'targets/1x_v100_pcie.toml')
     if args.export:
         args.export.mkdir(parents=True)
-        compile_network(args.export, args.target)
+        compile_network(args.export, target, args.superopt)
     else:
         with TemporaryDirectory() as tmp:
-            compile_network(Path(tmp), args.target)
+            compile_network(Path(tmp), target, args.superopt)

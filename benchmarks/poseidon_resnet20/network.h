@@ -1,10 +1,13 @@
 #pragma once
 // Reuse the upstream S2C-first application primitives and its per-level key
-// setup (poseidon b3754929). They live in a library-like translation unit.
+// setup (Poseidon b3754929 or FHE_GPU_Agent be4bc9f/gpu_api).
 // We do NOT call ContinuousNetwork::run or use its trace/RuntimePlan path.
 #define POSEIDON_S2C_FIRST_RESNET20_LIBRARY
 #define POSEIDON_S2C_FIRST_ENABLE_TIMING
 #include <bootstrap_network_precision.cpp>
+#ifdef HEFRA_R20_SUPEROPT
+#include <default_optimizations.h>
+#endif
 #include <bit>
 #include <chrono>
 #include <iomanip>
@@ -37,7 +40,7 @@ struct Layer {
     GpuCiphertextMeta output;
 };
 
-// Single-device Q49, degree-22 S2C-first Boot. Each layer consumes and
+// Single-device Q49 or Q43, degree-22 S2C-first Boot. Each layer consumes and
 // produces actual ciphertexts. Plaintexts/keys are prepared once, not the
 // activations. Only the trusted test client below encrypts and decrypts.
 class Network {
@@ -102,7 +105,19 @@ public:
             if (f.blocks[i].option_a_shortcut)
                 shortcut[i] = std::make_unique<Conv>(s.metadata, &s.eval, &empty, Conv::InputEncryptor{}, resolve);
         }
-        s.replay.set_relinearize_callback([this](const CT &x, CT &out) { keys.relinearize(x, out); });
+        auto relin = [this](const CT &x, CT &out) { keys.relinearize(x, out); };
+#ifdef HEFRA_R20_SUPEROPT
+        stem.plain_batch_enabled = head.plain_batch_enabled = true;
+        for (auto &c : shortcut) if (c) c->plain_batch_enabled = true;
+        s.replay.set_relinearize_callback(relin,
+            [this](const CT &x, CT &out) { keys.relinearize_rescale_x2(x, out); },
+            [this](const CT &x, CT &out, bool twice) { keys.relinearize_rescale_x1(x, out, twice); },
+            [this](const CT &x, const CT &y, uint32_t drop, CT &a, CT &b) {
+                return keys.relinearize_rescale_pair(x, y, drop, a, b);
+            });
+#else
+        s.replay.set_relinearize_callback(relin);
+#endif
     }
     ~Network() { s.replay.clear_relinearize_callback(); }
     const auto &context() const { return s.metadata.ctx; }
@@ -163,7 +178,10 @@ public:
 
     // Direct GPU baseline and capture of exact port metadata, independent of
     // the Hefra SSA graph. The latter supplies both residual operands itself.
-    CT forward(const Patches &patches, bool capture = false) {
+    // An optional observer copies encrypted layer inputs for graph preparation
+    // outside a Session. It is never called during a measured forward.
+    using Observer = std::function<void(size_t, const CT &, const CT &)>;
+    CT forward(const Patches &patches, bool capture = false, const Observer &observe = {}) {
         s.replay.reset_moddrop_stats();
         s.replay.set_basis_preparation_checks(capture);
         auto x = capture ? initial(stem, model, true) : run_stem(patches);
@@ -176,7 +194,9 @@ public:
             for (auto &ct : first_input) first.inputs.push_back(ct->meta);
             layers.push_back(std::move(first));
         }
+        size_t site = 1;
         auto step = [&](const std::string &kind, int i, CT skip = {}) {
+            if (observe) observe(site++, x, skip);
             Layer l{kind, i, {x.meta}, {}};
             if (!skip.empty()) l.inputs.push_back(skip.meta);
             x = evaluate(kind, i, std::move(x), std::move(skip), capture);
