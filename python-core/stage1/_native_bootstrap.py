@@ -1,8 +1,8 @@
-"""Closed, test-only full-slot CKKS refresh recipe, expanded on native MLIR.
+"""Test-only full-slot CKKS refresh templates, expanded on native MLIR.
 
 A private typed call freezes the boundary during outer planning. No client
 callback, user-supplied decomposition or `verified` attribute is accepted.
-At conversion the compiler regenerates the body, lowers ordinary FHE ops with
+At conversion the compiler replays the frozen body, lowers ordinary FHE ops with
 its normal passes, binds the lifted input and public PTs, and inlines it.
 """
 import cmath
@@ -14,7 +14,7 @@ import struct
 
 from ..mlir import ir, passmanager
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, _basis_attr
-from ._native_data import positive, require
+from ._native_data import feasible, positive, require, scale_from_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_ntt import ntt
 from .nonlinear import DEFAULT_RECIPES, digest
@@ -83,43 +83,51 @@ class BootstrapProfile:
         require(ctx.security_profile == 'test-only-ternary' and ctx.N == 2*self.slots,
                 'bootstrap reference profile requires test-only-ternary and full packing')
         levels = ctx.basis_at_level
-        require(ctx.catalog == 'single' and len(levels[0]) == 1,
-                'UNSAT: bootstrap needs a nested single-prime catalog')
-        require(type(target) is int and 1 <= target <= len(levels)-1-self.depth,
-                'UNSAT: bootstrap target_level exceeds available working depth')
-        require(ctx.ordered_P and math.prod(ctx.ordered_P) > max(map(math.prod, ctx.digit_partition)),
-                'UNSAT: bootstrap requires auxiliary P larger than each key-switch digit')
+        feasible(ctx.catalog == 'single' and len(levels[0]) == 1,
+                 'bootstrap needs a nested single-prime catalog')
+        feasible(type(target) is int and 1 <= target <= len(levels)-1-self.depth,
+                 'bootstrap target_level exceeds available working depth')
+        feasible(ctx.ordered_P and math.prod(ctx.ordered_P) > max(map(math.prod, ctx.digit_partition)),
+                 'bootstrap requires auxiliary P larger than each key-switch digit')
         require(port.get('kind') in ('fhe.ct', 'rns.ct') and port['ctx'] == 'ctx0' and port['ncomp'] == 2 and
                 (port.get('level') == 0 if port['kind'] == 'fhe.ct' else
                  port['domain'] == 'ntt' and tuple(port['basis']) == levels[0]),
                 'bootstrap requires a two-component level 0 ciphertext')
         scale = positive(port['scale'])
-        require(scale <= levels[0][0]/256, 'UNSAT: insufficient bootstrap input headroom')
+        feasible(scale <= levels[0][0]/256, 'insufficient bootstrap input headroom')
         # Narrow reference parameters: the tiny C2S weights lose precision at
         # low scales, and repeated squaring amplifies even small scale drift.
         if self.transform == 'dense':
-            require(levels[0][0].bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
-                    all(abs(math.log2(b[-1])-49) < 1e-6 for b in levels[1:]),
-                    'UNSAT: bootstrap reference needs a 58-bit bottom, 49-bit drops and working scale')
+            feasible(levels[0][0].bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
+                     all(abs(math.log2(b[-1])-49) < 1e-6 for b in levels[1:]),
+                     'bootstrap reference needs a 58-bit bottom, 49-bit drops and working scale')
         else:
             # Only the refresh segment runs at high precision. Lower levels
             # are reserved for the caller, including any final projection.
             work = len(levels)-1-self.depth
-            require(levels[0][0].bit_length() == 60 and abs(math.log2(scale)-51) <= .01 and
-                    all(abs(math.log2(b[-1]) - (51 if i <= work else 59)) < 1e-6
-                        for i, b in enumerate(levels[1:], 1)),
-                    'UNSAT: radix2 bootstrap needs 60-bit bottom, 51-bit work and 59-bit refresh primes')
+            feasible(levels[0][0].bit_length() == 60 and abs(math.log2(scale)-51) <= .01 and
+                     all(abs(math.log2(b[-1]) - (51 if i <= work else 59)) < 1e-6
+                         for i, b in enumerate(levels[1:], 1)),
+                     'radix2 bootstrap needs 60-bit bottom, 51-bit work and 59-bit refresh primes')
 
 
 @dataclass(frozen=True)
 class BootstrapSite:
     profile: BootstrapProfile
     target: int
+    plan: object = None
 
     @classmethod
     def from_declaration(cls, attrs, profile):
+        from ._native_bootstrap_plan import BootstrapBindings
         if _PROFILE not in attrs:
             return None
+        if type(profile) is BootstrapBindings:
+            site = profile.resolve(unpack(attrs['sym_name']))
+            require(set(attrs) == {'sym_name', 'sym_visibility', 'function_type', _PROFILE, _TARGET} and
+                    attrs['sym_visibility'] == attr('private') and attrs[_TARGET] == attr(site.target) and
+                    attrs[_PROFILE] == attr(digest(site.plan.manifest())), 'bootstrap planned signature mismatch')
+            return site
         require(type(profile) is BootstrapProfile and
                 set(attrs) == {'sym_name', 'sym_visibility', 'function_type', _PROFILE, _TARGET} and
                 unpack(attrs['sym_visibility']) == 'private' and unpack(attrs[_PROFILE]) == digest(profile.fingerprint()),
@@ -127,18 +135,30 @@ class BootstrapSite:
         return cls(profile, unpack(attrs[_TARGET]))
 
     def emit(self, fn, symbol, x, ctx, numeric):
-        result = self.result_type(x.type, ctx, numeric)
+        if self.plan is None:
+            result = self.result_type(x.type, ctx, numeric)
+        else:
+            # The frozen schedule was extracted from the returned SSA value.
+            # Gate 1A will replay the body independently against this signature.
+            level, bits, ncomp = self.plan.schedule[-1]
+            result = ct_type(keyset=self.plan.keyset, level=level, scale=scale_from_bits(bits), ncomp=ncomp)
         sig = ir.FunctionType.get([x.type], [result])
         fields = {'sym_name': attr(symbol), 'sym_visibility': attr('private'), 'function_type': ir.TypeAttr.get(sig),
-                  _PROFILE: attr(digest(self.profile.fingerprint())), _TARGET: attr(self.target)}
+                  _PROFILE: attr(digest(self.plan.manifest() if self.plan else self.profile.fingerprint())),
+                  _TARGET: attr(self.target)}
         ir.Operation.create('func.func', regions=1, attributes=fields, ip=ir.InsertionPoint(fn))
         return ir.Operation.create('func.call', operands=[x], results=[result],
                                    attributes={'callee': ir.FlatSymbolRefAttr.get(symbol)}).result
 
+    def body(self, ctx, numeric, port):
+        if self.plan is not None:
+            return self.plan.materialize(port, ctx, numeric)
+        return _body(self, ctx, numeric, port)
+
     def result_type(self, ty, ctx, numeric):
         # Infer the boundary from the same native arithmetic used to lower it,
         # not a guessed steady scale or an independent depth/scale simulator.
-        module, _ = _body(self, ctx, numeric, info(ty) or {})
+        module, _ = self.body(ctx, numeric, info(ty) or {})
         block = module.body.operations[0].regions[0].blocks[0]
         return block.operations[-1].operands[0].type
 
@@ -146,7 +166,7 @@ class BootstrapSite:
         require(sources is not None and len(op.operands) == len(op.results) == 1,
                 'bootstrap lowering requires one ciphertext and a plaintext source table')
         x = op.operands[0]
-        module, literals = _body(self, ctx, numeric, info(x.type) or {})
+        module, literals = self.body(ctx, numeric, info(x.type) or {})
         passmanager.PassManager.parse('builtin.module(hefra-convert-fhe-to-rns)').run(module.operation)
         block = module.body.operations[0].regions[0].blocks[0]
         *body, ret = [v.operation for v in block.operations]
@@ -181,7 +201,7 @@ def _body(site, ctx, numeric, port):
     literals = {}
 
     def plain(name, x, slots, scale):
-        require(math.log2(scale) >= numeric.b_min, 'UNSAT: bootstrap plaintext scale below b_min')
+        feasible(math.log2(scale) >= numeric.b_min, 'bootstrap plaintext scale below b_min')
         pt = pt_type(level=info(x.type)['level'], scale=scale)
         key = pt, slots
         if key not in literals:
@@ -241,7 +261,7 @@ def _body(site, ctx, numeric, port):
         if target is not None:
             # Real arithmetic, not a metadata retag: raise precision before
             # the angle doublings, then return to the caller's scale band.
-            pt_scale = (pt_scale * target) / t['scale']
+            pt_scale = plan.solve(x, target)
         acc = None
         for step, diagonal in _butterfly_diagonals(bp.slots, half, factor, inverse):
             v = plan.emit('rotate', [x], step=step) if step else x

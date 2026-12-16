@@ -95,7 +95,7 @@ class CustomContract:
     def infer(self, operands, context):
         """Freeze FHE ports, or replay the same contract on converted RNS ports."""
         from ..mlir import ir
-        from ._native_data import require, positive
+        from ._native_data import feasible, require, positive
         from ._native_mlir import ct_type, info
 
         operands = tuple(operands)
@@ -124,7 +124,7 @@ class CustomContract:
             for rule in self.outputs:
                 p, src = ports[rule.input_index], levels[rule.input_index]
                 dst, scale = src - rule.levels, p['scale']
-                require(dst >= 0, 'UNSAT: custom contract exhausts the level chain')
+                feasible(dst >= 0, 'custom contract exhausts the level chain')
                 if rule.level_rule == 'project':
                     require(set(ls[dst]) < set(ls[src]), 'custom contract projection needs a strict subset')
                 elif rule.level_rule == 'rescale':

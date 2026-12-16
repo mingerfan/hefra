@@ -6,9 +6,11 @@ then disappears. Never publish this intermediate calling convention.
 """
 from ..mlir import ir, passmanager
 from ._native_bootstrap import BootstrapSite
+from ._native_bootstrap_plan import BootstrapBindings, PLAN_BINDING
 from ._native_contracts import RnsTemplate, _basis_attr, logical_data
 from ._native_data import CryptoContext, Stage1Error, require
 from ._native_mlir import attr, info, unpack
+from .nonlinear import digest
 
 
 _ID = 'hefra.template_id'
@@ -62,13 +64,17 @@ def function_layout(module, custom_calls=None, bootstrap_profile=None):
             require(type(params) is dict and logical_data(params), 'invalid custom call parameters')
         declarations[symbol] = op, call
     require(fn is not None, 'missing defined Stage 1 function')
-    used = set()
+    used, boot_sites = set(), []
     for view in fn.regions[0].blocks[0].operations:
         op = view.operation
         if op.name == 'func.call':
             symbol = ir.FlatSymbolRefAttr(op.attributes['callee']).value
             require(symbol in declarations and set(op.attributes) == {'callee'}, 'unexpected Stage 1 func.call')
             used.add(symbol)
+            if isinstance(declarations[symbol][1], BootstrapSite):
+                boot_sites.append(symbol)
+    if type(bootstrap_profile) is BootstrapBindings:
+        require(boot_sites == [p.symbol for p in bootstrap_profile.plans], 'bootstrap site order or use mismatch')
     require(used == declarations.keys(), 'unreferenced private template declaration')
     return fn, declarations
 
@@ -186,6 +192,8 @@ def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, p
             # only after Gate 1A, using actual expansions, not source counts.
             prior = unpack(attrs['hefra.recipes']) if 'hefra.recipes' in attrs else []
             attrs['hefra.recipes'] = attr(prior + expanded)
+            if type(bootstrap_profile) is BootstrapBindings:
+                attrs[PLAN_BINDING] = attr(digest([p.manifest() for p in bootstrap_profile.plans]))
         function_layout(module)  # No temporary symbols or calls in public bytecode.
         try:
             passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)').run(module.operation)

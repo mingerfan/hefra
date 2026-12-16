@@ -20,6 +20,8 @@ import tempfile
 from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES
+from ._native_bootstrap_plan import PLAN_BINDING
+from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
 from ._native_contracts import CustomContract, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
@@ -111,7 +113,7 @@ def _check_metadata(m):
     require(_fields(m, ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
                         'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
                         'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status',
-                        'stat_index_sha256')) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
+                        'stat_index_sha256'), ('bootstrap',)) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
     require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
     ctx = CryptoContext.from_dict(m['crypto_context'])
     ctx.security_check()
@@ -232,7 +234,95 @@ def _function(module):
     return ops[0].operation
 
 
-def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
+def _bootstrap_record(fn, plans):
+    # Fingerprint the final SSA (including operand edges and PT references),
+    # not the module: its handoff digest in turn binds this record.
+    asm = fn.get_asm(print_generic_op_form=True, enable_debug_info=False)
+    return dict(plans=plans, expansion_sha256=_sha(asm.encode()))
+
+
+def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
+    lifts = [i for i, op in enumerate(ops) if op.name == 'rns.mod_raise']
+    if lifts:
+        require(manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown',
+                'uncertified centered lift cannot certify accuracy')
+    if 'bootstrap' not in manifest:  # B4.1 lifts and pre-strategy v1 artifacts
+        return
+    record = manifest['bootstrap']
+    plans = record['plans']
+    recipes = [r for r in manifest['recipes'] if r['recipe_id'] in BOOTSTRAP_RECIPES]
+    require(type(plans) is list and plans and len(plans) == len(recipes) and len(lifts) == 2*len(plans) and
+            _same(record, _bootstrap_record(fn, plans)), 'bootstrap expansion binding mismatch')
+    end, seen = 0, set()
+    levels = ctx.basis_at_level
+    for i, (plan, recipe) in enumerate(zip(plans, recipes, strict=True)):
+        require(_fields(plan, ('site_id', 'proposal', 'context_id', 'keyset', 'target_level', 'input_scale_bits',
+                               'schedule', 'key_requirements', 'strategy_sha256', 'constants_sha256',
+                               'decomposition_sha256')) and plan['context_id'] == ctx.context_id and
+                _digest(plan['constants_sha256']) and _digest(plan['decomposition_sha256']) and
+                logical_id(plan['site_id']) and plan['site_id'] not in seen and
+                _same(plan['proposal'], plans[0]['proposal']), 'invalid bootstrap plan')
+        seen.add(plan['site_id'])
+        p = BootstrapProposal(**plan['proposal'])
+        check_strategy(p.strategy, allow_research)
+        contract = p.contract(ctx)
+        expected = contract.profile.fingerprint()
+        require(plan['strategy_sha256'] == contract.fingerprint(recipe) and
+                all(expected[k] == recipe[k] for k in expected if k != 'coefficients_sha256'),
+                'bootstrap strategy fingerprint mismatch')
+        start = lifts[2*i]-2
+        require(start >= end and lifts[2*i+1] == start+5 and
+                [op.name for op in ops[start:start+8]] == ['rns.ct_unpack'] +
+                ['rns.intt', 'rns.mod_raise', 'rns.ntt']*2 + ['rns.ct_pack'], 'invalid bootstrap lift')
+        unpack_ct, *parts, pack = ops[start:start+8]
+        for j in range(2):
+            inv, lift, fwd = parts[3*j:3*j+3]
+            require(inv.operands[0] == unpack_ct.results[j] and lift.operands[0] == inv.result and
+                    fwd.operands[0] == lift.result and pack.operands[j] == fwd.result, 'bootstrap lift wiring mismatch')
+        src = unpack_ct.operands[0]
+        t = info(src.type)
+        contract.profile.check(ctx, t, plan['target_level'])
+        require(t['keyset'] == plan['keyset'] and scale_bits(t['scale']) == plan['input_scale_bits'],
+                'bootstrap plan input mismatch')
+        if p.input_level:
+            require(isinstance(src, ir.OpResult) and src.owner.operation.name == 'rns.ct_pack',
+                    'missing bootstrap pre-raise projection')
+            origin = None
+            for j, part in enumerate(src.owner.operands):
+                drop = part.owner.operation
+                require(drop.name == 'rns.drop_limbs' and drop.operands[0].owner.operation.name == 'rns.ct_unpack',
+                        'missing bootstrap pre-raise drop')
+                unpacked = drop.operands[0].owner
+                original = unpacked.operands[0]
+                require((origin is None or origin == original) and drop.operands[0] == unpacked.results[j] and
+                        tuple(ports[original]['basis']) == levels[p.input_level] and
+                        ports[original]['keyset'] == plan['keyset'] and ports[original]['ncomp'] == 2 and
+                        ports[original]['scale_bits'] == plan['input_scale_bits'], 'bootstrap pre-raise projection mismatch')
+                origin = original
+
+        def state(v):
+            port = ports[v]
+            require(port['keyset'] == plan['keyset'], 'bootstrap changed keyset')
+            return levels.index(tuple(port['basis'])), port['scale_bits'], port['ncomp']
+        require(state(pack.result) == (len(levels)-1, plan['input_scale_bits'], 2), 'bootstrap raised type mismatch')
+        end = start+8
+        schedule, keys = [], []
+        while end < len(ops) and len(schedule) < len(plan['schedule']):
+            op = ops[end]
+            end += 1
+            if op.name == 'rns.ct_pack':
+                schedule.append(state(op.result))
+            elif op.name == 'rns.evk_ref':
+                key = ports[op.result]
+                require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
+                work = tuple(key['basis'][:-len(ctx.ordered_P)])
+                keys.append((key['evk_kind'], key['galois_elt'], levels.index(work)))
+        require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
+                _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
+                'bootstrap RNS schedule or key requirements mismatch')
+
+
+def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None):
     # Replay the registered C++ dialect verifiers before inspecting any assumed
     # operand arities or properties. C++ does not have the disk manifest.
     try:
@@ -241,7 +331,7 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
     except Exception as exc:
         raise Stage1Error(f'native Gate 1B rejected the RNS module: {exc}') from exc
     a = module.operation.attributes
-    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
+    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH, PLAN_BINDING} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
             'module crypto context or attributes mismatch')
     research = unpack(a[_RESEARCH]) if _RESEARCH in a else False
     require(type(research) is bool, 'invalid module research authorization')
@@ -361,6 +451,11 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research):
             switched[ys[0]] = labels.pop()
         if dep:
             dependencies.update((v, dep) for v in ys)
+    if manifest is not None:
+        _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
+        plans = manifest.get('bootstrap', {}).get('plans')
+        require((PLAN_BINDING in a) == bool(plans) and
+                (not plans or a[PLAN_BINDING] == attr(_sha(canonical_json(plans)))), 'bootstrap plan binding mismatch')
     returns = list(ops[-1].operands)
     outputs = [ports[v] for v in returns]
     require(all(t['kind'] in ('rns.ct', 'rns.pt') for t in outputs), 'invalid function output type')
@@ -420,7 +515,7 @@ def verify_rns_artifact(root, *, allow_research=False):
                     'bytecode/manifest metadata digest mismatch')
             face = m['interface']
             derived = _scan(module, ctx, face['input_names'], face['input_bounds'], contracts,
-                            [r['call_site_proven'] for r in m['imports']], allow_research)
+                            [r['call_site_proven'] for r in m['imports']], allow_research, m)
             require(all(_same(m[k], v) for k, v in derived.items()), 'manifest/program interface or metadata mismatch')
             require(m['conditional_status'] != 'Verified' or all(r['call_site_proven'] for r in derived['imports']),
                     'unproven opaque numerical condition')
@@ -451,7 +546,7 @@ def _collect(directory, m, sources, staged):
 
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
                               input_names, input_records, recipes, custom_contracts, host_pipeline=None,
-                              allow_research=False, cache_key=None):
+                              allow_research=False, cache_key=None, bootstrap_plans=()):
     """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
     root = Path(root)
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -485,6 +580,8 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
                      host_pipeline=[] if host_pipeline is None else host_pipeline, numerical_status=analysis.conclusion,
                      diagnostic=analysis.diagnostic, conditional_status=analysis.conditional_conclusion,
                      stat_index_sha256=_sha(index), **derived)
+            if bootstrap_plans:
+                m['bootstrap'] = _bootstrap_record(fn, bootstrap_plans)
             _check_metadata(m)
             attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
             with (dest / _PROGRAM).open('wb') as f:

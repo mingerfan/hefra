@@ -35,7 +35,7 @@ def _catalog(n):
                          tuple(q[k:k+6] for k in range(0, len(q), 6)))
 
 
-def _compile(root, ctx, *, again=False):
+def _compile(root, ctx, *, again=False, named=False):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import BootstrapProfile, NumericWarning, Profile, compile_stage1
     logn = ctx.N.bit_length()-1
@@ -44,15 +44,19 @@ def _compile(root, ctx, *, again=False):
 
     @fhe_func(logN=logn, input_bounds={'x': 1.})
     def graph(x: fhe.Ciphertext):
-        y = fhe.bootstrap(x, target_level=2)
+        y = fhe.bootstrap(x, target_level=None if named else 2)
         w = y**4
         if again:
             return y, w, fhe.bootstrap(w, target_level=1)
         return y, w
 
     with pytest.warns(NumericWarning, match='bootstrap'):
-        compile_stage1(graph, root, context=_context(ctx), profile=Profile(bottom_scale=SCALE, drift_band=8.1),
-                       bootstrap_profile=bp)
+        if named:
+            compile_stage1(graph, root, context=_context(ctx), profile=Profile(bottom_scale=SCALE),
+                           bootstrap_passes=['hefra-bootstrap-dense', 'hefra-bootstrap-radix2'])
+        else:
+            compile_stage1(graph, root, context=_context(ctx), profile=Profile(bottom_scale=SCALE, drift_band=8.1),
+                           bootstrap_profile=bp)
     artifact = _reload(root)
     m = artifact.manifest
     sites = 2 if again else 1
@@ -135,7 +139,7 @@ def _large(root, n, *, again=False):
     from hefra.stage2 import compile_stage2_cpu, inspect_bundle, run_cpu_bundle
     ctx = _catalog(n)
     t = perf_counter()
-    artifact = _compile(root/'model.s1', ctx, again=again)
+    artifact = _compile(root/'model.s1', ctx, again=again, named=True)
     m = artifact.manifest
     print(f'N={n}: Stage 1 + reload {perf_counter()-t:.2f}s; {len(m["pt_blobs"])} plaintexts, '
           f'{sum(r["byte_len"] for r in m["pt_blobs"])} PT bytes', flush=True)
@@ -179,4 +183,8 @@ def _large(root, n, *, again=False):
 @pytest.mark.skipif(os.environ.get('HEFRA_TEST_BOOTSTRAP_LARGE') != '1', reason='large CKKS integration fixtures')
 @pytest.mark.parametrize('n', (1024, 4096))
 def test_large_radix2(tmp_path, n):
-    _large(tmp_path, n, again=True)
+    named, *_ = _large(tmp_path, n, again=True)
+    legacy = _compile(tmp_path/'legacy.s1', _catalog(n), again=True)
+    for key in ('interface', 'evks', 'recipes', 'pt_blobs'):
+        assert named.manifest[key] == legacy.manifest[key]
+    assert named.manifest['bootstrap']['expansion_sha256'] == legacy.manifest['bootstrap']['expansion_sha256']

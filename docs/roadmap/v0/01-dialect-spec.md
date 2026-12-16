@@ -62,7 +62,7 @@
 | `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
 | `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 零计算基投影（`level` 下降，`scale` 不变；**仅当 $B_{\text{target}} \subset B_\ell$ 为真子集时合法**，非嵌套基禁止直接 drop） |
 | `fhe.reinterpret_scale` | `(%in: !fhe.ct) {target_scale: f64} -> !fhe.ct` | **规划器专用零开销 SSA 元数据视图**：同 `ctx/keyset/level/ncomp` 下仅把该次使用的 `scale` 重解释为正有限 `target_scale`（不改底层 RNS 余数、零设备指令、零层数消耗、不影响原值与其他消费者）；仅允许由受检 Stage 1 规划 Pass 在微小相对差距内按 `rel_tol` 生成，并在误差分析中显式记账 |
-| `fhe.bootstrap` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | [B4 实验配方](../boot/README.md)须显式启用，仅受检的全槽实验环度（dense：8/16；radix2：另支持 1024/4096）level 0 → 目标层，同 ctx/keyset、两分量，scale 按展开图计算；Gate 1A 拒绝未分解 Op |
+| `fhe.bootstrap` | `(%in: !fhe.ct) {target_level?: i32} -> !fhe.ct` | [B4.6.0](../boot/B4.6.0-strategy.md) 须显式启用策略，仅受检的全槽实验环度（dense：8/16；radix2：另支持 1024/4096）。省略目标时由 Stage 1 联合规划，显式逻辑层和已有结果端口是硬约束。入口按契约投影至 level 0 后升基，同 ctx/keyset、两分量，scale 按真实展开图计算；Gate 1A 拒绝未分解 Op |
 | `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写任意 `bridge_to_rns`**） |
 | `fhe.custom_call` | `(%args: variadic<!fhe.ct\|!fhe.pt>) {callee: SymbolRefAttr, params: DictionaryAttr?} -> (!fhe.ct...)` | **FHE 层受契约黑盒调用**（供 Agent 隔离迭代自定义算法；FHE 源码不绑任何后端实现或设备；规划前须解析出完整 `#fhe.custom_contract`，规划后在 Pass 1.3 支持**路线 A：展开为标准 `rns.*`**，或**研究态 opt-in 路线 B：保留为逻辑占位 `rns.opaque_call`**） |
 

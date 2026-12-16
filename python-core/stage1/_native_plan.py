@@ -7,8 +7,9 @@ import struct
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapProfile, BootstrapSite
+from ._native_bootstrap_plan import BootstrapTrial
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, SelfAddTemplate, logical_data
-from ._native_data import Profile, Stage1Error, catalog_candidates, positive, require, scale_bits
+from ._native_data import PlanningUnsat, Profile, Stage1Error, catalog_candidates, feasible, positive, require, scale_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_templates import emit_template_call, function_layout
 from .nonlinear import DEFAULT_RECIPES
@@ -350,10 +351,10 @@ class _Plan:
         self.has_opaque = False
 
     def level(self, l):
-        require(type(l) is int and 0 <= l < len(self.ladder), 'UNSAT: FHE level outside catalogue')
+        feasible(type(l) is int and 0 <= l < len(self.ladder), 'FHE level outside catalogue')
         return l
 
-    def input(self, ty, *, default_bottom=False):
+    def input(self, ty, *, default_level=None):
         if isinstance(ty, ir.RankedTensorType):
             t = ir.RankedTensorType(ty)
             require(len(t.shape) == 1 and 0 < t.shape[0] <= self.ctx.N//2 and isinstance(t.element_type, ir.F64Type),
@@ -366,7 +367,7 @@ class _Plan:
             self.level(t['level'])
             positive(t['scale'])
             return ty
-        default = 0 if default_bottom else len(self.ladder)-1
+        default = len(self.ladder)-1 if default_level is None else self.level(default_level)
         l = default if t['level'] is None else self.level(t['level'])
         return ct_type(ctx=t['ctx'], keyset=t['keyset'], ncomp=t['ncomp'], level=l,
                        scale=self.ladder[l] if t['scale'] is None else positive(t['scale']))
@@ -394,8 +395,8 @@ class _Plan:
             require(n == 2, 'square expects 2 components')
             s, n = positive(s*s), 3
         elif name in ('relin', 'rotate', 'conjugate'):
-            require(n == (3 if name == 'relin' else 2) and self.ctx.ordered_P,
-                    f'{name}: invalid component count or missing auxiliary basis P')
+            require(n == (3 if name == 'relin' else 2), f'{name}: invalid component count')
+            feasible(self.ctx.ordered_P, f'{name}: missing auxiliary basis P')
             n = 2
         elif name == 'rescale_next':
             s, l = positive(s / self.ctx.divisor(l)), l - 1
@@ -419,7 +420,7 @@ class _Plan:
 
     def encode(self, raw, l, s, ctx='ctx0'):
         self.level(l)
-        require(math.log2(positive(s)) >= self.p.b_min, 'UNSAT: encode scale below b_min')
+        feasible(math.log2(positive(s)) >= self.p.b_min, 'encode scale below b_min')
         owner = raw.owner
         source = ((_field(owner, 'sha256'), raw.type) if isinstance(raw, ir.OpResult)
                   and owner.operation.name == 'fhe.const_raw' else raw)
@@ -466,9 +467,9 @@ class _Plan:
 
     def tiny(self, x, y, *, repaired=False):
         s, t = info(x.type)['scale'], info(y.type)['scale']
-        require(_close(s, t, self.p.rel_tol) and
-                (not repaired or s == t or math.nextafter(min(s,t), math.inf) == max(s,t)),
-                'UNSAT: forward-recomputed scales cannot be aligned')
+        feasible(_close(s, t, self.p.rel_tol) and
+                 (not repaired or s == t or math.nextafter(min(s,t), math.inf) == max(s,t)),
+                 'forward-recomputed scales cannot be aligned')
         if s < t:
             x = self.emit('reinterpret_scale', [x], target_scale=t)
         elif t < s:
@@ -490,7 +491,7 @@ class _Plan:
                 restored = self.to_level(self.origins[v], k+1)
                 pair = self.tiny(self.repair(restored, info(other.type)['scale']), other, repaired=True)
                 return pair[::-1] if reverse else pair
-        require(l > 0, 'UNSAT: cannot align different scales at level 0')
+        feasible(l > 0, 'cannot align different scales at level 0')
         return self.tiny(self.repair(x, self.ladder[l-1]), self.repair(y, self.ladder[l-1]), repaired=True)
 
     def private_symbol(self):
@@ -526,16 +527,24 @@ class _Plan:
             v = self.emit(name, [x, self.get(vs[1], l, s)])
             if auto:
                 v = self.emit('rescale_next', [v])
-                require(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
-                        'UNSAT: forward-recomputed mul_plain scale outside rel_tol')
+                feasible(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
+                         'forward-recomputed mul_plain scale outside rel_tol')
             ys = [v]
         elif name == 'bootstrap':
-            require(type(self.bootstrap) is BootstrapProfile, 'unverified bootstrap: supply a BootstrapProfile')
-            require(set(op.attributes) == {'target_level'}, 'unexpected source attributes on fhe.bootstrap')
-            site = BootstrapSite(self.bootstrap, _field(op, 'target_level'))
-            v = site.emit(self.fn, self.private_symbol(), self.get(vs[0]), self.ctx, self.p)
-            fixed = info(op.result.type)['scale']
-            require(fixed is None or fixed == info(v.type)['scale'], 'UNSAT: conflicting fixed bootstrap result scale')
+            require(set(op.attributes) <= {'target_level'}, 'unexpected source attributes on fhe.bootstrap')
+            port = info(op.result.type)
+            target = _field(op, 'target_level', port['level'])
+            x = self.get(vs[0])
+            if type(self.bootstrap) is BootstrapTrial:
+                v = self.bootstrap.emit(self, x, target)
+            else:
+                require(type(self.bootstrap) is BootstrapProfile, 'unverified bootstrap: supply a BootstrapProfile')
+                if target is None:
+                    target = len(self.ladder)-1-self.bootstrap.depth
+                site = BootstrapSite(self.bootstrap, target)
+                v = site.emit(self.fn, self.private_symbol(), x, self.ctx, self.p)
+            feasible(port['scale'] is None or port['scale'] == info(v.type)['scale'],
+                     'conflicting fixed bootstrap result scale')
             ys = [v]
         elif name == 'custom_call':
             xs = [self.get(v) for v in vs]
@@ -577,11 +586,13 @@ class _Plan:
 
     def function(self, fn):
         b = fn.regions[0].blocks[0]
-        # Only a direct bootstrap boundary fixes an otherwise untyped input
-        # to B0. Never silently drop an explicit or shared high-level input.
-        def bottom(v):
-            return self.bootstrap is not None and {u.owner.name for u in v.uses} == {'fhe.bootstrap'}
-        types = [self.input(v.type, default_bottom=bottom(v)) for v in b.arguments]
+        def entry_level(v):
+            # One global contract: every direct refresh requests the same
+            # level. Other consumers retain the ordinary top-level default.
+            if self.bootstrap is None or {u.owner.name for u in v.uses} != {'fhe.bootstrap'}:
+                return None
+            return self.bootstrap.contract.proposal.input_level if type(self.bootstrap) is BootstrapTrial else 0
+        types = [self.input(v.type, default_level=entry_level(v)) for v in b.arguments]
         new = ir.Operation.create('func.func', regions=1, attributes=_attrs(fn))
         self.fn, self.site = new, 0
         entry = new.regions[0].blocks.append(*types)
@@ -639,8 +650,8 @@ def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls
                     crypto = crypto_attr(ctx)
                     scratch.operation.attributes['fhe.crypto_context'] = crypto
                     scratch.operation.verify()
-                except Stage1Error as e:
-                    if i+1 < len(contexts) and str(e).startswith('UNSAT:'):
+                except PlanningUnsat:
+                    if i+1 < len(contexts):
                         continue
                     raise
             # Publish the whole verified symbol table, including temporary

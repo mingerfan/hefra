@@ -14,8 +14,9 @@ import warnings
 
 from ..mlir import ir, passmanager, inspect_attr
 from ._native_bootstrap import BootstrapSite
+from ._native_bootstrap_plan import BootstrapBindings
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, logical_data
-from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error,
+from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error, feasible,
                            _fields, _integer, _nonnegative, _real_sequence,
                            positive, require)
 from ._native_mlir import info, unpack
@@ -206,8 +207,8 @@ def _encode(x, values, count, scale, context, profile):
 
 
 def _steady(t, profile):
-    require(abs(math.log2(t['scale']) - math.log2(profile.bottom_scale)) <= profile.drift_band,
-            f"post-rescale steady scale outside drift band at level {t['level']}")
+    feasible(abs(math.log2(t['scale']) - math.log2(profile.bottom_scale)) <= profile.drift_band,
+             f"post-rescale steady scale outside drift band at level {t['level']}")
 
 
 def _recipe_exit(y, bb, fn, approx_error):
@@ -287,6 +288,8 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
     require(spec and CryptoContext.from_dict(spec['spec']) == context, 'Gate 1A context mismatch')
     fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
     block = fn.regions[0].blocks[0]
+    if type(bootstrap_profile) is BootstrapBindings:
+        require(bootstrap_profile.input_digest == bootstrap_profile.origins(block), 'bootstrap plan input SSA changed')
     args = tuple(block.arguments)
     ops = tuple(view.operation for view in block.operations)
     require(ops and ops[-1].name == 'func.return' and len(ops[-1].operands), 'expected static Stage 1 returns')
@@ -300,7 +303,7 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
         outs = [_type(v.type, context) for v in op.results]
         types.update(zip(op.results, outs, strict=True))
         if op.name == 'fhe.encode':
-            require(math.log2(outs[0]['scale']) >= profile.b_min, 'UNSAT: encode scale below b_min')
+            feasible(math.log2(outs[0]['scale']) >= profile.b_min, 'encode scale below b_min')
         elif op.name == 'fhe.rescale_next':
             _steady(outs[0], profile)
         elif op.name == 'fhe.reinterpret_scale':
@@ -408,7 +411,7 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             y = _scale_error(x, ratio, e)
             y = replace(y, coeffs=None if x.coeffs is None else tuple(round(c/divisor) for c in x.coeffs))
         elif isinstance(calls.get(op), BootstrapSite):
-            require(x.magnitude <= calls[op].profile.max_abs_input, 'bootstrap input outside reference domain')
+            feasible(x.magnitude <= calls[op].profile.max_abs_input, 'bootstrap input outside reference domain')
             # Track the ideal identity separately from the unproved HE error.
             # In particular no provider approval can promote this to Verified.
             y = replace(x, error=math.inf, coeffs=None)

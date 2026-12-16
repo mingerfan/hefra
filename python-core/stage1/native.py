@@ -3,7 +3,7 @@
 The raw-source table travels alongside the module through expansion and scale
 planning; neither raw payloads nor their local filenames are IR attributes.
 """
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from io import BytesIO
@@ -12,7 +12,7 @@ import os
 import shutil
 import tempfile
 
-from ..cache import ContentStore, StatIndex, stage1_key
+from ..cache import ContentStore, StatIndex, canonical_json, stage1_key
 from ..dsl.native import FheFunction
 from ..mlir import ir, passmanager
 from . import __all__ as __all__
@@ -20,9 +20,11 @@ from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, verify_fhe_crypto_contract
 from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
 from ._native_bootstrap import BootstrapProfile
+from ._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
+from ._native_bootstrap_strategy import proposals
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
                                 NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
-from ._native_data import (CryptoContext, NumericWarning, PrimeCatalog, Profile, Stage1Error, _ENCODER,
+from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
                            _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
 from ._native_mlir import info, unpack
 from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
@@ -97,14 +99,50 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
+def _select_bootstrap(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research):
+    """Trial on the entire program, not just the first matching boundary."""
+    source = BytesIO()
+    module.operation.write_bytecode(source)
+    failures = []
+    for ctx in contexts:
+        ctx.security_check()
+        for proposal in candidates:
+            choices = ()
+            try:
+                contract = proposal.contract(ctx)
+                for _ in range(128):
+                    scratch = ir.Module.parse(source.getvalue())
+                    sources = dict(raw)
+                    trial = BootstrapTrial(contract, choices)
+                    try:
+                        fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
+                                                 allow_research=allow_research, bootstrap_profile=trial)
+                        bindings = BootstrapBindings(tuple(trial.plans))
+                        block = _function(scratch, calls, bindings).regions[0].blocks[0]
+                        bindings = replace(bindings, input_digest=bindings.origins(block))
+                        verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
+                                                   raw_sources=sources, allow_research=allow_research, recipes=recipes,
+                                                   bootstrap_profile=bindings, warn=False)
+                        return ctx, scratch, sources, bindings
+                    except PlanningUnsat:
+                        choices = trial.next_choices()
+                        if choices is None:
+                            raise
+                raise Stage1Error('bootstrap automatic target search limit reached; specify target_level')
+            except PlanningUnsat as exc:
+                failures.append(f'{ctx.context_id[:12]} / {proposal.strategy}: {exc}')
+    raise PlanningUnsat('UNSAT: no feasible bootstrap plan: ' + '; '.join(failures))
+
+
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
-                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None):
+                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
     must be on the same filesystem for zero-payload-read publication.
-    Bootstrap is disabled unless an explicit test-only BootstrapProfile is supplied.
+    Bootstrap requires either a test-only BootstrapProfile or an ordered
+    bootstrap_passes candidate list. External strategies require allow_research.
     """
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
@@ -140,7 +178,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
         _host_manifest(host)
         extra_passes = tuple(extra_passes)
         fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw)
-        with module.context:
+        with module.context, ir.Location.unknown():
             block = _function(module).regions[0].blocks[0]
             names = source.input_names if is_dsl else tuple(f'arg{i}' for i in range(len(block.arguments)))
             bounds = (source.input_bounds if is_dsl else {}) | (input_bounds or {})
@@ -171,17 +209,25 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
-            require(bootstrap_profile is None or type(bootstrap_profile) is BootstrapProfile,
-                    'expected an immutable BootstrapProfile')
-            require(not boot_count or bootstrap_profile is not None, 'unverified bootstrap: supply a BootstrapProfile')
-            if not boot_count:
-                bootstrap_profile = None
-            else:
-                fingerprints.extend([bootstrap_profile.fingerprint()] * boot_count)
+            if cache_dir is not None or boot_count:
+                build, extensions = _native_identity()
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
-                build, extensions = _native_identity()
-            for i, ctx in enumerate(contexts):
+            implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count else None
+            candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
+            bindings, plans, search = None, [], contexts
+            passes = [dict(name=p, options={}) for p in extra_passes]
+            if boot_count:
+                ctx, module, raw, bindings = _select_bootstrap(module, raw, contexts, candidates, profile, bounds,
+                                                              recipes, custom_calls, allow_research)
+                # The original block belongs to the discarded source module.
+                block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+                search = (ctx,)
+                plans = [p.manifest() for p in bindings.plans]
+                fingerprints.extend(p.contract.profile.fingerprint() for p in bindings.plans)
+                passes.insert(0, dict(name='bootstrap-search-v1', options=dict(
+                    candidates=[asdict(c) for c in candidates], plans=plans)))
+            for i, ctx in enumerate(search):
                 ctx.security_check()
                 inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
                 records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
@@ -196,17 +242,21 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                      rel_tol=profile.rel_tol, rn64_version='1', planning_version='native-v1', analysis_version='native-v1',
                                      encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
                                      custom_calls=[rec['fingerprint'] for rec in contracts],
-                                     passes=[dict(name=p, options={}) for p in extra_passes], extensions=extensions, hefra_build_id=build)
+                                     passes=passes, extensions=extensions, hefra_build_id=build)
                     dest = cache_dir/'stage1'/key
                     if dest.exists():
                         cached = verify_rns_artifact(dest, allow_research=allow_research)
-                        require(cached.manifest['cache_key'] == key, 'cached artifact key mismatch')
+                        require(cached.manifest['cache_key'] == key and
+                                canonical_json(cached.manifest.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
+                                'cached artifact key mismatch')
                         return _publish(cached, root, allow_research, hit=True)
+                if bindings is not None:
+                    break
                 try:
                     fhe_level_and_scale_plan(module, ctx, profile, custom_calls=custom_calls, raw_sources=raw,
-                                             allow_research=allow_research, bootstrap_profile=bootstrap_profile)
-                except Stage1Error as exc:
-                    if i+1 < len(contexts) and str(exc).startswith('UNSAT:'):
+                                             allow_research=allow_research)
+                except PlanningUnsat:
+                    if i+1 < len(search):
                         continue
                     raise
                 break
@@ -214,14 +264,14 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 _run(module, pipeline)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes,
-                                                  bootstrap_profile=bootstrap_profile)
+                                                  bootstrap_profile=bindings)
             convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
-                               bootstrap_profile=bootstrap_profile, profile=profile, raw_sources=raw)
+                               bootstrap_profile=bindings, profile=profile, raw_sources=raw)
             try:
                 result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
                                                    raw_sources=raw, staged=store, input_names=names, input_records=records,
                                                    recipes=fingerprints, custom_contracts=contracts, host_pipeline=host,
-                                                   allow_research=allow_research, cache_key=key)
+                                                   allow_research=allow_research, cache_key=key, bootstrap_plans=plans)
             except OSError:
                 if cache_dir is None or not dest.is_dir():
                     raise

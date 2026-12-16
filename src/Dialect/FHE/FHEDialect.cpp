@@ -397,8 +397,9 @@ LogicalResult ReinterpretScaleOp::verify() {
 }
 LogicalResult BootstrapOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
-  if (!sameIdentity(in, out) || getTargetLevelAttr().getInt() < 0 ||
-      (out.getLevel() && *out.getLevel() != getTargetLevelAttr().getInt()) ||
+  auto target = getTargetLevelAttr();
+  if (!sameIdentity(in, out) || (target && target.getInt() < 0) ||
+      (target && out.getLevel() && *out.getLevel() != target.getInt()) ||
       in.getNcomp() != 2 || out.getNcomp() != 2)
     return emitOpError("requires two-component ports, unchanged ctx/keyset and "
                        "result at target_level");

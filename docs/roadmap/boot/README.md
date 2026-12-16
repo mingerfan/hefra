@@ -8,7 +8,8 @@
 | B4.2 数学参考 | `tests/oracle/bootstrap.py` 独立于编译器。带噪声的 N=8、16 两分量密文，全槽复数输入，`0 → 2 → 平方 → 1 → 平方 → 0 → 再刷新 → 2`。仅实验参数，不能用于部署。 |
 | B4.3 Stage 1 | N=8、16 全槽复数刷新后继续四次方；N=8 再刷新至 level 1。重载 `.s1` 后与独立参考逐余数、逐 scale bit 一致，两组 CPU `.hefra` 的全部输出也逐余数一致。结论为 `Unknown`。 |
 | B4.4 端到端 | `dense` 保留小环基线；`radix2` 扩到 N=1024/4096。每张图由同一 `.s1` 产出 CPU、单卡和多卡 `.hefra`。V100 真机，SM80 仅离线验包，详见下文。 |
-| B4.5 实用参数与 Benchmark（待做） | 优化变换与 EvalMod 深度、参数加载及多卡通信，在完整 Q、P 和后续推理预算下审核安全性、输入域与重复刷新误差。 |
+| B4.5 实用环度实验 | [独立 Benchmark](../../../benchmarks/ckks_bootstrap/README.md)：N=65536 满槽复数、25 层、保留两层。CPU 连续刷新和 V100 单卡一次刷新通过；首次最大误差 `2.315e-3`，并非公开配方。 |
+| [B4.6.0 策略与联合规划](B4.6.0-strategy.md) | 显式选择有序原生 Pass 候选；自动或固定目标层，预检完整应用图，冻结并核对实际 SSA。L2 共享旋转链和 N=1024 连续刷新在 V100、A800 上与 CPU 逐余数一致。仍为 `Unknown`。 |
 
 ## B4.1：`rns.mod_raise`
 
@@ -155,4 +156,4 @@ python3 -IS /tmp/lift70/test_m2_multigpu_golden.py --verify-exported /tmp/lift70
 
 ### 后续 Benchmark
 
-B4.5 计划新增独立 `benchmarks/ckks_bootstrap/`，避免把 Oracle 或 B3 驱动开销当成推理性能。固定参数目录、输入分布、槽数和刷新后可用层数；先验证输入与输出、连续刷新和后续乘法，再分别报告单次刷新延迟、每秒有效槽数、误差、峰值显存、EVK 体积与跨卡流量。构建、密钥生成、编译、参数准备及客户端解密不计入刷新延迟，另报端到端时间。之后再评测替换 B3 段边界的完整 ResNet-20。
+`benchmarks/ckks_bootstrap/` 已提供独立的 B4.5 大环基线及 B4.6.0 小环策略对照。后续在完整模数预算内研究局部 KeySwitch Scheme、跨 keyset 切换与 SSE，再评测替换 B3 段边界的完整 ResNet-20。构建、密钥生成、编译、参数准备、在线参数加载和客户端解密须分开报告。

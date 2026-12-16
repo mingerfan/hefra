@@ -440,7 +440,12 @@ class _Fhe:
         return _math('reinterpret_scale', x, attrs={'target_scale': ir.FloatAttr.get_f64(float(target_scale))})
 
     @staticmethod
-    def bootstrap(x, target_level): return _math('bootstrap', _ct2(x), attrs={'target_level': _i32(target_level)})
+    def bootstrap(x, target_level=None):
+        """Request a refresh; an omitted output level is chosen by Stage 1."""
+        if isinstance(target_level, bool):
+            raise TypeError('bootstrap target_level must be an integer')
+        attrs = {} if target_level is None else {'target_level': _i32(target_level)}
+        return _math('bootstrap', _ct2(x), attrs=attrs)
 
     @staticmethod
     def region(fn, *operands, depth_cost=0):
