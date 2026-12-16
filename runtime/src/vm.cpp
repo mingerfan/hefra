@@ -1,4 +1,5 @@
 #include "hefra_rt/vm.h"
+#include "../profiler/trace.h"
 
 #include <algorithm>
 #include <array>
@@ -260,6 +261,7 @@ struct Import {
   Binding host;
   bool user;
   std::vector<Shape> in, out;
+  HEFRA_TRACE(std::string trace_name{};)
 };
 std::vector<Shape> shapes(Reader& r, const Bytes& ts) {
   std::vector<Shape> out(ts.size());
@@ -330,6 +332,7 @@ std::vector<Import> link(Reader r, const char *const *allow, size_t count, const
     }
     verify(sig == host.sig, "import signature mismatch");
     out.push_back({std::move(host), !builtin(name), shapes(r, sig.ra), shapes(r, sig.ro)});
+    HEFRA_TRACE(out.back().trace_name = name;)
     if (local && local->view_output_bytes) {
       for (size_t j = 0; j < out.back().out.size(); ++j) {
         const auto &view = out.back().out[j];
@@ -1028,8 +1031,10 @@ void run(HefraVmModule& m, unsigned fn, Budget& budget, const int64_t* integers,
       Slots out; // distinct, zeroed result scratch
       if (ins.op == HEFRA_VM_CALL)
         run(m, unsigned(ins.imm), budget, in.i.data(), in.r.data(), out);
-      else
+      else {
+        HEFRA_TRACE(hefra::rt::profile::Import call(m.imports[ins.imm].trace_name.c_str(), fn, pc);)
         call_host(m.imports[ins.imm], budget, in, out);
+      }
       commit(frame, g, out);
       break;
     }
@@ -1157,6 +1162,37 @@ HefraStatus hefra::rt::vm_prepare(const uint8_t *code, size_t nc, const uint8_t 
 bool hefra::rt::vm_uses_builtin(const HefraVmModule &m, decltype(VmBuiltin::fn) fn) {
   return std::any_of(m.imports.begin(), m.imports.end(),
                      [fn](const auto &i) { return !i.user && i.host.fn == fn; });
+}
+bool hefra::rt::vm_visit_static_builtins(const HefraVmModule &m, const VmBuiltinVisitor &visit) {
+  const Function *entry = nullptr;
+  for (const auto &f : m.funcs) {
+    if (!f.exported) continue;
+    if (entry) return false; // no entry ordinal is selected at Session open
+    entry = &f;
+  }
+  if (!entry) return false;
+  std::array<uint64_t, kRegs> regs{}, args{};
+  Mask known = 0;
+  for (const auto &op : entry->body) {
+    const auto &g = op.regs;
+    if (op.op == HEFRA_VM_CONST) {
+      regs[g.io[0]] = op.imm;
+      known |= mask(g.io);
+    } else if (op.op == HEFRA_VM_CALL_IMPORT) {
+      const auto &im = m.imports[op.imm];
+      if (!im.user) {
+        if (mask(g.ia) & ~known) return false;
+        for (size_t j = 0; j < g.ia.size(); ++j) args[j] = regs[g.ia[j]];
+        if (!visit(im.host.fn, im.host.data, args.data())) return false;
+      }
+      known &= ~mask(g.io); // results may overwrite previously constant registers
+    } else if (op.op == HEFRA_VM_RETURN) {
+      return true;
+    } else if (op.op != HEFRA_VM_RELEASE && op.op != HEFRA_VM_RETAIN) {
+      return false; // including branches, repeats, private calls and computed indices
+    }
+  }
+  return false;
 }
 HefraStatus hefra::rt::vm_initialize(HefraVmModule *m) {
   return guarded([&] {

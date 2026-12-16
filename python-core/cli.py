@@ -165,7 +165,9 @@ def _compile_bundle(source, out, cache, args):
         options = {} if args.residue_format is None else {'residue_format': args.residue_format}
         bundle = compile_stage2(source, Path(tmp) / 'program.hefra', hw_query=query, encode_route=route,
                                 param_store_dir=store, evk_content_ids=ids, num_slots=args.num_slots,
-                                slot_bytes=args.slot_bytes, collective_domain=args.collective_domain, **options)
+                                slot_bytes=args.slot_bytes, collective_domain=args.collective_domain,
+                                parameter_residency=args.parameter_residency or 'streaming',
+                                parameter_budget_bytes=args.parameter_budget_bytes, **options)
         bundle.replace(out)
     if args.param_store is None:
         print(f'ParamStore: {store}', file=sys.stderr)
@@ -256,6 +258,9 @@ def main(argv):
     compile_.add_argument("--residue-format", choices=('canonical_u64_le', 'canonical_u32_le'))
     compile_.add_argument("--num-slots", type=int, help="Maximum number of physical parameter slots")
     compile_.add_argument("--slot-bytes", type=int, help="Maximum byte capacity per physical slot")
+    compile_.add_argument("--parameter-residency", choices=('streaming', 'resident', 'auto'),
+                          help="CUDA parameter loading: inference (default), Session open, or budgeted placement")
+    compile_.add_argument("--parameter-budget-bytes", type=int, help="Maximum total parameter slot bytes per GPU")
     compile_.add_argument("--param-store", type=Path, help="Directory for this bundle's immutable parameter mounts")
     compile_.add_argument("--evk-content-ids", type=Path, help="JSON mapping logical EVK names to provisioned SHA-256s")
     compile_.add_argument("--inspect", action="store_true", help="Inspect the emitted Stage 2 bundle")
@@ -281,7 +286,8 @@ def main(argv):
             if args.stage1_only and any((args.profile, args.placement, args.collective_domain is not None,
                                          args.encode_route, args.param_store,
                                          args.residue_format, args.inspect, args.evk_content_ids,
-                                         args.num_slots is not None, args.slot_bytes is not None)):
+                                         args.num_slots is not None, args.slot_bytes is not None,
+                                         args.parameter_residency, args.parameter_budget_bytes is not None)):
                 compile_.error("Stage 2 options require --plan/--target")
             if args.plan and args.catalog is not None:
                 compile_.error("--catalog requires --stage1-only")

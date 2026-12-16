@@ -185,8 +185,13 @@ void hcg1() {
     HefraVerifiedBundle *bundle = nullptr;
     OK(hefra_bundle_verify(file, size, 0, &bundle));
     auto *table = hefra::rt::collective_table(*bundle, 1);
-    CHECK(table && table->groups.size() == 1);
+    CHECK(table && table->groups.size() == 1 && table->records.size() == 1);
     const auto &g = table->groups.front();
+    CHECK(&g == &table->collective(0));
+    for (unsigned dst = 0; dst < 3; ++dst) {
+      const auto active = (1u << std::min(3u, limbs)) - 1;
+      CHECK(table->peer_sources[dst] == (dst == root ? active & ~(1u << dst) : 0));
+    }
     CHECK(g.op == HEFRA_COLLECTIVE_GATHER_LIMBS && g.root == root && g.limbs == limbs && g.coeffs == coeffs);
     CHECK(!g.moduli && g.operand_count == 3 && g.operands[root].recv_offset == ops[root].recv_offset);
     hefra_bundle_destroy(bundle);
@@ -212,6 +217,8 @@ void hcg1() {
   verify(2, ops, true);
   reject(2, [](auto &o) { o[2].send_resource = 1; });
   reject(2, [](auto &o) { o[2].send_offset = 4; });
+  ops[1] = {}; // idle non-root has neither send rows nor a required link
+  verify(1, ops, true);
 }
 
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA

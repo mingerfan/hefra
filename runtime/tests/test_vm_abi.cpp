@@ -353,6 +353,53 @@ void builtin_alias_and_ordered_signature() {
   CHECK(!hefra_vm_live_refs());
 }
 
+void static_export_analysis() {
+  using namespace hefra::rt;
+  const char *name = "param.load_slot_async";
+  auto fn = +[](const HefraHostCallContext *, const HefraHostCallArgs *, void *, HefraStatus *) {
+    CHECK(false); // probing a linked, verified program never executes it
+  };
+  int context = 0;
+  VmBuiltin local{name, 2, 0, fn, &context};
+  std::vector<uint64_t> seen;
+  auto inspect = [&](const B &code, unsigned outputs = 0) {
+    seen.clear();
+    local.outputs = outputs;
+    auto table = import(name, {2, {}, uint8_t(outputs), {}});
+    HefraVmModule *raw = nullptr;
+    OK(vm_prepare(code.data(), code.size(), table.data(), table.size(), nullptr, 0,
+                  &name, 1, &local, 1, &raw));
+    Module vm(raw, hefra_vm_destroy);
+    return vm_visit_static_builtins(*vm, [&](HefraHostFn target, void *data, const uint64_t *args) {
+      CHECK(target == fn && data == &context);
+      seen.insert(seen.end(), {args[0], args[1]});
+      return true;
+    });
+  };
+  Fn init{0, 2, {}, {}, {}}, run{1, 2, {}, {}, {}};
+  constant(init.body, 0, 99);
+  append(init.body, {HEFRA_VM_CALL_IMPORT, 0, 0, 0, HEFRA_VM_RETURN});
+  run.body = {HEFRA_VM_RETURN};
+  CHECK(inspect(module({init, run}, 0)) && seen.empty());
+  CHECK(!inspect(module({run, run}))); // no unique inference export
+  run.body.clear();
+  constant(run.body, 1, 7);
+  constant(run.body, 0, 1);
+  append(run.body, {HEFRA_VM_CALL_IMPORT, 0, 0, 1});
+  constant(run.body, 1, 9);
+  append(run.body, {HEFRA_VM_CALL_IMPORT, 0, 0, 1, HEFRA_VM_RETURN});
+  CHECK(inspect(module({run, init}, 1)) && seen == std::vector<uint64_t>({1, 7, 1, 9}));
+  run.sig.ia = 2;
+  run.body = {HEFRA_VM_CALL_IMPORT, 0, 0, 1, HEFRA_VM_RETURN};
+  CHECK(!inspect(module({run}))); // dynamic mount/rank
+  run.body.clear();
+  constant(run.body, 0, 1);
+  append(run.body, {HEFRA_VM_CALL_IMPORT, 0, 0, 0, 0, HEFRA_VM_CALL_IMPORT, 0, 0, 0, 0, HEFRA_VM_RETURN});
+  CHECK(!inspect(module({run}), 1)); // an import result killed the constant
+  run.body = {HEFRA_VM_CALL, 1, HEFRA_VM_RETURN};
+  CHECK(!inspect(module({run, init})));
+}
+
 void buffer_registry_and_link() {
   using namespace hefra::rt;
   static_assert(HEFRA_BUFFER_CALL_ABI_VERSION == 2 && HEFRA_HOST_CALL_ABI_VERSION == 1);
@@ -1331,6 +1378,7 @@ void initializer_rollback() {
 int main() {
   registry_and_calls();
   builtin_alias_and_ordered_signature();
+  static_export_analysis();
   buffer_registry_and_link();
   buffer_lists_and_errors();
   CHECK(!hefra_vm_live_refs());

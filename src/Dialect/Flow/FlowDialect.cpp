@@ -415,6 +415,16 @@ LogicalResult TensorTransferOp::verify() {
     return emitOpError("route must be p2p or host_staged");
   if (getSrcAffinity().getDevice() == getDstAffinity().getDevice())
     return emitOpError("requires distinct source and destination devices");
+  // Launch results and previous transfers have explicit placement. A tensor
+  // argument, for example, need not have a statically known owner.
+  Operation *producer = getInput().getDefiningOp();
+  DeviceAffinityAttr owner;
+  if (isa_and_nonnull<DispatchOp, ExternKernelOp>(producer))
+    owner = producer->getAttrOfType<DeviceAffinityAttr>("affinity");
+  else if (isa_and_nonnull<TensorTransferOp>(producer))
+    owner = producer->getAttrOfType<DeviceAffinityAttr>("dst_affinity");
+  if (owner && owner.getDevice() != getSrcAffinity().getDevice())
+    return emitOpError("src_affinity must match the input device");
   return success();
 }
 

@@ -65,13 +65,22 @@ def HAL_CommandBufferDispatchOp : HAL_Op<"command_buffer_dispatch",
   let hasVerifier = 1;
 }
 def HAL_CommandBufferCopyOp : HAL_Op<"command_buffer_copy", (ins HAL_CommandBuffer:$command_buffer,
-    HAL_Buffer:$src, I64:$src_offset, HAL_Buffer:$dst, I64:$dst_offset, I64:$length)>;
+    HAL_Buffer:$src, I64:$src_offset, HAL_Buffer:$dst, I64:$dst_offset, I64:$length)> {
+  let hasVerifier = 1;
+}
 def HAL_CommandBufferFillOp : HAL_Op<"command_buffer_fill", (ins HAL_CommandBuffer:$command_buffer,
     HAL_Buffer:$dst, I64:$dst_offset, I64:$length, I64:$pattern)>;
 def HAL_CommandBufferFinalizeOp : HAL_Op<"command_buffer_finalize", (ins HAL_CommandBuffer:$command_buffer)>;
 
 def HAL_DeviceQueueExecuteOp : HAL_Op<"device_queue_execute", (ins HAL_Device:$device,
     HAL_Ordinal:$queue, HAL_Fence:$wait, HAL_CommandBuffer:$command_buffer), (outs HAL_Fence:$signal)>;
+// A transfer copies the exact buffer views across devices. transfer_id indexes
+// the shared HCG record table, not a per-transfer sequence or a device rank.
+def HAL_DeviceQueueTransferOp : HAL_Op<"device_queue_transfer", (ins HAL_Buffer:$src,
+    HAL_Buffer:$dst, HAL_Fence:$wait, StrAttr:$route,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$transfer_id), (outs HAL_Fence:$signal)> {
+  let hasVerifier = 1;
+}
 def HAL_Span : ConfinedAttr<I64ArrayAttr, [ArrayCount<3>]>;
 def HAL_DeviceQueueParamLoadOp : HAL_Op<"device_queue_param_load", (ins HAL_Device:$device,
     HAL_Ordinal:$queue, HAL_Buffer:$dst, HAL_Fence:$wait, StrAttr:$scope, StrAttr:$key,

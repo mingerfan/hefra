@@ -26,6 +26,10 @@ extern "C" __global__ void fence_probe(const uint64_t *input, uint64_t *output, 
 }
 #else
 #include "hefra_rt/hal.h"
+#ifdef HEFRA_ENABLE_PROFILER
+#include "../profiler/store.h"
+#include <filesystem>
+#endif
 
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA && defined(HEFRA_TEST_CUDA_DRIVER) && HEFRA_TEST_CUDA_DRIVER
 #define HEFRA_HAS_DRIVER_TEST 1
@@ -835,6 +839,51 @@ void parallel_submission() {
   CHECK(rt.pool_free() == 12);
 }
 
+// Two disjoint peer copies issue to distinct destinations on the same Comm
+// Worker. A single destination event must protect *both* endpoint consumers.
+void worker_transfers() {
+  HalRuntime rt(8);
+  auto backend = std::make_shared<TestBackend>();
+  backend->complete = false;
+  std::vector<Device> devices(4);
+  for (auto &d : devices) OK(rt.add(backend, 3, d));
+  OK(rt.start_cuda_workers(devices, true));
+  Gate first;
+  std::thread::id worker;
+  std::atomic<unsigned> submitted{0};
+  std::promise<void> second, consumers[2];
+  std::vector<HefraFence> a, b;
+  auto owner = std::make_shared<int>(0);
+  std::weak_ptr<int> held = owner;
+  OK(rt.queue_execute_group({{devices[1], 2, {}}}, [&, pin = std::move(owner)](const auto &streams) {
+    CHECK(streams.size() == 1 && pin);
+    worker = std::this_thread::get_id();
+    first.pause();
+    return status();
+  }, [] { CHECK(false); }, a, [&] { ++submitted; }));
+  first.arrived.wait();
+  CHECK(worker != std::this_thread::get_id() && a.size() == 1 && a[0].points().size() == 1);
+  OK(rt.queue_execute_group({{devices[3], 2, {}}}, [&](const auto &streams) {
+    CHECK(streams.size() == 1 && std::this_thread::get_id() == worker && submitted == 1);
+    return status();
+  }, [] { CHECK(false); }, b, [&] { ++submitted; second.set_value(); }));
+  CHECK(b.size() == 1 && b[0].points()[0].first != a[0].points()[0].first && !submitted);
+  for (unsigned i : {0, 1}) {
+    submit(devices[i], 0, a[0], command(devices[i], [&, i](void *) {
+      CHECK(submitted && !held.expired());
+      consumers[i].set_value();
+      return status();
+    }));
+  }
+  first.open();
+  second.get_future().wait();
+  for (auto &c : consumers) c.get_future().wait();
+  CHECK(submitted == 2 && !held.expired() && rt.pool_free() == 4);
+  backend->complete = true;
+  OK(rt.drain());
+  CHECK(held.expired() && rt.pool_free() == 8);
+}
+
 void worker_fanout() {
   for (size_t n : {62, 63, 64}) { // 63/64/65 local submitters including communication
     HalRuntime rt(n + 1);
@@ -908,7 +957,7 @@ void worker_backpressure_and_close() {
   REJECT(b->queue_execute(0, {}, command(b, noop), last));
 }
 
-void worker_record_failure() {
+void worker_record_failure(bool single_target) {
   HalRuntime rt(2);
   Device a, b;
   OK(rt.add(std::make_shared<TestBackend>(), 2, a));
@@ -916,9 +965,11 @@ void worker_record_failure() {
   OK(rt.start_cuda_workers({a, b}, true));
   int submitted = 0, aborted = 0;
   std::vector<HefraFence> parts;
+  std::vector<QueueTarget> targets{{b, 1, {}}};
+  if (!single_target) targets.push_back({a, 1, {}});
   for (bool inject : {false, true}) {
-    OK(rt.queue_execute_group({{a, 1, {}}, {b, 1, {}}}, [inject](const auto &streams) {
-      static_cast<TestStream *>(streams[1])->fail_record = inject;
+    OK(rt.queue_execute_group(targets, [inject](const auto &streams) {
+      static_cast<TestStream *>(streams.back())->fail_record = inject;
       return status();
     }, [&] { ++aborted; }, parts, [&] { ++submitted; }));
     if (!inject) OK(rt.drain());
@@ -961,13 +1012,116 @@ void run(const char *name, void (*test)()) {
     fail(__LINE__, name, "timed out (possible scheduler deadlock)");
   done.get();
 }
+#ifdef HEFRA_ENABLE_PROFILER
+// Drive the real Worker/Progress paths with the above deterministic mock
+// backend, including the reversed order of the second group's destinations.
+void trace_workers(const char *mode) {
+  const bool error = !std::strcmp(mode, "failure"), overflow = !std::strcmp(mode, "overflow");
+  profile::Capture capture(false, 1, 0, {0, 1});
+  const auto *store = profile::current.store;
+  CHECK(store);
+  {
+    profile::Import call("hal.dispatch_range", 1, 42);
+    if (error) worker_failure();
+    else parallel_submission();
+  }
+  CHECK(bool(store->dropped) == overflow);
+  if (!overflow) {
+    using profile::Kind;
+    auto count = [&](Kind k) {
+      return std::count_if(store->events.begin(), store->events.end(), [=](const auto &e) {
+        if (!e.id || e.kind != k) return false;
+        CHECK(e.job && e.call && e.end >= e.start);
+        CHECK(store->events[e.job - 1].kind == Kind::Job);
+        CHECK(store->events[e.call - 1].kind == Kind::Import);
+        return true;
+      });
+    };
+    CHECK(count(Kind::Cancel) == (error ? 1 : 0));
+    CHECK(count(Kind::Take) == (error ? 1 : 6));
+    CHECK(count(Kind::Issue) == (error ? 3 : 8));
+    CHECK(count(Kind::Publish) == (error ? 0 : 9));
+    CHECK(count(Kind::Complete) == count(Kind::Publish));
+    CHECK(count(Kind::Retire) == (error ? 2 : 9));
+  }
+  capture.finish(error ? HEFRA_STATUS_DEVICE_ERROR : HEFRA_STATUS_OK);
+  CHECK(!profile::current.store);
+  profile::Capture skipped(false, 2, 0, {});
+  CHECK(!profile::current.store); // one-shot selection remains process-wide
+}
+
+void trace_series() {
+  CHECK(!unsetenv("HEFRA_TRACE_INVOKE"));
+  HalRuntime rt(4);
+  Device a, b;
+  OK(rt.add(std::make_shared<TestBackend>(), 2, a));
+  OK(rt.add(std::make_shared<TestBackend>(), 2, b));
+  OK(rt.start_cuda_workers({a, b}, true));
+  auto invoke = [&] {
+    profile::Import call("hal.dispatch_range", 1, 42);
+    auto noop = [](void *) { return status(); };
+    auto x = submit(a, 0, {}, command(a, noop));
+    auto y = submit(b, 0, {}, command(b, noop));
+    std::vector<HefraFence> parts;
+    OK(rt.queue_execute_group({{a, 1, x}, {b, 1, y}}, [](const auto &) { return status(); },
+                              [] { CHECK(false); }, parts));
+    OK(rt.drain());
+  };
+  for (unsigned i = 1; i <= 7; ++i) {
+    CHECK(!unsetenv("HEFRA_TRACE_FILE"));
+    {
+      profile::Capture warmup(false, i, 0, {0, 1});
+      CHECK(!profile::current.store);
+      invoke();
+    }
+    auto path = "series-" + std::to_string(i) + ".pftrace";
+    std::filesystem::remove(path);
+    CHECK(!setenv("HEFRA_TRACE_FILE", path.c_str(), 1));
+    profile::Capture capture(false, i, 0, {0, 1});
+    const auto *store = profile::current.store;
+    CHECK(store && store->invocation == i);
+    if (i == 1) {
+      CHECK(!setenv("HEFRA_TRACE_FILE", "series-overlap.pftrace", 1));
+      std::async(std::launch::async, [] {
+        profile::Capture overlap(false, 99, 0, {});
+        CHECK(!profile::current.store);
+      }).get();
+    }
+    invoke();
+    // The VM, both submitters, Comm and Progress each need a fresh block,
+    // even though none exhausted its lease in the preceding segment.
+    CHECK(!store->dropped && store->next == 5 * profile::Store::block);
+    CHECK(store->events.front().id == 1 && store->events.front().kind == profile::Kind::Import);
+    unsigned completed = 0;
+    for (const auto &e : store->events) if (e.id) {
+      CHECK(e.call == 1 && &store->events.at(e.id - 1) == &e);
+      if (e.kind == profile::Kind::Complete) ++completed;
+    }
+    CHECK(completed == 4);
+    capture.finish(HEFRA_STATUS_OK);
+    CHECK(!profile::current.store && std::filesystem::file_size(path) > 0);
+  }
+  CHECK(!setenv("HEFRA_TRACE_FILE", "series-1.pftrace", 1));
+  profile::Capture duplicate(false, 8, 0, {});
+  CHECK(!profile::current.store && std::filesystem::file_size("series-1.pftrace") > 0);
+}
+#endif
 } // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
+#ifdef HEFRA_ENABLE_PROFILER
+  if (argc == 3 && !std::strcmp(argv[1], "--trace")) {
+    if (!std::strcmp(argv[2], "series")) trace_series();
+    else trace_workers(argv[2]);
+    return 0;
+  }
+#endif
   run("parallel_submission", parallel_submission);
   run("worker_fanout", worker_fanout);
   run("worker_backpressure_and_close", worker_backpressure_and_close);
-  run("worker_record_failure", worker_record_failure);
+  run("worker_transfers", worker_transfers);
+  run("worker_record_failure", [] { worker_record_failure(false); });
+  run("transfer_record_failure", [] { worker_record_failure(true); });
   run("worker_failure", worker_failure);
   run("one_event_chain", one_event_chain);
   run("per_queue_chain", [] { HalRuntime rt(1, EventPoolMode::PerQueue); per_queue_chain(rt, cpu(rt, 3)); });

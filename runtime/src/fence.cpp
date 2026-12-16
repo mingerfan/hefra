@@ -1,4 +1,5 @@
 #include "hefra_rt/hal.h"
+#include "../profiler/trace.h"
 
 #include <algorithm>
 #include <cassert>
@@ -64,6 +65,7 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     }
   };
   struct Slot {
+    HEFRA_TRACE(profile::Context trace{};)
     std::shared_ptr<Group> group;
     // The native handle survives reuse on its creating backend. Change the
     // backend only on an exclusive reservation, destroying the old event first.
@@ -91,6 +93,7 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
   struct Job {
     HefraFence wait;
     std::function<HefraStatus(const HefraFence &)> submit;
+    HEFRA_TRACE(profile::Context trace{};)
   };
   struct Worker {
     explicit Worker(size_t count) : lanes(count) {}
@@ -100,7 +103,9 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     std::thread thread;
   };
   using Pending = std::map<uint64_t, Slot *>;
+  HEFRA_TRACE(uint32_t next_rank_ = 0;)
   struct Queue {
+    HEFRA_TRACE(uint32_t id = 0, rank = 0;)
     std::shared_ptr<Backend> backend;
     std::unique_ptr<NativeStream> stream; // null for CPU
     std::mutex submit;
@@ -155,8 +160,10 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
         return status(HEFRA_STATUS_INVALID_ARGUMENT, "unissued fence point");
     // Bound retained command buffers even for a VM loop with discarded
     // signals. Backpressure never holds a reservation or a submission lock.
-    if (fifo.size() >= capacity_)
+    if (fifo.size() >= capacity_) {
+      HEFRA_TRACE(profile::Span blocked(profile::Kind::HostWait, "FIFO full", dst[0]->id);)
       changed_.wait(l, [&] { return error_.code || fifo.size() < capacity_; });
+    }
     if (error_.code) return error_;
     for (size_t i = 0; i < count; ++i) {
       if (dst[i]->issued == UINT64_MAX) {
@@ -167,6 +174,17 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     fifo.push_back(std::move(job));
     for (size_t i = 0; i < count; ++i)
       signals[i].points_[0].second = ++dst[i]->issued;
+    HEFRA_TRACE(
+      auto &tail = fifo.back();
+      tail.trace = profile::job(&w == comm_ ? "Comm" : "Worker", dst[0]->id, dst[0]->rank, count);
+      if (tail.trace.store) {
+        profile::Bind binding(tail.trace);
+        for (size_t i = 0; i < count; ++i)
+          profile::record(profile::Kind::Issue, "Issue", dst[i]->id, dst[i]->issued, fifo.size());
+        for (auto [q, epoch] : tail.wait.points_)
+          profile::record(profile::Kind::Need, "Dependency", q, epoch);
+      }
+    )
     ++outstanding_;
     if (fifo.size() == 1) w.wake.notify_one();
     return status();
@@ -194,6 +212,11 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
       job = std::move(fifo.front());
       if (fifo.size() == capacity_) changed_.notify_all();
       fifo.pop_front();
+      HEFRA_TRACE(if (job.trace.store) {
+        profile::Bind binding(job.trace);
+        profile::record(error_.code ? profile::Kind::Cancel : profile::Kind::Take,
+                        error_.code ? "Cancelled" : "Take", fifo.size());
+      })
       w.next = (lane + 1) % w.lanes.size();
       return true;
     }
@@ -208,7 +231,15 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
       if (stop_) return;
       const bool cancel = error_.code != 0;
       l.unlock();
-      auto st = cancel ? status() : checked([&] { return job.submit(job.wait); });
+      auto st = cancel ? status() : checked([&] {
+        HEFRA_TRACE(profile::Bind binding(job.trace);
+                    profile::Span submit(profile::Kind::Submit, "Submit");)
+        return job.submit(job.wait);
+      });
+      HEFRA_TRACE(if (st.code) {
+        profile::Bind binding(job.trace);
+        profile::record(profile::Kind::Failure, "Submit failed", st.code);
+      })
       job = {}; // never release captures under the scheduler mutex
       l.lock();
       if (st.code) fail_locked(st);
@@ -256,6 +287,9 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     // accumulate instead of continually handing them to smaller requests.
     const bool comm = comm_ && queues[0]->owner == comm_;
     if (comm) group_waiting_ = true;
+    HEFRA_TRACE(profile::Span reservation(profile::Kind::PoolWait,
+      !comm && group_waiting_ ? "Comm priority" : global_.free.size() < count && !per_queue_ ?
+      "Pool exhausted" : "Reserve", count, global_.free.size());)
     changed_.wait(l, [&] {
       if (error_.code) return true;
       if (!per_queue_) return (comm || !group_waiting_) && global_.free.size() >= count;
@@ -292,9 +326,11 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
       free.pop_back();
       assert(slot->retired && !slot->pins && slot->upstream.empty() && !slot->commands && !slot->group);
       slot->retired = slot->needs_sync = false;
+      HEFRA_TRACE(slot->trace = {};)
       slot->queue = queues[i];
       ++slot->generation;
     }
+    HEFRA_TRACE(if (!per_queue_) profile::record(profile::Kind::PoolFree, "Pool free", global_.free.size());)
     unsettled_ += count;
     return status();
   }
@@ -311,6 +347,11 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     upstream.clear();
     slot.retired = true;
     if (!slot.pins) pool_for(*slot.queue).free.push_back(&slot);
+    HEFRA_TRACE(
+      if (slot.trace.store)
+        profile::record(profile::Kind::Retire, "Release", slot.queue->id, slot.epoch, slot.pins);
+      if (!per_queue_) profile::record(profile::Kind::PoolFree, "Pool free", global_.free.size());
+    )
     --unsettled_;
     changed_.notify_all();
   }
@@ -352,6 +393,7 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
   // metadata lock; pins on this event confer NO ownership of its commands or
   // upstream pins. No await/submit thread ever touches those after publication.
   void finish(Slot &slot, HefraStatus result, bool stopped) {
+    HEFRA_TRACE(profile::Bind binding(slot.trace);)
     QueueCallback commands;
     std::vector<Slot *> upstream;
     {
@@ -362,6 +404,8 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
       if (q.stream) --gpu_pending_;
       if (result.code) fail_locked(result);
       else if (q.completed == slot.epoch - 1) q.completed = slot.epoch;
+      HEFRA_TRACE(profile::record(result.code ? profile::Kind::Failure : profile::Kind::Complete,
+                                  result.code ? "Completion failed" : "Complete", q.id, slot.epoch);)
       if (stopped) {
         commands.swap(slot.commands);
         upstream.swap(slot.upstream);
@@ -383,7 +427,11 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
         slot = q.pending.begin()->second;
       }
       auto st = host_wait(*slot);
-      if (!st.code) st = checked([&] { return slot->commands(nullptr); });
+      if (!st.code) st = checked([&] {
+        HEFRA_TRACE(profile::Bind binding(slot->trace);
+                    profile::Span execute(profile::Kind::CpuExecute, "CPU execute", slot->queue->id);)
+        return slot->commands(nullptr);
+      });
       finish(*slot, st, true);
     }
   }
@@ -451,6 +499,8 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
   static HefraStatus stream_waits(const Slot &slot) {
     for (Slot *src : slot.upstream) {
       if (!src->queue->stream) continue;
+      HEFRA_TRACE(profile::Span wait(profile::Kind::StreamWait, "StreamWaitEvent",
+                                    src->queue->id, src->epoch, slot.queue->id);)
       if (auto w = slot.queue->stream->wait(*src->event); w.code) return w;
     }
     return status();
@@ -459,7 +509,9 @@ class Scheduler : public std::enable_shared_from_this<Scheduler> {
     auto &slot = *r.slot;
     auto &dst = *slot.queue;
     slot.needs_sync = needs_sync;
+    HEFRA_TRACE(slot.trace = profile::current;)
     if (!needs_sync) {
+      HEFRA_TRACE(profile::record(profile::Kind::Publish, "Publish", dst.id, slot.epoch);)
       dst.published = slot.epoch;
       if (!dst.owner) dst.issued = dst.published;
       assert(dst.published <= dst.issued);
@@ -499,7 +551,9 @@ public:
     if (queues_.size() + count > uint64_t(UINT32_MAX) + 1)
       return status(HEFRA_STATUS_OUT_OF_MEMORY, "queue IDs exhausted");
     queues_.reserve(queues_.size() + count);
+    HEFRA_TRACE(const auto trace_rank = next_rank_++;)
     for (auto &q : batch) {
+      HEFRA_TRACE(q->rank = trace_rank; q->id = static_cast<uint32_t>(queues_.size());)
       dev->queue_ids_.push_back(static_cast<uint32_t>(queues_.size()));
       queues_.push_back(std::move(q));
     }
@@ -510,8 +564,9 @@ public:
   HefraStatus start_workers(const std::vector<Device> &devices, bool private_comm) {
     std::lock_guard<std::mutex> l(mu_);
     if (error_.code) return error_;
-    if (closed_ || submitters_ || unsettled_ || !workers_.empty() || devices.empty() || per_queue_ ||
-        !fits(private_comm ? devices.size() : 1))
+    // Private streams need not participate in a single group. Session
+    // preflights the plan; group_execute checks the actual target count.
+    if (closed_ || submitters_ || unsettled_ || !workers_.empty() || devices.empty() || per_queue_ || !fits(1))
       return status(HEFRA_STATUS_INVALID_ARGUMENT, "expected idle CUDA session with a sufficient shared pool");
     size_t count = 0;
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -573,6 +628,10 @@ public:
       }};
       if (auto st = issue(std::move(job), &dst, 1, &signal); st.code) return st;
     } else {
+      HEFRA_TRACE(profile::Bind binding(profile::job("Direct", id, dst->rank));
+                  profile::Span submit(profile::Kind::Submit, "Submit");
+                  if (profile::current.store) for (auto [q, epoch] : wait.points_)
+                    profile::record(profile::Kind::Need, "Dependency", q, epoch);)
       Reservation r{*this};
       if (auto st = reserve(&dst, &r, 1); st.code) return st;
       if (auto st = prepare(wait, *r.slot); st.code) return st;
@@ -660,6 +719,11 @@ public:
       out = std::move(signals);
       return status();
     }
+    HEFRA_TRACE(profile::Bind binding(profile::job("Direct", queues[0]->id, queues[0]->rank, n));
+                profile::Span submit(profile::Kind::Submit, "Submit");
+                if (profile::current.store) for (const auto &t : targets)
+                  for (auto [q, epoch] : t.wait.points_)
+                    profile::record(profile::Kind::Need, "Dependency", q, epoch);)
     auto st = submit_group(targets, group, queues, ordered, &signals);
     if (!st.code) out = std::move(signals);
     return st;
@@ -703,6 +767,7 @@ public:
     }
     auto st = checked([&] {
       for (auto &r : rs) if (auto w = stream_waits(*r.slot); w.code) return w;
+      HEFRA_TRACE(profile::Activity group_scope(profile::Kind::Launch, "Group enqueue");)
       if (auto e = group->enqueue(streams); e.code) return e;
       for (size_t i = 0; i < n; ++i) if (auto e = streams[i]->record(*rs[i].slot->event); e.code) return e;
       if (group->submitted) group->submitted();
@@ -717,6 +782,9 @@ public:
   }
 
   HefraStatus await(const HefraFence &f) {
+    HEFRA_TRACE(profile::Span span(profile::Kind::HostWait, "Await", f.points_.size());
+                if (span.event) for (auto [q, epoch] : f.points_)
+                  profile::record(profile::Kind::AwaitPoint, "Await point", q, epoch, span.event->id);)
     std::unique_lock<std::mutex> l(mu_);
     if (f.id_ && f.id_ != id_) return status(HEFRA_STATUS_INVALID_ARGUMENT, "foreign fence");
     for (auto [id, epoch] : f.points_)
@@ -730,6 +798,7 @@ public:
     return error_;
   }
   HefraStatus drain() {
+    HEFRA_TRACE(profile::Span drain_span(profile::Kind::HostWait, "Drain");)
     std::unique_lock<std::mutex> l(mu_);
     changed_.wait(l, [&] { return !submitters_ && !outstanding_ && !unsettled_; });
     return error_;

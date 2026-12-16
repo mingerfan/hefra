@@ -1,4 +1,5 @@
 /build/
+/profiles/
 /.deps/
 /llvm-project
 /install/

@@ -67,6 +67,9 @@ def test_artifact_paths_and_installed_cache(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('flags', [[], ['--target', 'cpu', '--stage1-only'], ['--plan', 'cpu', '--catalog', 'dual'],
                                   ['--stage1-only', '--plain-encode', 'raw'], ['--stage1-only', '--inspect'],
+                                  ['--stage1-only', '--parameter-residency', 'resident'],
+                                  ['--stage1-only', '--parameter-budget-bytes', '1'],
+                                  ['--target', 'cpu', '--parameter-residency', 'bad'],
                                   ['--target', 'cpu', '--residue-format', 'bad']])
 def test_cli_rejects_invalid_flags(flags):
     with pytest.raises(SystemExit) as exc:

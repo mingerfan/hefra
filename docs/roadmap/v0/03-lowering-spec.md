@@ -117,6 +117,8 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 - **零值及挂载**：在相同多项式类型上化简加、减、乘、旋转及零输入的 KeySwitch；需要返回的零仍物化所有密文分量。精确零的 `INTT → rescale → NTT` 可改为目标基投影，保留 `ct_pack` 的输出类型和 Scale。仅为仍活跃的参数分配挂载；不同描述符共享物理内容的正确性不得依赖本化简。
 - **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；核对 `u32` 后端支持范围时必须逐个校验素数实值，严禁凭“约 30-bit”口头放行。
 - **函数返回边界**：复用 Stage 1 `interface.outputs` 与 `rns.ct`。函数可按声明顺序返回一个或多个完整密文，各项独立保留分量数、有序基、Scale 和 Keyset。Stream/HAL 对每个返回位置传递逻辑长度，将对应底层 SSA（含别名及透传输入）保活到末尾；重复位置不能因 CSE 或相同跨度而被删去。显式 host pipeline 只调用一次 FHE 入口，按原顺序返回全部密文，最后可附一个独立宿主扩展结果。
+- **当前 native CUDA 边界**：一个有序 TOML 域确定 rank 编号和显式 transport，不必给每个子集建域。不支持逐值 `placement.toml` 覆盖、NCCL 或隐式回退。按实际算法生成 HCG，随后校验有向 `peer_access`：目标流从源读，所需边是 `dst → src`（不是数据流向）。广播只需非根到根，`gather_limbs` 只需根到非空发送者，完整 AllGather / AllReduce 仍需全部有向边。每卡与 CPU 的双向链路仍必需。
+- **当前 native CUDA 算法**：Rescale 仅给仍有工作行的 rank 发送每个被删素数，全部消费时保留广播。ModUp 直接读取本 rank 的行，跨卡只给活动 digit owner 送所选行；双卡 P2P 下同一 SSA 源若双向都有需求，可共享一次 AllGather，索引永不消费 padding。KeySwitch 的贡献者按 `active_digit_id % G` 去重，不能看本地 Q 是否为空。P2P 双分量、多个贡献者、`0 < |Q| < |Q∥P| ≤ 128` 时使用 HCG1 v2 `reduce_scatter_mod`：Q 按循环归属归约，P 给每个非空 Q 消费者完整归约；逐项精确模加，不做定宽整数回绕求和。其他情形保留广播或精确 `all_reduce_mod`。下列 NCCL、模式 B 和任意放置为前瞻设计，不是已启用路线。
 - **三种一等公民多卡放置（规则式默认放置器 + `placement.toml` 覆盖）**：
   1. **按 Limb 切分**：把当前有序工作基 $B$ 划分为 $G$ 个互不相交的有序 `Q_slice` 分给 `@gpu0..@gpu_{G-1}`；
      - `poly_* / ntt / intt / automorphism / drop_limbs` 全本地零通信；
@@ -161,7 +163,8 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 **当前 CUDA 异步实现（单卡可选，多卡必经）**：`compile_stage2(..., ir_dump_dir=...)` 在异步路径输出 `logical.stream.mlir`（逻辑绑定）、`scheduled.stream.mlir`（打包、物理 kernel 展开和调度后的提交）和 `scheduled.hal.mlir`。后两者是生成 VM 推理提交的依据，不是事后打印的模拟图。初始化和宿主 I/O 仍按 Session ABI 处理；物理 Stream 的 `!stream.timepoint` 入参代表输入上传完成，`timepoint_immediate` 用于不依赖上传的首次装载。单卡可用 `async_queues=True` 开启，或用 `param_copy_queue=q` 同时开启并指定支持的复制队列。
 
-- **多卡密文输出**：循环分片只是内部布局。当前将第 `i` 项（从零计）放在 `i % G`，按分量用 `gather_limbs` 将有效行重排到该设备的连续 `[ncomp,L,N]` 区间。仅 `L=1` 且所有者为 rank 0 时可直接使用已完整的结果。新空间在原 Arena 尾部按 64 字节对齐，同设备不重叠，跨设备可复用偏移；把每卡最大所需容量计入预算。收集操作在物理 Stream/HAL 上与其他操作共用依赖、通信组序号及最终 Fence；只读有效行，空发送和非根接收没有读写依赖。完成信号必须覆盖所有输出，不能靠调用方下载分片或拼接补全结果。
+- **多卡密文输出**：循环分片只是内部布局。当前将第 `i` 项（从零计）放在 `i % G`，按分量用 `gather_limbs` 将有效行重排到该设备的连续 `[ncomp,L,N]` 区间。`L=1` 时所有分量已在 rank 0 连续，目标为 0 则直接使用，否则只发一次完整 Transfer。新空间在原 Arena 尾部按 64 字节对齐，同设备不重叠，跨设备可复用偏移；把每卡最大所需容量计入预算。收集操作在物理 Stream/HAL 上与其他操作共用依赖、通信组序号及最终 Fence；只读有效行，空发送和非根接收没有读写依赖。完成信号必须覆盖所有输出，不能靠调用方下载分片或拼接补全结果。
+- **Transfer 依赖**：已放置的 `flow.tensor_transfer` 需提供等长连续的源/目的字节视图；布局规划器也可直接生成相同的物理记录。`stream.resource_transfer → hal.device_queue_transfer → hal.transfer_async` 不改变本地 copy 语义。按 `(rank, 根分配)` 收集传输端点划分半开区间，记录计算、全域组和每个传输目标队列上的最后读/写版本。RAW、WAR、WAW 必须有完成依赖（包括远端读者及 Arena 复用）；同一目标 FIFO，异目标不强加全域 tail。先去掉被传递覆盖的等待，再算 Fence 引用并合批；HAL 对实际 HDS/HCG 和 SSA 等待重验。同步 Buffer 调用和最终输出关闭所有计算及传输前沿，调用不等待无关预取。
 - **先调度，再合批**：语义融合在物理展开之前。对每个通信组 C，按 `(rank, 根分配, 字节区间, RO/RW)` 检查实际 HDS 绑定和 HCG 收发范围。非根广播不读发送区；AllGather 写整个拼接区。扫描 C 前可独立的连续后缀和每卡 C 后至多 32 个 launch；跨过其他计算还须与其无 RAW、WAR、WAW 及槽版本冲突。遇到 fill 或下一组停止。直接复用原布局，scratch 别名不能靠改名消除。
 - **例**：A 生产发送区，U 也读该区但另写结果，B 消费接收区。P2P 提交 `A → C → U → B`，`host_staged` 提交 `A → U → C → B`。两者中 C 都只等生产前沿和上组完成，不等 U；B 等 C 及本卡计算前沿。若 U 覆盖哪怕部分发送区，则必须等 C 的**整组**完成。每个 `(rank, slot)` 的新装载等旧版本的最后实际读者，消费者等正确版本；最终 join 覆盖全部 rank、装载和通信。
 - **输入上传**：外部 `HOST_VIEW` 参数仍按“密文、rank”排列；VM 按 rank 分发，首个 `hal.upload_rank` 等待空槽 0，同 rank 后续输入按参数顺序依赖本 rank 的上次上传，不跨 rank 串接。rank 0 的尾点写槽 1，其余 rank 各自写临时槽 2，每个 rank 提交完输入就用 `hal.fence_join(1,1,2)` 折入槽 1。Join 只合并逻辑依赖，不阻塞宿主。进入物理调度时槽 1 覆盖全部输入、槽 2 可复用；参数预取仍可独立于上传。下载的同步语义不变。
@@ -180,6 +183,9 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 1. **队列划分**：每卡分配 `0=compute`、`1=copy`、`2=comm`（可映射到独立流或串行流）。
 2. **显式静态 N 槽预取环（覆盖 `@evk` 与 `@raw/@coeff/@pt`）**：
+   - CUDA 在简化后按真实 KeySwitch 读操作，按完整密钥身份和 `digit_id % G` 的 owner 汇总所需 digit 及有序目标基。嵌套 Q 链取该卡该 key 实际使用的最高层，保留完整 P；不按输出 Q 的分片位置截断目标基。以原始 digit、素数的目录顺序紧凑加载，对每个调用点重映射 digit、limb 下标及 stride。无活动 digit 的卡不加载该 key。`slot_bytes` 约束投影后的最大单卡字节数，不约束完整 EVK 文件；CPU 仍使用全量布局。
+   - `compile_stage2_cuda(..., parameter_residency="streaming")` 保留默认流式预取策略。`"resident"` 在投影和打包后为每个参数保留专用只读槽，仅在实际读取该参数的 rank 上于 Session 初始化时加载一次，不在推理图中加载或覆写。适用于单队列 HDS1 v2 和异步 v3/v4。槽数受 `num_slots` 和 4096 格式上限约束，单槽受 `slot_bytes` 约束，所有槽的每卡容量之和受可选的 `parameter_budget_bytes` 及目标显存剩余预算约束（不包括主机 staging）。显式常驻超限拒编，不静默改变策略。
+   - `parameter_residency="auto"` 按每卡 `min(parameter_budget_bytes, memory_bytes - arena - workspace - persistent)` 离线决策（未给显式上限则仅用后者），同时遵守槽数上限。能全驻留则与 `resident` 相同；否则按打包后的使用频次、大小和序号决定优先级，为剩余参数预留可容纳同时读集合的流式槽。每个站点至多读取一个参数时，按流式槽内的连续使用段计次，不把同一明文 slab 的多次子视图读取算作多次上传；预算允许时分开 EVK 和明文槽，或对共享槽使用双缓冲。最低容量也不足时拒编。常驻槽和流式槽不重叠。它不查询部署机空闲显存，不保证最优命中率；需为驱动、其他进程等预留空间时请显式下调预算。CLI 对应 `hefra compile ... --parameter-residency auto --parameter-budget-bytes 402653184`（每卡 384 MiB 参数预算）。
    - 编译器根据每卡显存预算分配固定 $K$ 个 `!stream.resource<slot>`；
    - 每个 `stream.param.load(%dst_slot, %await_tp)` 显式绑定目标槽，其 `%await_tp` 必须 `join` 上一轮读取该槽的**全部**读者完成点（例如在线编码输入槽必须等最后一个读它的 encode dispatch 完才能覆写；PT 输出缓冲必须等所有密文消费者完才能复用）；
    - 在合法前提下将 `stream.param.load` 提前 1~2 步发射到 copy 队列 `[1]`，与 compute 队列 `[0]` 重叠。

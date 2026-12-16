@@ -1,9 +1,9 @@
-"""Plan whole-slot parameter loads from verified native RNS SSA.
+"""Plan immutable parameter loads from verified native RNS SSA.
 
 Immutable data lives at ``<store>/<scope>/<key>.bin``; PARAM_INDEX and the
 ordered ``manifest.json`` contain no payloads or Stage 1 paths. The runtime
-mounts a regular file of exactly ``byte_length`` bytes. Every slot is a
-single span (src=dst=0), not a slice into an unprojected source object.
+mounts a regular file of exactly ``byte_length`` bytes. CUDA EVK slots may
+be smaller: transfer spans gather the required rows from that same file.
 
 All keys, including EVKs, are the SHA-256 of the actual file. Distinct typed
 parameters may reference the same immutable file. Stage 1 does
@@ -14,6 +14,7 @@ order [original digit][Q||P limb][component=b,a][N]. Each key-switch kernel
 projects its ordered active digit and limb coordinates at compile time.
 """
 from collections.abc import Mapping
+from dataclasses import dataclass
 import ctypes as ct
 import errno
 from functools import lru_cache
@@ -27,7 +28,7 @@ from weakref import finalize
 from ..cache import ContentStore, canonical_json
 from ..mlir import inspect_type
 from ..stage1._native_data import scale_bits
-from ._native_wire import parameter_entry, parameter_identity
+from ._native_wire import parameter_entry, parameter_identity, slot_size
 
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
@@ -50,8 +51,58 @@ def _align64(n):
     return (n + 63) & ~63
 
 
+@dataclass(frozen=True, slots=True)
+class EvkLayout:
+    basis: tuple  # compact row -> prime, including all P
+    digits: tuple  # local digit -> original digit ID
+    spans: tuple  # (source byte offset, length, destination byte offset)
+    size: int
+
+
+def project_evk(ctx, width, ranks, uses):
+    """Union live KS coordinates per digit owner, not per kernel ordinal.
+
+    For nested Q bases this is the highest level actually used by each
+    rank. Keep catalog order even for sparse bases and digit partitions.
+    The target basis is NOT striped: each owner computes a full partial.
+    """
+    full = ctx.working_prime_universe + ctx.ordered_P
+    needed = [(set(), set()) for _ in range(ranks)]
+    for basis, active in uses:
+        if not ctx.ordered_P or tuple(basis[-len(ctx.ordered_P):]) != ctx.ordered_P:
+            raise ValueError('KeySwitch requires a full ordered P suffix')
+        for d in active:
+            if not 0 <= d < len(ctx.digit_partition):
+                raise ValueError('invalid original EVK digit')
+            primes, digits = needed[d % ranks]
+            primes.update(basis)
+            digits.add(d)
+    layouts = []
+    pair = 2 * ctx.N * width  # [b,a][N]
+    for primes, digits in needed:
+        basis = tuple(q for q in full if q in primes)
+        if len(basis) != len(primes):
+            raise ValueError('unknown EVK prime')
+        spans, size = [], 0
+        for d in sorted(digits):
+            for j, q in enumerate(full):
+                if q not in primes:
+                    continue
+                src = (d * len(full) + j) * pair
+                if spans and spans[-1][0] + spans[-1][1] == src:
+                    start, n, dst = spans[-1]
+                    spans[-1] = (start, n + pair, dst)
+                else:
+                    spans.append((src, pair, size))
+                size += pair
+        layouts.append(EvkLayout(basis, tuple(sorted(digits)), tuple(spans), size))
+    return tuple(layouts)
+
+
 def _rank_layout(record, ranks, row_bytes):
     """Offsets within one item, and its actual extent (no trailing item padding)."""
+    if record['scope'] == 'evk':
+        return [(0, layout.size) for layout in record['_layouts']], slot_size(record)
     size = record['byte_length']
     if record['scope'] != 'pt':
         return [(0, size)] * ranks, size
@@ -295,12 +346,16 @@ class ParamPlanner:
             self._encodes[cache_key] = route, digest, expected, desc, payload
         return self._encodes[cache_key]
 
+    def check_capacity(self, extent):
+        if self._capacity is not None and extent > self._capacity:
+            raise ValueError('parameter does not fit slot byte capacity')
+
     def finalize_cuda(self, first_use, rank_count, pack_slabs):
         """Replace logical parameters with whole-slot mounts in first-use order.
 
         Offsets in the returned per-logical-ordinal slice table are relative to
-        the start of the *published mount*. EVKs always retain their full typed
-        descriptor; projection is performed by the key-switch sites.
+        the start of the loaded slot. EVKs retain their full typed descriptor
+        but each rank sees only its projected rows.
         """
         if self._finalized:
             raise ValueError('parameter planning is already finalized')
@@ -318,8 +373,7 @@ class ParamPlanner:
                 continue
             rec = self.parameters[i]
             spans, extent = _rank_layout(rec, rank_count, row_bytes)
-            if self._capacity is not None and extent > self._capacity:
-                raise ValueError('parameter does not fit slot byte capacity')
+            self.check_capacity(extent)
             if pack_slabs and rec['scope'] != 'evk':
                 # A slab contains untyped bytes. Reuse the slice, not the
                 # logical parameter, when the physical rank layout agrees.
@@ -372,7 +426,7 @@ class ParamPlanner:
                 source = bytes(slab)
                 rec = dict(scope='raw', key=sha256(source).hexdigest(), byte_length=size, descriptor={})
 
-            ident = parameter_identity(parameter_entry(rec, rec['byte_length']))
+            ident = parameter_identity(parameter_entry(rec, slot_size(rec)))
             if ident in indices:
                 ordinal = indices[ident]
                 if parameters[ordinal] != rec:
@@ -427,7 +481,7 @@ class ParamPlanner:
                 store.put(BytesIO(source), expected_sha256=key, expected_size=nbytes)
 
         manifest = dict(version=1, context_id=self.ctx.context_id, word_bytes=self.word_bytes,
-                        parameters=self.parameters)
+                        parameters=[{k: v for k, v in p.items() if k != '_layouts'} for p in self.parameters])
         with tempfile.NamedTemporaryFile(dir=self._directory, prefix='.manifest-', delete=False) as f:
             tmp = Path(f.name)
             try:

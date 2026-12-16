@@ -1,8 +1,11 @@
 #include "hefra/Dialect/Stream/StreamDialect.h"
 
+#include "hefra/Dialect/Flow/FlowDialect.h"
+
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -82,9 +85,27 @@ std::optional<ResourceRange> getRange(Value value) {
                        length.getValue().getLimitedValue()};
 }
 
+// Views of the same opaque argument are still local to the same device, even
+// if the argument itself has no owner metadata against which to check them.
+Value resourceRoot(Value resource) {
+  llvm::SmallPtrSet<Operation *, 4> seen;
+  while (auto view = resource.getDefiningOp<ResourceSubviewOp>()) {
+    if (view->getNumOperands() != 1 || !seen.insert(view).second)
+      break;
+    resource = view.getSource();
+  }
+  return resource;
+}
+
+StringRef affinityDevice(Attribute affinity) {
+  return cast<flow::DeviceAffinityAttr>(affinity).getDevice().getValue();
+}
+
 LogicalResult verifyAccess(Operation *op, Value buffer, uint64_t offset,
-                           uint64_t length) {
+                           uint64_t length, StringRef localDevice = {}) {
   auto range = getRange(buffer);
+  if (range && !localDevice.empty() && range->owner != localDevice)
+    return op->emitOpError("copy must be local to the cmd_execute device");
   if (!fits(offset, length, range ? range->length : maxExtent))
     return op->emitOpError("byte range overflows or exceeds resource length");
   return success();
@@ -155,8 +176,21 @@ LogicalResult ParamLoadOp::verify() {
 LogicalResult ResourceTransferOp::verify() {
   if (getRoute() != "p2p" && getRoute() != "host_staged")
     return emitOpError("route must be p2p or host_staged");
-  if (auto src = getRange(getSrc()))
-    return verifyAccess(*this, getDst(), 0, src->length);
+  auto srcDevice = affinityDevice(getSrcAffinity());
+  auto dstDevice = affinityDevice(getDstAffinity());
+  auto src = getRange(getSrc()), dst = getRange(getDst());
+  if (srcDevice == dstDevice || (src && dst && src->owner == dst->owner) ||
+      resourceRoot(getSrc()) == resourceRoot(getDst()))
+    return emitOpError("requires distinct source and destination devices");
+  if (src && src->owner != srcDevice)
+    return emitOpError("src_affinity must match source owner_device");
+  if (dst && dst->owner != dstDevice)
+    return emitOpError("dst_affinity must match destination owner_device");
+  // The views are the transfer ranges, not capacities for a shorter copy.
+  if ((src && !src->length) || (dst && !dst->length))
+    return emitOpError("transfer ranges must be nonempty");
+  if (src && dst && src->length != dst->length)
+    return emitOpError("transfer ranges must have equal byte lengths");
   return success();
 }
 
@@ -201,9 +235,12 @@ LogicalResult CmdDispatchOp::verify() {
 }
 
 LogicalResult CmdCopyOp::verify() {
-  if (failed(verifyAccess(*this, getSrc(), getSrcOffset(), getLength())))
+  auto exec = cast<CmdExecuteOp>((*this)->getParentOp());
+  auto device = affinityDevice(exec.getAffinity());
+  if (failed(
+          verifyAccess(*this, getSrc(), getSrcOffset(), getLength(), device)))
     return failure();
-  return verifyAccess(*this, getDst(), getDstOffset(), getLength());
+  return verifyAccess(*this, getDst(), getDstOffset(), getLength(), device);
 }
 
 LogicalResult CmdFillOp::verify() {

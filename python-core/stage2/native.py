@@ -139,7 +139,8 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
             require(0 <= p < len(params), 'invalid physical parameter ordinal')
             record = params[p]
             require((record['scope'], record['key']) == (a['scope'].value, a['key'].value) and
-                    [[int(x) for x in span] for span in a['spans']] == [[0, record['byte_length'], 0]],
+                    tuple(tuple(map(int, span)) for span in a['spans']) ==
+                    wire.load_spans(record, devices.index(op.operands[0])),
                     'physical load disagrees with parameter table')
         elif op.name == 'hal.command_buffer_create' and 'hefra.first' in a:
             first, count = int(a['hefra.first']), int(a['hefra.count'])
@@ -155,13 +156,15 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
-                 nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir):
+                 nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
+                 parameter_residency, parameter_budget_bytes):
+    from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
-    from ._native_multigpu import bind_parameters, gather_results, plan_rank_sites
+    from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
     from ._native_cuda_kernels import plan_cuda_sites
     ctx, width, sm = params.ctx, target.width, target.sm
     from ._external_cuda import LinkedCudaEntry
-    order, results, kernels, sites, roots, _, buffers = _resolve(
+    order, results, kernels, sites, roots, loads, buffers = _resolve(
         hal, ctx, params.parameters, reusable_slots=True, externals=externals)
     try:
         from .. import mlir as mlir_mod
@@ -169,6 +172,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     except (ImportError, AttributeError):
         fused = False
     ranks = len(target.devices)
+    operands, evks = parameter_uses(order, sites, kernels, params, ranks)
     # NVPTX bakes the full basis into the image. Decompose on a mesh rather
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
@@ -192,7 +196,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         raise ValueError('external CUDA kernels currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
-                               external_images=external_indices,
+                               external_images=external_indices, evks={i: v[0] for i, v in evks.items()},
                                host_boundaries=any(isinstance(e, LinkedHostEntry) for e in externals.values()))
         use_async = not externals and async_queues is None and len(plan.init) + sum(map(len, plan.groups)) > 1024
     launches, init, infer = [], [], []
@@ -205,15 +209,23 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                                               len(launches), *site.constants))
         launches.append((is_init, site))
     vm_options, wire_options = {}, {}
+    dedicated = parameter_residency != 'streaming'
+
+    def slot_budget(workspace, persistent):
+        remaining = target.limits.memory_bytes - roots[0] - workspace - persistent
+        if remaining < 0:
+            raise ValueError('arena, workspace and persistent tables exceed GPU memory capacity')
+        return remaining if parameter_budget_bytes is None else min(parameter_budget_bytes, remaining)
+
     if use_async:
         packed = plain > 8 if pack_slabs is None else pack_slabs
-        views, mappings, caps = bind_parameters(order, sites, params, target, num_slots, packed)
+        views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed, dedicated=dedicated)
         fn = _block(_host(flow))
         lengths, offsets = (list(_host(hal).attributes['hefra.'+k]) for k in ('input_lengths', 'input_offsets'))
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
-            results, names, tile_mappings=mappings if packed and plain > 32 else None,
-            external_images=external_indices)
+            results, names, evks=evks, tile_mappings=mappings if packed and plain > 32 else None,
+            external_images=external_indices, transport=target.transport)
         if ranks > 1:
             results, roots[0] = gather_results(groups, hcg, ranks, results,
                                                [v.type for v in fn.operations[-1].operands], roots[0], ctx.N, width)
@@ -221,12 +233,26 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         # Stream determines inference submissions, for one or many ranks.
         from ._native_async_stream import scheduled_stream
         from ._native_async_hal import lower_schedule
+        budget = slot_budget(workspace, persistent)
+        permanent = range(len(params.parameters)) if dedicated else ()
+        if parameter_residency == 'auto':
+            placement = auto_slots(mappings, params.parameters, num_slots, budget)
+            if placement is not None:
+                selected, caps, permanent = placement
+                for group, old, new in zip(groups, mappings, selected, strict=True):
+                    if old != new:
+                        for i, cmd in enumerate(group):
+                            if cmd[0] == 'launch':
+                                group[i] = ('launch', cmd[1], rebind(cmd[2], old, new))
+                mappings = selected
+        check_slots(caps, num_slots, budget)
+        initialized = initialized_slots(groups, mappings, permanent) if permanent else {}
         scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
-                                                     caps, copy_queue=param_copy_queue, hcg=hcg)
+                                                     caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized)
         if dump_dir is not None:
             (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
         physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target),
-                                                     launches=launches, hcg=hcg, target=target)
+                                                     launches=launches, hcg=hcg, target=target, initialized=initialized)
         if dump_dir is not None:
             (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
         launches = _link_async_schedule(physical_hal, launches, params.parameters, queues, buffers)
@@ -242,16 +268,39 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     else:
         for site in plan.init:
             append(site, True)
+        # v2 uses the implicit fence chain. In auto mode the logical sites
+        # start with dedicated slots, so their original roots are unambiguous.
+        workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
+        budget = slot_budget(workspace, persistent)
+        caps = [0] * sum(r >= 2 for r in roots)
+        for p, slot in loads:
+            caps[slot] = max(caps[slot], wire.slot_size(params.parameters[p]))
+        params.check_capacity(max(caps, default=0))
+        placement = None
+        if parameter_residency == 'auto':
+            slots = dict(loads)
+            original = [{p: slots[p] for p in row.values()} for row in operands]
+            placement = auto_slots(original, params.parameters, num_slots, budget)
+            if placement is not None:
+                selected, caps, fixed = placement
+                init.extend(('param.load_slot', p, slot) for p, slot in fixed.items())
+                occupants = {s: p for p, s in fixed.items()}
+        check_slots(caps, num_slots, budget)
         for command in order:
             if command[0] == 'hal.dispatch':
-                for site in plan.groups[command[1]]:
-                    append(site, False)
+                i = command[1]
+                if placement is not None:
+                    for p, slot in selected[i].items():
+                        if occupants.get(slot) != p:
+                            infer.append(('param.load_slot', p, slot))
+                            occupants[slot] = p
+                for site in plan.groups[i]:
+                    append(rebind(site, original[i], selected[i]) if placement is not None else site, False)
+            elif dedicated and command[0] == 'param.load_slot':
+                if placement is None:
+                    init.append(command)
             else:
                 infer.append(command)
-        caps = [roots[i] for i in sorted(roots) if i >= 2]
-        workspace, persistent = plan.workspace_bytes, plan.persistent_bytes
-    if roots[0] + workspace + persistent + sum(caps) > target.limits.memory_bytes:
-        raise ValueError('arena, workspace, persistent tables and slots exceed GPU memory capacity')
     vm, output_spans = build_vm(hal, width, results, infer, pipeline, summary, host_views, init_order=init, **vm_options)
     used = sorted({row[1].image for row in launches})
     sources = dict(provider_images)
@@ -306,20 +355,29 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    evk_content_ids=None, device=None, collective_domain=None, host_view_contracts=None,
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
-                   kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None):
+                   kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
+                   parameter_residency='streaming', parameter_budget_bytes=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 
-    Supply the full immutable EVK digest(s) by logical name. No key payloads,
+    Supply the full immutable EVK digest(s) by logical name. CUDA gathers only
+    each rank's live digit rows at the highest required basis (including P);
+    slot_bytes limits the projected slot, not the mounted key file. No key payloads,
     GPU driver or mounted device are needed to compile. CUDA uses reusable
     physical slots, an open-time table initializer and, when available, the
     native profile's fused pointwise compiler. ``kernel_dir`` designates the
     static CUDA SDK source directory (defaults to runtime/cuda in a checkout).
     param_copy_queue selects an explicit logical parameter-transfer queue on a
     single CUDA device and opts into async scheduling. Invalid queues are rejected.
+    parameter_residency='streaming' (default) loads in inference. 'resident'
+    gives each packed parameter a dedicated slot and uploads once per reading
+    rank at Session open. 'auto' chooses full residency if it fits, otherwise
+    keeps hot parameters and streams the rest using a static slot schedule.
+    parameter_budget_bytes optionally caps the sum of
+    physical slot capacities per GPU, in addition to the target memory limit.
     ir_dump_dir optionally receives the logical Stream and, for async CUDA,
     the post-packing Stream and HAL schedules in target rank order.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
@@ -333,6 +391,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     width, ctx = widths[residue_format], artifact.context
     target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain)
     cuda = target.backend == 'cuda'
+    if parameter_residency not in ('streaming', 'resident', 'auto'):
+        raise ValueError('parameter_residency must be streaming, resident or auto')
+    if parameter_budget_bytes is not None and (type(parameter_budget_bytes) is not int or parameter_budget_bytes <= 0):
+        raise ValueError('parameter_budget_bytes must be a positive integer')
+    if not cuda and (parameter_residency != 'streaming' or parameter_budget_bytes is not None):
+        raise ValueError('parameter residency and parameter budgets require CUDA')
     if cuda and force_single_workgroup:
         raise ValueError('force_single_workgroup is a CPU-only geometry')
     if any(x is not None and type(x) is not bool for x in (pack_slabs, async_queues)):
@@ -373,7 +437,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         flow.operation.verify()
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
-        stream = to_stream(flow, ctx, width, params, None if preplan_async else num_slots, slot_bytes, hw=target.limits,
+        # CUDA checks the byte budget after EVK projection, not on logical source files.
+        logical_limit = None if preplan_async or parameter_residency != 'streaming' else num_slots
+        stream = to_stream(flow, ctx, width, params, logical_limit,
+                           None if cuda else slot_bytes, hw=target.limits,
                            force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +453,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
-                                  async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir)
+                                  async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
+                                  parameter_residency, parameter_budget_bytes)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:

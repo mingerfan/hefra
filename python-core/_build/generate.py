@@ -129,10 +129,12 @@ def _python_abi_metadata() -> dict[str, str]:
 def render_bundle_manifest(
     selected_components: dict,
     selected_extensions: dict[str, dict],
+    *, runtime_profiler: bool = False,
 ) -> str:
     """Render portable runtime metadata (no host paths) for packaged wheel installs."""
     payload = {
         "schema": 2,
+        "runtime_profiler": runtime_profiler,
         "python": _python_abi_metadata(),
         "dialects": list(selected_components["dialects"]),
         "passes": list(selected_components["passes"]),
@@ -250,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         "--extensions",
         help="Comma-separated extension IDs, 'hoisted', 'packaged', 'all', or 'none' (default: default-enabled layers).",
     )
+    parser.add_argument("--runtime-profiler", action="store_true", help="Bundled Runtime includes the trace recorder")
     args = parser.parse_args(argv)
     try:
         include_extensions = args.project_root is not None or args.extensions is not None
@@ -277,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.extensions, selected_exts,
             )
             rendered_exts["bundle_manifest.json"] = render_bundle_manifest(
-                selected_manifest, selected_exts,
+                selected_manifest, selected_exts, runtime_profiler=args.runtime_profiler,
             )
 
         changed: list[Path] = []

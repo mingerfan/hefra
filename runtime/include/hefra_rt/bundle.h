@@ -226,8 +226,8 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * Any nonempty index requires staging. Optional keys, BOTH
  * or neither: logical_ranks:[u32,...] (1..64 unique logical IDs in channel
  * order), transport:"p2p"|"host_staged". CPU permits only explicit host_staged
- * simulation, never a simulated peer probe. CUDA p2p requires all directed
- * links. One full-domain channel in the plan residue format. Arena, workspace,
+ * simulation, never a simulated peer probe. CUDA p2p leases only the directed
+ * links used by HCG1 (all pairs for legacy collective sidecars). Arena, workspace,
  * queues and all typed slots are reserved on EACH rank; staging ring and event
  * capacity are shared by the whole plan. Without both keys: legacy single
  * device and no channel. No automatic transport selection or downgrade.
@@ -252,15 +252,19 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * schema, in wire order (? = optional unless required by the scope below):
  *   byte_length:u64, content_id:hex64, context_id?:name, digit_ids?:ids,
  *   dtype?:name, encoder_convention?:name, evk_direction?:name, gadget?:name,
- *   keyset_id?:name, level?:u32, ordered_prime_ids?:ids,
+ *   keyset_id?:name, level?:u32, ordered_prime_ids?:ids, rank_spans?:[[span,...],...],
  *   residue_format?:format, scale_bits?:hex16, scope:name, shape?:[u64,...], slot_bytes:u64,
- *   slot_order?:name, spans:[{byte_length:u64,dst_byte_offset:u64,src_byte_offset:u64},...].
+ *   slot_order?:name, spans?:[span,...]. span = {byte_length:u64,dst_byte_offset:u64,src_byte_offset:u64}.
+ * Exactly one of spans or rank_spans. The latter is only for EVK with CUDA
+ * physical slots: 2..64 lists in domain order, one per rank. Each fills a
+ * compact prefix in order; empty means no load allowed. slot_bytes is the
+ * largest prefix. Source identity/length always describe the complete key.
  * A name is 1..255 ASCII letters/digits/_/./- with no leading dot. ids is
  * an ordered array of distinct u32. Hex strings are fixed width, lowercase.
  * content_id is the SHA-256 of the externally supplied content, not a path;
  * the verifier never reads that content. An index may contain the same
  * (scope,content_id) with distinct typed descriptors (e.g. different scales).
- * Each complete decoded descriptor must be unique; slot_bytes and spans are
+ * Each complete decoded descriptor must be unique; slot_bytes, spans and rank_spans are
  * transfer details, not identity. scale_bits denotes a positive finite IEEE
  * binary64 bit pattern (including subnormals), never a rounded JSON value.
  * Spans must be nonempty, positive length, within both byte_length (source)
@@ -280,8 +284,10 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 #ifdef __cplusplus
 } // extern "C"
 
+#include <array>
 #include <memory>
 #include <string_view>
+#include <variant>
 #include <vector>
 namespace hefra::rt {
 // Borrowed from PLAN_META for the lifetime of the verified bundle. Null for
@@ -354,8 +360,8 @@ struct DispatchTable {
 const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_id);
 
 /* HCG1: dedicated RODATA of one explicit-rank plan; <=16 MiB, no padding
- * or trailing bytes. Header (<4sIII>): "HCG1", 1, 0, group_count (1..16384).
- * Each group (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod,
+ * or trailing bytes. Header (<4sIII>): "HCG1", 1|2, 0, record_count (1..16384).
+ * v1 and v2 collective records (<4IQ>): op (1=broadcast, 2=all-gather, 3=all-reduce-mod,
  * 4=gather-limbs), root ordinal (zero for 2 and 3), limbs, reserved=0, coeffs.
  * Reduce adds one LE u64 modulus per limb: odd, >2, <2^30 (u32) or <2^60 (u64).
  * Then one operand (<IIQQ>) per logical rank in order: send_resource,
@@ -368,9 +374,36 @@ const DispatchTable *dispatch_table(const HefraVerifiedBundle &, uint32_t plan_i
  * non-root gather-limbs receives. Used spans are element-aligned, bounded and
  * disjoint within the rank. Resources are arena/workspace, a plan-format
  * parameter slot, or a reusable raw slot, never persistent.
- * The table and all its host-order arrays are borrowed until bundle destroy.
+ * v2 may interleave 48-byte transfer records (<6I3Q>): 5, src_rank, dst_rank,
+ * src_resource, dst_resource, reserved=0, src_offset, dst_offset, byte_length.
+ * Distinct rank ordinals, arena/workspace only, nonempty word-aligned spans.
+ * v2 op 6 (CUDA P2P only): <4IQQ> 6, Q_count, E_count, 0, coeffs, sender_mask,
+ * then E moduli and ordinary rank operands (arena/workspace only). 0<Q<E<=128,
+ * coeffs<=65536. Active senders supply [2,E,coeffs], E=Q||P. Each nonempty
+ * Q shard receives [2,local_Q+P,coeffs] in cyclic Q then replicated P order.
+ * All records share one ordinal space. The table and all its host-order arrays
+ * are borrowed until bundle destroy; the public collective sidecar is unchanged.
  */
-struct CollectiveTable { std::vector<HefraSessionCollective> groups; };
+struct TransferRecord {
+  uint32_t src_rank, dst_rank, src_resource, dst_resource;
+  uint64_t src_offset, dst_offset, byte_length;
+};
+struct ScatterRecord {
+  HefraSessionCollective group;
+  uint64_t contributors;
+};
+struct CollectiveTable {
+  // Keep the original v1 view at offset zero. In mixed tables this vector
+  // only backs the collective records; VM ordinals always index records.
+  std::vector<HefraSessionCollective> groups;
+  using GroupIndex = uint32_t;
+  std::vector<std::variant<GroupIndex, TransferRecord, ScatterRecord>> records;
+  const HefraSessionCollective &collective(size_t ordinal) const {
+    return groups[std::get<GroupIndex>(records[ordinal])];
+  }
+  // Bit src in row dst: dst must be able to read src. Never includes self.
+  std::array<uint64_t, 64> peer_sources{};
+};
 // Null if plan_id has no HCG1 table.
 const CollectiveTable *collective_table(const HefraVerifiedBundle &, uint32_t plan_id);
 
@@ -407,7 +440,8 @@ struct HefraParamRequirement; // include hefra_rt/param_store.h for its definiti
 /* Decode one verified PARAM_INDEX by its section id. Result owns all strings
  * and arrays and is independent of the bundle. On error out is unchanged.
  * ParamStore type contract: HefraParamRequirement has descriptor, slot_bytes
- * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length}).
+ * (uint64_t), spans (vector of {src_byte_offset,dst_byte_offset,byte_length})
+ * or rank_spans (one such vector per domain rank).
  * The logical mount key is the complete descriptor: all remaining fields
  * with their wire names, including scale_bits decoded to uint64_t. No
  * pointers into source JSON or parameter payloads. */

@@ -27,6 +27,9 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
     if type(schema) is not int or schema not in (1, 2):
         raise BuildError(f"Unsupported Hefra bundle manifest schema in {source}.")
 
+    runtime_profiler = payload.get("runtime_profiler", False)
+    if type(runtime_profiler) is not bool:
+        raise BuildError(f"Invalid runtime_profiler capability in Hefra bundle manifest: {source}")
     python_meta = payload.get("python")
     if not isinstance(python_meta, dict):
         raise BuildError(f"Missing 'python' ABI metadata in Hefra bundle manifest: {source}")
@@ -170,6 +173,7 @@ def validate_bundle_manifest_payload(payload: object, source: Path | str) -> dic
 
     return {
         "schema": schema,
+        "runtime_profiler": runtime_profiler,
         "python": dict(python_meta),
         "dialects": dialects,
         "passes": passes,

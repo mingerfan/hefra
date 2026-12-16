@@ -11,6 +11,10 @@ from ._native.loader import is_packaged_install, load_native, status
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "profile":
+        from ._native.profile_cli import main as profile_main
+
+        return profile_main(argv[1:])
     if argv and argv[0] in ("compile", "inspect", "run"):
         from .cli import main as aot_main
 
@@ -18,6 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     packaged = is_packaged_install()
     dev_help = argparse.SUPPRESS if packaged else None
     parser = argparse.ArgumentParser(
+        epilog="Use 'hefra profile --help' to trace Runtime execution and render offline reports.",
         description=(
             "Run a Python script with the prebuilt Hefra MLIR runtime."
             if packaged

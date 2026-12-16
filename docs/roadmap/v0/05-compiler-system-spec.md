@@ -55,6 +55,7 @@ hefra run build/artifacts/benchmarks/poly_demo/model.hefra \
 build/
 ├── llvm/                               # LLVM/MLIR Ninja 构建树（按 profile 隔离）
 ├── profiles/                           # Hefra C++ 扩展构建 Profile（build.py 维护）
+├── profiler/                           # Runtime Profiler 报告及 cuda-sm… 独立库构建目录
 ├── release/                            # 默认发布构建（build.py 维护）
 ├── clangd/                             # IDE compile_commands
 ├── artifacts/                          # 离线 AOT 模型编译产物（按层/名隔离）
