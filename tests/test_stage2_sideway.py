@@ -45,9 +45,9 @@ def _compile(root, model, ctx, contracts, image, *, planned=True, cuda=False, **
         assert call.context_id == ctx.context_id and call.ring_degree == 8
         params = dict(call.params)
         call.params.clear()  # the selector cannot edit the verified logical parameters
-        if cuda:
+        if image is None:
             return SyncHostFunction.ports(symbol=SYMBOL)
-        return SyncHostFunction.ports(symbol=SYMBOL, image=image, entry='run', params=params or None)
+        return SyncHostFunction.ports(symbol=SYMBOL, image=image, entry='run', params=None if cuda else params or None)
 
     compile = compile_stage2_cuda if cuda else compile_stage2_cpu
     path = compile(artifact, root/'bundle', allow_research=True, param_store_dir=root/'store',
@@ -91,7 +91,7 @@ def test_pair_fanout_and_lift(tmp_path, image, planned):
     assert neg == [q[i//8 % 31]-v for i, v in enumerate(b)]
 
 
-def _plain_graph(ctx):
+def _plain_graph(ctx, *, reuse_slot=False):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import CustomContract, InputRule, OutputRule
     scale = ctx.ladder(2.**40)[-1]
@@ -104,7 +104,13 @@ def _plain_graph(ctx):
         w = fhe.encode([.125, .25, .375, .5])  # deferred until the strict input constraint
         a, b, p = fhe.custom_call(c.semantic_id, x, y, w, params={'op': 'plain'},
                                   result_types=(fhe.Ciphertext, fhe.Ciphertext, fhe.Plaintext))
-        return a + p, x + w, b
+        first = a + p, x + w, b
+        if not reuse_slot:
+            return first
+        v = fhe.encode([.5, -.25, .125, -.125])
+        d, e, t = fhe.custom_call(c.semantic_id, x, y, v, params={'op': 'plain'},
+                                  result_types=(fhe.Ciphertext, fhe.Ciphertext, fhe.Plaintext))
+        return *first, d + t, x + v, e, a + p
     return model, c
 
 
@@ -131,6 +137,36 @@ def test_mixed_empty_ranks_and_parameter_load(tmp_path):
     assert len(site['outputs'][1]['basis']) == 1  # only this port is empty on rank one
     schedule = (tmp_path/'ir/scheduled.hal.mlir').read_text()
     assert schedule.index('hal.device_queue_param_load') < schedule.index('hal.sync_buffer_call')
+
+
+def _ranked_pack(root):
+    from test_stage2_sync_host_buffers import _toolkit
+    image = root/'device.so'
+    subprocess.run(['cc', '-std=c11', '-O2', '-fvisibility=hidden', '-fPIC', '-shared', '-Wl,-z,defs',
+                    '-I', ROOT/'include', ROOT/'tests/fixtures/buffer_ports_cuda.c', *_toolkit(), '-o', image], check=True)
+    ctx = _catalog()[0]
+    model, c = _plain_graph(ctx, reuse_slot=True)
+    path, sites = _compile(root, model, ctx, [c], image, cuda=True, encode_route='pt', num_slots=1,
+                           hw_query=ROOT/'targets/2x_v100_pcie_staged.toml', fuse_pointwise_nvptx=False)
+    assert len(sites) == 2 and sites[0]['params'] == sites[1]['params']
+    return path
+
+
+@pytest.mark.skipif(not os.getenv('HEFRA_CUDA_KERNEL_DIR'), reason='offline CUDA toolchain')
+def test_ranked_pt_slot_reuse(tmp_path):
+    from hefra.stage2 import run_multigpu_bundle, MULTIGPU_BUILTINS
+    path = _ranked_pack(tmp_path)
+    hal = (tmp_path/'ir/scheduled.hal.mlir').read_text()
+    assert hal.count('hal.device_queue_param_load') == 4 and hal.count('hal.sync_buffer_call') == 2
+    if not os.getenv('HEFRA_SIDEWAY_V100_UUIDS'):
+        return  # offline verification only
+    x, y = list(range(48)), list(range(50, 98))
+    results, stats = run_multigpu_bundle(path, x, y, cuda_uuids=os.environ['HEFRA_SIDEWAY_V100_UUIDS'].split(','),
+        bundle_sha256=sha256(path.read_bytes()).digest(), param_store_dir=tmp_path/'store',
+        residue_format=U64, allowlist=(*MULTIGPU_BUILTINS, SYMBOL), allow_research=True)
+    a, ref, b, d, ref2, e, repeated = results
+    assert a == ref == repeated and d == ref2 and a != d and b == e == y[:8]+y[24:32]
+    assert stats.live_allocations == 0
 
 
 def test_mixed_selection_and_provisioning(tmp_path):
