@@ -535,7 +535,11 @@ class _Plan:
             # Constrain only deferred encodes. An existing CT/PT must already
             # match; never silently align two independently planned inputs.
             xs = []
+            require(len(vs) == len(c.inputs), 'custom call input count mismatch')
             for i, v in enumerate(vs):
+                if c.inputs[i] == 'ct3' and v in self.products:
+                    xs.append(self.products[v])
+                    continue
                 rule = c.input_rules[i] if c.input_rules else None
                 if v not in self.pending or rule is None:
                     xs.append(self.get(v))
@@ -575,8 +579,10 @@ class _Plan:
                 xs = [self.to_level(x, l) for x in xs]
             fields = {k: _field(op, k) for k in ('step', 'target_level', 'target_scale') if k in op.attributes}
             v = self.emit(name, xs, **fields)
-            if name in ('square', 'mul') and op.result not in explicit:
-                v = self.emit('rescale_next', [self.emit('relin', [v])])
+            if name in ('square', 'mul'):
+                self.products[op.result] = v
+                if op.result not in explicit:
+                    v = self.emit('rescale_next', [self.emit('relin', [v])])
             ys = [v]
         for k in (_ENTRY, _EXIT):
             if k in op.attributes:
@@ -613,6 +619,16 @@ class _Plan:
                            for v in op.operands for u in uses[v]):
                         rescales.update(op.operands)
         explicit = rescales | {o.operands[0] for o in ops if o.name == 'fhe.relin'}
+        # A CT3 input explicitly requests the raw product on that edge. Keep
+        # ordinary consumers' automatic C2 path, but never create a dead
+        # relin/rescale (and require its EVK) for an exclusively CT3 product.
+        self.products = {}
+        raw, other = set(), set()
+        for op in (*ops, ret):
+            kinds = self.calls.resolve(_callee(op)).contract.inputs if op.name == 'fhe.custom_call' else ()
+            for i, v in enumerate(op.operands):
+                (raw if i < len(kinds) and kinds[i] == 'ct3' else other).add(v)
+        explicit.update(raw - other)
         with ir.InsertionPoint(entry):
             for op in ops:
                 with op.location:

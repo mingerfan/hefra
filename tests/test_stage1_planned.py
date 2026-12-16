@@ -45,6 +45,32 @@ def _rewrite(artifact, edit):
     (root/'manifest.json').write_bytes(canonical_json(m))
 
 
+@pytest.mark.parametrize('shared', [False, True])
+@pytest.mark.parametrize('square', [False, True])
+def test_explicit_ct3_edge_keeps_raw_product_without_spurious_evk(tmp_path, shared, square):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import (CustomCall, CustomContract, CustomRegistry, NumericWarning, OutputRule,
+                              compile_stage1, verify_stage1_artifact)
+    contract = CustomContract('test.consume_product@1', ('ct3',), (OutputRule.exact(0, 2.**40),))
+
+    @fhe_func(logN=3, input_bounds={'x': .25, 'y': .25})
+    def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
+        product = fhe.square(x) if square else x*y
+        result = fhe.custom_call(contract.semantic_id, product)
+        return (result, product) if shared else result
+
+    with pytest.warns(NumericWarning):
+        art = compile_stage1(graph, tmp_path/'ct3', context=_catalog()[0], preserve_fhe=True,
+                             allow_research=True, custom_calls=CustomRegistry([CustomCall(contract, 'B')]))
+    loaded = verify_stage1_artifact(art.root, allow_research=True)
+    assert loaded.module.operation.verify()
+    ops = _ops(loaded.module)
+    assert ops[0].name == ('fhe.square' if square else 'fhe.mul')
+    assert next(o for o in ops if o.name == 'fhe.custom_call').operands[0] == ops[0].result
+    assert [o.name for o in ops[1:-2]] == (['fhe.relin', 'fhe.rescale_next'] if shared else [])
+    assert [e['key_name'] for e in loaded.manifest['evks']] == (['ks0.relin'] if shared else [])
+
+
 def test_versions_and_cache_keys(tmp_path):
     from hefra.stage1 import compile_stage1, verify_stage1_artifact, verify_rns_artifact
     from hefra.stage1.native import verify_stage1_artifact as native_verify
