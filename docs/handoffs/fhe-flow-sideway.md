@@ -1,6 +1,28 @@
-# 设计提案：Benchmark 自定义静态多端口黑盒与 FHE → Flow 下降
+# 实验交接：Benchmark 自定义静态多端口黑盒与 FHE → Flow 下降
 
-状态：接口调研与验收建议，**不是已实现的 ABI**。调研基线 Hefra `06a0f5c`、Poseidon `b3754929`。下文的 `gpu/` 和 `runtime_api/` 相对 Poseidon 的 `src/poseidon/`，不构成 Hefra 对该源码树的构建或部署依赖。现有实现以[作者契约](../black-box-author.md)和[绑定说明](../external-kernels.md)为准。
+状态：`feature/fhe-sideway` 已实现通用 v3 和可选计划工件，**待审阅，未合入 main**。接口以[作者契约](../black-box-author.md)、[绑定说明](../external-kernels.md)和 [SDK](../../include/hefra/ExtFunc.h) 为准。下文保留设计过程、早期探针和未实施的方向，不能将建议当作已支持的 API。调研基线 Hefra `06a0f5c`、Poseidon `b3754929`；`gpu/` 和 `runtime_api/` 相对 Poseidon 的 `src/poseidon/`，不构成 Hefra 构建或运行依赖。
+
+## 实际路径与证据
+
+```text
+默认 v1：Gate 1A → 原生 RNS → Gate 1B → program.rns.mlirbc ─────────┐
+可选 v2：Gate 1A → program.mlirbc → 新 Context 重验、已知 target   │
+                                     ↓ 每个匹配站点一次 select     │
+                         NATIVE / 未绑定  │  临时受检 Route B       │
+                          原生数学分解    │  仅转换端口类型          │
+                                      Gate 1B ────────────────────┘
+                                              ↓
+             同一 SSA 图：原生 dispatch + flow.buffer_call → Stream / HAL / VM
+```
+
+- `compile_stage1(..., preserve_fhe=True)` 开启 v2；默认 v1 仍可通过显式 Route B 使用多端口。不通过 v1 恢复 FHE。v2 的 `prelower_neg=True` 只接受经验证的私有 RNS 取负体；不接受任意混合函数、Route A 和非线性 recipe。外调未获数值认证时保持 `Unknown`。
+- [独立交付](../../benchmarks/buffer_butterfly/)仅 6 个 Benchmark 文件。CPU 和 V100 单卡、双卡 host-staged，u32/u64 均逐余数通过；同一 Session 重复输入、交换敏感的有序输出、未用结果、调用计数、失败不发布。GPU 示例由作者经主机中转，不是 CUDA 算术加速。另在两张 V100 上交换设备顺序、各跑两组输入，验证两个站点复用单个 PT 槽，只有 Q1 结果在 rank 1 为空，原生消费者正确，结束后无存活分配。
+- [真实 Poseidon 复测步骤](../../apis/poseidon/README.md)：单 V100，CUDA 12.2，u32，显式注册，不改上游源码。N=4096 的同一 Session 两次调用共 2 个成对加、4 个旋转、2 个显式 2→6 hoisted batch；一次复测中旋转和后续减法的槽误差上界分别小于 `3e-10`、`4e-10`，Poseidon/RMM 峰值存活 7,143,984 字节。另测同一 `ckks.rotate` 选择器依次走外调 `+1`、原生 `+2`、外调 `+1`，原生仅需 `ks0.rot.25`。共享 PT 与减法逐余数一致；原生乘积 C3(Q4) 经 P3 外调融合重线性化降至 C2(Q2)，再由原生取负，对独立负循环卷积的槽误差上界小于 `9e-9`。
+- [完整密文图](../../apis/poseidon/tests/boot.py)：N=65536，原生 Q7 乘明文、rescale → 外调 Boot(Q6→Q31) → 原生 mod-drop、rotate(+1)、乘明文、rescale → 再 Boot。原生 P4 和 Boot 使用同一测试秘密多项式的不同 EVK。`Performance` 模式 13 个 P 分组、安装 15 个参数层。一次复测两组密文、4 个站点执行，逐槽对手工实部正弦映射的最大绝对误差分别为 `4.00484e-5 / 3.12771e-5` 和 `3.77338e-5 / 3.39577e-5`；含准备阶段的 Poseidon/RMM 跟踪峰值 10,164,696,468 字节，不是整卡显存。误差是实测样本，不是通用保证。
+- **部署边界**：Galois 和重线性化包已有离线准备、受信摘要、独立服务加载接口。Boot 则在可信测试进程内建钥并移交已上传 Profile，回调不使用私钥，但尚无独立服务的 Boot 离线包。`test-only-ternary` / `sec_level_type::none`，Q50/P25 约 2344 bits，超出 1770-bit 预算。未放开原生 `fhe.bootstrap`，未实现自动子图匹配、多卡 Poseidon、生产安全或加速证明。
+- **回归**：`HEFRA_TEST_NATIVE=1` 和离线 CUDA 工具链下 `pytest tests` 726 passed、80 skipped、875 subtests passed；独立 CPU Runtime CTest 9/9。移走整个 `apis/poseidon` 后层注册、打包和 sideway 回归 32 passed，`scripts/build_wheel.py --verify` 通过；仅解压 Wheel、复制独立 Benchmark 并使用轮内 SDK 重新编译，CPU 两种字宽均通过。正式 manylinux 发布仍需处理 `libzstd.so.1` 可移植性提示。
+
+下文第 1–5 节是方案演进记录，尤其是“当前”限制和编译探针均以各自调研阶段为准。
 
 ## 首要验收：Benchmark Agent 能独立交付一个黑盒
 
@@ -34,10 +56,11 @@
 
 **自动发现决定能导入哪些代码，`select(call, target)` 决定这一次调用用什么，部署方决定允许运行什么。** 不加 `lowering="hybrid"`、`providers=[...]`、全局优先级或由模型指定的动态加载路径。即使多个适配库都已安装，导入它们也不应改变任何调用的实现。
 
-保留 [现有绑定方式](../external-kernels.md) `kernel_bindings[(semantic_id, contract_sha256)] = select`。扩展的是可供选择的调用点和返回值，不是再做一个调度器。示意（`ckks.rotate.key`、`NATIVE`、适配包是提议接口）：
+保留 [现有绑定方式](../external-kernels.md) `kernel_bindings[(semantic_id, contract_sha256)] = select`。扩展的是可供选择的调用点和返回值，不是再做一个调度器。示意（`model.s1` 需用 `preserve_fhe=True`，`provision` 由客户端提供）：
 
 ```python
 from hefra.api.poseidon import ops
+from hefra.stage2 import ckks, NATIVE, compile_stage2_cuda
 
 def select(call, target):
     if call.params['step'] in (1, -1):
@@ -45,7 +68,8 @@ def select(call, target):
     return NATIVE
 
 compile_stage2_cuda('model.s1', 'model.hefra', hw_query='targets/1x_a800_pcie.toml',
-                    kernel_bindings={ckks.rotate.key: select}, allow_research=True)
+                    kernel_bindings={ckks.rotate.key: select}, allow_research=True,
+                    evk_content_ids=provision, residue_format='canonical_u32_le')
 ```
 
 - 如果所有旋转都指定这个实现，直接传 `kernel_bindings={ckks.rotate.key: ops.rotate.select}`。用户编写的策略和适配库暴露的函数签名相同，可以直接组合。不支持就由适配库明确报错；若希望按能力分支，可在用户的 `select` 中先调用库提供的 `supports(call, target)`。
@@ -88,7 +112,7 @@ def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
 # output[source * 3 + step_index]，按输入顺序，再按 steps 顺序
 ```
 
-`flow.buffer_call` 是建议的新名字。一次进入 C 入口，调用 `GpuEvaluator::rotate_many_hoisted_batch`；Poseidon 内部可以分块，不能因此宣称只发了一个 CUDA kernel。匹配必须核对 SSA 来源、相同参数层、执行设备、直接 Galois key 和合法步长，保持外部结果顺序。零步走恒等，不塞入要求非零步的 many 接口。合并前检查无依赖环，所有逃逸值都成为结果，不能丢掉多消费者或把不同版本的值混用。
+这里的 `flow.buffer_call` 是 IR 简写，实际步骤参数在有序站点表中。一次进入 C 入口，调用 `GpuEvaluator::rotate_many_hoisted_batch`；Poseidon 内部可以分块，不能因此宣称只发了一个 CUDA kernel。匹配必须核对 SSA 来源、相同参数层、执行设备、直接 Galois key 和合法步长，保持外部结果顺序。零步走恒等，不塞入要求非零步的 many 接口。合并前检查无依赖环，所有逃逸值都成为结果，不能丢掉多消费者或把不同版本的值混用。
 
 ```text
 跟踪 → 展开配方 → level/scale 规划 → 验证已定型 FHE
@@ -101,9 +125,9 @@ def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
 ```
 
 - 插入点：[stage1/native.py](../../python-core/stage1/native.py) 的 `verify_fhe_crypto_contract` 之后、`convert_fhe_to_rns` 之前。旁路跳过 **RNS 算术分解**，不跳过类型、数值、密钥身份、研究授权和部署验证。可以复用 basis/CT/PT 的描述；不应先展开全部 RNS 再反推 FHE 图。
-- 第一个原型直接在内存中消费已验证的 FHE。正式离线交付要对已定型 FHE 增加独立、版本化的工件与重载验证，保存逻辑图、Context、精确 scale bits、输入约束、常量摘要、逻辑密钥需求、研究标记和契约摘要；不能把设备、共享库路径写进 Stage 1。现有 `.s1` 只接受 `program.rns.mlirbc` 等固定内容，不能偷偷附加文件或放宽 Gate 1B。Stage 1 缓存与具体实现无关；Stage 2 缓存须区分最终绑定、站点参数和实现版本。
+- 原型直接在内存中消费已验证的 FHE。正式离线交付的 v2 保存逻辑图、Context、精确 scale bits、输入约束、常量摘要、逻辑密钥需求、研究标记和契约摘要，不把设备、共享库路径写进 Stage 1。v1 仍只接受 `program.rns.mlirbc` 等固定内容，不附加文件或放宽 Gate 1B。Stage 1 缓存与具体实现无关；Stage 2 缓存须区分最终绑定、站点参数和实现版本。
 - 选择的单位从一开始就是调用点，不要求整函数由一家库覆盖。Stage 2 取得实际 target 后，在已定型 FHE 上完成选择，再只把保留的片段降到 RNS；同侧连续操作可合成一个调用。`fhe.region` 当前会提前内联，若要保留手工分区，需在内联前记录边界，或在定型后按 SSA 匹配。不可静默回退。
-- 建议两条入口共享同一个 Flow op：已定型 `fhe.*` 的直接选择；原有研究态 `rns.opaque_call` 的 Buffer 绑定。保留原 `flow.extern_kernel` 的单次设备 launch 语义和顶层 `flow.ext_call` 宿主编排语义。不能用只声明输出类型的 `fhe.custom_call` 冒充已验证的 `fhe.bootstrap`；Boot 需显式、受限的 profile 契约与门禁，缺数值证明时保持 `Unknown`。
+- v3 两条入口共享同一个 Flow op：已定型 `fhe.*` 的直接选择；原有研究态 `rns.opaque_call` 的 Buffer 绑定。保留原 `flow.extern_kernel` 的单次设备 launch 语义和顶层 `flow.ext_call` 宿主编排语义。不能用只声明输出类型的 `fhe.custom_call` 冒充已验证的 `fhe.bootstrap`；Boot 需显式、受限的 profile 契约与门禁，缺数值证明时保持 `Unknown`。
 
 ### 原生 `FHE → RNS → Flow` 如何与外调共存
 
@@ -122,7 +146,7 @@ def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
 ```
 
 1. **先决定站点，再跑转换。** 在定型图上一次性记录站点、原始输入/输出 SSA 对应、静态参数和选定的实现。不要在 MLIR pattern 尝试或回溯中重复执行 Python `select`。外调未选中时，原有 FHE 操作保持原样；外调选中后不可再次匹配其内部操作。
-2. **一次转换整张图。** 原型可以像 Route A 一样，为已绑定站点创建临时私有 `func.call` 和声明。现有 [ConvertFheToRns.cpp](../../src/Transforms/FheToRns/ConvertFheToRns.cpp) 已经转换函数签名、调用和返回，普通节点继续用 Arithmetic / LevelAndScale / KeySwitch patterns。 [Lowering.cpp](../../src/Transforms/FheToRns/Lowering.cpp) 的 `unpackCiphertext` 会直接复用上游 `ct_pack` 的分量；遇到外调结果则生成 `ct_unpack`。反向边上，外调读的是完整 CT，因此其依赖的 `ct_pack` 仍有使用者。不能把每个原生算子封成独立子函数或强制每条边落地。
+2. **一次转换整张图。** 早期探针曾使用临时 `func.call`，实际实现由 [_native_fhe.py](../../python-core/stage2/_native_fhe.py) 为绑定的内建站点建立临时精确契约，复用 `fhe.custom_call → rns.opaque_call`。现有 [ConvertFheToRns.cpp](../../src/Transforms/FheToRns/ConvertFheToRns.cpp) 已经转换函数签名、调用和返回，普通节点继续用 Arithmetic / LevelAndScale / KeySwitch patterns。 [Lowering.cpp](../../src/Transforms/FheToRns/Lowering.cpp) 的 `unpackCiphertext` 会直接复用上游 `ct_pack` 的分量；遇到外调结果则生成 `ct_unpack`。反向边上，外调读的是完整 CT，因此其依赖的 `ct_pack` 仍有使用者。不能把每个原生算子封成独立子函数或强制每条边落地。
 3. **兑现站点并消除临时符号。** 用已核验的站点表逐个替换临时调用：同步多端口 → 新 `flow.buffer_call`，符合单核 ABI 的设备实现 → `flow.extern_kernel`。不重跑 selector。原生部分继续执行 `simplify_rns`、目标相关的优化和 `hefra-flow-fuse-pointwise`。不能假设此时已有纯 Flow 宿主图：当前 [FlowFusePointwise.cpp](../../src/Transforms/FlowFusePointwise.cpp) 只把合适的逐点表达式提取成 `flow.executable` + `flow.dispatch`；[to_stream](../../python-core/stage2/_native_stream.py) 的 `_entry` 还会为其余支持的 RNS 计算原语构造 executable。第一版保留这个分工，单独给新站点加读写集与完成依赖，无需先重写全部 RNS→Flow。将来若需要替换单个 NTT 等，可在 RNS 层给该语义独立的绑定键，不能把 FHE 选择重复应用到其分解步骤上。
 4. **验证和工件分开。** 老 `.s1` 的 RNS 路线不变，不从 RNS 反推原始 FHE。新工件重载时独立验证定型 FHE；转换后复用原生基、域、digit 来源、EVK 方向及常量检查，另验外调站点和原图对应、输入输出、授权、数值状态。C++ `applyFullConversion` 和内置 RNS verifier 接受类型合法的 `func.call`，但 Python `function_layout` / `finish_templates` 仅接纳已注册的 Route A 临时声明，磁盘 `_scan` 也不接受任意调用。必须有专用的内存中间态校验，不能伪造 Route A 声明、放宽磁盘白名单或把占位符发布出去。最终按实际原生 `evk_ref` 决定 Hefra 参数挂载；外调仍需对应自己的密钥材料。
 
@@ -130,10 +154,10 @@ def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
 
 ### `.s1` 是可继续下降的数学工件
 
-建议新版本只保存一份权威 `program.mlirbc`，可为已定型 FHE、纯 RNS 或两者混合。由 IR 决定还有哪些工作，**不是让用户配置路线**。旧版 `program.rns.mlirbc` 继续按旧规则读取。优先保留还要按目标选择的 FHE 操作；已展开的 RNS 部分只能从当前粒度继续优化，除非保留了可验证的原始语义。一般不需要同时保存两份完整图。
+v2 只保存一份权威 `program.mlirbc`，可为已定型 FHE 或带已验证私有取负体的混合图，纯 RNS 继续用 v1。由 IR 决定还有哪些工作，**不是让用户配置路线**。旧版 `program.rns.mlirbc` 继续按旧规则读取。优先保留还要按目标选择的 FHE 操作；已展开的 RNS 部分只能从当前粒度继续优化，除非保留了可验证的原始语义。一般不需要同时保存两份完整图。
 
 - 对混合 IR，建议只放行明确边界：例如 FHE 主图引用带有逻辑契约的私有 RNS 子函数，输入输出经 `PortConverter` 后须与子函数逐项相等。重载检查上下文与类型、调用目标、禁止递归或任意外部符号、各层内部规则、常量和密钥需求。若无法证明子函数实现了声明的数值语义，不得仅凭签名延续 `Verified`。禁止将任意 `unrealized_conversion_cast` 当成数学等价证明。
-- 本地探针：`rotate(x, 1) + neg(x)` 定型后单独写入 MLIR 字节码，在新 Context 读取、重做 Gate 1A、继续转 RNS 成功。第二次将 `neg` 预先展开为同模块私有 RNS 函数，主图保留 FHE 操作和有类型的调用占位。新 Context 重载后，C++ 转换剩余 FHE，实测站点签名与 RNS 函数相等；探针手工内联及折叠一次 `ct_unpack(ct_pack(...))`，通过 C++ RNS verifier，通用 MLIR 文本与整图原生下降一致。此为字节码机制验证，尚无新的 `.s1` 发布/重载协议。相反，直接用临时 cast 混接虽能读写，但现有 Gate 1A、1B 和完整转换均拒绝该例。
+- 本地探针：`rotate(x, 1) + neg(x)` 定型后单独写入 MLIR 字节码，在新 Context 读取、重做 Gate 1A、继续转 RNS 成功。第二次将 `neg` 预先展开为同模块私有 RNS 函数，主图保留 FHE 操作和有类型的调用占位。新 Context 重载后，C++ 转换剩余 FHE，实测站点签名与 RNS 函数相等；探针手工内联及折叠一次 `ct_unpack(ct_pack(...))`，通过 C++ RNS verifier，通用 MLIR 文本与整图原生下降一致。此为 v2 落地前的字节码机制验证；当前发布/重载协议见 [_native_planned.py](../../python-core/stage1/_native_planned.py)。相反，直接用临时 cast 混接虽能读写，但现有 Gate 1A、1B 和完整转换均拒绝该例。
 
 ### EVK：选择决定谁要密钥，客户端生成，服务端装载
 
@@ -178,23 +202,23 @@ def graph(x: fhe.Ciphertext, y: fhe.Ciphertext):
 | 调用点常量 | `steps[]`、目标 Q、rescale 数、整数乘数、profile 标识 | 校验类型、范围、顺序和长度，写入已授权的站点记录并绑定摘要，不传 Python 对象或主机指针 |
 | 实现私有状态 | 对应密钥的 evaluator、预上传矩阵、逐层 P、scratch | 作者预注册，按模型/密钥身份/设备关联。不能跨调用保留借用指针；共享 workspace 要串行或隔离 |
 
-**站点不是 symbol。** `rotate(x,1)` 和 `rotate(x,-1)` 可用同一入口和相同端口类型，但必须拿到不同参数。当前 `call.params` 只交给编译期 selector，C 作者入口拿不到。建议 v3 传受限的 `op_id + config_digest`，由注册方在受信配置表中精确解析该站点的有序静态参数、预处理资源和算法版本；或者直接携带版本化只读参数块。摘要缺失或不匹配必须拒绝。不要为每个 step、每层和每份权重创建新 VM import。
+**站点不是 symbol。** `rotate(x,1)` 和 `rotate(x,-1)` 可用同一入口和相同端口类型，但必须拿到不同参数。v2 没有参数块；v3 使用受模型摘要保护的站点记录，向回调传只读 canonical JSON，默认 `call.params`，允许作者在 `ports(params=...)` 整体替换。`params_size` 最多 65536 字节。私有包应另行审批。不要为每个 step、每层和每份权重创建新 VM import。
 
 - **Flow**：站点保存逻辑语义/契约摘要、输入输出独立类型、实现绑定、配置和布局。普通 FHE 算子的结果从已验证 SSA 取，不让 selector 重推类型。对显式黑盒补足精确输入、输出 basis/scale 和跨端口规则。当前 `CustomContract.infer()` 不接 `params`；`steps` 决定输出数时须在定型前特化，且重载时核验，不能只在 selector 中检查。
 - **Stream/HAL**：对每个输入做读集与最后使用分析，每个输出有独立 def、大小、存活区间；允许 `f(x,x)`，禁止输出与任意输入或其他输出重叠。单个站点一次提交、一个完成点；即使某个输出未使用也要按已绑定签名交付有效目的地，除非重新选择了另一个合法签名。一个结果失败时不发布任何结果。
-- **ABI v3 提案**：保留 VM 的 `site/wait/signal` 调用方式及作者端两份只读 List，分别扁平化输入、输出的 `[port][rank]`。上下文提供 `inputs[]/outputs[]` 描述和按方向、端口、rank 查询的 `get_shard`。每个描述包含 kind、N、ncomp、domain、scale_bits、有序 basis/moduli、物理格式；Plan 另绑定 context/keyset 和站点配置。第一版可限制同一 Plan 字宽一致。空分片独立存在，不能要求输入空则输出也空。先校验计数上限、乘加溢出、分片覆盖、stride、只读性、跨度与别名；不靠 VM 为每个分片增设寄存器。保留 v1/v2 解析和限制。
+- **ABI v3**：保留 VM 的 `site/wait/signal` 调用方式及作者端两份只读 List，分别扁平化输入、输出的 `[port][rank]`。上下文提供 `inputs[]/outputs[]` 描述和按方向、端口、rank 查询的 `get_shard`。每个描述包含 `ncomp`、`basis_count`、`scale_bits`、有序 basis/moduli。`ncomp=1` 为 PT，2 或 3 为 CT。N、dtype、rank 数是调用上下文公共字段；全 Plan 同字宽，端口为 NTT 域。空分片独立存在，不能要求输入空则输出也空。先校验计数上限、乘加溢出、分片覆盖、stride、只读性、跨度与别名；不靠 VM 为每个分片增设寄存器。保留 v1/v2 解析和限制。
 - **物理端口不是公开模型 I/O**：内部 2→6 可以继续被 GPU 消费。现有 `build_vm` 要求公开输入等长、返回总量 ≤64 MiB，还有限制寄存器数；`_native_runtime.py` 按公共 `ncomp_in` 切分多卡输入。例如 N=65536、Q31、C2、u64 下 3 个结果共 93 MiB，不能直接用现有公开返回接口验收。先在图内消费或用小参数测；若要完整公开大批异形输入输出，另改 HIM1、输出预算和 runner，不让这个限制变成内部调用上限。
 
 ## 4. 除端口以外的工程工作
 
-1. **明文参数读依赖**。`fhe.encode` 对普通运算能从消费者得到约束，但显式 custom 目前要求提前给定 level、scale。优先复用定型 FHE 的 encode 决策。PT 可能在 arena，也可能在 ParamStore 的 slot/slab；不能把两者都当作 `root(0)`。可先把 PT 显式物化进临时区，或直接支持只读 slot，必须等待对应版本加载并阻止提前覆盖。现有 `parameter_uses()` 对 `sync.buffers` 记录空读集，异步边界也不等待无关预取，单改 ABI 会出现竞态。
+1. **明文参数读依赖**。`InputRule.exact` 或 `same_as` 约束待定型的 encode，不静默修复已有的输入。PT 可能在 arena，也可能在 ParamStore 的 slot/slab；不能把两者都当作 `root(0)`。实现对 slot 中的值调度 `rns.pt_unpack`，显式物化到 arena，等待对应版本加载并阻止提前覆盖。
 2. **密钥接口**。在 RNS 之前分叉，原来靠 `rns.evk_ref` 提取的正常 rotate/relin/conj 需求也要从已选 FHE 图导出。区分逻辑需求与实际密钥材料。原生段沿用 Hefra EVK；Poseidon 段由外部服务提供专用密钥包和预处理资源，核对同一实际应用密钥、方向、Galois 元素、格式、Context、P 分组和摘要。混合模型可能要两套材料，不能直接 reinterpret Hefra EVK。`gpu_bootstrap_profile.h` 要求安装 `level_parameters`；`poseidon_gpu_api.cpp:1569` 的 profile 重载只转发 data 和 keys，不能假设它已代做 `adopt_level()`。离线密钥准备和服务端加载必须分离，服务端不依赖 SecretKey。
 3. **物理表示与所有权**。`GpuCiphertextData` / `DeviceVector` 是拥有型对象，`rotate` 等路径会重新分配并 move 输出。首版在设备上显式导入/导出，按真实 stride 处理；不能把 Hefra arena 指针塞进拥有型对象。Poseidon `GpuWord` 是 u32。合并 [完整 u32 支持](u32-primes.md) 后，实测 `relu_precision_fixture.txt` 的 50 个 Q 和 25 个 P 均通过 Hefra `validate_basis(65536, basis, 4)`，包括 51 个超过 30 位的素数。优先测试 u32 端口；这只验证字宽、素性与 NTT 模数条件，不代表通过安全预算、内部算术范围和表示兼容性检查。两边 NTT 选根也不同，须按素数转换并做往返测试。只在表示兼容且函数接受非拥有 view 时才声称零拷贝。
 4. **Scale 和 Q 目录**。`level` 是 Hefra 目录索引，Poseidon 用 `q_count/parms_id`；用实际有序素数映射，不写死 `level+1`。例如以 Q2 为底逐素数扩展时 Q6/Q31 是 L4/L29。`rescale_x2` 和 fused relin 使用一次除以两素数乘积，而两次单素数 rescale 逐次舍入。以输入 scale `2^100`、末两素数 `1071513601,1070727169` 为例，顺次除得 `0x1.01412f385daa1p+40`，一次除得 `0x1.01412f385daa2p+40`。不能只凭层数匹配就融合。Q31/scale40 后普通平方再除一个约 30-bit 素数得到约 scale50，默认稳态带不一定接受；旁路不能替代模型的 scale 规划。
 5. **执行边界与性能**。单卡 `GpuEvaluator` 为首个实现。某些 hoist 路径明确要求完整单卡分量；多卡必须显式支持布局或拒绝，不按 rank 重复调用。注册进程管理独立设备资源，按实际 CUcontext 运行，成功/异常均等自己提交的流完成再返回。不放宽嵌入 DSO 对 `libcudart`/私有依赖的限制。每个小算子都转两遍 NTT 表示并同步会放大开销；应支持同一站点执行多步，让内部临时值保持 Poseidon 格式。分别统计导入、执行、导出、同步和私有显存峰值。
 6. **目标选择**。当前 `_native_hw.select_target` 在选择黑盒之前就对完整 Q/P 目录、字宽及 SM70/80 做校验。先在已有支持的设备上验收；以后若允许纯外调模型使用其他 SM 或表示，应独立声明 provider 能力，并确认仍在运行的初始化、编码、传输或原生算子都支持该目标，不可直接放宽全局校验。
 
-## 5. 当前阻断点与验收顺序
+## 5. 改造前阻断点与原始验收顺序
 
 本地编译探针（无 Poseidon 执行）：用显式 `result_types` 和 Route B 注册，`4 CT→2 CT`（含重复输入）、`1 CT→12 CT`、`2 CT+1 PT→2 CT`（输出 Q3/Q2）均可生成 `.s1`、重载并通过 `module.operation.verify()`；`compile_stage2_cpu` 在调用 selector 前统一拒绝 `expected one ciphertext and one identical result type, no EVKs`。省掉 PT 的显式 level/scale 则在 Stage 1 报 `encode needs a fixed or consumer-constrained level and scale`。这些探针只证明结构，不证明精度或设备执行。
 
