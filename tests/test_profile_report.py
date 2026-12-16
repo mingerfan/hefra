@@ -143,6 +143,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(data["crossOnly"], [[1, 3], [8, 9]])
         self.assertEqual(data["readNs"], 8)
         self.assertEqual(data["readCompute"], [[3, 10]])
+        # Parallel staging readers share the call ID but may outlive its VM
+        # import. Track lanes overlap: coverage is a union, not thread time.
+        data['lanes'].append({'name': '03 Parameter reads', 'events': [
+            {'name': 'pread', 't': 1, 'd': 8, 'args': {'background': '1'}},
+        ]})
+        report.summarize(data)
+        self.assertEqual(data['readNs'], 10)
+        self.assertEqual(data['readCompute'], [[1, 10]])
 
     def test_parallelism_distinct_gpus_half_open_boundaries_and_bubbles(self):
         def event(a, b, kind):
@@ -345,6 +353,9 @@ class ReportTest(unittest.TestCase):
                 ]}, {"name": "20 Q1 tickets", "depth": 0, "events": [
                     {"id": 2, "name": "Issue", "args": {"call": "13", "job": "17"},
                      "t": 460000, "d": 0, "sources": [1]},
+                ]}, {"name": "03 Parameter reads", "depth": 0, "events": [
+                    {"id": 3, "name": "pread", "args": {"call": "13", "background": "1", "bytes": "32"},
+                     "t": 450000, "d": 90000, "sources": []},
                 ]}]}
         checks = '''<script>
         function check(ok, msg) { if (!ok) throw Error(msg); }
@@ -354,6 +365,9 @@ class ReportTest(unittest.TestCase):
         try {
           target.value='Call 13'; $('jump').requestSubmit();
           check(selected.id===1 && $('breakdown').textContent.includes('1 次 Issue'), 'call');
+          check($('breakdown').textContent.includes('后台 pread'), 'background read association');
+          const costs=$('loadCosts').textContent;
+          check(costs.includes('后台 pread 累计') && costs.includes('其余调用时间'), 'background is not VM time');
           const x0=start, w0=windowNs;
           check(wheel(tracks,{deltaY:70}) && start===x0, 'vertical wheel swallowed');
           check(!wheel(tracks,{shiftKey:true,deltaY:70}) && start>x0, 'shift deltaY');

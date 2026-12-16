@@ -1163,6 +1163,37 @@ bool hefra::rt::vm_uses_builtin(const HefraVmModule &m, decltype(VmBuiltin::fn) 
   return std::any_of(m.imports.begin(), m.imports.end(),
                      [fn](const auto &i) { return !i.user && i.host.fn == fn; });
 }
+bool hefra::rt::vm_visit_static_builtins(const HefraVmModule &m, const VmBuiltinVisitor &visit) {
+  const Function *entry = nullptr;
+  for (const auto &f : m.funcs) {
+    if (!f.exported) continue;
+    if (entry) return false; // no entry ordinal is selected at Session open
+    entry = &f;
+  }
+  if (!entry) return false;
+  std::array<uint64_t, kRegs> regs{}, args{};
+  Mask known = 0;
+  for (const auto &op : entry->body) {
+    const auto &g = op.regs;
+    if (op.op == HEFRA_VM_CONST) {
+      regs[g.io[0]] = op.imm;
+      known |= mask(g.io);
+    } else if (op.op == HEFRA_VM_CALL_IMPORT) {
+      const auto &im = m.imports[op.imm];
+      if (!im.user) {
+        if (mask(g.ia) & ~known) return false;
+        for (size_t j = 0; j < g.ia.size(); ++j) args[j] = regs[g.ia[j]];
+        if (!visit(im.host.fn, im.host.data, args.data())) return false;
+      }
+      known &= ~mask(g.io); // results may overwrite previously constant registers
+    } else if (op.op == HEFRA_VM_RETURN) {
+      return true;
+    } else if (op.op != HEFRA_VM_RELEASE && op.op != HEFRA_VM_RETAIN) {
+      return false; // including branches, repeats, private calls and computed indices
+    }
+  }
+  return false;
+}
 HefraStatus hefra::rt::vm_initialize(HefraVmModule *m) {
   return guarded([&] {
     require(m, "missing module");

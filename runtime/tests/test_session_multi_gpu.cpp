@@ -189,6 +189,8 @@ struct Layout {
   unsigned ranks, width, sm;
   uint32_t transport; // NONE for implicit single rank
   bool indexed = false;
+  bool streaming = false; // unique export with repeated 1 MiB file loads
+  unsigned param_bytes() const { return streaming ? 1u << 20 : bytes(); }
   bool domain() const { return transport != HEFRA_PLAN_TRANSPORT_NONE; }
   bool probe() const { return transport == HEFRA_PLAN_P2P && width == 4; }
   unsigned base_sites() const { return 4 * ranks + (probe() ? 2 : 0); }
@@ -223,11 +225,12 @@ struct Parameters {
   HefraSessionMount mounts[nparams];
   Bytes index, manifest;
   explicit Parameters(const Layout &l) {
-    const std::string n = quoted(l.bytes());
+    const std::string n = quoted(l.param_bytes());
     std::string entries;
     for (unsigned j = 0; j < nparams; ++j) {
       Bytes b;
       for (unsigned i = 0; i < elements; ++i) le(b, weight(j, i), l.width);
+      b.resize(l.param_bytes());
       files[j].reset(std::tmpfile());
       auto *f = files[j].get();
       check(f && std::fwrite(b.data(), b.size(), 1, f) == 1 && !std::fflush(f), "parameter temp file");
@@ -395,6 +398,12 @@ Bytes program(const Layout &l) {
   const unsigned n = l.ranks;
   Body init, run, dynamic, wrong_phase;
   init.call(Range, {3 * n, n, 0, 1});
+  if (l.streaming) {
+    // Four distinct files, but 128 MiB per invoke. The regular graph below
+    // does six loads, starting with a FIFO overwrite on the same copy queue.
+    init.call(Load, {1, 0, 0, 0, 1});
+    for (unsigned i = 0; i < 128 - 3 * n; ++i) run.call(Load, {i % n, 0, 0, 0, 0});
+  }
   // Fan independent per-rank submissions into a fresh join slot. Slot zero
   // is the empty dependency; all other slots can be overwritten after use.
   auto fan = [&](unsigned acc, auto submit) {
@@ -449,6 +458,11 @@ Bytes program(const Layout &l) {
   };
   func(init, false, 0, 0);
   func(run, true, n, next_ref - n);
+  if (l.streaming) {
+    b[4] = 2; // omit negative-test exports: there is one inference entry point
+    b.insert(b.end(), bodies.begin(), bodies.end());
+    return b;
+  }
   func(dynamic, true, 0, 0);
   func(wrong_phase, true, 0, 0);
   for (uint64_t queue : invalid_queues) {
@@ -498,13 +512,13 @@ std::string plan(const Layout &l) {
     for (unsigned i = 0; i < l.ranks; ++i) domain += (i ? "," : "") + to_string(logical[i]);
     domain += "],";
   }
-  const std::string span = quoted(l.bytes());
+  const std::string span = quoted(l.bytes()), slot = quoted(l.param_bytes());
   return std::string("{") + (l.domain() ? "\"collective_table_id\":12," : "") +
          R"("dispatch_table_id":10,"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","param_index_id":9,"residue_format":")" +
          l.residue() + R"(","resources":{"arena_alignment":64,"arena_bytes":)" + quoted(l.arena()) +
          ",\"device_kind\":\"" + (l.sm ? "cuda" : "cpu") + "\",\"event_capacity\":64," + domain +
-         "\"persistent_bytes\":" + span + ",\"queue_count\":3,\"slot_bytes\":[" + span + "," + span +
-         "],\"staging_chunk_bytes\":" + span + ",\"staging_chunks\":2,\"target_sm\":" + to_string(l.sm) +
+         "\"persistent_bytes\":" + span + ",\"queue_count\":3,\"slot_bytes\":[" + slot + "," + slot +
+         "],\"staging_chunk_bytes\":" + slot + ",\"staging_chunks\":2,\"target_sm\":" + to_string(l.sm) +
          (!l.domain()                     ? ""
           : l.transport == HEFRA_PLAN_P2P ? ",\"transport\":\"p2p\""
                                           : ",\"transport\":\"host_staged\"") +
@@ -1146,6 +1160,76 @@ void session_test(Layout l, const Bytes &elf, const std::vector<HefraSessionRank
     reject("accepted ungranted param.load_slot_async_on");
     ++options.allow_count;
   }
+  if (l.domain() && !l.indexed) {
+    // Stage through rings smaller than a single parameter, including a
+    // partial final chunk. Neither the plan nor its digest changes.
+    HefraStagingOptions staging{b / 4 + 1, 2, 2};
+    auto staged_open = [&](HefraSession **out) {
+      return hefra_session_open_with_staging(file.data(), file.size(), &options, nullptr, 0, &staging, out);
+    };
+    HefraSession *raw = nullptr;
+    auto check_config = [&](HefraSession *session, HefraStagingOptions expected) {
+      HefraStagingOptions actual{123, 1, 1};
+      must(hefra_session_inspect_staging(session, &actual));
+      check(actual.chunk_bytes == expected.chunk_bytes && actual.chunks_per_rank == expected.chunks_per_rank &&
+                actual.read_threads == expected.read_threads, "wrong effective staging configuration");
+    };
+    if (l.streaming) {
+      for (bool automatic : {true, false}) {
+        staging = {};
+        if (automatic) must(hefra_session_open(file.data(), file.size(), &options, &raw));
+        else must(staged_open(&raw));
+        Session s(raw, hefra_session_destroy);
+        check_config(raw, automatic ? HefraStagingOptions{2u << 20, 4, 4} : HefraStagingOptions{});
+        auto before = inspect(s);
+        check(before.stats.file_bytes_read == l.param_bytes() && before.stats.parameter_loads == 1 &&
+                  before.stats.staging_bytes == ((automatic ? 16u : 2u) << 20), "wrong startup ring or loads");
+        run_vm(s, l, 0);
+        auto after = inspect(s);
+        check(after.stats.file_bytes_read == 129 * l.param_bytes() && after.stats.parameter_loads == 129,
+              "lost or duplicated a load at staging transition");
+        close(s);
+      }
+      return;
+    }
+    {
+      auto automatic = open(); // multiple exports, no unique static traffic estimate
+      check_config(automatic.get(), {});
+      check(inspect(automatic).stats.staging_bytes == 2 * b, "automatic staging ignored the Plan");
+      check(hefra_session_inspect_staging(automatic.get(), nullptr).code == HEFRA_STATUS_INVALID_ARGUMENT,
+            "accepted null staging snapshot");
+    }
+    if (l.sm && n > 1) {
+      must(staged_open(&raw));
+      Session parallel(raw, hefra_session_destroy);
+      auto before = inspect(parallel);
+      check(before.stats.staging_bytes == staging.chunk_bytes * 2 * n && !before.stats.file_bytes_read,
+            "incorrect rank-local staging reservation");
+      for (unsigned j = 0; j < 2; ++j) run_vm(parallel, l, j);
+      auto after = inspect(parallel);
+      check(!after.validation_bytes_read && after.stats.file_bytes_read == 6 * n * b &&
+                after.stats.parameter_loads == 6 * n && after.stats.free_events == 64 &&
+                after.reserved_vram_bytes == before.reserved_vram_bytes,
+            "bad parallel staging traffic or retirement");
+      check_config(raw, staging);
+      close(parallel);
+      check_config(raw, staging);
+    } else {
+      check(staged_open(&raw).code && !raw, "accepted parallel reads without CUDA submission workers");
+    }
+    staging = {}; // explicit opt-out, including on CPU
+    must(staged_open(&raw));
+    {
+      Session shared(raw, hefra_session_destroy);
+      check_config(raw, {});
+      check(inspect(shared).stats.staging_bytes == 2 * b, "opt-out did not restore the Plan ring");
+    }
+    const HefraStagingOptions invalid[]{{0, 2, 1}, {b, 0, 1}, {0, 0, 1}, {b, 2, 65}, {1, 65537, 1}, {UINT64_MAX, 2, 1}};
+    for (auto bad : invalid) {
+      staging = bad;
+      check(staged_open(&raw).code == HEFRA_STATUS_INVALID_ARGUMENT && !raw, "accepted invalid staging options");
+    }
+  }
   // Each failed invoke quarantines its own session. Neither an invalid range
   // nor an out-of-range load queue may submit work or read parameter bytes.
   for (unsigned fn = 2; fn < probe_fn(l); ++fn) {
@@ -1367,6 +1451,7 @@ void cuda_cases(int argc, char **argv) {
         transfer_session({n, 8, sm, HEFRA_PLAN_P2P}, ranks, false, !link);
         if (clique) transfer_session({n, 4, sm, HEFRA_PLAN_P2P}, ranks, true);
       }
+      if (n == 2) session_test({n, 4, sm, HEFRA_PLAN_HOST_STAGED, false, true}, cubin, ranks);
       for (unsigned w : {4, 8}) {
         if (n == 1) session_test({n, w, sm, HEFRA_PLAN_TRANSPORT_NONE}, cubin, ranks);
         if (w == 8) session_test({n, w, sm, HEFRA_PLAN_HOST_STAGED, true}, cubin, ranks);

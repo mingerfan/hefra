@@ -151,6 +151,7 @@ class Timeline {
       case Kind::Read:
         r.track = "03 Parameter reads";
         arg(r, "bytes", e.a); arg(r, "offset", e.b);
+        if (e.c) arg(r, "background", 1);
         break;
       case Kind::Take:
       case Kind::Cancel: {

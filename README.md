@@ -164,6 +164,8 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 异步 CUDA 计划内嵌 `HCK1` 和 `HDS1`，多卡按需带 `HCG1` 集合通信表。调度描述去重能节省空间或原表超过 v3 容量时，编译器会选择 HDS1 v4；部署 v4 包前须先更新 Runtime。`hefra inspect model.hefra --json` 无需加载 ELF / cubin，即可查看逻辑调度点数、存储的描述数及表大小等元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
 CUDA 编译时按每个 Key 和 rank 实际使用的 Level、digit 裁剪 EVK 传输，挂载仍使用完整原文件和原摘要。多卡投影包需要支持 `rank_spans` 的新版 Runtime。`--parameter-residency streaming`（默认）在推理时预取；`resident` 在 Session 打开时加载全部静态参数，复用同一 Session 时不再传输这些参数；`auto` 在预算内优先常驻热点，其余流式预取。用 `--parameter-budget-bytes` 限制每卡参数槽总容量（不含计算缓冲区）。Python 对应 `compile_stage2_cuda(..., parameter_residency='auto', parameter_budget_bytes=768 << 20)`，预算在编译时确定，不探测部署机剩余显存。
 
+主机侧的[参数文件 staging](docs/roadmap/v0/04-runtime-spec.md#参数文件的自适应-staging)由 Runtime 在打开 Session 时独立选择，无需重新编译。支持并行提交的多卡 CUDA 计划在推理期文件流量足够时，默认使用每卡 8 或 64 MiB 锁页缓冲和每 Session 共享的 4 个读取线程；单卡、全常驻、小流量或无法静态估算时沿用原 Plan。C API 可查询实际配置、强制原共享环、指定分块和线程数，或直接挂载已锁页的不可变参数。
+
 旧的 `hefra.single_track` S0 Python demo 已退役；新编译请走 `hefra.stage1` / `hefra.stage2` 或上述 CLI。本次清理不改变 C++ runtime 的旧包读取支持。
 
 B1–B3（`benchmarks/{bsgs_conv_block,resnet20_stage,resnet20_staged}/run.py`）全部走单轨原生 MLIR → `.hefra` → C++ HVM1（`--backend plain|cpu|cuda --target targets/... --cache-dir ...`），并支持经由 `tests/test_m2_multigpu_golden.py --export-multigpu / --verify-exported` 在离线无编译器、无 `numpy` 的多卡主机上以纯系统 `python3 -IS` + 独立 CUDA `libhefra_runtime.so` 验证。

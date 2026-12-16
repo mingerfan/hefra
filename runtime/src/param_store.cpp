@@ -3,12 +3,17 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
+#include <future>
 #include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -156,7 +161,8 @@ struct Source {
     if (info) *info = st;
     return status();
   }
-  HefraStatus read(uint64_t off, uint8_t *dst, size_t n, Meters &meters) const {
+  HefraStatus read(uint64_t off, uint8_t *dst, size_t n, Meters &meters,
+                   [[maybe_unused]] bool background = false) const {
     if (memory) {
       std::memcpy(dst, memory + off, n);
       meters.read(n, false);
@@ -164,7 +170,7 @@ struct Source {
     }
     // Bounds against fstat(st_size) were checked before the first transfer.
     // Use the mounted fd, never re-open a path on a loader/worker thread.
-    HEFRA_TRACE(profile::Span read_span(profile::Kind::Read, "pread", n, off);)
+    HEFRA_TRACE(profile::Span read_span(profile::Kind::Read, "pread", n, off, background);)
     while (n) {
       ssize_t got = pread(fd, dst, std::min(n, size_t(1) << 30), static_cast<off_t>(off));
       if (got < 0 && errno == EINTR) continue;
@@ -179,6 +185,54 @@ struct Source {
   }
 };
 using Handle = std::shared_ptr<Source>;
+
+// One task per chunk, not per file. Admission is bounded by the staging
+// rings: the VM awaits the previous DMA before scheduling another refill.
+// Readers never enter the HAL, wait for a GPU, or borrow a Session object.
+class FileReaders {
+  using Task = std::packaged_task<HefraStatus()>;
+  std::mutex mu_;
+  std::condition_variable ready_;
+  std::deque<Task> queue_;
+  std::vector<std::thread> threads_;
+  bool stopping_ = false;
+
+  void loop() {
+    for (;;) {
+      Task task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        ready_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (queue_.empty()) return; // drain accepted reads even if the store dies before its DMA
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      task();
+    }
+  }
+public:
+  void start(size_t count) {
+    for (size_t i = 0; i < count; ++i) threads_.emplace_back([this] { loop(); });
+  }
+  ~FileReaders() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+    }
+    ready_.notify_all();
+    for (auto &thread : threads_) thread.join();
+  }
+  template <class F> std::shared_future<HefraStatus> schedule(F read) {
+    Task task(std::move(read));
+    auto result = task.get_future().share();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      queue_.push_back(std::move(task));
+    }
+    ready_.notify_one();
+    return result;
+  }
+};
 
 #if defined(HEFRA_ENABLE_CUDA) && HEFRA_ENABLE_CUDA
 HefraStatus driver(CUresult r, const char *op) {
@@ -308,8 +362,15 @@ struct HefraParamStore::Impl {
   HalRuntime *runtime = nullptr;
   std::shared_ptr<Slab> slab;
   bool portable = false, failed = false;
-  size_t chunk_bytes = 0, next = 0;
-  std::vector<HefraFence> readers;
+  struct Rings {
+    size_t chunk_bytes, depth;
+    std::vector<size_t> next;
+    std::vector<HefraFence> dma_fences;
+    Rings(size_t ranks, size_t chunks, size_t bytes)
+        : chunk_bytes(bytes), depth(chunks), next(ranks), dma_fences(ranks * chunks) {}
+  } rings{0, 0, 0};
+  std::optional<Rings> inference;
+  std::unique_ptr<FileReaders> pool;
 
   HefraStatus insert(const Descriptor &d, Handle h, void (*release)(void *) = nullptr) {
     struct stat st{};
@@ -397,22 +458,65 @@ uint64_t HefraParamStore::h2d_bytes_submitted() const noexcept {
   return impl_->meters->h2d.load(std::memory_order_relaxed);
 }
 HefraStatus HefraParamStore::reserve_staging(HalRuntime &runtime, Device dev, size_t chunks, size_t bytes) {
+  return reserve_rank_staging(runtime, std::move(dev), 1, chunks, bytes);
+}
+HefraStatus HefraParamStore::reserve_rank_staging(HalRuntime &runtime, Device dev, size_t ranks,
+                                                 size_t chunks, size_t bytes, size_t initial_chunks,
+                                                 size_t initial_bytes) {
   return checked([&] {
-    if (!dev || !chunks || !bytes || chunks > size_t(PTRDIFF_MAX) / bytes)
+    if (!dev || !ranks || !chunks || !bytes || chunks > size_t(PTRDIFF_MAX) / bytes / ranks ||
+        bool(initial_chunks) != bool(initial_bytes) ||
+        (initial_chunks && initial_bytes > ranks * chunks * bytes / initial_chunks))
       return invalid("invalid staging capacity");
     auto &s = *impl_;
     std::lock_guard<std::mutex> l(s.producer);
     if (s.slab) return invalid("staging already reserved");
-    std::vector<HefraFence> readers(chunks);
+    Impl::Rings rings(ranks, chunks, bytes);
+    std::optional<Impl::Rings> initial;
+    if (initial_chunks) initial.emplace(1, initial_chunks, initial_bytes);
     auto slab = std::make_shared<Slab>();
-    PARAM_TRY(slab->allocate(dev, chunks * bytes));
+    PARAM_TRY(slab->allocate(dev, ranks * chunks * bytes));
     s.slab = std::move(slab);
-    s.chunk_bytes = bytes;
-    s.readers.swap(readers);
+    if (initial) {
+      s.rings = std::move(*initial);
+      s.inference = std::move(rings);
+    } else {
+      s.rings = std::move(rings);
+    }
     s.portable = dev->is_cuda();
     s.runtime = &runtime;
     return status();
   });
+}
+HefraStatus HefraParamStore::start_readers(size_t threads) {
+  return checked([&] {
+    auto &s = *impl_;
+    std::lock_guard<std::mutex> lock(s.producer);
+    const auto &target = s.inference ? *s.inference : s.rings;
+    if (!s.slab || s.pool || !threads || threads > 64 || threads > target.dma_fences.size())
+      return invalid("invalid staging reader count");
+    if (s.inference) {
+      // Repartitioning changes chunk boundaries. Retire every old DMA first.
+      for (const auto &f : s.rings.dma_fences) PARAM_TRY(s.runtime->await(f));
+    }
+    auto pool = std::make_unique<FileReaders>();
+    try {
+      pool->start(threads);
+    } catch (const std::system_error &) {
+      return status(HEFRA_STATUS_UNSUPPORTED, "cannot create staging reader threads");
+    }
+    // No publication on partial thread creation: the shared layout remains usable.
+    if (s.inference) {
+      s.rings = std::move(*s.inference);
+      s.inference.reset();
+    }
+    s.pool = std::move(pool);
+    return status();
+  });
+}
+void HefraParamStore::stop_readers() {
+  std::lock_guard<std::mutex> lock(impl_->producer);
+  impl_->pool.reset();
 }
 HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const Requirement &r,
                                               const HefraFence &wait, Buffer dst, HefraFence &out, size_t rank) {
@@ -438,7 +542,10 @@ HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const 
       }
     }
     std::lock_guard<std::mutex> l(s.producer);
-    if (!s.slab || (dev->is_cuda() && !s.portable)) return invalid("no suitable staging pool reserved");
+    auto &rings = s.rings;
+    const size_t ring = rings.next.size() == 1 ? 0 : rank;
+    if (!h->pinned && (!s.slab || ring >= rings.next.size() || (dev->is_cuda() && !s.portable)))
+      return invalid("no suitable staging pool reserved");
     if (s.failed) return status(HEFRA_STATUS_DEVICE_ERROR, "failed parameter transfer: drain required");
     // Fail closed even for allocation failures between submissions. In
     // particular a driver submission failure need not provide a fence for a
@@ -458,25 +565,40 @@ HefraStatus HefraParamStore::async_load_spans(Device dev, uint32_t queue, const 
       const HefraFence *dependency = &wait;
       for (auto [src, off, remaining] : spans) {
         while (remaining) {
-          const size_t i = s.next, n = std::min<uint64_t>(s.chunk_bytes, remaining);
-          auto &reader = s.readers[i];
+          const size_t i = ring * rings.depth + rings.next[ring];
+          const size_t n = std::min<uint64_t>(rings.chunk_bytes, remaining);
+          auto &reader = rings.dma_fences[i];
           // Host-side refill, so a queue wait alone would NOT suffice. Await
           // only this chunk's previous reader, not the whole ring/device.
           {
             HEFRA_TRACE(profile::Span refill(profile::Kind::HostWait, "Staging reuse", i);)
             PARAM_TRY(s.runtime->await(reader));
           }
-          uint8_t *p = s.slab->base + i * s.chunk_bytes;
-          PARAM_TRY(h->read(src, p, n, *s.meters));
+          uint8_t *p = s.slab->base + i * rings.chunk_bytes;
+          std::shared_future<HefraStatus> filled;
+          if (s.pool && !h->memory) {
+            filled = s.pool->schedule(
+                [h, slab = s.slab, meters = s.meters, offset = src, p, n HEFRA_TRACE(, trace = profile::current)] {
+                  (void)slab;
+                  HEFRA_TRACE(profile::Bind bind(trace);)
+                  return h->read(offset, p, n, *meters, true);
+                });
+          } else {
+            PARAM_TRY(h->read(src, p, n, *s.meters));
+          }
           PARAM_TRY(submit(
               dev, queue, *dependency,
-              [h, slab = s.slab, meters = s.meters, dst, p, dst_offset = off, n](void *stream) {
+              [h, slab = s.slab, meters = s.meters, dst, p, dst_offset = off, n, filled](void *stream) {
                 (void)h;
                 (void)slab; // event-owned through completion/quarantine
+                if (filled.valid()) {
+                  HEFRA_TRACE(profile::Span refill(profile::Kind::HostWait, "Staging fill");)
+                  PARAM_TRY(filled.get());
+                }
                 return transfer(stream, p, dst, dst_offset, n, *meters);
               },
               reader));
-          s.next = (i + 1) % s.readers.size();
+          rings.next[ring] = (rings.next[ring] + 1) % rings.depth;
           dependency = &reader; // same-queue FIFO after first dependency
           src += n;
           off += n;

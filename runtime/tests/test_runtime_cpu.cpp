@@ -1,5 +1,6 @@
 #ifdef HEFRA_TEST_BUNDLE_PARAM
 #include "hefra_rt/param_store.h"
+#include "../src/staging.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -323,6 +324,93 @@ void test_sparse_file() {
   CHECK(store.file_bytes_read() == 264 && store.validation_bytes_read() == 0 && store.h2d_bytes_submitted() == 0);
   OK(runtime.drain());
 }
+void test_auto_staging() {
+  constexpr uint64_t MiB = 1ull << 20;
+  std::vector<HefraParamRequirement> params(3);
+  params[0].spans = {{0, 0, 12}, {16, 32, 4}}; // neither source length nor slot capacity
+  params[1].rank_spans = {{{4, 0, 8}}, {{8, 0, 12}, {64, 12, 20}}, {}};
+  params[2].spans = {{0, 0, 256 * MiB}};
+  staging::PinnedMounts pinned{{2, nullptr}};
+  staging::FileTraffic traffic(params, pinned, 3);
+  CHECK(traffic.load(0, 0) && traffic.load(0, 0) && traffic.load(0, 1) && traffic.load(1, 1));
+  CHECK(traffic.load(2, 2) && traffic.bytes() == 72);
+  CHECK(!traffic.load(2, 1) && !traffic.load(UINT64_MAX, 0) && !traffic.load(1, UINT64_MAX));
+  params[2].spans = {{0, 0, uint64_t(1) << 63}};
+  pinned.clear();
+  CHECK(traffic.load(0, 2) && !traffic.load(0, 2));
+
+  auto choose = [&](uint64_t bytes, uint32_t ranks, uint64_t plan = 16ull << 20) {
+    HefraStagingOptions selected{};
+    OK(staging::try_parallel(bytes, ranks, plan, [](auto) { return status(); }, selected));
+    if (selected.chunks_per_rank)
+      CHECK(selected.read_threads == 4 && selected.chunk_bytes == 2 * MiB);
+    return selected.chunks_per_rank;
+  };
+  CHECK(!choose(0, 2) && !choose(128 * MiB - 1, 2) && !choose(2048 * MiB, 1));
+  CHECK(choose(128 * MiB, 2) == 4 && choose(2048 * MiB - 1, 4) == 4);
+  CHECK(!choose(128 * MiB, 8) && choose(256 * MiB, 8) == 4);
+  CHECK(choose(2048 * MiB, 8) == 32 && choose(4096 * MiB, 64) == 4);
+  CHECK(!choose(512 * MiB, 2, 32 * MiB)); // shared initializer must fit
+  for (int failures : {1, 2}) {
+    int attempts = 0;
+    HefraStagingOptions selected{};
+    auto reserve = [&](auto request) {
+      CHECK(request.chunks_per_rank == (attempts ? 4u : 32u));
+      return ++attempts <= failures ? status(HEFRA_STATUS_OUT_OF_MEMORY) : status();
+    };
+    OK(staging::try_parallel(2048 * MiB, 2, 16 * MiB, reserve, selected));
+    CHECK(attempts == 2 && selected.chunks_per_rank == (failures == 1 ? 4u : 0u));
+  }
+  HefraStagingOptions selected{};
+  auto fatal = [](auto x) { CHECK(x.chunks_per_rank == 32); return status(HEFRA_STATUS_DEVICE_ERROR); };
+  CHECK(staging::try_parallel(2048 * MiB, 2, 16 * MiB, fatal, selected).code == HEFRA_STATUS_DEVICE_ERROR);
+}
+void test_staging_readers() {
+  TempFile file;
+  std::array<uint8_t, 256> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i);
+  CHECK(pwrite(file.fd, bytes.data(), bytes.size(), 0) == ssize_t(bytes.size()));
+  HefraParamRequirement r;
+  r.descriptor.scope = "raw";
+  r.descriptor.content_id.assign(64, 'b');
+  r.descriptor.byte_length = bytes.size();
+  r.slot_bytes = 96;
+  HalRuntime runtime(4);
+  Device cpu;
+  OK(runtime.cpu_device(2, cpu));
+  auto store = std::make_unique<HefraParamStore>();
+  OK(store->mount_file(r.descriptor, file.name));
+  CHECK(store->start_readers(1).code);
+  CHECK(store->reserve_rank_staging(runtime, cpu, 2, SIZE_MAX / 2, 2).code);
+  CHECK(store->reserve_rank_staging(runtime, cpu, 2, 3, 13, 2, 40).code);
+  OK(store->reserve_rank_staging(runtime, cpu, 2, 3, 13, 2, 31));
+  CHECK(store->start_readers(0).code && store->start_readers(7).code);
+  std::array<Buffer, 2> dst;
+  std::array<HefraFence, 2> done;
+  for (auto &buf : dst) OK(cpu->allocate(96, 8, HEFRA_BUFFER_USAGE_TRANSFER, HEFRA_FORMAT_RAW_BYTES, buf));
+  // The initializer uses a shared ring even for rank 1. Switching layouts
+  // must retire its DMA before any reader can overwrite those same bytes.
+  r.spans = {{17, 0, 96}};
+  OK(store->async_load_spans(cpu, 1, r, {}, dst[1], done[1], 1));
+  OK(store->start_readers(3));
+  CHECK(!std::memcmp(dst[1]->device_ptr, bytes.data() + 17, 96));
+  CHECK(store->start_readers(1).code);
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    r.spans = {{128 * rank + 32, 0, 79}, {128 * rank, 79, 17}};
+    CHECK(store->async_load_spans(cpu, rank, r, {}, dst[rank], done[rank], 2).code);
+    OK(store->async_load_spans(cpu, rank, r, {}, dst[rank], done[rank], rank));
+  }
+  // Ring wraps, short final chunks, different source offsets on each rank.
+  // Destruction retires outstanding preads but must not free a DMA source.
+  store.reset();
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    OK(runtime.await(done[rank]));
+    const auto *out = static_cast<const uint8_t *>(dst[rank]->device_ptr);
+    CHECK(!std::memcmp(out, bytes.data() + 128 * rank + 32, 79));
+    CHECK(!std::memcmp(out + 79, bytes.data() + 128 * rank, 17));
+  }
+  OK(runtime.drain());
+}
 void test_descriptors() {
   const std::string metadata = param_json(pt_json());
   Bytes b = encode({json(HEFRA_SECTION_PARAM_INDEX, 10, metadata)});
@@ -450,7 +538,7 @@ void test_memory_lifetime(bool pinned) {
   OK(store->mount_memory_entry(
       d, data.data(), 16, pinned, [](void *o) { static_cast<std::atomic<bool> *>(o)->store(true); },
       &released));
-  OK(store->reserve_staging(runtime, cpu, 2, 8));
+  if (!pinned) OK(store->reserve_staging(runtime, cpu, 2, 8));
   Buffer dst;
   OK(cpu->allocate(8, 8, HEFRA_BUFFER_USAGE_TRANSFER, HEFRA_FORMAT_RAW_BYTES, dst));
   std::promise<void> unblock;
@@ -489,6 +577,8 @@ int main() {
     test_bundle();
     test_launch_contract();
     test_sparse_file();
+    test_auto_staging();
+    test_staging_readers();
     test_descriptors();
     test_memory_lifetime(false);
     test_memory_lifetime(true);

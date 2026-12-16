@@ -168,6 +168,7 @@ python3 scripts/profile_report.py model.pftrace --processor "$HEFRA_TRACE_PROCES
 
 - `00 Session`：`Invoke` 的 `debug.status`、`runtime_dropped`、`gpu_dropped`、`gpu_unattributed` 应为零；检查 `gpu_error` 和 `cupti`。有丢失或未归因活动的统计不完整。`reserved_bytes` 是计划保留量，不是实时显存带宽或使用峰值。`rank_N_ordinal` 是进程内设备编号，可能已由 CUDA 重映射。
 - `01–06`：VM import 的动态 `call`、函数号和 PC，Host 等待、参数 `pread`、错误及恢复。`Await` 可能嵌套在 `Staging reuse` 中，不能相加。记录的是调用区间，并不证明线程全程休眠或发生磁盘 I/O。
+- 启用[并行参数读取](roadmap/v0/04-runtime-spec.md#有界并行参数读取可选)后，`03 Parameter reads` 中 `background=1` 的 `pread` 仍关联发起它的 VM `call`，但可以并行、也可能晚于该 import 返回。加载时间拆分只从 VM 时长扣除同步读取；后台累计为各线程时长之和，读取与计算的重叠按时间并集。`Staging reuse` 是 VM 等待旧 DMA 释放块，`Staging fill` 是提交 Worker 检查新数据已填充（含立即就绪的情形）。三者可能重叠，不能相加估计可节省时间。
 - `10–12`：直接提交、每卡 Submit Worker、独立 Comm Worker、CPU 执行。一个 `call` 可生成多个 `job`，批次内用 `site` 区分 HDS 站点。P2P 的集合操作和点对点传输共用一个 Comm FIFO。每个集合调用对应一个 Job、多张 `(queue, epoch)` 票据；独立 `hal.transfer_async` 只在目标通信流上发一张票据，同时保护源读和目的写。
 - `20–25`：`Issue → Take → Submit → Publish → Complete → Release`。直接路径不虚构 FIFO。`Publish` 是宿主可见，`Complete` 是 Progress/CPU 观察到完成，`Release` 是释放命令后的退役；尚有 `pins` 时事件不能立即复用。`StreamWaitEvent` 是主机提交调用，不代表 GPU 阻塞时长。Flow 表示因果关联，不等于等待。
 - `26 / 30`：执行提交的线程推入 `origin`，通过 CUPTI external ID 和 `correlation` 关联作用域内的 Driver API 及实际并发 Kernel、Memcpy。只显示匹配的活动，不把整个进程的 CUDA 工作算入 Session。主机和 CUPTI 使用同一 `steady_clock` 时基。没有 Memset 专用轨、GPU 硬件计数器、OS 调度信息或逐指令 CKKS 源码映射。

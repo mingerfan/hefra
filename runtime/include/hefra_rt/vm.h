@@ -123,6 +123,7 @@ typedef enum HefraVmOpcode {
 
 #ifdef __cplusplus
 } // extern "C"
+#include <functional>
 namespace hefra::rt {
 /* Session-local bindings. Never stored in the global registry. Builtins are
  * reserved to hal. and param.; rns_dtype marks a REQUIRED non-builtin import
@@ -155,6 +156,11 @@ HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imp
                        size_t allow_count, const VmBuiltin *locals, size_t local_count, HefraVmModule **out);
 // Query the linked imports, not the allowlist (which may grant unused names).
 bool vm_uses_builtin(const HefraVmModule &, decltype(VmBuiltin::fn));
+// Advisory open-time analysis only. Visit the linked builtins of one straight-line
+// export, in order, with their constant integer operands. Never run VM code or
+// inspect the initializer. On false the caller must discard any partial result.
+using VmBuiltinVisitor = std::function<bool(HefraHostFn, void *, const uint64_t *)>;
+bool vm_visit_static_builtins(const HefraVmModule &, const VmBuiltinVisitor &);
 HefraStatus vm_initialize(HefraVmModule *module); // one-shot, including failure
 } // namespace hefra::rt
 #endif
