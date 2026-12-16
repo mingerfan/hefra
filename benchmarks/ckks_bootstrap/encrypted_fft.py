@@ -330,7 +330,7 @@ def lifted_phase(client, ctx, x):
     return list(ckks._centered(phase, wide.primes, N))
 
 
-def run(work, cache, case, root=None, targets=()):
+def run(work, cache, case, root=None, targets=(), *, placement=None):
     from hefra.hw import NativeHwQuery
     from hefra.stage1 import scale_from_bits
     from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
@@ -410,7 +410,7 @@ def run(work, cache, case, root=None, targets=()):
             raise ValueError('encrypted circuit exceeds the sample tolerance')
         if root:
             fixture = a, report, x, results, ids, mounts
-            return [export(root, cache, f'n65536_{case}', t, fixture) for t in targets]
+            return [export(root, cache, f'n65536_{case}', t, fixture, placement=placement) for t in targets]
         return []
     finally:
         client.close()

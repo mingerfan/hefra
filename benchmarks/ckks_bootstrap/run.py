@@ -134,7 +134,25 @@ def cpu_fixture(work, cache, ctx, case, level, client, values, profile):
     return a, record, x, outputs, ids, mounts
 
 
-def export(root, cache, name, target, fixture):
+def placement_args(parser):
+    parser.add_argument('--parameter-residency', choices=('streaming', 'resident', 'auto'))
+    parser.add_argument('--parameter-budget-bytes', type=int, help='per-device slot capacity limit, not file size')
+    parser.add_argument('--num-slots', type=int, help='limit reusable and dedicated parameter slots')
+
+
+def placement_options(parser, args):
+    values = dict(parameter_residency=args.parameter_residency,
+                  parameter_budget_bytes=args.parameter_budget_bytes, num_slots=args.num_slots)
+    if not args.export_dir and any(v is not None for v in values.values()):
+        parser.error('CUDA placement options require --export-dir and --targets')
+    for key in ('parameter_budget_bytes', 'num_slots'):
+        if values[key] is not None and values[key] < 1:
+            parser.error(f'{key} must be positive')
+    values['parameter_residency'] = values['parameter_residency'] or 'streaming'
+    return values
+
+
+def export(root, cache, name, target, fixture, *, placement=None):
     from hefra.stage2 import compile_stage2_cuda, inspect_bundle
     a, record, x, outputs, ids, mounts = fixture
     case_dir = root/name/target.stem
@@ -144,9 +162,13 @@ def export(root, cache, name, target, fixture):
     strategy = case in ('dense', 'chain')
     suite = ('b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
              'b45_evalmod' if case == 'evalmod' else 'b45_fft')
+    placement = placement or dict(parameter_residency='streaming')
+    start = perf_counter()
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
                                  evk_content_ids=ids, param_store_dir=store, async_queues=True, allow_research=strategy,
-                                 encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins')
+                                 encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins',
+                                 **placement)
+    compile_s = perf_counter()-start
     plan, = inspect_bundle(bundle)['plans'].values()
     status = {'Verified': 'Proven Safe', 'Unknown': 'Unknown'}[record['numerical_status']]
     assert plan['vm_format'] == 'HVM1' and plan['metadata']['numerical_status'] == status
@@ -154,7 +176,9 @@ def export(root, cache, name, target, fixture):
     assert scopes == ({'evk'} if case in ROTATIONS else {'evk', 'raw'})
     row = publish_wire(root, bundle, store, mounts, FMT)
     row.update(record, suite=suite,
-               name=f'{name}_{target.stem}', residue_format=FMT,
+               name=f'{name}_{target.stem}', residue_format=FMT, placement=placement, cuda_compile_s=compile_s,
+               stage1_digest=a.root_digest, input_scale_bits=a.manifest['interface']['inputs'][0]['scale_bits'],
+               output_scale_bits=[p['scale_bits'] for p in a.manifest['interface']['outputs']],
                collective_groups=plan['collective_groups'], target=target.stem)
 
     def save(label, words):
@@ -172,7 +196,8 @@ def export(root, cache, name, target, fixture):
 
 def publish(root, rows):
     finish_pack(root, dict(version=1, cases=rows))
-    shutil.copyfile(Path(__file__).with_name('verify.py'), root/'verify.py')
+    for filename in ('verify.py', 'placement.py'):
+        shutil.copyfile(Path(__file__).with_name(filename), root/filename)
 
 
 def main(argv=None):
@@ -185,7 +210,9 @@ def main(argv=None):
     parser.add_argument('--cache-dir', type=Path, help='trusted EVK and cubin cache')
     parser.add_argument('--export-dir', type=Path, help='empty destination for standalone CUDA verification')
     parser.add_argument('--targets', type=Path, nargs='+', help='one or more hardware TOMLs for export')
+    placement_args(parser)
     args = parser.parse_args(argv)
+    placement = placement_options(parser, args)
     if not __debug__:
         parser.error('checks require enabled assertions; do not use -O')
     if bool(args.export_dir) != bool(args.targets):
@@ -217,12 +244,12 @@ def main(argv=None):
                 if case in TRANSFORMS:
                     from benchmarks.ckks_bootstrap.encrypted_fft import run
                     with tempfile.TemporaryDirectory(dir=work) as tmp:
-                        rows.extend(run(Path(tmp), cache, case, root, args.targets))
+                        rows.extend(run(Path(tmp), cache, case, root, args.targets, placement=placement))
                     continue
                 name = f'n{n}_l{level}_{case}'
                 fixture = cpu_fixture(work/name, cache, ctx, case, level, client, values, args.profile)
                 if root:
-                    rows.extend(export(root, cache, name, t, fixture) for t in args.targets)
+                    rows.extend(export(root, cache, name, t, fixture, placement=placement) for t in args.targets)
                 del fixture
     if root:
         publish(root, rows)

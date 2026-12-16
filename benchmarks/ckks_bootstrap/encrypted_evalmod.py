@@ -20,7 +20,7 @@ from benchmarks._ckks_client import CkksClient
 from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS, empty_export_dir
 from benchmarks.ckks_bootstrap.evalmod import coefficients
 from benchmarks.ckks_bootstrap.parameters import context
-from benchmarks.ckks_bootstrap.run import export, publish
+from benchmarks.ckks_bootstrap.run import export, placement_args, placement_options, publish
 
 N = 65536
 K = (N+1)/2
@@ -98,7 +98,7 @@ def compile_probe(root, ctx):
     return a
 
 
-def run(work, cache, root=None, targets=()):
+def run(work, cache, root=None, targets=(), *, placement=None):
     from hefra.stage1 import scale_from_bits
     from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
     ctx = context(N, 'candidate')
@@ -140,7 +140,7 @@ def run(work, cache, root=None, targets=()):
             raise ValueError('isolated encrypted EvalMod exceeds the sample tolerance')
         if root:
             fixture = a, record, x, results, ids, mounts
-            publish(root, [export(root, cache, 'n65536_evalmod', t, fixture) for t in targets])
+            publish(root, [export(root, cache, 'n65536_evalmod', t, fixture, placement=placement) for t in targets])
     finally:
         client.close()
 
@@ -150,7 +150,9 @@ if __name__ == '__main__':
     parser.add_argument('--cache-dir', type=Path)
     parser.add_argument('--export-dir', type=Path)
     parser.add_argument('--targets', type=Path, nargs='+')
+    placement_args(parser)
     args = parser.parse_args()
+    placement = placement_options(parser, args)
     if not __debug__:
         parser.error('checks require enabled assertions')
     if bool(args.export_dir) != bool(args.targets):
@@ -159,4 +161,4 @@ if __name__ == '__main__':
         parser.error('duplicate target name')
     with tempfile.TemporaryDirectory() as temp:
         root = empty_export_dir(args.export_dir) if args.export_dir else None
-        run(Path(temp), args.cache_dir or Path(temp), root, args.targets)
+        run(Path(temp), args.cache_dir or Path(temp), root, args.targets, placement=placement)

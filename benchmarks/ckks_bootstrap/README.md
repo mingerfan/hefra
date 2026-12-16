@@ -1,5 +1,12 @@
 # CKKS 刷新：策略示例与大环实验
 
+## B4.6.1R：同步 main 后的执行基线
+
+- [真机报告、驻留与锁页复现](baseline.md)：V100、A800、N=65536 完整刷新与连续刷新、分片通信及独立 CUPTI 时间线。下文 **B4.5 各表均为同步前历史数据**，不代表当前加载量或运行时间。
+- [全宽 u32 / u64](wide.md)：Q34/P9、Q43/P11、P12 的真实算术、参数、CPU 与 GPU 对拍。这些是 32 位素数的独立原语探针，不是对 59/60 位刷新图直接改格式。
+
+`run.py`、`strategy_demo.py`、`encrypted_evalmod.py` 导出时可加 `--parameter-residency streaming|resident|auto`、`--parameter-budget-bytes`（每卡）和 `--num-slots`。新导出包的 `verify.py --pinned` 改用已校验的完整锁页源，普通文件仍为默认。`--phase-timing` 单独使用，不与 `--pinned` 混跑。报告记录实际初始化和推理加载，不根据 `auto` 字符串猜测是否常驻。
+
 ## B4.6.0：共享旋转链的 MLIR Strategy
 
 `BootstrapChain.cpp` 使用自动发现和 `HEFRA_REGISTER_PASSES`，不用修改核心注册表。`strategy_demo.py` 将同一批 N=8 的四个复数槽分别交给 `hefra-bootstrap-dense`、`bench-ckks-bootstrap-chain`。后者在隔离的 FHE 模板内以共享的 `R₁ → R₁ → R₁` 前缀替代同源的 `R₁、R₂、R₃`，保留 43 次 KeySwitch，逻辑 EVK 从 5 把减至 3 把。添加 `{chain=false}` 可关闭改写。外部策略的编译及 `.s1` 重载须显式 `allow_research=True`，但无运行期扩展、黑盒或客户端交互。
@@ -53,7 +60,7 @@ python3 -IS /tmp/b45-refresh/verify.py --runtime-lib "$HEFRA_RUNTIME_LIB" \
 | refresh | `2.315e-3`，RMS `7.33e-4` | 3437.5 | 27.66 |
 | twice：刷新 / 四次方 / 再刷新 | `2.315e-3` / `2.195e-3` / `2.860e-3` | 4768.5 | 56.10 |
 
-**V100 单卡完整刷新**：物理卡 3，1 次预热 + 3 次稳态，另开相同次数的诊断 Session，8 次均与已解密检查的 CPU 密文逐余数一致，关闭后零残留分配。执行中位数 **2286.16 ms**，含下载 **2289.03 ms**（按延迟倒数约 0.437 次刷新/s，14315 槽/s，非并发吞吐）。每次 H2D 包含 1 MiB 输入、3100 MiB EVK 和 3437.5 MiB PT，D2H 为 3 MiB；预留显存 5130.16 MiB。独立分阶段上传/计算/下载中位数为 1.37 / 2209.56 / 1.34 ms，计算仍含参数传输。该图不含四次方，不等于纯 GPU 算术时间。尚未在多卡或 A800 上验证本图。
+**V100 单卡完整刷新**：物理卡 3，1 次预热 + 3 次稳态，另开相同次数的诊断 Session，8 次均与已解密检查的 CPU 密文逐余数一致，关闭后零残留分配。执行中位数 **2286.16 ms**，含下载 **2289.03 ms**（按延迟倒数约 0.437 次刷新/s，14315 槽/s，非并发吞吐）。每次 H2D 包含 1 MiB 输入、3100 MiB EVK 和 3437.5 MiB PT，D2H 为 3 MiB；预留显存 5130.16 MiB。独立分阶段上传/计算/下载中位数为 1.37 / 2209.56 / 1.34 ms，计算仍含参数传输。该图不含四次方，不等于纯 GPU 算术时间。当时尚未验证多卡或 A800，后续实测见 [B4.6.1R](baseline.md)。
 
 ## 复现密文旋转测试
 

@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sys
+from statistics import median
 
 
 def vector(api, root, ref):
@@ -14,7 +15,7 @@ def vector(api, root, ref):
     return array('Q', data)
 
 
-def verify(api, root, row, lib, repeats, phase_timing):
+def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
     assert row['residue_format'] == api.U64
     n, level, case = row['N'], row['level'], row['case']
     assert row['input_limbs'] == [level+1]
@@ -55,15 +56,34 @@ def verify(api, root, row, lib, repeats, phase_timing):
     expected = [vector(api, root, ref) for ref in row['expected']]
     assert len(x) == 2*n*(level+1) and len(expected) == count
     assert [len(y) for y in expected] == [2*n*k for k in row['output_limbs']]
+    if __package__:
+        from . import placement
+    else:
+        import placement
+    image = api._pack_path(root, row['bundle']).read_bytes()
+    entries, records, plan = placement.schedule(api, image, row)
     devices = api._gpus(row['target_sm'], row['ranks'])
-    _, stats = api._run_session(lib, root, row, devices, [x], repeat=repeats, expected=expected,
-                                phase_timing=phase_timing)
+    if pinned:
+        if phase_timing:
+            raise ValueError('phase probes use file mounts; measure pinned sessions separately')
+        stats = placement.pinned_session(api, lib, root, row, devices, x, expected, repeats, image, entries, records)
+    else:
+        _, stats = api._run_session(lib, root, row, devices, [x], repeat=repeats, expected=expected,
+                                    phase_timing=phase_timing)
+    placement.check_counts(plan, stats, pinned)
+    stats.update(plan, mount_mode='pinned' if pinned else 'file',
+                 reserved_vram_bytes_per_rank=stats['reserved_vram_bytes']//row['ranks'],
+                 steady_mad_ms=median(abs(v-stats['steady_exec_ms']) for v in stats['steady_samples_ms']))
+    for field in ('provision_s', 's1_reload_s', 'cpu_compile_s', 'cpu_call_ms', 'cuda_compile_s', 'stage1_digest',
+                  'input_scale_bits', 'output_scale_bits', 'numerical_status', 'output_errors', 'rms'):
+        if field in row:
+            stats[field] = row[field]
     # Subtract padded inputs and HOST_STAGED copies. Parameter traffic
     # includes any PT/coefficient slabs in addition to EVK.
     b = stats['steady_bytes']
     input_bytes = api._ShardLayout(level+1, n, row['ranks']).shard_words * 8 * row['ranks']
     params = b['h2d_bytes'] - b['collective_h2d_bytes'] - input_bytes
-    assert params >= 0, 'invalid H2D accounting'
+    assert params == stats['steady_parameter_bytes'] >= 0, 'invalid H2D accounting'
     if strategy or case in limits:
         stats.update(pt_bytes=row['pt_bytes'], level_out=row['level_out'])
     elif case == 'evalmod':
@@ -83,7 +103,9 @@ def main():
     parser.add_argument('--runtime-lib', type=Path, required=True)
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--report-json', type=Path, required=True)
-    parser.add_argument('--phase-timing', action='store_true', help='additional diagnostic session; BUILD_TESTING only')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--phase-timing', action='store_true', help='additional file session; BUILD_TESTING only')
+    group.add_argument('--pinned', action='store_true', help='mount complete verified portable CUDA host buffers')
     parser.add_argument('--case', help='only run the named exported case')
     args = parser.parse_args()
     if not __debug__ or args.repeat < 1:
@@ -95,7 +117,7 @@ def main():
     rows = [r for r in manifest['cases'] if args.case is None or r['name'] == args.case]
     assert manifest['version'] == 1 and rows and len({r['name'] for r in rows}) == len(rows)
     lib = api._library(str(args.runtime_lib.resolve(strict=True)))
-    results = [verify(api, root, row, lib, args.repeat, args.phase_timing) for row in rows]
+    results = [verify(api, root, row, lib, args.repeat, args.phase_timing, pinned=args.pinned) for row in rows]
     args.report_json.write_text(json.dumps(dict(version=1, cases=results), indent=2, allow_nan=False)+'\n')
 
 

@@ -17,7 +17,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks._ckks_client import CkksClient
 from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS, empty_export_dir
-from benchmarks.ckks_bootstrap.run import export, publish
+from benchmarks.ckks_bootstrap.run import export, placement_args, placement_options, publish
 
 N = 8
 SCALE = 2.**49
@@ -117,7 +117,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--targets', type=Path, nargs='+')
     parser.add_argument('--export-dir', type=Path)
+    placement_args(parser)
     args = parser.parse_args()
+    placement = placement_options(parser, args)
     if bool(args.targets) != bool(args.export_dir):
         parser.error('specify both --export-dir and --targets, or neither')
     root = empty_export_dir(args.export_dir) if args.export_dir else None
@@ -135,7 +137,7 @@ def main():
         chain = run(Path(tmp)/'chain', ctx, refresh, client, x, 'bench-ckks-bootstrap-chain', (1,))
         assert dense[1]['switches'] == chain[1]['switches'] == 43
         if root:
-            publish(root, [export(root, Path(tmp), fixture[1]['case'], target, fixture)
+            publish(root, [export(root, Path(tmp), fixture[1]['case'], target, fixture, placement=placement)
                            for fixture in (dense, chain) for target in args.targets])
 
 
