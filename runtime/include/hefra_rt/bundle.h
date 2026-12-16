@@ -209,9 +209,15 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
  * entries for this session only. Empty array: preregistered callbacks only.
  * Requires OPAQUE_CALL_RESEARCH and Unknown status. Without host_buffer_sites
  * these are v1 HOST_VIEW calls on a single device. If present, host_buffer_sites
- * records v2 sites in invocation order (1..8192): {basis:[u64,...], degree:u32,
+ * records v2/v3 sites in invocation order (1..8192); each import has one ABI.
+ * A v2 site is {basis:[u64,...], degree:u32,
  * dst:u64, dst_padded:0|1, import:name, ncomp:u32, src:u64, src_padded:0|1,
- * version:2}. Basis moduli must be distinct, >2, 1 mod (2*degree), and below
+ * version:2}. A v3 site is {degree:u32, import:name, inputs:[port,...],
+ * outputs:[port,...], params:hex, version:3}. Each direction has 1..256 NTT
+ * ports {basis:[u64,...], ncomp:1|2|3, offset:u64, padded:0|1, scale_bits:hex16}.
+ * params is lowercase hex of canonical UTF-8 JSON (up to 65536 decoded bytes).
+ * Repeated reads are legal; writable spans must not overlap any other port.
+ * Basis moduli must be distinct, >2, 1 mod (2*degree), and below
  * 2^32 (u32) or 2^60 (u64). Offsets are bytes in each rank's arena 0. Rank
  * index r owns ordered basis positions r::rank_count. Padded components stride over
  * ceil(basis_count/rank_count) rows, others over the local row count.
@@ -287,6 +293,7 @@ HefraStatus hefra_bundle_sha256(const uint8_t *bytes, size_t size, uint8_t out_d
 
 #include <array>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -298,11 +305,19 @@ struct HostImport {
   uint32_t image_id;
 };
 const std::vector<HostImport> *host_imports(const HefraVerifiedBundle &, uint32_t plan_id);
+struct BufferCallPort {
+  std::vector<uint64_t> basis; // native catalog uses the modulus itself as prime ID
+  uint64_t offset, scale_bits;
+  uint32_t ncomp, padded;
+};
 struct BufferCallSite {
   std::string_view symbol;
-  std::vector<uint64_t> basis; // ordered prime IDs are the actual moduli in the native catalog
+  std::vector<uint64_t> basis; // v2 shared basis and unary offsets
   uint64_t src, dst;
   uint32_t degree, ncomp, src_padded, dst_padded;
+  uint32_t version;
+  std::vector<BufferCallPort> inputs, outputs; // v3 independent port layouts
+  std::string params;
 };
 const std::vector<BufferCallSite> &buffer_call_sites(const HefraVerifiedBundle &, uint32_t plan_id);
 

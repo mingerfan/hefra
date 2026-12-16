@@ -227,6 +227,77 @@ void test_bundle() {
   CHECK(buffer_call_sites(*host, 2).at(0).basis == std::vector<uint64_t>({1073741857, 4294966769}));
   for (auto invalid : {"4294967969", "4294967291", "1073741857"}) // too wide, wrong congruence, duplicate
     reject_json(1, replace(buffers, "4294966769", invalid));
+
+  // Repeated PT reads are legal. CT3 writes the remaining 96 bytes exactly.
+  const std::string pt = R"({"basis":["4294966769"],"ncomp":1,"offset":"0","padded":0,"scale_bits":"0000000000000001"})";
+  const std::string ct = R"({"basis":["17"],"ncomp":3,"offset":"32","padded":1,"scale_bits":"3ff0000000000000"})";
+  const std::string site = R"({"degree":8,"import":"bench_ports","inputs":[)" + pt + "," + pt +
+      R"(],"outputs":[)" + ct + R"(],"params":"7b7d","version":3})";
+  const auto begin = buffers.find("[{"), end = buffers.find("],\"host_imports\"");
+  const auto v2 = buffers.substr(begin + 1, end - begin - 1);
+  const std::string multi = replace(buffers, v2, site + "," + v2);
+  auto validate = [&](const std::string &plan) {
+    sections[1] = json(HEFRA_SECTION_PLAN_META, 2, plan);
+    c = encode(sections);
+    auto verified = verify(c, HEFRA_FEATURE_OPAQUE_CALL_RESEARCH);
+    return buffer_call_sites(*verified, 2).front().params;
+  };
+  CHECK(validate(multi) == "{}");
+  auto hex = [](const std::string &value) {
+    std::string result;
+    for (unsigned char b : value) {
+      result += "0123456789abcdef"[b >> 4];
+      result += "0123456789abcdef"[b & 15];
+    }
+    return result;
+  };
+  const std::string params = R"({"a":[false,true,1,-0.0,1e-05,1.25,null,{"x":"\n\u0001"}],"β":"雪"})";
+  CHECK(validate(replace(multi, "7b7d", hex(params))) == params);
+  const auto largest = std::string("{\"v\":\"") + std::string(65528, 'x') + "\"}";
+  CHECK(validate(replace(multi, "7b7d", hex(largest))).size() == 65536);
+  reject_json(1, replace(multi, "7b7d", hex(replace(largest, "x", "xx"))));
+  for (const auto *bad : {"", "7b7", "7B7D", "7b007d", "7bff7d", "7b2261223a22c080227d"})
+    reject_json(1, replace(multi, "7b7d", bad));
+  for (const auto *bad : {"{ }", "{}{}", "{\"a\":1,\"a\":2}", "{\"b\":1,\"a\":2}", "{\"x\":1e999}",
+                          "{\"x\":NaN}", "{\"x\":01}", "{\"x\":[1,]}", "{\"x\":\"\\u0041\"}"})
+    reject_json(1, replace(multi, "7b7d", hex(bad)));
+  for (const auto *bad : {"7ff0000000000000", "8000000000000000", "0000000000000000", "3FF0000000000000", "1"})
+    reject_json(1, replace(multi, "0000000000000001", bad));
+  for (const auto *bad : {"28", "33", "36", "18446744073709551612", "18446744073709551616"})
+    reject_json(1, replace(multi, "\"32\"", std::string("\"") + bad + "\""));
+  for (const auto *bad : {"ext_test", "bad", "example_", "ext_x.y", "hal.upload"})
+    reject_json(1, replace(multi, "bench_ports", bad));
+  for (const auto &bad : {replace(multi, pt + "," + pt, ""), replace(multi, ct, ""),
+                          replace(multi, ct, ct + "," + ct), replace(multi, "\"version\":3", "\"version\":2"),
+                          replace(multi, "\"degree\":8", "\"degree\":4"), replace(multi, "\"ncomp\":1", "\"ncomp\":0"),
+                          replace(multi, "\"ncomp\":3", "\"ncomp\":4"), replace(multi, "\"padded\":1", "\"padded\":2"),
+                          replace(multi, "\"padded\":1", "\"padded\":1,\"resource\":2"),
+                          replace(multi, "[\"17\"]", "[\"17\",\"17\"]"), replace(multi, "[\"17\"]", "[]"),
+                          replace(multi, "4294966769", "4294967969"), replace(multi, "4294966769", "4294967291")})
+    reject_json(1, bad);
+  std::string ports = pt;
+  for (int i = 1; i < 256; ++i) ports += "," + pt;
+  CHECK(validate(replace(multi, pt + "," + pt, ports)) == "{}");
+  reject_json(1, replace(multi, pt + "," + pt, ports + "," + pt));
+  std::string writes;
+  for (unsigned i = 1; i <= 256; ++i) {
+    if (i > 1) writes += ',';
+    writes += replace(pt, "\"0\"", "\"" + std::to_string(32 * i) + "\"");
+  }
+  auto wide = replace(multi, "\"128\"", "\"8224\"");
+  CHECK(validate(replace(wide, ct, writes)) == "{}");
+  reject_json(1, replace(wide, ct, writes + "," + pt));
+
+  // Offline ranked validation: rank 1 has no PT and only one CT limb;
+  // rank 0's two CT limbs per component fit exactly, not a global 3x3 CT.
+  auto ranked = replace(multi, "," + v2, "");
+  ranked = replace(ranked, "[\"17\"]", "[\"17\",\"97\",\"113\"]");
+  ranked = replace(ranked, "\"128\"", "\"224\"");
+  ranked = replace(ranked, "\"cpu\"", "\"cuda\"");
+  ranked = replace(ranked, "\"queue_count\"", "\"logical_ranks\":[17,4],\"queue_count\"");
+  ranked = replace(ranked, "\"target_sm\":0", "\"target_sm\":80,\"transport\":\"host_staged\"");
+  CHECK(validate(ranked) == "{}");
+  reject_json(1, replace(ranked, "\"224\"", "\"220\""));
 }
 
 struct TempFile {

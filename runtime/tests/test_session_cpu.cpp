@@ -3,6 +3,7 @@
 #include "hefra_rt/vm.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -312,6 +313,136 @@ HefraSessionStats stats(const Session &s) {
   must(hefra_session_inspect(s.get(), &st));
   return st;
 }
+// HVM1 still calls each adapter with exactly (site, wait, signal), regardless
+// of the number of ports. Exercise both providers in one host-only Plan.
+void test_buffer_ports(const Bytes &elf) {
+  struct Probe { unsigned unary = 0, ports = 0; bool fail = false; };
+  static Probe probe;
+  const char *allow[]{"hal.upload", "ext_copy", "bench_butterfly", "example_observe", "hal.download_results"};
+  auto copy = [](const HefraHostCallContext *base, const HefraHostCallArgs *a, void *data, HefraStatus *st) {
+    ++static_cast<Probe *>(data)->unary;
+    check(base->abi_version == 2 && base->struct_size == sizeof(HefraBufferCallContext), "wrong copy ABI");
+    auto &ctx = *reinterpret_cast<const HefraBufferCallContext *>(base);
+    HefraBufferShard src{}, dst{};
+    check(ctx.get_shard(base, a->ref_args[0], 0, &src) && ctx.get_shard(base, a->ref_args[1], 0, &dst) &&
+          src.span_bytes == 32 && dst.span_bytes == 32, "bad copy span");
+    std::memcpy(dst.data, src.data, 32);
+    *st = {};
+  };
+  auto observe = [](const HefraHostCallContext *base, const HefraHostCallArgs *a, void *data, HefraStatus *st) {
+    auto &p = *static_cast<Probe *>(data);
+    ++p.ports;
+    check(base->abi_version == 3 && base->struct_size == sizeof(HefraBufferCallContextV3), "wrong observe ABI");
+    auto &ctx = *reinterpret_cast<const HefraBufferCallContextV3 *>(base);
+    check(ctx.input_count == 3 && ctx.output_count == 2 && ctx.params_size == 2 && !std::strcmp(ctx.params, "{}"),
+          "wrong observe layout");
+    HefraBufferShard x{}, repeated{}, ct{}, pt{};
+    check(ctx.get_shard(base, a->ref_args[0], 0, 0, &x) && ctx.get_shard(base, a->ref_args[0], 2, 0, &repeated) &&
+          x.data == repeated.data && !repeated.is_writable, "lost repeated read");
+    check(ctx.get_shard(base, a->ref_args[1], 0, 0, &ct) && ctx.get_shard(base, a->ref_args[1], 1, 0, &pt) &&
+          ct.span_bytes == 24 && pt.span_bytes == 8 && ct.is_writable && pt.is_writable &&
+          ctx.outputs[0].ncomp == 3 && ctx.outputs[0].basis[0] == 17 && ctx.outputs[1].ncomp == 1 &&
+          ctx.outputs[1].moduli[0] == 4294966769 && ctx.outputs[1].scale_bits == 1, "bad heterogeneous outputs");
+    std::memset(ct.data, 0, ct.span_bytes);
+    std::memset(pt.data, 0, pt.span_bytes);
+    *st = p.fail ? HefraStatus{HEFRA_STATUS_DEVICE_ERROR, "observe failure"} : HefraStatus{};
+  };
+  check(!hefra_register_buffer_fn(allow[1], copy, HEFRA_DTYPE_U32, &probe), "cannot register v2");
+  check(!hefra_register_buffer_fn_v3(allow[3], observe, HEFRA_DTYPE_U32, &probe), "cannot register v3");
+  auto im = text("HIM1");
+  im.push_back(5);
+  auto shape = [&] { im.insert(im.end(), {HEFRA_DTYPE_U32, 1}); le(im, 8, 8); };
+  entry(im, allow[0]); im.insert(im.end(), {2, 1, 0, 0, 8}); shape();
+  for (unsigned i = 1; i <= 3; ++i) {
+    entry(im, allow[i]); im.insert(im.end(), {3, 0, 0, 0});
+  }
+  entry(im, allow[4]); im.insert(im.end(), {1, 0, 0, 2, 8, 8}); shape(); shape();
+  Bytes body;
+  auto constant = [&](uint8_t reg, unsigned value) {
+    body.insert(body.end(), {HEFRA_VM_CONST, reg}); le(body, value, 8);
+  };
+  constant(0, 0);
+  for (uint8_t i = 0; i < 2; ++i) {
+    constant(1, 8 + 40 * i);
+    body.insert(body.end(), {HEFRA_VM_CALL_IMPORT, 0, 0, 1, i});
+  }
+  for (uint8_t i = 1; i <= 3; ++i) {
+    constant(1, i - 1);
+    body.insert(body.end(), {HEFRA_VM_CALL_IMPORT, i, 1, 0, 0});
+  }
+  body.insert(body.end(), {HEFRA_VM_CALL_IMPORT, 4, 0, 2, 3, HEFRA_VM_RETURN, 2, 3});
+  auto vm = text("HVM1");
+  vm.insert(vm.end(), {1, 255, 0, 0, 1, 2, 4, 0, 2, 0, 2, 8, 8, 8, 8, 8, 8, 8, 8});
+  le(vm, body.size(), 4); vm.insert(vm.end(), body.begin(), body.end());
+  const auto port = [](unsigned offset) {
+    return R"({"basis":["4294966769","17"],"ncomp":2,"offset":")" + std::to_string(offset) +
+           R"(","padded":0,"scale_bits":"3ff0000000000000"})";
+  };
+  for (bool repeat : {false, true}) {
+    auto plan = text(R"({"feature_bits":"4","host_buffer_sites":[)"
+      R"({"basis":["4294966769","17"],"degree":2,"dst":"88","dst_padded":0,"import":"ext_copy","ncomp":2,"src":"8","src_padded":0,"version":2},)"
+      R"({"degree":2,"import":"bench_butterfly","inputs":[)" + port(88) + "," + port(repeat ? 88 : 48) +
+      R"(],"outputs":[)" + port(128) + "," + port(168) + R"(],"params":"7b226f70223a226266227d","version":3},)"
+      R"({"degree":2,"import":"example_observe","inputs":[)" + port(128) + "," + port(168) + "," + port(128) +
+      R"(],"outputs":[{"basis":["17"],"ncomp":3,"offset":"208","padded":0,"scale_bits":"4000000000000000"},)"
+      R"({"basis":["4294966769"],"ncomp":1,"offset":"240","padded":1,"scale_bits":"0000000000000001"}],"params":"7b7d","version":3}],)"
+      R"("host_imports":[{"entry":"butterfly","image_id":7,"import":"bench_butterfly"}],"imports_id":4,"numerical_status":"Unknown",)"
+      R"("residue_format":"canonical_u32_le","resources":{"arena_alignment":64,"arena_bytes":"248","device_kind":"cpu","event_capacity":8,)"
+      R"("output_spans":[{"byte_length":"32","offset":"128","rank":0},{"byte_length":"32","offset":"168","rank":0}],)"
+      R"("queue_count":1,"staging_chunk_bytes":"0","staging_chunks":0,"target_sm":0,"workspace_bytes":"0"},"version":1,"vm_code_id":3})");
+    Bytes index{2, 0, 0, 0}, file;
+    must(serialize({section(1, 1, index), section(2, 2, plan), section(3, 3, vm), section(4, 4, im), section(10, 7, elf)}, file));
+    uint8_t digest[32];
+    must(hefra_bundle_sha256(file.data(), file.size(), digest));
+    HefraSessionOptions opts{};
+    opts.abi_version = HEFRA_RUNTIME_ABI_VERSION; opts.struct_size = sizeof(opts);
+    opts.enabled_features = HEFRA_FEATURE_OPAQUE_CALL_RESEARCH;
+    opts.allowlist = allow; opts.allow_count = 5; opts.bundle_sha256 = digest;
+    HefraSession *raw{};
+    auto open = [&] { return hefra_session_open(file.data(), file.size(), &opts, &raw); };
+    check(!setenv("HEFRA_TEST_BUFFER_WRONG_VERSION", "1", 1), "setenv failed");
+    check(open().code && !raw, "accepted v2 table for v3 query");
+    unsetenv("HEFRA_TEST_BUFFER_WRONG_VERSION");
+    must(open());
+    Session session(raw, hefra_session_destroy);
+    Bytes{}.swap(file); // all port metadata, including short params, must now be session-owned
+    int64_t words = 8;
+    HefraVmRef *in[2];
+    HefraHostBufferView views[2];
+    for (int i = 0; i < 2; ++i) {
+      in[i] = hefra_vm_alloc_host_view(HEFRA_DTYPE_U32, 1, &words, &views[i]);
+      check(in[i], "allocation failed");
+    }
+    uint32_t x[]{4294966768, 1, 5, 10, 3000000000, 4, 8, 3}, y[]{7, 9, 6, 16, 2000000000, 1, 2, 13};
+    for (unsigned pass = 0; pass < 3; ++pass) {
+      x[1] += 13;
+      std::memcpy(views[0].data, x, sizeof(x)); std::memcpy(views[1].data, y, sizeof(y));
+      HefraVmRef *out[2]{};
+      HefraHostCallArgs args{nullptr, 0, in, 2, nullptr, 0, out, 2};
+      probe = {0, 0, pass == 2};
+      auto result = hefra_session_invoke(raw, 0, &args);
+      check(probe.unary == 1 && probe.ports == 1, "wrong invocation count");
+      if (probe.fail) {
+        check(result.code == HEFRA_STATUS_DEVICE_ERROR && !out[0] && !out[1] && stats(session).quarantined,
+              "failed multiport call published results");
+        continue;
+      }
+      must(result);
+      HefraHostBufferView a{}, b{};
+      check(hefra_vm_inspect_host_view(out[0], &a) && hefra_vm_inspect_host_view(out[1], &b), "missing results");
+      for (int i = 0; i < 8; ++i) {
+        uint64_t q = (i & 2) ? 17 : 4294966769, rhs = repeat ? x[i] : y[i];
+        uint64_t sum = static_cast<uint32_t *>(a.data)[i], diff = static_cast<uint32_t *>(b.data)[i];
+        check(sum == (x[i] + rhs) % q && diff == (x[i] + q - rhs) % q && (sum + q - diff) % q == 2 * rhs % q,
+              "wrong ordered butterfly residues");
+      }
+      hefra_vm_ref_release(out[0]); hefra_vm_ref_release(out[1]);
+    }
+    hefra_vm_ref_release(in[0]); hefra_vm_ref_release(in[1]);
+  }
+  check(!hefra_vm_live_refs(), "leaked multiport refs");
+}
+
 void test_many_sites(const Bytes &elf) {
   // The range after the first site must itself exceed v2's 16384 limit.
   constexpr int64_t count = 16386;
@@ -832,6 +963,7 @@ int main(int argc, char **argv) {
     check(f.good(), "cannot read CPU ELF fixture");
     Bytes elf{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
     test_hcl1(elf);
+    test_buffer_ports(elf);
     test_hck1();
     test_many_sites(elf);
     test_indexed_sites(elf);

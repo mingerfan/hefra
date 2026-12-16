@@ -137,17 +137,24 @@ struct HostExecutable {
   ~HostExecutable() { if (handle) dlclose(handle); }
 #endif
   std::map<std::string_view, const HefraHostExport*> exports;
-  void load(HefraBundleSection image, bool buffers) {
+  void load(HefraBundleSection image, uint32_t abi) {
 #ifdef __linux__
     auto path = file.materialize(image);
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     require(handle, "cannot load bundled host DSO");
-    auto *query = dlsym(handle, buffers ? HEFRA_BUFFER_DSO_QUERY_SYMBOL : HEFRA_HOST_DSO_QUERY_SYMBOL);
-    Dl_info origin{};
-    require(query && dladdr(query, &origin) && origin.dli_fname && path == origin.dli_fname,
-            "missing host query in bundled host DSO");
+    const bool buffers = abi != HEFRA_HOST_CALL_ABI_VERSION;
+    constexpr const char *queries[] = {HEFRA_HOST_DSO_QUERY_SYMBOL, HEFRA_BUFFER_DSO_QUERY_SYMBOL,
+                                       HEFRA_BUFFER_DSO_QUERY_SYMBOL_V3};
+    void *query = nullptr;
+    for (uint32_t i = 0; i < std::size(queries); ++i) {
+      auto *candidate = dlsym(handle, queries[i]);
+      Dl_info origin{};
+      if (!candidate || !dladdr(candidate, &origin) || !origin.dli_fname || path != origin.dli_fname) continue;
+      require(i + 1 == abi, "unexpected host query ABI in bundled host DSO");
+      query = candidate;
+    }
+    require(query, "missing host query in bundled host DSO");
     const auto *t = reinterpret_cast<HefraHostQueryLibraryFn>(query)();
-    const auto abi = buffers ? HEFRA_BUFFER_CALL_ABI_VERSION : HEFRA_HOST_CALL_ABI_VERSION;
     require(t && t->abi_version == abi && t->struct_size == sizeof(*t) &&
                 !t->reserved && t->exports && t->export_count && t->export_count <= 64,
             "invalid host export table");
@@ -161,15 +168,16 @@ struct HostExecutable {
       const auto &s = e.signature;
       const bool valid_refs = buffers
           ? s.num_ref_args == 2 && !s.num_ref_rets && s.ref_arg_types &&
+                (abi != HEFRA_BUFFER_CALL_ABI_VERSION_V3 || !s.ref_ret_types) &&
                 s.ref_arg_types[0] == HEFRA_REF_LIST && s.ref_arg_types[1] == HEFRA_REF_LIST
           : s.num_ref_args == 1 && s.num_ref_rets == 1 && s.ref_arg_types && s.ref_ret_types &&
                 *s.ref_arg_types == HEFRA_REF_HOST_VIEW && *s.ref_ret_types == HEFRA_REF_HOST_VIEW;
       require(!s.num_i64_args && !s.num_i64_rets && valid_refs &&
-                  (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64), "wrong unary RNS host export signature");
+                  (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64), "wrong RNS host export signature");
     }
 #else
     (void)image;
-    (void)buffers;
+    (void)abi;
     throw status(HEFRA_STATUS_UNSUPPORTED, "host ELF needs Linux");
 #endif
   }
@@ -258,16 +266,34 @@ struct Domain {
 };
 struct BufferImport {
   State *session;
+  uint32_t version;
   HefraHostFn fn = nullptr;
   void *user_data = nullptr;
 };
 struct BoundBufferCall {
+  struct Ports {
+    std::vector<HefraBufferPort> descriptors;
+    std::vector<HefraBufferShard> shards; // [port][rank]
+  } inputs, outputs;
   BufferImport *binding = nullptr;
-  HefraBufferCallContext layout{};
+  uint32_t degree, dtype, ranks;
+  std::string params;
   std::vector<uint64_t> basis;
   std::vector<uint32_t> indices;
   std::vector<Buffer> pins;
-  std::vector<HefraBufferShard> inputs, outputs;
+
+  HefraStatus invoke() const {
+    if (binding->version == HEFRA_BUFFER_CALL_ABI_VERSION) {
+      const auto &p = inputs.descriptors.front();
+      const HefraBufferCallContext layout{{}, p.ncomp, degree, p.basis_count, dtype, ranks,
+                                          p.basis, p.moduli, nullptr};
+      return invoke_buffer_fn(binding->fn, binding->user_data, layout, inputs.shards.data(), outputs.shards.data());
+    }
+    const HefraBufferCallContextV3 layout{{}, degree, dtype, ranks, uint32_t(inputs.descriptors.size()),
+                                          uint32_t(outputs.descriptors.size()), uint32_t(params.size()),
+                                          inputs.descriptors.data(), outputs.descriptors.data(), params.c_str(), nullptr};
+    return invoke_buffer_fn(binding->fn, binding->user_data, layout, inputs.shards.data(), outputs.shards.data());
+  }
 };
 struct State {
   HEFRA_TRACE(std::vector<int32_t> trace_ordinals;
@@ -810,7 +836,7 @@ void call_buffers(const HefraHostCallContext *, const HefraHostCallArgs *args, v
     CUcontext saved{};
     if (cuda) require(cuCtxGetCurrent(&saved) == CUDA_SUCCESS, "cannot save CUDA context", HEFRA_STATUS_DEVICE_ERROR);
 #endif
-    auto result = invoke_buffer_fn(binding->fn, binding->user_data, call.layout, call.inputs.data(), call.outputs.data());
+    auto result = call.invoke();
 #if HEFRA_ENABLE_CUDA
     if (cuda) require(cuCtxSetCurrent(saved) == CUDA_SUCCESS, "cannot restore CUDA context", HEFRA_STATUS_DEVICE_ERROR);
 #endif
@@ -896,7 +922,7 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     require(o.bundle_sha256, "synchronous host plan requires a trusted bundle SHA-256");
     if (!buffers.empty()) {
       for (const auto &site : buffers)
-        s.buffer_imports.try_emplace(std::string(site.symbol), BufferImport{&s});
+        s.buffer_imports.try_emplace(std::string(site.symbol), BufferImport{&s, site.version});
       for (auto &[symbol, binding] : s.buffer_imports)
         local.push_back({symbol.c_str(), 3, 0, call_buffers, &binding, 0, 0, 0, true});
     } else {
@@ -914,7 +940,7 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   require(s.outputs.empty() || vm_uses_builtin(*m, download_results), "plan lacks complete result download");
 }
 // Bind resources after UUID resolution and arena reservation. The compact
-// layout is tied to the cyclic CT planner, not to the arena's capacity.
+// layout is tied to the cyclic port planner, not to the arena's capacity.
 void bind_buffer_calls(State &s, const Verified &v, const HefraPlanDomain &domain,
                        const std::vector<int32_t> &ordinals, HefraBindingFormat format) {
   const auto &sites = buffer_call_sites(*v, s.stats.plan_id);
@@ -925,46 +951,57 @@ void bind_buffer_calls(State &s, const Verified &v, const HefraPlanDomain &domai
     const auto &spec = sites[j];
     auto &call = s.buffer_calls[j];
     call.binding = &s.buffer_imports.at(std::string(spec.symbol));
-    call.basis = spec.basis;
-    auto &layout = call.layout;
-    layout.ncomp = spec.ncomp;
-    layout.ring_degree = spec.degree;
-    layout.basis_count = uint32_t(call.basis.size());
-    layout.dtype = format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
-    layout.rank_count = count;
-    layout.basis = call.basis.data();
-    layout.moduli = call.basis.data();
-    const uint64_t row = uint64_t(spec.degree) * (layout.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
-    const auto padded = (layout.basis_count + count - 1) / count;
-    call.indices.reserve(layout.basis_count);
-    for (uint32_t r = 0; r < count; ++r) {
-      auto &rank = s.ranks[r];
-      const size_t start = call.indices.size();
-      for (auto pos = r; pos < layout.basis_count; pos += count) call.indices.push_back(pos);
-      const auto limbs = uint32_t(call.indices.size() - start);
-      auto shard = [&](bool write, uint64_t offset, bool pad) {
-        HefraBufferShard view{};
+    call.degree = spec.degree;
+    call.dtype = format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+    call.ranks = count;
+    call.params = spec.params;
+    const uint64_t row = uint64_t(spec.degree) * (call.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
+    // Own the metadata after bundle destruction. Reserve before taking any
+    // pointers: at most 512 ports of 4096 limbs, visited exactly once.
+    size_t total = 2 * spec.basis.size();
+    for (auto *ports : {&spec.inputs, &spec.outputs})
+      for (const auto &p : *ports) total += p.basis.size();
+    call.basis.reserve(total);
+    call.indices.reserve(total);
+    auto bind = [&](BoundBufferCall::Ports &ports, const std::vector<uint64_t> &basis, uint32_t ncomp,
+                    uint64_t scale, uint64_t offset, bool pad) {
+      const uint32_t n = uint32_t(basis.size());
+      const auto start = call.basis.size();
+      call.basis.insert(call.basis.end(), basis.begin(), basis.end());
+      const auto *ids = call.basis.data() + start;
+      ports.descriptors.push_back({ncomp, n, scale, ids, ids});
+      const auto padded = (n + count - 1) / count;
+      for (uint32_t r = 0; r < count; ++r) {
+        auto &rank = s.ranks[r];
+        const size_t first = call.indices.size();
+        for (auto pos = r; pos < n; pos += count) call.indices.push_back(pos);
+        const auto limbs = uint32_t(call.indices.size() - first);
+        auto &view = ports.shards.emplace_back();
         view.logical_rank = domain.logical_ranks ? domain.logical_ranks[r] : 0;
         view.device_kind = cuda ? HEFRA_BUFFER_CUDA : HEFRA_BUFFER_CPU;
         view.device_ordinal = cuda ? ordinals[r] : -1;
         view.context = rank.device->backend()->cuda_context();
         require(!cuda || view.context, "missing CUDA buffer context");
-        view.is_writable = write;
-        if (!limbs) return view;
-        view.limb_indices = call.indices.data() + start;
+        view.is_writable = &ports == &call.outputs;
+        if (!limbs) continue;
+        view.limb_indices = call.indices.data() + first;
         view.limb_count = limbs;
         view.component_stride_bytes = row * (pad ? padded : limbs);
         view.limb_stride_bytes = row;
-        view.span_bytes = (spec.ncomp - 1) * view.component_stride_bytes + limbs * row;
+        view.span_bytes = (ncomp - 1) * view.component_stride_bytes + limbs * row;
         Buffer sub;
         must(rank.root(0)->subspan(offset, view.span_bytes, format, sub));
         view.buffer = sub.get();
         view.data = sub->device_ptr; // already offset, no address ever serialized
         call.pins.push_back(std::move(sub));
-        return view;
-      };
-      call.inputs.push_back(shard(false, spec.src, spec.src_padded));
-      call.outputs.push_back(shard(true, spec.dst, spec.dst_padded));
+      }
+    };
+    if (spec.version == HEFRA_BUFFER_CALL_ABI_VERSION) {
+      bind(call.inputs, spec.basis, spec.ncomp, 0, spec.src, spec.src_padded);
+      bind(call.outputs, spec.basis, spec.ncomp, 0, spec.dst, spec.dst_padded);
+    } else {
+      for (const auto &p : spec.inputs) bind(call.inputs, p.basis, p.ncomp, p.scale_bits, p.offset, p.padded);
+      for (const auto &p : spec.outputs) bind(call.outputs, p.basis, p.ncomp, p.scale_bits, p.offset, p.padded);
     }
   }
 }
@@ -978,7 +1015,7 @@ void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   const bool buffers = !s.buffer_imports.empty();
   for (auto &[name, binding] : s.buffer_imports) {
     const bool embedded = std::any_of(hosts->begin(), hosts->end(), [&](const auto &h) { return h.symbol == name; });
-    auto result = lookup_buffer_fn(name.c_str(), dtype, binding.fn, binding.user_data);
+    auto result = lookup_buffer_fn(name.c_str(), dtype, binding.fn, binding.user_data, binding.version);
     if (embedded)
       require(result.code == HEFRA_STATUS_NOT_FOUND, "ambiguous registered and embedded buffer import");
     else
@@ -986,16 +1023,17 @@ void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   }
   for (size_t i = 0; i < hosts->size(); ++i) {
     const auto &h = (*hosts)[i];
+    auto *binding = buffers ? &s.buffer_imports.at(std::string(h.symbol)) : nullptr;
     auto &exe = s.host_executables[h.image_id];
     if (!exe) {
       exe = std::make_unique<HostExecutable>();
-      exe->load(section(v, h.image_id), buffers);
+      exe->load(section(v, h.image_id), binding ? binding->version : HEFRA_HOST_CALL_ABI_VERSION);
     }
     auto it = exe->exports.find(h.entry);
     require(it != exe->exports.end(), "missing bundled host export entry");
     require(it->second->dtype == dtype, "host export residue dtype mismatch");
-    if (buffers)
-      s.buffer_imports.at(std::string(h.symbol)).fn = it->second->fn;
+    if (binding)
+      binding->fn = it->second->fn;
     else
       s.host_functions[i] = it->second->fn;
   }
