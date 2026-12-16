@@ -1,0 +1,128 @@
+{
+  "export_dir": "/tmp/hefra-p2b-6902547-2y1wyal0/real_l0_ffn1024_cal_d63_eager",
+  "ring_degree": 65536,
+  "backend": "cuda",
+  "residue_format": "canonical_u64_le",
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "real_l0_ffn1024_cal_d63_eager": {
+      "depth": 11,
+      "stage1_s": 265.79717931407504,
+      "stage2_s": 557.3221688210033,
+      "evk_count": 31,
+      "lazy_rescale": {
+        "enabled": false,
+        "rescale_roots": 0,
+        "deferred_mul_plain_count": 0
+      },
+      "rns_rescale_components": 13144,
+      "source_ops": 13115,
+      "live_allocations": 0,
+      "current_vram_bytes": 0,
+      "validation_bytes_read": 0,
+      "exec_ms_runs": [
+        3214.746817,
+        3211.47298,
+        3172.115057,
+        3136.180321,
+        3135.38829
+      ],
+      "exec_ms_median": 3172.115057,
+      "steady_exec_ms_runs": [
+        3213.267604,
+        3209.993097,
+        3170.856804,
+        3134.912399,
+        3134.127437
+      ],
+      "steady_exec_ms_median": 3170.856804,
+      "steady_end_to_end_ms_runs": [
+        3214.746817,
+        3211.47298,
+        3172.115057,
+        3136.180321,
+        3135.38829
+      ],
+      "steady_end_to_end_ms_median": 3172.115057,
+      "reserved_vram_bytes": 4334831496,
+      "h2d_bytes": 6484918272,
+      "d2h_bytes": 6291456,
+      "h2d_bytes_runs": [
+        6484918272,
+        6484918272,
+        6484918272,
+        6484918272,
+        6484918272
+      ],
+      "d2h_bytes_runs": [
+        6291456,
+        6291456,
+        6291456,
+        6291456,
+        6291456
+      ],
+      "per_output": [
+        {
+          "output_index": 0,
+          "words": 262144,
+          "max_abs_err": 7.305056826112377e-8,
+          "max_imag": 1.0561162623844308e-7,
+          "rel_l2_err": 1.7400751910019798e-8,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 1,
+          "words": 262144,
+          "max_abs_err": 6.007201491797787e-8,
+          "max_imag": 6.562399829333818e-8,
+          "rel_l2_err": 2.6708392341584098e-8,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 2,
+          "words": 262144,
+          "max_abs_err": 5.46635018916497e-8,
+          "max_imag": 5.3742879813795545e-8,
+          "rel_l2_err": 3.1081102473734296e-8,
+          "original_ckks_tol_pass": true
+        }
+      ],
+      "max_abs_err": 7.305056826112377e-8,
+      "max_imag": 1.0561162623844308e-7,
+      "rel_l2_err": 2.281312023460718e-8,
+      "original_ckks_tol_pass": true
+    }
+  },
+  "encode_route": "auto",
+  "extra_depth": 1,
+  "seed": 0,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "session_mode": "persistent",
+  "warmup": 1,
+  "runs": 5,
+  "total_exec_ms_median": 3172.115057,
+  "max_reserved_vram_bytes": 4334831496,
+  "tensor_check": {
+    "tensor_max_abs_err_vs_approx": 7.305055760298274e-8,
+    "tensor_rel_l2_vs_exact": 0.00016314678576951204,
+    "tensor_original_ckks_tol_pass_vs_approx": true
+  },
+  "tensor_rel_l2_vs_exact": 0.00016314678576951204,
+  "job_id": "6902547",
+  "node": "gpu9",
+  "partition": "dzagexclu12",
+  "bundle_count": 1,
+  "stage1_context": {
+    "N": 65536,
+    "catalog": "single",
+    "security_profile": "128-bit-ternary",
+    "qp_bits": 660,
+    "budget_bits": 1770,
+    "numerical_status": "Unknown",
+    "inputs": 3,
+    "outputs": 3
+  }
+}

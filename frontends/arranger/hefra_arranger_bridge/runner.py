@@ -105,6 +105,7 @@ def compile_exported_stage1(
         artifact = compile_stage1(fn_obj, dest, context=ctx, profile=profile)
         results[fn_name] = {
             "artifact_root": str(artifact.root),
+            "lazy_rescale": fn_rec.get("lazy_rescale"),
             "depth": depth,
             "catalog": catalog,
             "security_profile": security_profile,
@@ -348,6 +349,14 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         t0 = perf_counter()
         artifact = compile_stage1(getattr(mod, name), s1_dir, context=ctx, profile=profile)
         stage1_s = perf_counter() - t0
+        # Each CKKS rescale lowers to one RNS operation per ciphertext component.
+        rescale_components = None
+        if getattr(artifact, "module", None) is not None:
+            function, = artifact.module.body.operations
+            rescale_components = sum(
+                op.operation.name in ("rns.rescale_last", "rns.rescale_basis")
+                for op in function.regions[0].blocks[0].operations
+            )
         client = CkksClient(context_spec_dict(artifact.context), fmt, seed=seed)
         evks = artifact.manifest["evks"]
         evk_dir = out_root / "evk_cache" if backend == "cuda" else fn_root / "evk"
@@ -383,6 +392,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
 
         results[name] = {
             "depth": depth, "stage1_s": stage1_s, "stage2_s": stage2_s, "evk_count": len(evk_ids),
+            "lazy_rescale": fn_rec.get("lazy_rescale"), "rns_rescale_components": rescale_components,
             "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
             "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
             **timing,
@@ -405,6 +415,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     fixture = root / "reference_tensor.npz"
     if fixture.exists():
         summary["tensor_check"] = _tensor_check(fixture, [decoded_outputs[i] for i in range(manifest["total_outputs"])])
+        summary["tensor_rel_l2_vs_exact"] = summary["tensor_check"]["tensor_rel_l2_vs_exact"]
     return summary
 
 

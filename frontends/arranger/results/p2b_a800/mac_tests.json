@@ -1,0 +1,93 @@
+{
+  "python": "3.12.14",
+  "system": "Darwin",
+  "tests": {
+    "p2b": {
+      "args": [
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "frontends/arranger/tests",
+        "-p",
+        "test_p2b*.py",
+        "-v"
+      ],
+      "passed": 6,
+      "exit_code": 0,
+      "output": [
+        "test_t1_closed_reductions (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t1_closed_reductions) ... ok",
+        "test_t2_relayout (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t2_relayout) ... ok",
+        "test_t3_real_q (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t3_real_q) ... ok",
+        "test_t4_ln2_and_ffn (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t4_ln2_and_ffn) ... ok",
+        "test_t5_cost_and_selection (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t5_cost_and_selection) ... ok",
+        "test_t6_authorized_splits (test_p2b_lazy_rescale_and_cost_model.P2BTests.test_t6_authorized_splits) ... ok",
+        "",
+        "----------------------------------------------------------------------",
+        "Ran 6 tests in 21.154s",
+        "",
+        "OK"
+      ]
+    },
+    "p1": {
+      "args": [
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "frontends/arranger/tests",
+        "-p",
+        "test_p1*.py",
+        "-v"
+      ],
+      "passed": 10,
+      "exit_code": 0,
+      "output": [
+        "test_emitted_ast_matches_real_hefra_dsl_native (test_p1_hefra_api_contract.TestPhase1HefraApiContract.test_emitted_ast_matches_real_hefra_dsl_native) ... ok",
+        "test_real_hefra_crypto_context_depth_compatibility (test_p1_hefra_api_contract.TestPhase1HefraApiContract.test_real_hefra_crypto_context_depth_compatibility) ... ok",
+        "test_t1_primitives_rotation_dedup_and_boot_guard (test_p1_lowering_parity.TestPhase1LoweringParity.test_t1_primitives_rotation_dedup_and_boot_guard) ... ok",
+        "test_t2_ptdsl_linear_single_and_split_outputs (test_p1_lowering_parity.TestPhase1LoweringParity.test_t2_ptdsl_linear_single_and_split_outputs) ... ok",
+        "test_t3_ptdsl_res_layernorm_split_parity (test_p1_lowering_parity.TestPhase1LoweringParity.test_t3_ptdsl_res_layernorm_split_parity) ... ok",
+        "test_t4_resnet20_style_mux_conv_poly_single_output (test_p1_lowering_parity.TestPhase1LoweringParity.test_t4_resnet20_style_mux_conv_poly_single_output) ... ok",
+        "test_t5_const_tamper_detection_and_runner_guard (test_p1_lowering_parity.TestPhase1LoweringParity.test_t5_const_tamper_detection_and_runner_guard) ... ok",
+        "test_t1_load_inputs_fallback_and_validation (test_p1b_cuda_driver_and_exports.P1BCudaAndFixtureTests.test_t1_load_inputs_fallback_and_validation) ... ok",
+        "test_t2_cuda_platform_guard_and_cli (test_p1b_cuda_driver_and_exports.P1BCudaAndFixtureTests.test_t2_cuda_platform_guard_and_cli) ... ok",
+        "test_t3_full_size_exports_and_tensor_reference (test_p1b_cuda_driver_and_exports.P1BCudaAndFixtureTests.test_t3_full_size_exports_and_tensor_reference) ... ok",
+        "",
+        "----------------------------------------------------------------------",
+        "Ran 10 tests in 4.766s",
+        "",
+        "OK"
+      ]
+    },
+    "p2a": {
+      "args": [
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "frontends/arranger/tests",
+        "-p",
+        "test_p2a*.py",
+        "-v"
+      ],
+      "passed": 5,
+      "exit_code": 0,
+      "output": [
+        "test_t1_multi_output_and_legacy_limit (test_p2a_multi_output_and_hvm1.P2ATests.test_t1_multi_output_and_legacy_limit) ... ok",
+        "test_t2_multi_output_timing_and_cli (test_p2a_multi_output_and_hvm1.P2ATests.test_t2_multi_output_timing_and_cli) ... ok",
+        "test_t3_p1b_weights_inputs_and_references (test_p2a_multi_output_and_hvm1.P2ATests.test_t3_p1b_weights_inputs_and_references) ... ok",
+        "test_t4_dense_three_outputs (test_p2a_multi_output_and_hvm1.P2ATests.test_t4_dense_three_outputs) ... ok",
+        "test_t5_full_ffn1024 (test_p2a_multi_output_and_hvm1.P2ATests.test_t5_full_ffn1024) ... ok",
+        "",
+        "----------------------------------------------------------------------",
+        "Ran 5 tests in 15.282s",
+        "",
+        "OK"
+      ]
+    }
+  }
+}

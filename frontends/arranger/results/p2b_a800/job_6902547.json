@@ -1,0 +1,69 @@
+{
+  "start": "2026-12-13T22:26:00+08:00",
+  "job_id": "6902547",
+  "node": "gpu9",
+  "partition": "dzagexclu12",
+  "cpus": "8",
+  "gpu_request": 1,
+  "gpu": "NVIDIA A800 80GB PCIe LC, 81920 MiB, 535.154.05",
+  "runtime_lib": "/work/home/lihaoyu26/hefra-tier1/p2a-561ee35/runtime-cuda/libhefra_runtime.so",
+  "compiler_rebuilt": false,
+  "runtime_rebuilt": false,
+  "abi": 1,
+  "inspect_timing": true,
+  "download_results": true,
+  "revision": "11d6647",
+  "branch_base": "2d1206c",
+  "cases": {
+    "arm1a_single_persistent": {
+      "started": "2026-12-13T22:26:26+08:00",
+      "arm": "1a",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:31:00+08:00"
+    },
+    "arm1b_single_persistent": {
+      "started": "2026-12-13T22:31:00+08:00",
+      "arm": "1b",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:35:00+08:00"
+    },
+    "arm2_single_persistent": {
+      "started": "2026-12-13T22:35:00+08:00",
+      "arm": "2",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:39:13+08:00"
+    },
+    "arm3_single_persistent": {
+      "started": "2026-12-13T22:39:13+08:00",
+      "arm": "3",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:39:28+08:00"
+    },
+    "arm4a_single_persistent": {
+      "started": "2026-12-13T22:39:28+08:00",
+      "arm": "4a",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T22:53:54+08:00"
+    },
+    "arm4b_single_persistent": {
+      "started": "2026-12-13T22:53:54+08:00",
+      "arm": "4b",
+      "catalog": "single",
+      "session_mode": "persistent",
+      "success": true,
+      "finished": "2026-12-13T23:07:28+08:00"
+    }
+  },
+  "passed": 6,
+  "finished": "2026-12-13T23:07:29+08:00"
+}

@@ -1,0 +1,67 @@
+{
+  "fit": "P2A persistent 10",
+  "profile": {
+    "time_ms": [
+      0.0987265542,
+      0.164788099,
+      0.00899098575,
+      0.0449078704,
+      0.96924988,
+      0.494940463,
+      0.14828446
+    ],
+    "memory_mib": [
+      0.47388738,
+      0.590907788,
+      5.08002343
+    ],
+    "error_scale": 1.56611899e-08,
+    "dual_time": 1.0756991,
+    "dual_error": 0.00224070019,
+    "dual_memory": 0.999265441
+  },
+  "predictions": {
+    "real_l0_ffn1024_cal_d63_eager": {
+      "exec_ms": 3217.1738790081035,
+      "h2d_mib": 6181.5,
+      "reserved_vram_gib": 3.905572526576172,
+      "expected_max_abs_err": 5.704882360220638e-08,
+      "rescale_count": 6436
+    },
+    "real_l0_ffn1024_cal_d63_lazy": {
+      "exec_ms": 1722.138178046675,
+      "h2d_mib": 6181.5,
+      "reserved_vram_gib": 3.905572526576172,
+      "expected_max_abs_err": 5.704882360220638e-08,
+      "rescale_count": 299
+    },
+    "real_l0_q_dense3_eager": {
+      "exec_ms": 674.5810510371,
+      "h2d_mib": 1462.5,
+      "reserved_vram_gib": 0.7515836329101562,
+      "expected_max_abs_err": 4.196762950584451e-08,
+      "rescale_count": 2304
+    },
+    "real_l0_q_dense3_lazy": {
+      "exec_ms": 333.3785085771,
+      "h2d_mib": 1462.5,
+      "reserved_vram_gib": 0.7515836329101562,
+      "expected_max_abs_err": 4.196762950584451e-08,
+      "rescale_count": 3
+    },
+    "real_l0_q_to_token_lazy": {
+      "exec_ms": 508.46168007964286,
+      "h2d_mib": 2157.5,
+      "reserved_vram_gib": 1.2259238393828125,
+      "expected_max_abs_err": 4.27001278108852e-08,
+      "rescale_count": 9
+    },
+    "real_l0_res_ln2_dense3_lazy": {
+      "exec_ms": 155.46953089432498,
+      "h2d_mib": 722.5,
+      "reserved_vram_gib": 0.8767401920253907,
+      "expected_max_abs_err": 1.6485729814977885e-08,
+      "rescale_count": 32
+    }
+  }
+}

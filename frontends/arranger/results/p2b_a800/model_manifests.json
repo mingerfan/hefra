@@ -1,0 +1,394 @@
+{
+  "bert_base_l0_ffn1024_deg15_dense3": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 6169,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 6220,
+        "sub": 16,
+        "neg": 0,
+        "mul_cc": 28,
+        "mul_cp": 6196,
+        "rot": 210,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 8
+      }
+    ]
+  },
+  "bert_base_l0_linear768_dense3": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 2307,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 2304,
+        "sub": 0,
+        "neg": 0,
+        "mul_cc": 0,
+        "mul_cp": 2304,
+        "rot": 90,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 1
+      }
+    ]
+  },
+  "bert_base_l0_linear768_multiout": {
+    "total_inputs": 6,
+    "total_outputs": 6,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 4614,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 4608,
+        "sub": 0,
+        "neg": 0,
+        "mul_cc": 0,
+        "mul_cp": 4608,
+        "rot": 132,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 128,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 22,
+        "max_depth": 1
+      }
+    ]
+  },
+  "bert_base_l0_res_ln2_dense3": {
+    "total_inputs": 6,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 26,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 46,
+        "sub": 8,
+        "neg": 0,
+        "mul_cc": 14,
+        "mul_cp": 18,
+        "rot": 16,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 8,
+        "max_depth": 8
+      }
+    ]
+  },
+  "bert_base_l0_res_ln2_multiout": {
+    "total_inputs": 12,
+    "total_outputs": 6,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 32,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 56,
+        "sub": 11,
+        "neg": 0,
+        "mul_cc": 20,
+        "mul_cp": 21,
+        "rot": 14,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 128,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 7,
+        "max_depth": 8
+      }
+    ]
+  },
+  "real_l0_ffn1024_cal_d63_eager": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 6215,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 6433,
+        "sub": 36,
+        "neg": 0,
+        "mul_cc": 64,
+        "mul_cp": 6372,
+        "rot": 210,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 10,
+        "lazy_rescale": {
+          "enabled": false,
+          "rescale_roots": 0,
+          "deferred_mul_plain_count": 0
+        }
+      }
+    ]
+  },
+  "real_l0_ffn1024_cal_d63_lazy": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 6215,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 6433,
+        "sub": 36,
+        "neg": 0,
+        "mul_cc": 64,
+        "mul_cp": 6372,
+        "rot": 210,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 10,
+        "lazy_rescale": {
+          "enabled": true,
+          "rescale_roots": 7,
+          "deferred_mul_plain_count": 6144
+        }
+      }
+    ]
+  },
+  "real_l0_q_dense3_eager": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 2307,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 2304,
+        "sub": 0,
+        "neg": 0,
+        "mul_cc": 0,
+        "mul_cp": 2304,
+        "rot": 90,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 1,
+        "lazy_rescale": {
+          "enabled": false,
+          "rescale_roots": 0,
+          "deferred_mul_plain_count": 0
+        }
+      }
+    ]
+  },
+  "real_l0_q_dense3_lazy": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 2307,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 2304,
+        "sub": 0,
+        "neg": 0,
+        "mul_cc": 0,
+        "mul_cp": 2304,
+        "rot": 90,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 30,
+        "max_depth": 1,
+        "lazy_rescale": {
+          "enabled": true,
+          "rescale_roots": 3,
+          "deferred_mul_plain_count": 2304
+        }
+      }
+    ]
+  },
+  "real_l0_q_to_token_lazy": {
+    "total_inputs": 3,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 2353,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 2436,
+        "sub": 0,
+        "neg": 0,
+        "mul_cc": 0,
+        "mul_cp": 2442,
+        "rot": 141,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256
+    },
+    "functions": [
+      {
+        "rot_key_count": 46,
+        "max_depth": 3,
+        "lazy_rescale": {
+          "enabled": true,
+          "rescale_roots": 9,
+          "deferred_mul_plain_count": 2442
+        }
+      }
+    ]
+  },
+  "real_l0_res_ln2_dense3_lazy": {
+    "total_inputs": 6,
+    "total_outputs": 3,
+    "slots": 32768,
+    "ring_degree": 65536,
+    "total_const_files": 29,
+    "single_output_split": false,
+    "stats": {
+      "counts": {
+        "add": 49,
+        "sub": 8,
+        "neg": 0,
+        "mul_cc": 14,
+        "mul_cp": 18,
+        "rot": 16,
+        "boot": 0
+      }
+    },
+    "output_layout": {
+      "kind": "multi_token",
+      "n": 32768,
+      "L": 128,
+      "D": 768,
+      "stride": 256,
+      "feature_major": true
+    },
+    "functions": [
+      {
+        "rot_key_count": 8,
+        "max_depth": 8,
+        "lazy_rescale": {
+          "enabled": true,
+          "rescale_roots": 0,
+          "deferred_mul_plain_count": 0
+        }
+      }
+    ]
+  }
+}

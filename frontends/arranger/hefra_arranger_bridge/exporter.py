@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -102,7 +103,63 @@ def _slice_backend(backend: HefraBackend, output_indices: tuple[int, ...], name:
     )
 
 
+def _apply_lazy_rescale(fn: ExportedFunction, output_vids: list[str]) -> tuple[ExportedFunction, dict]:
+    """Defer closed, same-depth linear reductions and rewrite this function's returns in place."""
+    linear = {"add", "sub", "neg", "rotate", "conjugate"}
+    by_id = {op.result: op for op in fn.ops}
+    uses = defaultdict(set)
+    depth = {f"x{i}": 0 for i in fn.input_indices}
+    pre = {}
+    for op in fn.ops:
+        args = op.args[:1] if op.op.endswith("_plain") else op.args
+        for arg in args:
+            uses[arg].add(op.result)
+        d = max(depth[arg] for arg in args)
+        depth[op.result] = 0 if op.op == "bootstrap" else d + (op.op in ("mul", "square", "mul_plain"))
+        if op.op == "mul_plain":
+            pre[op.result] = d
+        elif op.op in linear and args[0] in pre and all(pre.get(a) == pre[args[0]] for a in args):
+            pre[op.result] = pre[args[0]]
+    for value in output_vids:
+        uses[value].add(None)
+
+    roots = {}
+    deferred = 0
+    for root, d in pre.items():
+        # A subsequent mul_plain starts another tree, even though it too is in pre.
+        if by_id[root].op == "mul_plain" or all(pre.get(u) == d for u in uses[root]):
+            continue
+        tree, stack, leaves = set(), [root], 0
+        while stack:
+            vid = stack.pop()
+            if vid in tree:
+                continue
+            tree.add(vid)
+            if by_id[vid].op == "mul_plain":
+                leaves += 1
+            else:
+                stack.extend(by_id[vid].args)
+        if leaves >= 2 and all(uses[v] <= tree for v in tree if v != root):
+            roots[root] = f"{root}_rs"
+            deferred += leaves
+
+    ops = []
+    for op in fn.ops:
+        args = tuple(roots.get(a, a) for a in op.args)
+        ops.append(replace(op, args=args) if args != op.args else op)
+        if op.result in roots:
+            ops.append(HefraOp(roots[op.result], "rescale_next", (op.result,)))
+    output_vids[:] = [roots.get(v, v) for v in output_vids]
+    return replace(fn, ops=tuple(ops)), {
+        "enabled": True, "rescale_roots": len(roots), "deferred_mul_plain_count": deferred,
+    }
+
+
 def _format_op(op: HefraOp) -> str:
+    if op.op == "rescale_next":
+        return f"    {op.result} = fhe.rescale_next({op.args[0]})"
+    if op.op == "conjugate":
+        return f"    {op.result} = fhe.conjugate({op.args[0]})"
     if op.op == "add":
         return f"    {op.result} = fhe.add({op.args[0]}, {op.args[1]})"
     if op.op == "sub":
@@ -182,6 +239,7 @@ def _export_recorded(
     input_layouts: list | None = None,
     output_layout=None,
     single_output_split: bool = False,
+    lazy_rescale: bool = False,
     input_bound: float = 2.0,
     extra_metadata: dict | None = None,
 ) -> ExportBundle:
@@ -202,6 +260,17 @@ def _export_recorded(
     else:
         functions = [_slice_backend(backend, tuple(range(n_out)), name)]
 
+    output_vids = [c.vid for c in backend._outputs]
+    lazy_stats = {}
+    for index, fn in enumerate(functions):
+        stats = {"enabled": False, "rescale_roots": 0, "deferred_mul_plain_count": 0}
+        if lazy_rescale:
+            returns = [output_vids[i] for i in fn.output_indices]
+            functions[index], stats = _apply_lazy_rescale(fn, returns)
+            for i, vid in zip(fn.output_indices, returns, strict=True):
+                output_vids[i] = vid
+        lazy_stats[fn.name] = stats
+
     live_const_names: set[str] = set()
     for fn in functions:
         live_const_names.update(fn.const_names)
@@ -218,7 +287,7 @@ def _export_recorded(
         logN=backend.logN,
         functions=functions,
         consts=backend.consts,
-        outputs_by_index=[c.vid for c in backend._outputs],
+        outputs_by_index=output_vids,
         input_bound=input_bound,
     )
     module_path.write_text(source, encoding="utf-8")
@@ -235,6 +304,7 @@ def _export_recorded(
                 "rot_steps": list(fn.rot_steps),
                 "rot_key_count": len(fn.rot_steps),
                 "max_depth": fn.max_depth,
+                "lazy_rescale": lazy_stats[fn.name],
                 "hvm1_checks": {
                     "single_output": len(fn.output_indices) == 1,
                     "args_within_64": len(fn.input_indices) <= _HVM1_MAX_REGS,
@@ -291,6 +361,7 @@ def export_callable(
     input_layouts: list | None = None,
     output_layout=None,
     single_output_split: bool = False,
+    lazy_rescale: bool = False,
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
     input_bound: float = 2.0,
@@ -313,6 +384,7 @@ def export_callable(
         input_layouts=input_layouts,
         output_layout=output_layout,
         single_output_split=single_output_split,
+        lazy_rescale=lazy_rescale,
         input_bound=input_bound,
         extra_metadata=extra_metadata,
     )
@@ -326,6 +398,7 @@ def export_ptdsl_program(
     name: str,
     approximations: dict | None = None,
     single_output_split: bool = False,
+    lazy_rescale: bool = False,
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
     input_bound: float = 2.0,
@@ -363,6 +436,7 @@ def export_ptdsl_program(
         input_layouts=in_lays or None,
         output_layout=out_lay,
         single_output_split=single_output_split,
+        lazy_rescale=lazy_rescale,
         input_bound=input_bound,
         extra_metadata={"ptdsl_name": program.name, "ptdsl_slots": program.header.slots},
     )
