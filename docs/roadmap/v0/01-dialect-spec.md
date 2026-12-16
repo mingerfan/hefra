@@ -13,7 +13,7 @@
 | 字段 | 规范定义 |
 | :--- | :--- |
 | `scheme` / `ring` | `CKKS`，环 $\mathbb{Z}[X]/(X^N+1)$，$N = 2^k$，物理满槽数 $S = N/2$ |
-| `working_prime_universe` / `ordered_P` | 互异奇素数有序列表（带稳定 prime ID），均满足 $m \equiv 1 \pmod{2N}$。v0 支持 **64-bit 单素数目录（$m < 2^{60}$）** 与 **GPU 32-bit 路线 B 双素数目录**（素数实值逐个审定，不凭“约 30-bit”口头放行）；物理存储格式（`canonical_u32_le / canonical_u64_le`）由 Stage 2 表示与 Plan 决定，不混入数学上下文 |
+| `working_prime_universe` / `ordered_P` | 互异奇素数有序列表（带稳定 prime ID），均满足 $m \equiv 1 \pmod{2N}$。v0 支持 **64-bit 单素数目录（$m < 2^{60}$）** 与 **GPU 32-bit 路线 B 双素数目录**（$m < 2^{32}$，含辅助基；约 30 位是常用参数而非硬上限）；物理存储格式（`canonical_u32_le / canonical_u64_le`）由 Stage 2 表示与 Plan 决定，不混入数学上下文 |
 | `basis_at_level` | 有限有序表 $[B_0, B_1, \dots, B_L]$（每项 $B_\ell \subseteq B_*$），定义每个逻辑层对应的有序素数基与相邻层重缩放跃迁（记丢弃基 $D_\ell = B_\ell \setminus B_{\ell-1}$、新增基 $A_\ell = B_{\ell-1} \setminus B_\ell$，有效除数 $F_\ell = |D_\ell|/|A_\ell|$）；v0 执行支持 $A_\ell = \varnothing$ 的单素数与双素数尾删，预留 $A_\ell \ne \varnothing$ 以兼容 Cheddar 25–30 有理数重缩放；`B_0` 按输出幅值与噪声需求自由配置素数个数（如路线 B 可留 2~3 个 30-bit 素数） |
 | `digit_partition` | 在全部受支持层级的**工作素数并集 $B_*$** 上划分为有序 digit 块 $[D_0^*, \dots, D_{d-1}^*]$（尾部块可不满）；任意层基 $B \subseteq B_*$ 仅取非空活动块 $D_j^* \cap B$ 并**保持原始 `digit_id`** |
 | `ntt_convention` | 对每个素数 $m$ 固定 $2N$ 次本原单位根 $\psi_m$（满足 $\psi_m^N \equiv -1 \pmod m$）或确定性选根算法；正变换 $A_j = \sum_i a_i \psi_m^{(2j+1)i}$，逆变换含 $N^{-1}$；统一固定 bit-reversed 物理序 |

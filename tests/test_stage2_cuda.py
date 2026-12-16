@@ -41,6 +41,15 @@ def test_offline_cuda_target(sm, tmp_path, monkeypatch):
     assert (target.device, target.backend, target.sm, target.width) == ('gpu0', 'cuda', sm, 8)
     with pytest.raises(ValueError, match='modulus'):
         select_target(query, ctx, 4)
+    # Both auxiliary primes are 1 mod 16. The second truncates to 673,
+    # itself a valid NTT prime; validate its real value before narrowing.
+    n, q, _, levels, digits = _catalog(U32)
+    full = OracleContext(n, q, (4294966769,), levels, digits)
+    assert select_target(query, full, 4).width == 4
+    too_wide = OracleContext(n, q, (4294967969,), levels, digits)
+    with pytest.raises(ValueError, match='modulus outside physical profile'):
+        select_target(query, too_wide, 4)
+    assert select_target(query, too_wide, 8).width == 8
     mesh = select_target(ROOT / 'targets/4x_v100_pcie.toml', ctx, 8, backend='cuda')
     assert mesh.devices == ('gpu0', 'gpu1', 'gpu2', 'gpu3') and mesh.transport == 'p2p'
     with pytest.raises(ValueError, match='host|GPU|device'):
