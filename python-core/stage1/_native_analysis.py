@@ -243,6 +243,7 @@ def _check_call(op, outs, context, profile, custom_calls, allow_research, declar
         require('hefra.custom_route' not in attrs or unpack(attrs['hefra.custom_route']) == call.route,
                 'custom call route does not match registry')
         require('params' not in attrs or logical_data(unpack(attrs['params'])), 'invalid custom call parameters')
+        call.contract.check_params(unpack(attrs['params']) if 'params' in attrs else {})
     c = call.contract
     require(c.infer(tuple(v.type for v in op.operands), context) == tuple(v.type for v in op.results),
             'custom result type does not match registered contract')

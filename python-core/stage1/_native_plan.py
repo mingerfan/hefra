@@ -56,11 +56,14 @@ def _ct(x, **updates):
 
 def _contract_attr(c):
     # Use the registered structural attribute, not an opaque string payload.
-    # Each output refers to an input; rescale is the only rule changing scale.
+    # Relative operations recompute scale. An exact rule only declares it.
     level = [{'input': r.input_index, 'rule': r.level_rule, 'levels': r.levels,
               'ncomp': r.ncomp} for r in c.outputs]
     scale = [{'input': r.input_index, 'rule': 'divide_rn64' if r.level_rule == 'rescale' else 'preserve',
               'steps': r.levels if r.level_rule == 'rescale' else 0} for r in c.outputs]
+    for i, rule in enumerate(c.outputs):
+        if rule.level_rule == 'exact':
+            scale[i] = {'rule': 'exact', 'scale_bits': rule.scale_bits}
     evks = [{k: v for k, v in e.items() if v is not None} for e in c.manifest()['required_evks']]
     fields = {'level_rule': {'outputs': level}, 'scale_rule': {'outputs': scale}, 'required_evks': evks}
     if c.numerical_transfer is not None:
@@ -524,12 +527,31 @@ class _Plan:
                         'UNSAT: forward-recomputed mul_plain scale outside rel_tol')
             ys = [v]
         elif name == 'custom_call':
-            xs = [self.get(v) for v in vs]
             call = self.calls.resolve(_callee(op))
             c = call.contract
             require(set(op.attributes) <= _SOURCE_ATTRS[name] and logical_data(_field(op, 'params', {})),
                     'unexpected custom call attributes or parameters')
+            c.check_params(_field(op, 'params', {}))
+            # Constrain only deferred encodes. An existing CT/PT must already
+            # match; never silently align two independently planned inputs.
+            xs = []
+            require(len(vs) == len(c.inputs), 'custom call input count mismatch')
+            for i, v in enumerate(vs):
+                if c.inputs[i] == 'ct3' and v in self.products:
+                    xs.append(self.products[v])
+                    continue
+                rule = c.input_rules[i] if c.input_rules else None
+                if v not in self.pending or rule is None:
+                    xs.append(self.get(v))
+                elif rule.same_as is None:
+                    from ._native_data import scale_from_bits
+                    xs.append(self.get(v, rule.level, scale_from_bits(rule.scale_bits)))
+                else:
+                    ref = info(self.get(vs[rule.same_as]).type)
+                    xs.append(self.get(v, ref['level'], ref['scale']))
             types = c.infer(tuple(x.type for x in xs), self.ctx)
+            require(all(info(a.type)['kind'] == info(b)['kind'] for a, b in zip(op.results, types, strict=True)),
+                    'custom call result kind mismatch')
             if call.route == 'A' and isinstance(call.template, SelfAddTemplate):
                 v, = xs
                 for _ in range(call.template.doublings):
@@ -557,8 +579,10 @@ class _Plan:
                 xs = [self.to_level(x, l) for x in xs]
             fields = {k: _field(op, k) for k in ('step', 'target_level', 'target_scale') if k in op.attributes}
             v = self.emit(name, xs, **fields)
-            if name in ('square', 'mul') and op.result not in explicit:
-                v = self.emit('rescale_next', [self.emit('relin', [v])])
+            if name in ('square', 'mul'):
+                self.products[op.result] = v
+                if op.result not in explicit:
+                    v = self.emit('rescale_next', [self.emit('relin', [v])])
             ys = [v]
         for k in (_ENTRY, _EXIT):
             if k in op.attributes:
@@ -595,6 +619,16 @@ class _Plan:
                            for v in op.operands for u in uses[v]):
                         rescales.update(op.operands)
         explicit = rescales | {o.operands[0] for o in ops if o.name == 'fhe.relin'}
+        # A CT3 input explicitly requests the raw product on that edge. Keep
+        # ordinary consumers' automatic C2 path, but never create a dead
+        # relin/rescale (and require its EVK) for an exclusively CT3 product.
+        self.products = {}
+        raw, other = set(), set()
+        for op in (*ops, ret):
+            kinds = self.calls.resolve(_callee(op)).contract.inputs if op.name == 'fhe.custom_call' else ()
+            for i, v in enumerate(op.operands):
+                (raw if i < len(kinds) and kinds[i] == 'ct3' else other).add(v)
+        explicit.update(raw - other)
         with ir.InsertionPoint(entry):
             for op in ops:
                 with op.location:

@@ -83,7 +83,9 @@ def _fill(task, operands, affinity, wait):
 
 
 def _ranked_views(operands, reads, writes):
-    return [operands[i].view(r, off, size) for spans in (reads, writes)
+    # Each direction is a separate port-major sequence, with no omission
+    # of empty shards or deduplication of repeated read operands.
+    return [operands[i % len(operands)].view(r, off, size) for spans in (reads, writes)
             for i, (r, _, off, size) in enumerate(spans)]
 
 

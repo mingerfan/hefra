@@ -7,7 +7,8 @@ from ..mlir import ir
 from ._native_host import host_abi
 from ._native_hal import kernel
 from ._native_math import require
-from ._sync_host import HostSite, LinkedHostEntry, schedule_host_views
+from ._sync_host import BufferPort, HostSite, LinkedHostEntry, schedule_host_views
+from ..mlir import inspect_type
 
 
 def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
@@ -48,13 +49,27 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             order.append(('param.load_slot', ordinal, r-2) if reusable_slots else ('param.load', ordinal))
             loaded[r] = ordinal
             previous = op.result
-        elif op.name == 'hal.sync_host_call':
-            entry = (externals or {}).get(a['binding'].value)
-            src, dst = (spans[v] for v in args[:2])
-            require(isinstance(entry, LinkedHostEntry) and args[2] == previous and
-                    src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
-                    'invalid sync host call dependency or arena ports')
-            site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
+        elif op.name in ('hal.sync_host_call', 'hal.sync_buffer_call'):
+            multi = op.name == 'hal.sync_buffer_call'
+            entry = (externals or {}).get(a['hefra.binding' if multi else 'binding'].value)
+            require(isinstance(entry, LinkedHostEntry) and entry.v3 == multi and args[-1] == previous,
+                    'invalid sync host call dependency or binding')
+            if multi:
+                n, m = len(entry.input_types), len(entry.output_types)
+                require(tuple(a['operandSegmentSizes']) == (n, m, 1), 'invalid buffer port segments')
+                ports = []
+                for ty, arg in zip((*entry.input_types, *entry.output_types), args[:-1], strict=True):
+                    root, off, size = spans[arg]
+                    require(root == 0 and (len(ports) < n or all(
+                        p.offset + p.size <= off or off + size <= p.offset for p in ports)),
+                        'overlapping or non-arena buffer ports')
+                    ports.append(BufferPort(ty, off, size))
+                site = HostSite(entry, 0, 0, 0, len(host_sites), inputs=tuple(ports[:n]), outputs=tuple(ports[n:]))
+            else:
+                src, dst = (spans[v] for v in args[:2])
+                require(src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
+                        'invalid sync host call arena ports')
+                site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
             host_sites.append(site)
             if entry.buffers and reusable_slots:
                 # Keep the logical boundary through physical rank planning, without an HDS ordinal.
@@ -114,7 +129,14 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
     order, results, kernels, sites, roots, loads, buffers = _resolve(hal, ctx, params, externals=externals)
-    require(all(site.size == prod(site.impl.shape) * width for site in buffers), 'invalid CPU buffer call extent')
+    for site in buffers:
+        if site.impl.v3:
+            for p in (*site.inputs, *site.outputs):
+                t = inspect_type(p.type)
+                require(p.size == t.get('ncomp', 1) * ctx.N * len(t['basis']) * width,
+                        'invalid CPU buffer port extent')
+        else:
+            require(site.size == prod(site.impl.shape) * width, 'invalid CPU buffer call extent')
     vm, spans = build_vm(hal, width, results, order, pipeline, summary, host_view_contracts)
     return vm, kernels, sites, roots, loads, spans, buffers
 

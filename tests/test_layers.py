@@ -103,6 +103,28 @@ class CustomLayerEndToEndTest(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
+    def test_optional_author_api_never_joins_a_default_or_packaged_build(self):
+        self.write("extensions/core_opt/Opt.cpp", _VALID_CPP)
+        self.write("benchmarks/independent/Pass.cpp", _VALID_CPP)
+        choices = (None, "packaged", "benchmarks/independent")
+
+        def selections():
+            return [extensions.resolve_and_load_extensions(self.root, selection=s) for s in choices]
+
+        without = selections()
+        self.write("apis/demo/hefra_ext.py", "from hefra.extension_spec import ExtensionSpec\n"
+                   "EXTENSION = ExtensionSpec(sources=(), python_sources=('ops.py',))\n")
+        self.write("apis/demo/ops.py", "raise RuntimeError('must not run during discovery')\n")
+        self.write("apis/demo/bridge/runtime.cpp", "#error independently compiled by the author\n")
+        self.assertEqual(selections(), without)
+        selected = extensions.resolve_and_load_extensions(self.root, selection="api/demo")
+        self.assertEqual(list(selected), ["apis/demo"])
+        entry = selected["apis/demo"]
+        self.assertEqual(entry["python_module"], "hefra.api.demo")
+        self.assertEqual(entry["python_sources"], ("ops.py",))
+        self.assertFalse(entry["sources"])
+        self.assertFalse(entry["has_host_funcs"])
+
     def test_adding_layer_enables_discovery_selection_hygiene_and_cmake_generation(self):
         extended = (*layers.LAYERS, self.custom_layer, self.packaged_custom)
         self.write("extensions/core_opt/Opt.cpp", _VALID_CPP)

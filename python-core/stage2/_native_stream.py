@@ -92,6 +92,31 @@ def lower_tensor_transfer(op, placements, target, commands, hcg):
     append_transfer(commands, hcg, src, dst, send, recv)
 
 
+def _sites(src, external, materialized):
+    """Materialize slot-backed PTs with the normal pt_unpack copy kernel.
+
+    This is a real scheduled parameter read, including slab/slot dependencies.
+    Only the resulting arena allocation can escape into the callback. Online
+    encodes already produce an arena value and need no copy.
+    """
+    from ..stage1._native_contracts import _basis_attr
+    for view in list(src.operations):
+        op = view.operation
+        if op.name == 'flow.buffer_call':
+            for v in op.operands:
+                if v not in external or v in materialized:
+                    continue
+                t = _info(v.type)
+                require(t['kind'] == 'rns.pt', 'only plaintext slots can be borrowed')
+                ty = ir.Type.parse(f"!rns.poly<ctx={ir.FlatSymbolRefAttr.get(t['ctx'])}, "
+                                   f"basis={_basis_attr(t['basis'])}, domain=ntt>")
+                with op.location, ir.InsertionPoint(op):
+                    copy = _op('rns.pt_unpack', [v], [ty])
+                materialized[v] = copy.result
+                yield copy
+        yield op
+
+
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
               reusable_slots=False, externals=None):
     fn = _host(flow)
@@ -107,8 +132,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     aliases, external, entries, sites, readers = {}, {}, {}, [], []
     max_work = 0
     affinity = flow.operation.attributes['flow.affinity']
-    for view in src.operations:
-        op = view.operation
+    materialized = {}
+    for op in _sites(src, external, materialized):
         route = None
         impl = op
         args, outputs = tuple(op.operands), tuple(op.results)
@@ -143,19 +168,29 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             require(entry == 'entry', 'unknown pointwise export')
             impl = ir.SymbolTable(flow.operation)[symbol].operation
             args = args[7:]
-        elif op.name == 'rns.opaque_call':
-            binding = op.attributes['hefra.host_binding'].value
-            require(isinstance((externals or {}).get(binding), LinkedHostEntry), 'unresolved sync host binding')
-            src_value, = args
-            src_value = aliases.get(src_value, src_value)
-            dst_value, = outputs
+        elif op.name in ('rns.opaque_call', 'flow.buffer_call'):
+            multi = op.name == 'flow.buffer_call'
+            binding = op.attributes['binding' if multi else 'hefra.host_binding'].value
+            entry = (externals or {}).get(binding)
+            require(isinstance(entry, LinkedHostEntry) and entry.v3 == multi, 'unresolved sync host binding')
+            if multi:
+                require((_types(args), _types(outputs)) == (entry.input_types, entry.output_types),
+                        'changed buffer call port contract')
+            # A closed interval for every output, including unused outputs,
+            # prevents output/output and last-read/input aliasing at the call.
             t = len(sites)
-            ends[src_value] = starts[dst_value] = ends[dst_value] = t
-            sizes[dst_value] = _size(dst_value, ctx, width)
-            # Include the host boundary in the same liveness/slot schedule as
-            # dispatches, but never give it an executable or launch ordinal.
+            reads, writes = [], []
+            for arg in args:
+                v = materialized.get(arg, aliases.get(arg, arg))
+                require(v in starts, 'missing buffer input materialization')
+                ends[v] = t
+                reads.append((0, fmt, v))
+            for v in outputs:
+                starts[v] = ends[v] = t
+                sizes[v] = _size(v, ctx, width)
+                writes.append((0, fmt, v))
             readers.append(())
-            sites.append((None, binding, None, [(0, fmt, src_value)], [(0, fmt, dst_value)]))
+            sites.append((None, binding, None, reads, writes))
             continue
         elif op.name == 'flow.extern_kernel':
             key = op.attributes['manifest_ref'].value
@@ -280,7 +315,12 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 ports.append(resource(r, off, n))
                 formats.append(form)
             if ordinal is None:
-                done = _op('stream.sync_host_call', [*ports, done], [tp], binding=ir.StringAttr.get(ref)).result
+                if externals[ref].v3:
+                    done = _op('stream.sync_buffer_call', [*ports, done], [tp], site_id=_integer(i),
+                               operandSegmentSizes=ir.DenseI32ArrayAttr.get([len(reads), len(writes), 1]),
+                               **{'hefra.binding': ir.StringAttr.get(ref)}).result
+                else:
+                    done = _op('stream.sync_host_call', [*ports, done], [tp], binding=ir.StringAttr.get(ref)).result
                 continue
             geom = (*geometry.grid, *geometry.block, geometry.shared_bytes)
             operands = [index_constant(n) for n in geom] + ports

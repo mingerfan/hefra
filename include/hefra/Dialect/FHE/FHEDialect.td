@@ -127,7 +127,7 @@ def FHE_CustomCallOp : FHE_Op<"custom_call"> {
   }];
   let arguments = (ins Variadic<FHE_Encoded>:$args, SymbolRefAttr:$callee,
                        OptionalAttr<DictionaryAttr>:$params);
-  let results = (outs Variadic<FHE_Ct>:$outputs);
+  let results = (outs Variadic<FHE_Encoded>:$outputs);
   let assemblyFormat = "$callee `(` $args `)` attr-dict `:` functional-type($args, $outputs)";
   let hasVerifier = 1;
 }

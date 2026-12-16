@@ -1,0 +1,4 @@
+{
+  global: ext_poseidon_*;
+  local: *;
+};

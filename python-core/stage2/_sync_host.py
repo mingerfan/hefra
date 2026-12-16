@@ -5,6 +5,9 @@ from pathlib import Path
 import platform
 import re
 
+from ..cache import canonical_json
+from ..mlir import inspect_type
+from ..stage1._native_data import scale_bits
 from ._native_math import require, validate_basis
 
 
@@ -27,12 +30,30 @@ class SyncHostFunction:
     entry: str | None = None
     _registered_buffers: bool = field(default=False, init=False, repr=False)
 
+    @staticmethod
+    def ports(*, symbol, image=None, entry=None, params=None):
+        """Bind a v3 export, deriving all port shapes and dtype from the call.
+
+        Omit both image and entry for hefra_register_buffer_fn_v3. The optional
+        params dictionary replaces the default logical call parameters with an
+        implementation-specific, canonical JSON block for this site only.
+        """
+        return _PortBinding(symbol, image, entry, params)
+
     @classmethod
     def registered(cls, *, symbol, residue_format, basis, shape):
         """Bind a hefra_register_buffer_fn declaration without embedding code."""
         binding = cls(symbol, residue_format, basis, shape)
         object.__setattr__(binding, '_registered_buffers', True)
         return binding
+
+
+@dataclass(frozen=True, slots=True)
+class _PortBinding:
+    symbol: str
+    image: str | Path | None
+    entry: str | None
+    params: dict | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +65,26 @@ class LinkedHostEntry:
     entry: str | None
     buffers: bool
     port_type: object
+    input_types: tuple = ()
+    output_types: tuple = ()
+    params: bytes = b''
+
+    @property
+    def v3(self):
+        return bool(self.input_types)
+
+
+@dataclass(slots=True)
+class BufferPort:
+    type: object
+    offset: int
+    size: int
+    padded: bool = False
+
+    def record(self):
+        t = inspect_type(self.type)
+        return dict(basis=list(map(str, t['basis'])), ncomp=t.get('ncomp', 1),
+                    offset=str(self.offset), padded=int(self.padded), scale_bits=scale_bits(t['scale']))
 
 
 @dataclass(slots=True)
@@ -58,9 +99,15 @@ class HostSite:
     upload: bool = False
     src_padded: bool = False
     dst_padded: bool = False
+    inputs: tuple[BufferPort, ...] = ()
+    outputs: tuple[BufferPort, ...] = ()
     name = 'sync.host_call'
 
     def record(self):
+        if self.impl.v3:
+            return {'version': 3, 'import': self.impl.symbol, 'degree': self.impl.shape[2],
+                    'inputs': [p.record() for p in self.inputs], 'outputs': [p.record() for p in self.outputs],
+                    'params': self.impl.params.hex()}
         # Compact cyclic layout: rank r owns basis positions r::rank_count.
         # Arena-0 offsets are common to all ranks; padding belongs to the
         # reaching definition, so source and destination can differ.
@@ -111,17 +158,21 @@ def schedule_host_views(order, accesses, results):
                 final.upload = True
 
 
-def resolve_host(desc, port, ctx, target, fmt, paths, port_type):
+def resolve_host(desc, inputs, outputs, ctx, target, fmt, paths, params):
     require(type(desc.symbol) is str and re.fullmatch(r'(ext|bench|example)_[A-Za-z0-9_]{1,247}', desc.symbol),
             'invalid synchronous host import symbol')
-    require(desc.residue_format == fmt, 'sync host residue format mismatch')
+    v3 = type(desc) is _PortBinding
+    port_type = inputs[0].type
+    port = inspect_type(port_type)
     basis = tuple(port['basis'])
-    require(type(desc.basis) is tuple and all(type(n) is int for n in desc.basis) and desc.basis == basis,
-            'sync host ordered basis mismatch')
-    shape = (port['ncomp'], len(basis), ctx.N)
-    require(type(desc.shape) is tuple and all(type(n) is int for n in desc.shape) and desc.shape == shape and
-            prod(shape) > 0, 'sync host shape mismatch')
-    image, buffers = None, desc._registered_buffers
+    shape = (port.get('ncomp', 1), len(basis), ctx.N)
+    if not v3:
+        require(desc.residue_format == fmt, 'sync host residue format mismatch')
+        require(type(desc.basis) is tuple and all(type(n) is int for n in desc.basis) and desc.basis == basis,
+                'sync host ordered basis mismatch')
+        require(type(desc.shape) is tuple and all(type(n) is int for n in desc.shape) and desc.shape == shape and
+                prod(shape) > 0, 'sync host shape mismatch')
+    image, abi = None, 3 if v3 else (2 if desc._registered_buffers else 1)
     if desc.image is None:
         require(desc.entry is None, 'registered host import cannot specify an image entry')
     else:
@@ -133,11 +184,22 @@ def resolve_host(desc, port, ctx, target, fmt, paths, port_type):
             require(path.is_file(), 'expected a regular host image file')
             image = path.read_bytes()
             paths[path] = image, audit_host_image(image, platform.machine(), cuda=target.backend == 'cuda')
-        image, buffers = paths[path]
-    if buffers:
-        validate_basis(ctx.N, basis, target.width)
-        require(set(basis).issubset(ctx.working_prime_universe), 'buffer calls require unreplicated working limbs')
+        image, abi = paths[path]
+        require((abi == 3) == v3, 'v3 host images require SyncHostFunction.ports and vice versa')
+    if abi >= 2:
+        for ty in {v.type for v in (*inputs, *outputs)}:
+            t = inspect_type(ty)
+            validate_basis(ctx.N, t['basis'], target.width)
+            require(t['domain'] == 'ntt' and tuple(t['basis']) in ctx.basis_at_level,
+                    'buffer calls require catalogue NTT ports')
+        if v3:
+            data = params if desc.params is None else desc.params
+            require(type(data) is dict, 'v3 static parameters must be a dictionary')
+            payload = canonical_json(data)
+            require(len(payload) <= 65536, 'v3 static parameters exceed 64 KiB')
+            return LinkedHostEntry(desc.symbol, shape, basis, image, desc.entry, True, port_type,
+                                   tuple(v.type for v in inputs), tuple(v.type for v in outputs), payload)
     else:
         require(len(target.devices) == 1, 'v1 host views require a single device: sharded ports are not supported')
         require(prod(shape) * target.width <= 64 << 20, 'HOST_VIEW exceeds 64 MiB')
-    return LinkedHostEntry(desc.symbol, shape, basis, image, desc.entry, buffers, port_type)
+    return LinkedHostEntry(desc.symbol, shape, basis, image, desc.entry, abi == 2, port_type)
