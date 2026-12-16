@@ -118,7 +118,7 @@ class CustomContract:
                 levels.append(p['level'])
         require(len({p['ctx'] for p in ports}) == 1 and len({p['keyset'] for p in ports if 'keyset' in p}) == 1,
                 'all ports must share a context and all ciphertexts a keyset')
-        require(not self.required_evks or context.ordered_P, 'key switching requires a nonempty auxiliary basis P')
+        feasible(not self.required_evks or context.ordered_P, 'key switching requires a nonempty auxiliary basis P')
         results = []
         with operands[0].context:
             for rule in self.outputs:

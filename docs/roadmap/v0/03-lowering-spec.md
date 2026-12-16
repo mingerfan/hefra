@@ -72,6 +72,7 @@
 4. **`fhe.custom_call` 契约式规划**：Pass 1.2 直接解释 L0 声明式 `#fhe.custom_contract`（输入要求、逻辑层/基跃迁规则——`preserve`/耗 $k$ 层/真子集投影、确定性 `RN64` 输出 Scale 规则、分量 `ncomp` 与必需 EVK 列表），按外图实际输入前向推导并冻结端口类型、`scale_bits` 及所需 EVK；外侧对齐与 `fhe.reinterpret_scale` 仅由规划器合法插入（v0 不引入未受检的任意规划回调，不将未验证 `bootstrap` 伪装为普通黑盒）。
 5. **`fhe.bootstrap` 实验分解**：显式传入 [B4.6.0 `bootstrap_passes`](../boot/B4.6.0-strategy.md) 或兼容入口 `bootstrap_profile`，两者互斥。按目录、策略顺序在隔离模块上试规划全图；只有 `PlanningUnsat` 允许回退。可先按契约执行实际 `mod_drop`，升基入口仍须为 level 0 两分量密文。规划器以原生 FHE 子图前向计算可行目标层与 `scale_bits`，临时私有签名绑定冻结的策略计划；Gate 1A 独立复验内部边、外部签名、输入 SSA 与参考域。转换时绑定两个分量的 `INTT → mod_raise → NTT` 及离线复数 `rns.pt_ref`，在 Gate 1B 前完全内联。`dense` 与 `radix2` 使用独立配方指纹，进入 Stage 1 缓存键与工件。后者以 pow5 蝶形的循环对角线分解两次线性变换，每层累加后仅重缩放一次；精度切换必须由实际明文乘法和重缩放完成。无可用数值证书时保留理想参考域并将输出误差置为无界，禁止将刷新当成新鲜密文；本实验配方一律 `Unknown`。任意残余 `fhe.bootstrap` 仍由原生 Gate 1A 拒绝。
 6. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
+7. **[固定 KeySwitch 规划](../boot/B4.6.1-keyswitch.md)**：在每次完整候选中，从应用、冻结的 Bootstrap FHE 子图及自定义契约收集真实需求。用 Context 的完整存储 Q、P、原始 digit 分区和 gadget 冻结方案及逐站点活动投影，不将密钥去重数当作切换次数。Gate 1A 重放 SSA；受检的原生转换使用临时 `hefra.keyswitch`，不改变外部 level 或 scale。Stage 1 缓存绑定实际计划；含密钥的新 `compile_stage1` 工件以可选 `keyswitch` 与模块 `hefra.keyswitch_plan_sha256` 双向绑定，Gate 1B 独立检查来源、切换方向、两路 ModDown 和输出。旧 v1 工件沿用原有校验。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：

@@ -79,18 +79,15 @@ def function_layout(module, custom_calls=None, bootstrap_profile=None):
     return fn, declarations
 
 
-def _evk(operand, requirement, context, cache):
+def _evk(operand, plan, scheme, cache):
     t = info(operand.type)
-    kind, basis = requirement.kind, tuple(t['basis'])
-    require(t['kind'] == 'rns.ct' and context.ordered_P and basis in context.basis_at_level, 'invalid custom EVK source')
-    active = list(context.active_digits(basis))
-    bp = _basis_attr((*basis, *context.ordered_P))
-    if kind == 'relin':
-        g, src, dst = None, 's^2', 's'
-    else:
-        g = 2*context.N-1 if kind == 'conj' else pow(5, requirement.step % (context.N//2), 2*context.N)
-        src, dst = 's', 'inv_sigma_s'
-    key = t['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+    fields = plan.lowering(scheme)
+    require(t['kind'] == 'rns.ct' and tuple(t['basis']) == fields['active_Q'] and t['keyset'] == fields['keyset'],
+            'invalid custom EVK source')
+    active = list(fields['active_digit_ids'])
+    bp = _basis_attr((*fields['active_Q'], *fields['ordered_P']))
+    kind, g, key = plan.requirement.kind, plan.requirement.galois_elt, plan.evk_id
+    src, dst = ('s^2', 's') if kind == 'relin' else ('s', 'inv_sigma_s')
     ctx, ks = (ir.FlatSymbolRefAttr.get(t[k]) for k in ('ctx', 'keyset'))
     g_field = '' if g is None else f'galois_elt={g}, '
     ty = ir.Type.parse(f'!rns.evk<ctx={ctx}, keyset={ks}, kind={kind}, {g_field}src="{src}", dst="{dst}", '
@@ -140,7 +137,7 @@ def _expand(template, inputs, results, keys):
     return outputs
 
 
-def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, profile=None, raw_sources=None):
+def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_profile=None, profile=None, raw_sources=None):
     """Inline private calls, append Route B EVKs, and replay Gate 1B."""
     with module.context, ir.Location.unknown():
         module.operation.verify()
@@ -149,6 +146,7 @@ def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, p
                 'converted module crypto context mismatch')
         fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
         evks, expanded = {}, []
+        custom_keys = (p for p in keyswitches.sites if p.requirement.contract_id is not None)
         block = fn.regions[0].blocks[0]
         for view in list(block.operations):
             op = view.operation
@@ -162,7 +160,7 @@ def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, p
                 symbol = ir.FlatSymbolRefAttr(op.attributes['callee']).value
                 _, call = declarations[symbol]
                 if isinstance(call, BootstrapSite):
-                    call.inline(op, context, profile, raw_sources)
+                    call.inline(op, context, profile, raw_sources, keyswitches)
                     expanded.append(call.profile.fingerprint())
                     continue
             else:
@@ -174,7 +172,8 @@ def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, p
             require(all((info(v.type) or {}).get('kind') in ('rns.ct', 'rns.pt') for v in inputs)
                     and outputs == c.infer(tuple(v.type for v in inputs), context), 'converted custom contract port mismatch')
             with op.location, ir.InsertionPoint(op):
-                keys = tuple(_evk(inputs[e.input_index], e, context, evks) for e in c.required_evks)
+                keys = tuple(_evk(inputs[e.input_index], next(custom_keys), keyswitches.scheme, evks)
+                             for e in c.required_evks)
                 if call.route == 'A':
                     replacements = _expand(call.template, inputs, outputs, keys)
                 elif keys:
@@ -185,6 +184,7 @@ def finish_templates(module, context, custom_calls, *, bootstrap_profile=None, p
                 for old, new in zip(op.results, replacements, strict=True):
                     old.replace_all_uses_with(new)
                 op.erase()
+        require(next(custom_keys, None) is None, 'unused custom KeySwitch plan')
         for decl, _ in declarations.values():
             decl.erase()
         if expanded:

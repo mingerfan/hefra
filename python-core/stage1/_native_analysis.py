@@ -19,6 +19,7 @@ from ._native_contracts import DEFAULT_CUSTOM_CALLS, logical_data
 from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error, feasible,
                            _fields, _integer, _nonnegative, _real_sequence,
                            positive, require)
+from ._native_keyswitch_plan import plan_keyswitches
 from ._native_mlir import info, unpack
 from ._native_plan import _close, _contract_attr, resolve_recipe_anchors
 from ._native_templates import function_layout
@@ -459,9 +460,13 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
 
 def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_bounds=None,
                                custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
-                               recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None) -> Analysis:
+                               recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None,
+                               keyswitches=None) -> Analysis:
     """Reject structural errors and deterministic wrap; warn once on a failed proof."""
     with module.context, ir.Location.unknown():
         graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile)
+        if keyswitches is not None:
+            require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile),
+                    'Gate 1A: KeySwitch plan or source SSA changed')
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
                      {} if raw_sources is None else raw_sources, warn)

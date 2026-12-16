@@ -1,9 +1,11 @@
 #include "Lowering.h"
 
 #include "hefra/Dialect/FHE/FHEDialect.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 
+#include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -26,19 +28,87 @@ int64_t rotationElement(int64_t n, int64_t step) {
   return g;
 }
 
-void lowerKeySwitch(Location loc, rns::CtType ct, DictionaryAttr spec,
-                    StringRef kind, std::optional<int64_t> g,
-                    SmallVectorImpl<Value> &parts,
-                    ConversionPatternRewriter &r) {
-  bool relin = !g;
-  auto b = ct.getBasis();
-  auto ids = llvm::to_vector(b.getIds());
-  llvm::SmallDenseSet<int64_t> working(ids.begin(), ids.end());
+// The fixed scheme has exactly one legal plan. It is also the fallback for
+// direct native pass callers that do not run the Stage 1 planner.
+DictionaryAttr fixedPlan(rns::CtType ct, DictionaryAttr spec, StringRef kind,
+                         std::optional<int64_t> g, Builder &builder) {
+  auto q = ct.getBasis().getIds();
+  llvm::SmallDenseSet<int64_t> working(q.begin(), q.end());
+  SmallVector<Attribute> p;
   for (Attribute entry : spec.getAs<ArrayAttr>("ordered_P")) {
     if (auto record = dyn_cast<DictionaryAttr>(entry))
       entry = record.get("id");
-    ids.push_back(cast<IntegerAttr>(entry).getInt());
+    p.push_back(entry);
   }
+  SmallVector<int64_t> active;
+  for (auto [idx, row] :
+       llvm::enumerate(spec.getAs<ArrayAttr>("digit_partition"))) {
+    if (llvm::any_of(cast<ArrayAttr>(row), [&](Attribute a) {
+          return working.contains(cast<IntegerAttr>(a).getInt());
+        }))
+      active.push_back(idx); // Full EVK row, not a local digit number.
+  }
+  auto keyset = ct.getKeyset().getValue();
+  std::string key = (keyset + "." + kind).str();
+  if (g)
+    key += "." + std::to_string(*g);
+  return builder.getDictionaryAttr({
+      builder.getNamedAttr("active_Q", builder.getI64ArrayAttr(q)),
+      builder.getNamedAttr("ordered_P", builder.getArrayAttr(p)),
+      builder.getNamedAttr("active_digit_ids", builder.getI64ArrayAttr(active)),
+      builder.getNamedAttr("evk_id", builder.getStringAttr(key)),
+      builder.getNamedAttr("keyset", builder.getStringAttr(keyset)),
+  });
+}
+
+LogicalResult lowerKeySwitch(Operation *op, rns::CtType ct, DictionaryAttr spec,
+                             StringRef kind, std::optional<int64_t> g,
+                             SmallVectorImpl<Value> &parts,
+                             ConversionPatternRewriter &r) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto marker = module->getDiscardableAttr("hefra.keyswitch_planned");
+  if (marker && marker != r.getBoolAttr(true))
+    return op->emitOpError("expected module hefra.keyswitch_planned = true");
+  auto attr = op->getDiscardableAttr("hefra.keyswitch");
+  if (g == 1) { // Identity rotation, including whole periods.
+    if (attr)
+      return op->emitOpError("identity rotation cannot have hefra.keyswitch");
+    return success();
+  }
+  if (marker && !attr)
+    return op->emitOpError("missing hefra.keyswitch plan");
+
+  auto expected = fixedPlan(ct, spec, kind, g, r);
+  auto plan = expected;
+  if (attr) {
+    plan = dyn_cast<DictionaryAttr>(attr);
+    if (!plan || plan.size() != expected.size())
+      return op->emitOpError(
+          "expected a five-field hefra.keyswitch dictionary");
+    // Exact attribute equality checks types (including i64 width), order and
+    // contents before any untrusted field is cast or narrowed.
+    for (NamedAttribute field : expected)
+      if (plan.get(field.getName()) != field.getValue())
+        return op->emitOpError("invalid hefra.keyswitch.")
+               << field.getName().getValue() << "; expected "
+               << field.getValue();
+  }
+
+  SmallVector<int64_t> ids;
+  for (StringRef field : {"active_Q", "ordered_P"})
+    for (Attribute id : plan.getAs<ArrayAttr>(field))
+      ids.push_back(cast<IntegerAttr>(id).getInt());
+  SmallVector<int32_t> active;
+  for (Attribute id : plan.getAs<ArrayAttr>("active_digit_ids")) {
+    int64_t idx = cast<IntegerAttr>(id).getInt();
+    if (idx > std::numeric_limits<int32_t>::max())
+      return op->emitOpError("hefra.keyswitch digit index exceeds i32");
+    active.push_back(idx);
+  }
+  auto key = plan.getAs<StringAttr>("evk_id").getValue();
+  auto loc = op->getLoc();
+  bool relin = !g;
+  auto b = ct.getBasis();
   auto bp = rns::BasisAttr::get(r.getContext(), ids);
   auto poly = [&](rns::BasisAttr basis, StringRef domain) {
     return rns::PolyType::get(r.getContext(), ct.getCtx(), basis, domain);
@@ -46,15 +116,8 @@ void lowerKeySwitch(Location loc, rns::CtType ct, DictionaryAttr spec,
   auto coeffB = poly(b, "coeff"), nttB = nttPolyType(ct);
   auto coeffBP = poly(bp, "coeff"), nttBP = poly(bp, "ntt");
   Value coeff = rns::InttOp::create(r, loc, coeffB, parts.back());
-  SmallVector<int32_t> active;
   SmallVector<Value> digits;
-  for (auto [idx, row] :
-       llvm::enumerate(spec.getAs<ArrayAttr>("digit_partition"))) {
-    if (!llvm::any_of(cast<ArrayAttr>(row), [&](Attribute a) {
-          return working.contains(cast<IntegerAttr>(a).getInt());
-        }))
-      continue;
-    active.push_back(idx); // EVK row in the full partition, not digits.size().
+  for (int32_t idx : active) {
     Value up = rns::ModUpOp::create(r, loc, coeffBP, coeff, idx);
     digits.push_back(rns::NttOp::create(r, loc, nttBP, up));
   }
@@ -62,10 +125,6 @@ void lowerKeySwitch(Location loc, rns::CtType ct, DictionaryAttr spec,
   auto dst = r.getStringAttr(relin ? "s" : "inv_sigma_s");
   auto keyTy = rns::EvkType::get(r.getContext(), ct.getCtx(), ct.getKeyset(),
                                  kind, g, src, dst, bp, active);
-  // stage1.passes._key_name: keyset.kind[.galois_elt], not the signed step.
-  std::string key = (ct.getKeyset().getValue() + "." + kind).str();
-  if (g)
-    key += "." + std::to_string(*g);
   Value evk = rns::EvkRefOp::create(
       r, loc, keyTy, key, kind, relin ? "s^2->s" : "s->inv_sigma_s",
       g ? r.getI64IntegerAttr(*g) : IntegerAttr(), active, bp);
@@ -86,6 +145,7 @@ void lowerKeySwitch(Location loc, rns::CtType ct, DictionaryAttr spec,
     parts[0] = rns::AutomorphismOp::create(r, loc, parts[0], *g);
     parts[1] = rns::AutomorphismOp::create(r, loc, u1, *g);
   }
+  return success();
 }
 
 template <typename Op>
@@ -99,7 +159,7 @@ private:
                            SmallVectorImpl<Value> &parts,
                            ConversionPatternRewriter &r) const final {
     if constexpr (std::is_same_v<Op, fhe::RelinOp>) {
-      lowerKeySwitch(op.getLoc(), out, spec, "relin", std::nullopt, parts, r);
+      return lowerKeySwitch(op, out, spec, "relin", std::nullopt, parts, r);
     } else {
       int64_t n =
           spec.getAs<DictionaryAttr>("ring").getAs<IntegerAttr>("N").getInt();
@@ -107,14 +167,11 @@ private:
         if (n < 4)
           return op.emitOpError("rotate requires N >= 4");
         int64_t g = rotationElement(n, op.getStepAttr().getInt());
-        // Includes nonzero multiples of the slot count.
-        if (g != 1)
-          lowerKeySwitch(op.getLoc(), out, spec, "rot", g, parts, r);
+        return lowerKeySwitch(op, out, spec, "rot", g, parts, r);
       } else {
-        lowerKeySwitch(op.getLoc(), out, spec, "conj", 2 * n - 1, parts, r);
+        return lowerKeySwitch(op, out, spec, "conj", 2 * n - 1, parts, r);
       }
     }
-    return success();
   }
 
   DictionaryAttr spec;

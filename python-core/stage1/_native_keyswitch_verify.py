@@ -1,0 +1,125 @@
+"""Independent Gate 1B replay on unsimplified portable RNS, without FHE passes."""
+from dataclasses import asdict
+
+from ..cache import canonical_json
+from ..mlir import ir
+from ._native_contracts import CustomContract
+from ._native_data import require
+from ._native_keyswitch_scheme import KeySwitchRequirement, KeySwitchScheme, galois_element
+from ._native_mlir import unpack
+
+
+def _primitive(ops, pos, source, ports, digits, req):
+    """Check the exact switch-first convention, including both projected parts.
+
+    Conversion may bypass ct_unpack when the input was a ct_pack. Checking
+    just (keyset, component) would accept a sibling CT of the same type.
+    """
+    def part(v, i):
+        owner = v.owner.operation
+        if owner.name == 'rns.ct_unpack' and owner.operands[0] == source and owner.results[i] == v:
+            return True
+        return (isinstance(source, ir.OpResult) and source.owner.operation.name == 'rns.ct_pack'
+                and source.owner.operands[i] == v)
+
+    sw = ops[pos]
+    inv = digits[sw.operands[0]][0].owner.operation
+    relin = req.kind == 'relin'
+    require(ports[source]['ncomp'] == (3 if relin else 2) and inv.name == 'rns.intt' and
+            part(inv.operands[0], 2 if relin else 1), 'KeySwitch source SSA mismatch')
+    # Before Stage 2 CSE each primitive is a contiguous pair of projections,
+    # additions and optional automorphisms, followed by the aggregate port.
+    require(pos + (9 if relin else 10) < len(ops), 'truncated KeySwitch projection')
+
+    def take(name, *xs):
+        nonlocal pos
+        pos += 1
+        op = ops[pos]
+        require(op.name == 'rns.'+name and tuple(op.operands) == xs, 'KeySwitch projection wiring mismatch')
+        return op.result
+
+    u = [take('ntt', take('mod_down', take('intt', y))) for y in sw.results]
+    for i in range(2 if relin else 1):
+        add = ops[pos+1]
+        require(add.name == 'rns.poly_add' and part(add.operands[0], i), 'KeySwitch residual source mismatch')
+        u[i] = take('poly_add', add.operands[0], u[i])
+    if not relin:
+        for i in range(2):
+            u[i] = take('automorphism', u[i])
+            require(unpack(ops[pos].attributes['galois_elt']) == req.galois_elt, 'KeySwitch Galois mismatch')
+    y = take('ct_pack', *u)
+    require(ports[y] == dict(ports[source], ncomp=2), 'KeySwitch changed output port')
+
+
+def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes):
+    record = manifest['keyswitch']
+    scheme = KeySwitchScheme.fixed(ctx)
+    require(type(record) is dict and set(record) == {'version', 'scheme', 'sites', 'inner_sites'} and
+            type(record['version']) is int and record['version'] == 1 and
+            canonical_json(record['scheme']) == canonical_json(asdict(scheme)), 'invalid fixed KeySwitch scheme')
+    sites, inner = record['sites'], record['inner_sites']
+    require(type(sites) is list and sites and type(inner) is list and
+            all(type(i) is int and 0 <= i < len(sites) for i in inner), 'invalid KeySwitch site mapping')
+    contracts = {r['contract']['semantic_id']: (r['fingerprint']['route'], CustomContract.from_manifest(r['contract']))
+                 for r in manifest['custom_contracts']}
+    cts = [v for v in fn.regions[0].blocks[0].arguments if ports[v]['kind'] == 'rns.ct']
+    cts.extend(v for op in ops for v in op.results if ports[v]['kind'] == 'rns.ct')
+    expected, opaque, ordered = [], [], []
+    for i, site in enumerate(sites):
+        require(type(site) is dict and type(site.get('requirement')) is dict, 'invalid KeySwitch record')
+        req = KeySwitchRequirement(**site['requirement'])
+        j = req.source_value_id
+        require(type(j) is int and 0 <= j < len(cts) and type(req.site_id) is int and req.site_id == i,
+                'invalid KeySwitch site or source')
+        t = ports[cts[j]]
+        require(req.source_keyset == t['keyset'] and req.working_basis == tuple(t['basis']) and
+                canonical_json(site) == canonical_json(asdict(scheme.bind(req))), 'KeySwitch fixed plan mismatch')
+        if req.contract_id is None:
+            require(req.contract_port is None, 'unexpected KeySwitch contract port')
+            ordered.append(i)
+        else:
+            require(req.contract_id in contracts and req.scope is None, 'unknown KeySwitch contract')
+            route, c = contracts[req.contract_id]
+            k = req.contract_port
+            require(type(k) is int and 0 <= k < len(c.required_evks), 'invalid KeySwitch contract port')
+            e = c.required_evks[k]
+            require((req.kind, req.galois_elt) == (e.kind, galois_element(ctx, e.kind, e.step)),
+                    'KeySwitch contract direction mismatch')
+            if route == 'B':
+                opaque.append(i)
+                ordered.append(i)
+        expected.append((req, cts[j], (site['evk_id'], req.working_basis)))
+
+    def signature(v):
+        t = ports[v]
+        return unpack(v.owner.attributes['key_name']), tuple(t['basis'][:-len(ctx.ordered_P)])
+
+    # _scan already verifies the name, direction, ordered P and original rows
+    # of every reference. A custom call may share one with another consumer.
+    refs = [op.result for op in ops if op.name == 'rns.evk_ref']
+    require({signature(v) for v in refs} == {s for _, _, s in expected} and
+            (contracts or len(refs) == len(sites)), 'KeySwitch EVK inventory mismatch')
+    used, consumed, n = [], 0, 0
+    for pos, op in enumerate(ops):
+        if op.name == 'rns.key_switch_inner':
+            require(n < len(inner), 'unplanned KeySwitch inner product')
+            i = inner[n]
+            n += 1
+            req, source, key = expected[i]
+            require(key == signature(op.operands[-1]) and req.scope == scopes.get(op), 'KeySwitch site binding mismatch')
+            if req.contract_id is None:
+                used.append(i)
+                _primitive(ops, pos, source, ports, digits, req)
+            else:
+                require(contracts[req.contract_id][0] == 'A', 'opaque EVK cannot implement a template switch')
+        elif op.name == 'rns.opaque_call':
+            callee = unpack(op.attributes['callee'])
+            c = contracts[callee][1]
+            for k, e in enumerate(c.required_evks):
+                require(consumed < len(opaque), 'missing opaque KeySwitch plan')
+                used.append(opaque[consumed])
+                req, source, key = expected[opaque[consumed]]
+                consumed += 1
+                require((req.contract_id, req.contract_port) == (callee, k) and source == op.operands[e.input_index]
+                        and key == signature(op.operands[len(c.inputs)+k]), 'opaque KeySwitch source or key mismatch')
+    require(n == len(inner) and used == ordered and consumed == len(opaque), 'KeySwitch count or order mismatch')

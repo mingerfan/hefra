@@ -9,6 +9,7 @@ from ._native_bootstrap import BootstrapSite, _body
 from ._native_bootstrap_strategy import BootstrapContract
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
 from ._native_data import feasible, require, scale_bits
+from ._native_keyswitch_plan import primitive
 from ._native_mlir import crypto_attr, info, unpack
 from .nonlinear import DEFAULT_RECIPES, digest
 
@@ -61,12 +62,10 @@ def _inspect(module, ctx):
             step = unpack(op.attributes['step']) % (ctx.N//2)
             expression, shift = args[0]
             labels[op.result] = expression, (shift+step) % (ctx.N//2)
-            if step:
-                keys.append(('rot', pow(5, step, 2*ctx.N), t['level']))
         else:
             labels[op.result] = digest([k, args, str(op.result.type)]), 0
-            if k in ('relin', 'conjugate'):
-                keys.append(('relin', None, t['level']) if k == 'relin' else ('conj', 2*ctx.N-1, t['level']))
+        if key := primitive(op, ctx):
+            keys.append((*key, t['level']))
     require(ops and all(list(v.uses) for v in b.arguments) and ret.operands[0] == ops[-1].result,
             'incomplete bootstrap decomposition')
     return labels[ret.operands[0]], tuple(schedule), tuple(keys)

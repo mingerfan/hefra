@@ -25,6 +25,8 @@ from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
 from ._native_contracts import CustomContract, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
+from ._native_keyswitch_plan import KS_BINDING
+from ._native_keyswitch_verify import verify_keyswitches
 from ._native_mlir import attr, info, unpack
 
 
@@ -113,7 +115,7 @@ def _check_metadata(m):
     require(_fields(m, ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
                         'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
                         'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status',
-                        'stat_index_sha256'), ('bootstrap',)) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
+                        'stat_index_sha256'), ('bootstrap', 'keyswitch')) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
     require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
     ctx = CryptoContext.from_dict(m['crypto_context'])
     ctx.security_check()
@@ -246,8 +248,9 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     if lifts:
         require(manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown',
                 'uncertified centered lift cannot certify accuracy')
+    scopes = {}
     if 'bootstrap' not in manifest:  # B4.1 lifts and pre-strategy v1 artifacts
-        return
+        return scopes
     record = manifest['bootstrap']
     plans = record['plans']
     recipes = [r for r in manifest['recipes'] if r['recipe_id'] in BOOTSTRAP_RECIPES]
@@ -312,6 +315,8 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             end += 1
             if op.name == 'rns.ct_pack':
                 schedule.append(state(op.result))
+            elif op.name == 'rns.key_switch_inner':
+                scopes[op] = plan['site_id']
             elif op.name == 'rns.evk_ref':
                 key = ports[op.result]
                 require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
@@ -320,6 +325,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')
+    return scopes
 
 
 def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None):
@@ -331,7 +337,7 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
     except Exception as exc:
         raise Stage1Error(f'native Gate 1B rejected the RNS module: {exc}') from exc
     a = module.operation.attributes
-    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH, PLAN_BINDING} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
+    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH, PLAN_BINDING, KS_BINDING} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
             'module crypto context or attributes mismatch')
     research = unpack(a[_RESEARCH]) if _RESEARCH in a else False
     require(type(research) is bool, 'invalid module research authorization')
@@ -452,10 +458,14 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         if dep:
             dependencies.update((v, dep) for v in ys)
     if manifest is not None:
-        _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
+        scopes = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
         plans = manifest.get('bootstrap', {}).get('plans')
         require((PLAN_BINDING in a) == bool(plans) and
                 (not plans or a[PLAN_BINDING] == attr(_sha(canonical_json(plans)))), 'bootstrap plan binding mismatch')
+        require((KS_BINDING in a) == ('keyswitch' in manifest), 'missing KeySwitch plan binding')
+        if KS_BINDING in a:
+            require(a[KS_BINDING] == attr(_sha(canonical_json(manifest['keyswitch']))), 'KeySwitch plan digest mismatch')
+            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes)
     returns = list(ops[-1].operands)
     outputs = [ports[v] for v in returns]
     require(all(t['kind'] in ('rns.ct', 'rns.pt') for t in outputs), 'invalid function output type')
@@ -546,7 +556,7 @@ def _collect(directory, m, sources, staged):
 
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
                               input_names, input_records, recipes, custom_contracts, host_pipeline=None,
-                              allow_research=False, cache_key=None, bootstrap_plans=()):
+                              allow_research=False, cache_key=None, bootstrap_plans=(), keyswitches=None):
     """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
     root = Path(root)
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -582,6 +592,11 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
                      stat_index_sha256=_sha(index), **derived)
             if bootstrap_plans:
                 m['bootstrap'] = _bootstrap_record(fn, bootstrap_plans)
+            if keyswitches is not None:
+                require(bool(keyswitches.sites) == bool(derived['evks']), 'KeySwitch plan/EVK presence mismatch')
+                if keyswitches.sites:
+                    m['keyswitch'] = keyswitches.manifest()
+                    attrs[KS_BINDING] = attr(_sha(canonical_json(m['keyswitch'])))
             _check_metadata(m)
             attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
             with (dest / _PROGRAM).open('wb') as f:

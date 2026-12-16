@@ -26,6 +26,7 @@ from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFA
                                 NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
 from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
                            _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
+from ._native_keyswitch_plan import plan_keyswitches, source_anchors
 from ._native_mlir import info, unpack
 from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
 from ._native_templates import finish_templates
@@ -40,7 +41,7 @@ def _run(module, pipeline):
 
 
 def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
-                       bootstrap_profile=None, profile=Profile(), raw_sources=None):
+                       bootstrap_profile=None, profile=Profile(), raw_sources=None, keyswitches=None):
     """Convert frozen native FHE ports, then instantiate any checked RNS templates."""
     with module.context:
         attrs = module.operation.attributes
@@ -49,14 +50,21 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
         # Rational basis hops are valid mathematical FHE/RNS IR, but M0 has
         # execution kernels only for one- and two-prime drops. Never silently
         # publish a projection for a transition which introduces a prime.
-        for view in _function(module, custom_calls, bootstrap_profile).regions[0].blocks[0].operations:
+        block = _function(module, custom_calls, bootstrap_profile).regions[0].blocks[0]
+        for view in block.operations:
             op = view.operation
             if op.name == 'fhe.rescale_next':
                 src = set(context.basis_at_level[info(op.operands[0].type)['level']])
                 dst = set(context.basis_at_level[info(op.result.type)['level']])
                 require(dst < src and len(src - dst) in (1, 2), 'rational/unsupported rescale is not enabled')
+        actual = plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile)
+        if keyswitches is None:  # Direct low-level conversion, without compile_stage1.
+            keyswitches = actual
+        require(actual == keyswitches, 'KeySwitch plan mismatch before conversion')
+        keyswitches.annotate(module, block, context)
         _run(module, 'hefra-convert-fhe-to-rns')
-        return finish_templates(module, context, custom_calls, bootstrap_profile=bootstrap_profile,
+        keyswitches.converted(module)
+        return finish_templates(module, context, custom_calls, keyswitches=keyswitches, bootstrap_profile=bootstrap_profile,
                                 profile=profile, raw_sources=raw_sources)
 
 
@@ -99,37 +107,48 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
-def _select_bootstrap(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research):
-    """Trial on the entire program, not just the first matching boundary."""
-    source = BytesIO()
-    module.operation.write_bytecode(source)
+def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research):
+    """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
+    snapshot = None
+    if candidates[0] is not None or len(contexts) > 1:
+        source = BytesIO()
+        module.operation.write_bytecode(source)
+        snapshot = source.getvalue()
     failures = []
-    for ctx in contexts:
+    for index, ctx in enumerate(contexts):
         ctx.security_check()
         for proposal in candidates:
             choices = ()
             try:
-                contract = proposal.contract(ctx)
+                contract = proposal.contract(ctx) if proposal else None
                 for _ in range(128):
-                    scratch = ir.Module.parse(source.getvalue())
+                    scratch = ir.Module.parse(snapshot) if snapshot is not None else module
                     sources = dict(raw)
-                    trial = BootstrapTrial(contract, choices)
+                    trial = BootstrapTrial(contract, choices) if contract else None
                     try:
                         fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
                                                  allow_research=allow_research, bootstrap_profile=trial)
-                        bindings = BootstrapBindings(tuple(trial.plans))
-                        block = _function(scratch, calls, bindings).regions[0].blocks[0]
-                        bindings = replace(bindings, input_digest=bindings.origins(block))
-                        verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
-                                                   raw_sources=sources, allow_research=allow_research, recipes=recipes,
-                                                   bootstrap_profile=bindings, warn=False)
-                        return ctx, scratch, sources, bindings
+                        bindings = None
+                        if trial:
+                            bindings = BootstrapBindings(tuple(trial.plans))
+                            block = _function(scratch, calls, bindings).regions[0].blocks[0]
+                            bindings = replace(bindings, input_digest=bindings.origins(block))
+                        switches = plan_keyswitches(scratch, ctx, calls, bindings, profile)
+                        if trial:
+                            verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
+                                                       raw_sources=sources, allow_research=allow_research, recipes=recipes,
+                                                       bootstrap_profile=bindings, keyswitches=switches, warn=False)
+                        return ctx, scratch, sources, bindings, switches
                     except PlanningUnsat:
-                        choices = trial.next_choices()
+                        choices = trial.next_choices() if trial else None
                         if choices is None:
                             raise
                 raise Stage1Error('bootstrap automatic target search limit reached; specify target_level')
             except PlanningUnsat as exc:
+                if proposal is None:
+                    if index+1 == len(contexts):
+                        raise
+                    continue
                 failures.append(f'{ctx.context_id[:12]} / {proposal.strategy}: {exc}')
     raise PlanningUnsat('UNSAT: no feasible bootstrap plan: ' + '; '.join(failures))
 
@@ -143,6 +162,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     must be on the same filesystem for zero-payload-read publication.
     Bootstrap requires either a test-only BootstrapProfile or an ordered
     bootstrap_passes candidate list. External strategies require allow_research.
+    KeySwitch uses the selected context's fixed scheme; its per-site plans
+    are frozen before lowering and checked on every artifact reload.
     """
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
@@ -215,63 +236,58 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
             implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count else None
             candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
-            bindings, plans, search = None, [], contexts
+            ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
+                                                                recipes, custom_calls, allow_research)
+            # Planning replaces the original function, possibly the entire module.
+            block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+            plans = []
             passes = [dict(name=p, options={}) for p in extra_passes]
-            if boot_count:
-                ctx, module, raw, bindings = _select_bootstrap(module, raw, contexts, candidates, profile, bounds,
-                                                              recipes, custom_calls, allow_research)
-                # The original block belongs to the discarded source module.
-                block = _function(module, custom_calls, bindings).regions[0].blocks[0]
-                search = (ctx,)
+            if bindings:
                 plans = [p.manifest() for p in bindings.plans]
                 fingerprints.extend(p.contract.profile.fingerprint() for p in bindings.plans)
                 passes.insert(0, dict(name='bootstrap-search-v1', options=dict(
                     candidates=[asdict(c) for c in candidates], plans=plans)))
-            for i, ctx in enumerate(search):
-                ctx.security_check()
-                inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
-                records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
-                           dict(error=b.error) for b in inputs.values()]
-                key, dest = None, root
-                if cache_dir is not None:
-                    key = stage1_key(source_ir=normalized, raw_weights=weights,
-                                     input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
-                                     output_budget=profile.manifest(), orchestration_contract=host,
-                                     parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
-                                     basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
-                                     rel_tol=profile.rel_tol, rn64_version='1', planning_version='native-v1', analysis_version='native-v1',
-                                     encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
-                                     custom_calls=[rec['fingerprint'] for rec in contracts],
-                                     passes=passes, extensions=extensions, hefra_build_id=build)
-                    dest = cache_dir/'stage1'/key
-                    if dest.exists():
-                        cached = verify_rns_artifact(dest, allow_research=allow_research)
-                        require(cached.manifest['cache_key'] == key and
-                                canonical_json(cached.manifest.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
-                                'cached artifact key mismatch')
-                        return _publish(cached, root, allow_research, hit=True)
-                if bindings is not None:
-                    break
-                try:
-                    fhe_level_and_scale_plan(module, ctx, profile, custom_calls=custom_calls, raw_sources=raw,
-                                             allow_research=allow_research)
-                except PlanningUnsat:
-                    if i+1 < len(search):
-                        continue
-                    raise
-                break
-            for pipeline in extra_passes:
-                _run(module, pipeline)
+            inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
+            records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
+                       dict(error=b.error) for b in inputs.values()]
+            if extra_passes:
+                anchors = source_anchors(block, ctx)
+                for pipeline in extra_passes:
+                    _run(module, pipeline)
+                block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+                require(anchors == source_anchors(block, ctx), 'KeySwitch or private call input SSA changed')
+                switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile))
+            key, dest = None, root
+            if cache_dir is not None:
+                passes.append(dict(name='keyswitch-fixed-v1', options=dict(plan=switches.manifest())))
+                key = stage1_key(source_ir=normalized, raw_weights=weights,
+                                 input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
+                                 output_budget=profile.manifest(), orchestration_contract=host,
+                                 parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
+                                 basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
+                                 rel_tol=profile.rel_tol, rn64_version='1', planning_version='native-v1', analysis_version='native-v1',
+                                 encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
+                                 custom_calls=[rec['fingerprint'] for rec in contracts],
+                                 passes=passes, extensions=extensions, hefra_build_id=build)
+                dest = cache_dir/'stage1'/key
+                if dest.exists():
+                    cached = verify_rns_artifact(dest, allow_research=allow_research)
+                    require(cached.manifest['cache_key'] == key and
+                            canonical_json(cached.manifest.get('keyswitch')) == canonical_json(switches.manifest()) and
+                            canonical_json(cached.manifest.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
+                            'cached artifact key mismatch')
+                    return _publish(cached, root, allow_research, hit=True)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes,
-                                                  bootstrap_profile=bindings)
+                                                  bootstrap_profile=bindings, keyswitches=switches)
             convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
-                               bootstrap_profile=bindings, profile=profile, raw_sources=raw)
+                               bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches)
             try:
                 result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
                                                    raw_sources=raw, staged=store, input_names=names, input_records=records,
                                                    recipes=fingerprints, custom_contracts=contracts, host_pipeline=host,
-                                                   allow_research=allow_research, cache_key=key, bootstrap_plans=plans)
+                                                   allow_research=allow_research, cache_key=key, bootstrap_plans=plans,
+                                                   keyswitches=switches)
             except OSError:
                 if cache_dir is None or not dest.is_dir():
                     raise

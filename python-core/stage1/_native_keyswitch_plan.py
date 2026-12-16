@@ -1,0 +1,152 @@
+"""Collect actual CKKS switches, including private bodies, before conversion."""
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+
+from ..mlir import ir
+from ._native_bootstrap import BootstrapSite
+from ._native_data import require
+from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element
+from ._native_mlir import attr, info, unpack
+
+KS_BINDING = 'hefra.keyswitch_plan_sha256'
+_MARKER = 'hefra.keyswitch_planned'
+_PLAN = 'hefra.keyswitch'
+_KINDS = {'fhe.rotate': 'rot', 'fhe.conjugate': 'conj', 'fhe.relin': 'relin'}
+
+
+def primitive(op, ctx):
+    kind = _KINDS.get(op.name)
+    if kind is not None:
+        g = galois_element(ctx, kind, unpack(op.attributes['step']) if kind == 'rot' else None)
+        if g != 1:
+            return kind, g
+
+
+@dataclass(frozen=True)
+class KeySwitchBindings:
+    scheme: KeySwitchScheme | None
+    sites: tuple[KeySwitchPlan, ...]
+    inner_sites: tuple[int, ...]
+
+    def manifest(self):
+        if self.sites:
+            return dict(version=1, scheme=asdict(self.scheme), sites=[asdict(p) for p in self.sites],
+                        inner_sites=self.inner_sites)
+
+    def renumber(self, actual):
+        """Only after checking stable producer anchors across extra_passes."""
+        require(len(self.sites) == len(actual.sites), 'KeySwitch count changed after planning')
+        sites = tuple(replace(old, requirement=replace(old.requirement, source_value_id=new.requirement.source_value_id))
+                      for old, new in zip(self.sites, actual.sites, strict=True))
+        require(replace(self, sites=sites) == actual, 'KeySwitch plan changed after planning')
+        return actual
+
+    def annotate(self, module, block, ctx, scope=None):
+        """Attach temporary, checked inputs to the actual native conversion patterns."""
+        sites = (p for p in self.sites if p.requirement.scope == scope and p.requirement.contract_id is None)
+        attrs = module.operation.attributes
+        require(_MARKER not in attrs and KS_BINDING not in attrs, 'unexpected KeySwitch module binding')
+        attrs[_MARKER] = attr(True)
+        for view in block.operations:
+            op = view.operation
+            require(_PLAN not in op.attributes, 'unexpected KeySwitch operation binding')
+            if primitive(op, ctx):
+                site = next(sites, None)
+                require(site is not None, 'missing KeySwitch plan')
+                op.attributes[_PLAN] = attr(site.lowering(self.scheme))
+        require(next(sites, None) is None, 'unused KeySwitch plan')
+
+    @staticmethod
+    def converted(module):
+        del module.operation.attributes[_MARKER]
+
+
+def source_anchors(block, ctx):
+    """Track producers across unrelated FHE rewrites without retaining invalid MLIR handles.
+
+    E.g. folding two negations renumbers every subsequent ct_pack but not
+    the square feeding a relin. Bootstrap bodies are already immutable.
+    """
+    values = {v: ('arg', i) for i, v in enumerate(block.arguments)}
+    counts, sources = Counter(), []
+    for view in block.operations:
+        op = view.operation
+        if primitive(op, ctx) or op.name in ('func.call', 'fhe.custom_call'):
+            sources.append(tuple(values[v] for v in op.operands))
+        counts[op.name] += 1
+        for i, v in enumerate(op.results):
+            values[v] = (op.name, counts[op.name], i)
+    return sources
+
+
+def plan_keyswitches(module, ctx, calls, bootstrap, profile):
+    """Number CT definitions in *inlined* order, independent of MLIR names.
+
+    A lift defines one CT. A private return aliases its returned SSA value;
+    template internals count only ct_pack, not polynomial temporary results.
+    No SSA handles escape this walk, including those in frozen bytecode.
+    """
+    from ._native_templates import function_layout
+    fn, declarations = function_layout(module, calls, bootstrap)
+    requests, inner = [], []
+    count = 0
+
+    def fresh():
+        nonlocal count
+        count += 1
+        return count-1
+
+    def walk(block, scope=None):
+        values = {}
+
+        def define(v):
+            if (info(v.type) or {}).get('kind') == 'fhe.ct':
+                values[v] = fresh()
+
+        def request(x, kind, g, contract=None, port=None):
+            t = info(x.type)
+            site = len(requests)
+            requests.append(KeySwitchRequirement(site, values[x], kind, t['keyset'], t['keyset'], g,
+                                                 ctx.basis_at_level[t['level']], scope, contract, port))
+            return site
+
+        for v in block.arguments:
+            define(v)
+        for view in block.operations:
+            op = view.operation
+            key = primitive(op, ctx)
+            if key:
+                inner.append(request(op.operands[0], *key))
+            elif op.name in ('func.call', 'fhe.custom_call'):
+                symbol = unpack(op.attributes['callee'])
+                call = declarations[symbol][1] if op.name == 'func.call' else calls.resolve(symbol)
+                if isinstance(call, BootstrapSite):
+                    if call.plan is not None:
+                        body = ir.Module.parse(call.plan.body)
+                    else:  # Low-level profile API without a frozen strategy.
+                        body, _ = call.body(ctx, profile, info(op.operands[0].type))
+                    values[op.result] = walk(body.body.operations[0].regions[0].blocks[0], symbol)
+                    continue
+                c = call.contract
+                keys = [request(op.operands[e.input_index], e.kind, galois_element(ctx, e.kind, e.step),
+                                c.semantic_id, i) for i, e in enumerate(c.required_evks)]
+                if call.route == 'A':
+                    inputs = len(op.operands)
+                    ids = [values.get(v) for v in op.operands] + [None]*len(keys)
+                    for step in call.template.steps:
+                        if step.op == 'key_switch_inner':
+                            slot = step.operands[-1]-inputs
+                            require(0 <= slot < len(keys), 'template switch needs a declared EVK')
+                            inner.append(keys[slot])
+                        ids.extend(fresh() if step.op == 'ct_pack' else None for _ in step.results)
+                    for v, i in zip(op.results, call.template.returns, strict=True):
+                        values[v] = ids[i]
+                    continue
+            elif op.name == 'func.return':
+                return values.get(op.operands[0])
+            for v in op.results:
+                define(v)
+
+    walk(fn.regions[0].blocks[0])
+    scheme = KeySwitchScheme.fixed(ctx) if requests else None
+    return KeySwitchBindings(scheme, tuple(scheme.bind(r) for r in requests), tuple(inner))

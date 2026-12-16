@@ -162,12 +162,14 @@ class BootstrapSite:
         block = module.body.operations[0].regions[0].blocks[0]
         return block.operations[-1].operands[0].type
 
-    def inline(self, op, ctx, numeric, sources):
+    def inline(self, op, ctx, numeric, sources, keyswitches):
         require(sources is not None and len(op.operands) == len(op.results) == 1,
                 'bootstrap lowering requires one ciphertext and a plaintext source table')
         x = op.operands[0]
         module, literals = self.body(ctx, numeric, info(x.type) or {})
+        keyswitches.annotate(module, module.body.operations[0].regions[0].blocks[0], ctx, unpack(op.attributes['callee']))
         passmanager.PassManager.parse('builtin.module(hefra-convert-fhe-to-rns)').run(module.operation)
+        keyswitches.converted(module)
         block = module.body.operations[0].regions[0].blocks[0]
         *body, ret = [v.operation for v in block.operations]
         y, = ret.operands
