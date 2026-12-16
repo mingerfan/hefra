@@ -99,7 +99,7 @@ class BootstrapPlan:
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
         port = info(x.type)
         internal = contract.internal_profile(numeric)
-        module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port)
+        module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
         signature = dict(module.body.operations[0].attributes.items())
         ideal = _inspect(module, ctx)[0]
         contract.rewrite(module)
@@ -117,7 +117,7 @@ class BootstrapPlan:
 
     def materialize(self, port, ctx, numeric):
         from ._native_analysis import _hard_gate
-        self.contract.profile.check(ctx, port, self.target)
+        self.contract.profile.check(ctx, port, self.target, self.contract.lift)
         require(ctx.context_id == self.context_id and port['keyset'] == self.keyset and
                 scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
         module = ir.Module.parse(self.body)
@@ -168,7 +168,7 @@ class BootstrapTrial:
         if requested is None:
             # A mismatch in the input scale or prime family cannot be fixed
             # by changing this site's output projection.
-            c.profile.check(builder.ctx, info(x.type), c.max_target)
+            c.profile.check(builder.ctx, info(x.type), c.max_target, c.lift)
             i = len(self.automatic)
             requested = self.choices[i] if i < len(self.choices) else c.max_target
             self.automatic.append(requested)

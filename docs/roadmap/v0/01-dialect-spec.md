@@ -59,6 +59,7 @@
 | `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 按次数升序给出非空有限 `f64` 系数，直接求 $\sum_i c_i T_i(x)$ 或 $\sum_i c_i x^i$。`domain` 为有限严格递增的区间标注，不隐式换元或裁剪输入 |
 | `fhe.nonlinear` | `(%x: !fhe.ct) {fn: StringAttr, profile: StringAttr, params: DictionaryAttr?, domain: [f64, f64]?} -> !fhe.ct` | **唯一规范非线性原语**（统一取代硬编码 `relu/gelu/exp/inv_sqrt`，Python DSL 仍保留 `fhe.relu(x)` 等语法糖；`fn` 标识数学目标，`profile` 绑定不可变注册配方，Pass 1.1 可展开为多段 `poly_eval` + 受检基础 `fhe` 算术子图并保留区间/误差分析记录，未知配方或未展开即拒编） |
 | `fhe.relin` | `(%in: !fhe.ct) -> !fhe.ct` | 重线性化（`ncomp: 3 -> 2`，`s² → s`） |
+| `fhe.key_switch` | `(%in: !fhe.ct) {destination: FlatSymbolRefAttr} -> !fhe.ct` | [B4.6.3](../boot/B4.6.3-sse.md) 内部受检的跨 keyset 切换，源与目标必须不同，保持 ctx、两分量、具体层及 scale bits。仅允许封闭的 SSE 路径，不是公开 DSL |
 | `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
 | `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 零计算基投影（`level` 下降，`scale` 不变；**仅当 $B_{\text{target}} \subset B_\ell$ 为真子集时合法**，非嵌套基禁止直接 drop） |
 | `fhe.reinterpret_scale` | `(%in: !fhe.ct) {target_scale: f64} -> !fhe.ct` | **规划器专用零开销 SSA 元数据视图**：同 `ctx/keyset/level/ncomp` 下仅把该次使用的 `scale` 重解释为正有限 `target_scale`（不改底层 RNS 余数、零设备指令、零层数消耗、不影响原值与其他消费者）；仅允许由受检 Stage 1 规划 Pass 在微小相对差距内按 `rel_tol` 生成，并在误差分析中显式记账 |
@@ -85,7 +86,7 @@
 | `!rns.poly` | **`!rns.poly<ctx=@ctx0, basis=#rns.basis<B(11)>, domain=ntt\|coeff>`** | **极简 3 字段**：NTT 序与 canonical `[0, m)` 由 `ctx` 固定，物理存储位宽（`u32/u64`）归 Stage 2 表示层，不塞进 `!rns.poly` 避免组合爆炸 |
 | `!rns.ct` | `!rns.ct<ctx=@ctx0, keyset=@ks, basis=#rns.basis<Q[0..11]>, ncomp=2, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 密文（带正有限 `f64` `scale`，比特级精确匹配） |
 | `!rns.pt` | `!rns.pt<ctx=@ctx0, basis=#rns.basis<Q[0..11]>, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 明文（带正有限 `f64` `scale`） |
-| `!rns.evk` | `!rns.evk<ctx=@ctx0, keyset=@ks, kind=relin\|rot\|conj, galois_elt=5?, src="s", dst="inv_sigma_s", basis=#rns.basis<QP[0..11]>, active_digits=[0,1,2,3]>` | 评估密钥显式句柄：明确源/目标密钥表达式、方向、存活基与活动 digit 列表 |
+| `!rns.evk` | `!rns.evk<ctx=@ctx0, keyset=@ks, kind=relin\|rot\|conj\|cross, galois_elt=5?, src="s", dst="inv_sigma_s", basis=#rns.basis<QP[0..11]>, active_digits=[0,1,2,3]>` | 评估密钥显式句柄：明确源/目标密钥表达式、方向、存活基与活动 digit 列表。`cross` 时 `src` 等于源 `keyset` 名、`dst` 为不同目标名，无 Galois 元 |
 
 ### 3.2 核心 Ops（按精确整数语义定义）
 

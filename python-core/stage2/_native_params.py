@@ -332,11 +332,15 @@ class ParamPlanner:
         key = self._keyset.get(name)
         if not isinstance(key, str) or len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
             raise ValueError(f'{name}: supply the immutable EVK content SHA-256 in evk_content_ids')
-        direction = {('s^2', 's'): 's2-to-s', ('s', 'inv_sigma_s'): 's-to-inv_sigma_s'}[ty['src'], ty['dst']]
+        if ty['evk_kind'] == 'cross':
+            direction = 'cross'
+            keyset = sha256(canonical_json(['hefra:wire-cross:v1', ty['src'], ty['dst']])).hexdigest()
+        else:
+            direction = {('s^2', 's'): 's2-to-s', ('s', 'inv_sigma_s'): 's-to-inv_sigma_s'}[ty['src'], ty['dst']]
+            keyset = ty['keyset']
         # Stage 1 logical names may contain '@' or exceed the wire's 255-char
         # name limit. Bind such keysets by digest instead of sanitizing them
         # lossily. The exact logical identity is still present in evk and key.
-        keyset = ty['keyset']
         if '@' in keyset or len(keyset) > 255:
             keyset = sha256(canonical_json(['hefra:wire-keyset:v1', keyset])).hexdigest()
         desc = dict(context_id=self.ctx.context_id, keyset_id=keyset, gadget=gadget,

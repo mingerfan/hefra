@@ -170,6 +170,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     The default is the original fixed KeySwitch with full EVKs. Select
     evk_storage='compact' for lossless source projection, or give an ordered
     keyswitch_passes list (compact by default) to plan a scheme at each site.
+    A research SSE template pins both cross-key sites and requires compact
+    storage even with the default same-key strategy.
     """
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
@@ -246,6 +248,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
                                                                 recipes, custom_calls, allow_research,
                                                                 ks_passes, implementation)
+            if bindings and any(p.contract.lift for p in bindings.plans):
+                require(evk_storage != 'full', 'SSE requires compact EVK storage')
+                storage = 'compact'
             # Planning replaces the original function, possibly the entire module.
             block = _function(module, custom_calls, bindings).regions[0].blocks[0]
             plans = []

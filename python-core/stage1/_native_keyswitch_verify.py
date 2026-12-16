@@ -6,7 +6,7 @@ from ..mlir import ir
 from ._native_contracts import CustomContract
 from ._native_data import require
 from ._native_keyswitch_scheme import KeySwitchRequirement, KeySwitchScheme, galois_element, variant
-from ._native_keyswitch_strategy import Selection, scheme_table
+from ._native_keyswitch_strategy import Selection, check_site, scheme_table
 from ._native_mlir import unpack
 
 
@@ -30,7 +30,7 @@ def _primitive(ops, pos, source, ports, digits, req):
             part(inv.operands[0], 2 if relin else 1), 'KeySwitch source SSA mismatch')
     # Before Stage 2 CSE each primitive is a contiguous pair of projections,
     # additions and optional automorphisms, followed by the aggregate port.
-    require(pos + (9 if relin else 10) < len(ops), 'truncated KeySwitch projection')
+    require(pos + (9 if relin else 8 if req.kind == 'cross' else 10) < len(ops), 'truncated KeySwitch projection')
 
     def take(name, *xs):
         nonlocal pos
@@ -44,12 +44,12 @@ def _primitive(ops, pos, source, ports, digits, req):
         add = ops[pos+1]
         require(add.name == 'rns.poly_add' and part(add.operands[0], i), 'KeySwitch residual source mismatch')
         u[i] = take('poly_add', add.operands[0], u[i])
-    if not relin:
+    if req.kind in ('rot', 'conj'):
         for i in range(2):
             u[i] = take('automorphism', u[i])
             require(unpack(ops[pos].attributes['galois_elt']) == req.galois_elt, 'KeySwitch Galois mismatch')
     y = take('ct_pack', *u)
-    require(ports[y] == dict(ports[source], ncomp=2), 'KeySwitch changed output port')
+    require(ports[y] == dict(ports[source], ncomp=2, keyset=req.destination_keyset), 'KeySwitch changed output port')
 
 
 def _choices(record, fixed, manifest, allow_research):
@@ -64,7 +64,7 @@ def _choices(record, fixed, manifest, allow_research):
             'invalid KeySwitch scheme table')
     pairs = tuple((s['p_count'], s['digit_width']) for s in record['schemes'])
     selection = Selection(record['strategy'], record['implementation_sha256'], pairs)
-    selection.validate(fixed, allow_research)
+    selection.validate(fixed, allow_research, include_lift=any(k['kind'] == 'cross' for k in manifest['evks']))
     require(canonical_json(record['schemes']) == canonical_json(scheme_table(fixed, selection)),
             'invalid KeySwitch scheme table or identifier')
     if any(width for _, width in pairs):
@@ -76,7 +76,8 @@ def _choices(record, fixed, manifest, allow_research):
 
 def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research):
     record = manifest['keyswitch']
-    schemes = _choices(record, KeySwitchScheme.fixed(ctx), manifest, allow_research)
+    fixed = KeySwitchScheme.fixed(ctx)
+    schemes = _choices(record, fixed, manifest, allow_research)
     sites, inner = record['sites'], record['inner_sites']
     require(type(sites) is list and sites and type(inner) is list and
             all(type(i) is int and 0 <= i < len(sites) for i in inner), 'invalid KeySwitch site mapping')
@@ -94,6 +95,7 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
                 'invalid KeySwitch site or source')
         t = ports[cts[j]]
         scheme, width = schemes[site['scheme_id']]
+        check_site(record.get('strategy'), req, (len(scheme.ordered_P), width), fixed)
         require(req.source_keyset == t['keyset'] and req.working_basis == tuple(t['basis']) and
                 canonical_json(site) == canonical_json(asdict(scheme.bind(req, width))), 'KeySwitch plan mismatch')
         if req.contract_id is None:
@@ -128,7 +130,10 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
             i = inner[n]
             n += 1
             req, source, key = expected[i]
-            require(key == signature(op.operands[-1]) and req.scope == scopes.get(op), 'KeySwitch site binding mismatch')
+            evk = ports[op.operands[-1]]
+            require(key == signature(op.operands[-1]) and req.scope == scopes.get(op) and
+                    evk['evk_kind'] == req.kind and evk['keyset'] == req.source_keyset and
+                    (req.kind != 'cross' or evk['dst'] == req.destination_keyset), 'KeySwitch site binding mismatch')
             if req.contract_id is None:
                 used.append(i)
                 _primitive(ops, pos, source, ports, digits, req)

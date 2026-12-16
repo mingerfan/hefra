@@ -6,7 +6,7 @@ from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
 from ._native_data import require
 from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element, variant
-from ._native_keyswitch_strategy import Selection, scheme_table, select
+from ._native_keyswitch_strategy import FIXED, Selection, check_site, scheme_table, select
 from ._native_mlir import attr, info, unpack
 
 KS_BINDING = 'hefra.keyswitch_plan_sha256'
@@ -58,7 +58,8 @@ class KeySwitchBindings:
 
     def annotate(self, module, block, ctx, scope=None):
         """Attach temporary, checked inputs to the actual native conversion patterns."""
-        sites = (p for p in self.sites if p.requirement.scope == scope and p.requirement.contract_id is None)
+        sites = (p for p in self.sites if p.requirement.scope == scope and p.requirement.contract_id is None
+                 and p.requirement.kind != 'cross')
         attrs = module.operation.attributes
         require(_MARKER not in attrs and KS_BINDING not in attrs, 'unexpected KeySwitch module binding')
         attrs[_MARKER] = attr(True)
@@ -98,7 +99,8 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                      replay=None, allow_research=False):
     """Number CT definitions in *inlined* order, independent of MLIR names.
 
-    A lift defines one CT. A private return aliases its returned SSA value;
+    A direct lift defines one CT; a closed SSE lift defines three.
+    A private return aliases its returned SSA value;
     template internals count only ct_pack, not polynomial temporary results.
     No SSA handles escape this walk, including those in frozen bytecode.
     """
@@ -138,6 +140,14 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                 call = declarations[symbol][1] if op.name == 'func.call' else calls.resolve(symbol)
                 if isinstance(call, BootstrapSite):
                     if call.plan is not None:
+                        lift = call.plan.contract.lift
+                        if lift:
+                            require(info(op.operands[0].type)['keyset'] == 'ks0', 'SSE requires main keyset ks0')
+                            fresh()  # switched Q2 CT; the body argument will number the exit CT
+                            raised = fresh()
+                            first = len(requests)
+                            requests.extend(lift.requests(ctx, symbol, first, values[op.operands[0]], raised))
+                            inner.extend((first, first+1))
                         body = ir.Module.parse(call.plan.body)
                     else:  # Low-level profile API without a frozen strategy.
                         body, _ = call.body(ctx, profile, info(op.operands[0].type))
@@ -164,16 +174,28 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                 define(v)
 
     walk(fn.regions[0].blocks[0])
+    return bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research)
+
+
+def bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research):
+    lift = any(r.kind == 'cross' for r in requests)
+    if lift:
+        require(allow_research is True, 'SSE requires research opt-in')
+        if not passes and replay is None:
+            passes = (FIXED,)
     scheme = KeySwitchScheme.fixed(ctx) if requests else None
     selection = replay.selection if replay is not None else None
     if passes and requests:
         require(replay is None, 'KeySwitch replay must not run a pass')
         selection = select(ctx.N, scheme, requests, passes, implementation)
     if selection is None:
+        require(not lift, 'missing pinned SSE schemes')
         sites = tuple(scheme.bind(r) for r in requests)
     else:
         require(scheme and len(selection.choices) == len(requests), 'KeySwitch count changed after planning')
-        selection.validate(scheme, allow_research)
+        selection.validate(scheme, allow_research, include_lift=lift)
+        for r, pair in zip(requests, selection.choices, strict=True):
+            check_site(selection.strategy, r, pair, scheme)
         sites = tuple(variant(scheme, count, width).bind(r, width)
                       for r, (count, width) in zip(requests, selection.choices, strict=True))
     return KeySwitchBindings(scheme, sites, tuple(inner), selection)

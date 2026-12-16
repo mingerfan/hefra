@@ -74,6 +74,7 @@
 6. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
 7. **[固定 KeySwitch 规划](../boot/B4.6.1-keyswitch.md)**：在每次完整候选中，从应用、冻结的 Bootstrap FHE 子图及自定义契约收集真实需求。用 Context 的完整存储 Q、P、原始 digit 分区和 gadget 冻结方案及逐站点活动投影，不将密钥去重数当作切换次数。Gate 1A 重放 SSA；受检的原生转换使用临时 `hefra.keyswitch`，不改变外部 level 或 scale。Stage 1 缓存绑定实际计划；含密钥的新 `compile_stage1` 工件以可选 `keyswitch` 与模块 `hefra.keyswitch_plan_sha256` 双向绑定，Gate 1B 独立检查来源、切换方向、两路 ModDown 和输出。旧 v1 工件沿用原有校验。
 8. **[紧凑源与多方案 KeySwitch](../boot/B4.6.2-keyswitch.md)**：上述为默认方案。显式 `evk_storage='compact'` 可按同一把密钥全部工作基的有序并集缩小源，保留原始行号。显式 `keyswitch_passes` 在全图候选内选择并冻结方案，变化方案仅允许有序 P 前缀和受检全局分区，要求独立生成、研究授权和两种 `Unknown`。`keyswitch.version=2` 记录策略、实现指纹和逐站点 Scheme；`rns.mod_up` 的 `hefra.digit_width` 只对变体出现，不能被忽略或跨分区 CSE。
+9. **[跨 keyset 与稀疏升基](../boot/B4.6.3-sse.md)**：研究模板把 `ks0 → temporary @ Q2/P2`、两分量联合居中 `mod_raise`、`temporary → ks0 @ Qtop/full P` 作为不可拆分的受检区域。两端站点与应用一起冻结；入口只有宽 2 的单活动行，出口只有原分区。两端都对 `c₁` 切换，合并 `(c₀+v₀, v₁)`，不执行自同构。Gate 1B 禁止内部密文及裸多项式外泄。执行端只消费普通 RNS 下降结果。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：

@@ -6,6 +6,7 @@ from ..mlir import ir, passmanager
 from ._native_bootstrap import BootstrapProfile
 from ._native_data import Stage1Error, feasible, require
 from ._native_mlir import attr, unpack
+from ._native_sse import SparseLift
 from .nonlinear import digest
 
 _PHASE = 'hefra.bootstrap_phase'
@@ -48,7 +49,8 @@ class BootstrapProposal:
         name = check_strategy(self.strategy, True)
         require(type(self.implementation_sha256) is str and re.fullmatch('[0-9a-f]{64}', self.implementation_sha256) and
                 type(self.version) is int and self.version == 1 and type(self.legacy) is bool and
-                self.template in ('dense', 'radix2') and type(self.max_abs_input) in (int, float) and
+                self.template in ('dense', 'radix2', 'sse_dense', 'sse_radix2') and
+                type(self.max_abs_input) in (int, float) and
                 0 < self.max_abs_input <= 1 and type(self.input_level) is int and 0 <= self.input_level < 2**31 and
                 (name not in _BUILTINS or name == 'hefra-bootstrap-'+self.template) and
                 (not self.legacy or self.strategy in _BUILTINS and not self.input_level),
@@ -64,13 +66,18 @@ class BootstrapProposal:
         return cls(text, implementation_sha256=implementation, **fields)
 
     def contract(self, ctx):
-        sizes = (8, 16) if self.template == 'dense' else (8, 16, 1024, 4096)
+        transform = self.template.removeprefix('sse_')
+        sizes = (8, 16) if transform == 'dense' else (8, 16, 1024, 4096)
         feasible(ctx.N in sizes, 'unsupported full-slot bootstrap size for this template')
-        bp = BootstrapProfile(ctx.N//2, transform=self.template, max_abs_input=self.max_abs_input)
+        lift = None
+        if transform != self.template:
+            lift = SparseLift(min(32, ctx.N//2))
+            lift.check(ctx)
+        bp = BootstrapProfile(ctx.N//2, transform=transform, max_abs_input=self.max_abs_input)
         maximum = len(ctx.basis_at_level)-1-bp.depth
         feasible(self.input_level < len(ctx.basis_at_level), 'bootstrap input level outside catalogue')
         feasible(maximum >= 1, 'bootstrap target_level exceeds available working depth')
-        return BootstrapContract(self, bp, maximum)
+        return BootstrapContract(self, bp, maximum, lift)
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,7 @@ class BootstrapContract:
     proposal: BootstrapProposal
     profile: BootstrapProfile
     max_target: int
+    lift: SparseLift | None = None
 
     def internal_profile(self, numeric):
         if self.proposal.legacy or self.profile.transform == 'dense':

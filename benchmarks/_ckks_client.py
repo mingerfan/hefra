@@ -91,6 +91,32 @@ def _ternary(label, n):
     return array('q', array('b', raw))
 
 
+def _sparse_weight(keyset, n):
+    match = type(keyset) is str and re.fullmatch(r'boot_sparse_h(2|4|8|16|32|48|64)', keyset)
+    if not match or (h := int(match[1])) > n or (h < 32 and n >= 1024):
+        raise ValueError(f'invalid sparse EVK keyset {keyset!r} for N={n}')
+    return h
+
+
+def _sparse(label, n, h):
+    # N is a power of two. Reject repeats, assigning an independent sign to
+    # each accepted index; positions and signs never consume the same tape.
+    signs = shake_256(f'{label}:signs'.encode('ascii')).digest(h)
+    coeff = [0] * n
+    used = block = 0
+    while used < h:
+        raw = shake_256(f'{label}:support:{block}'.encode('ascii')).digest(4*h)
+        for word in memoryview(raw).cast('I'):
+            i = word & (n - 1)
+            if not coeff[i]:
+                coeff[i] = 2 * (signs[used] & 1) - 1
+                used += 1
+                if used == h:
+                    break
+        block += 1
+    return tuple(coeff)
+
+
 def _uniform(basis, label):
     # Each limb gets its own stream of little-endian u64s. Reject the partial
     # final interval BEFORE native mod reduction (no modulo bias). Benchmark
@@ -186,6 +212,15 @@ class _Storage(NamedTuple):
     changed: bool = False
 
 
+class _Key(NamedTuple):
+    kind: str
+    g: Optional[int]
+    storage: _Storage
+    # All legacy keyset aliases use the original main-secret fixture.
+    src: str = 'ks0'
+    dst: str = 'ks0'
+
+
 def _ints(values):
     if type(values) is not list or not values or not all(type(x) is int for x in values):
         raise ValueError('expected a nonempty integer list in EVK record')
@@ -231,6 +266,22 @@ class CkksClient:
         self._rt = None
         self._bases = {}
         self._scaled_sources = {}
+        self._sparse_secrets = {}
+
+    def secret_coefficients(self, keyset='ks0'):
+        """Offline diagnostics only: the immutable signed benchmark secret."""
+        if keyset == 'ks0':
+            return self.sk
+        h = _sparse_weight(keyset, self.N)
+        if keyset not in self._sparse_secrets:
+            label = f'hefra:ckks:sk:sparse:v1:{self.seed}:{self.N}:{keyset}'
+            self._sparse_secrets[keyset] = _sparse(label, self.N, h)
+        return self._sparse_secrets[keyset]
+
+    def _secret_ntt(self, basis, keyset):
+        if keyset == 'ks0':
+            return basis.s_ntt
+        return basis.op(COEFF_TO_NTT, array('q', self.secret_coefficients(keyset)))
 
     def _runtime(self):
         if self._rt is None:
@@ -276,8 +327,7 @@ class CkksClient:
         b.extend(a)
         return b
 
-    def decrypt(self, flat_words, basis, scale, *, ncomp=2):
-        basis = self._working(basis)
+    def _decrypt_coeff(self, flat_words, basis, ncomp, keyset):
         words = array(self._code, flat_words)
         ncomp = index(ncomp)
         if ncomp < 1 or len(words) != ncomp * basis.size:
@@ -288,10 +338,22 @@ class CkksClient:
                 start = i * basis.size + j * self.N
                 if max(view[start:start + self.N]) >= q:
                     raise ValueError('noncanonical ciphertext residue')
+        s = self._secret_ntt(basis, keyset)
         acc = words[-basis.size:]
         for i in reversed(range(ncomp - 1)):
-            acc = basis.op(MADD, acc, basis.s_ntt, words[i*basis.size:(i+1)*basis.size])
-        return _decode(basis.op(INTT, acc), basis.primes, self.N, float(scale))
+            acc = basis.op(MADD, acc, s, words[i*basis.size:(i+1)*basis.size])
+        return basis.op(INTT, acc)
+
+    def decrypt(self, flat_words, basis, scale, *, ncomp=2):
+        basis = self._working(basis)
+        coeff = self._decrypt_coeff(flat_words, basis, ncomp, 'ks0')
+        return _decode(coeff, basis.primes, self.N, float(scale))
+
+    def phase(self, flat_words, basis, *, keyset='ks0'):
+        """Exact centered coefficients of c0 + c1*s; no scaling or slot decoding."""
+        basis = self._working(basis)
+        coeff = self._decrypt_coeff(flat_words, basis, 2, keyset)
+        return list(_centered(coeff, basis.primes, self.N))
 
     def _check_key(self, kind, g):
         if not (kind == 'relin' and g is None or type(g) is int and 0 < g < 2*self.N and
@@ -322,17 +384,47 @@ class CkksClient:
             raise ValueError('EVK scheme digest mismatch')
         return _Storage(q, p, partition, ids, raw['context_id'], scheme_id, changed)
 
-    def _check_site(self, record, storage):
-        src, dst = ('s^2', 's') if record['kind'] == 'relin' else ('s', 'inv_sigma_s')
+    def _cross_key(self, record, storage):
+        src, dst = record['src'], record['dst']
+        inbound = src == 'ks0'
+        if (record['galois_elt'] is not None or record['keyset'] != src
+                or (not inbound and dst != 'ks0')):
+            raise ValueError('invalid cross EVK direction, keyset or Galois element')
+        _sparse_weight(dst if inbound else src, self.N)
+        levels = self._spec['basis_at_level']
+        if (len(self._q) <= 2 or len(self._p) <= 2 or not levels
+                or tuple(levels[0]) != self._q[:2] or tuple(levels[-1]) != self._q):
+            raise ValueError('cross EVK requires a Q2 bottom, full top and more than two P primes')
+        name = f'{src}.cross.{dst}'
+        if inbound:
+            # _storage already requires global contiguous rows for a changed
+            # scheme. Never generate a wider inbound key, even as a cache file.
+            if (storage.q != self._q[:2] or storage.p != self._p[:2]
+                    or storage.partition[0] != self._q[:2] or storage.ids != (0,)):
+                raise ValueError('inbound cross EVK requires Q2/P2/w2')
+            name += '.p2.w2'
+        elif storage.changed or storage.q != self._q:
+            raise ValueError('outbound cross EVK requires fixed full Q and P')
+        if record['key_name'] != name:
+            raise ValueError('cross EVK name mismatch')
+        return _Key('cross', None, storage, src, dst)
+
+    def _check_site(self, record, key):
+        storage = key.storage
+        if key.kind == 'cross':
+            src, dst = key.src, key.dst
+        else:
+            src, dst = ('s^2', 's') if key.kind == 'relin' else ('s', 'inv_sigma_s')
         if (record['ctx'] != 'ctx0' or (record['src'], record['dst'], record['dir']) != (src, dst, src+'->'+dst)):
             raise ValueError('EVK context or direction mismatch')
         basis = _ints(record['basis'])
         work = basis[:-len(storage.p)]
         if (not storage.p or work != tuple(q for q in storage.q if q in work)
                 or list(work) not in self._spec['basis_at_level'] or basis != work + storage.p
+                or (key.kind == 'cross' and work != storage.q)
                 or _ints(record['active_digits']) != _active_ids(storage.partition, work)):
             raise ValueError('EVK working level, P or active digit mismatch')
-        if storage.changed:
+        if storage.changed or key.kind == 'cross':
             # Test the digit as actually used at this site, not the union of
             # several sites or the inactive portion of a global digit.
             p = prod(storage.p)
@@ -352,28 +444,36 @@ class CkksClient:
             if type(r) is not dict or not {'key_name', 'kind'} <= r.keys() <= fields:
                 raise ValueError('invalid EVK record')
             name, kind, g = r['key_name'], r['kind'], r.get('galois_elt')
-            self._check_key(kind, g)
+            if type(name) is not str:
+                raise ValueError('invalid EVK logical name')
+            # Legacy packs can have just a name, kind and Galois element.
+            # Cross keys always need both an explicit layout and a full site.
+            has_site = 'storage' in r or not site.isdisjoint(r)
+            if kind == 'cross' and 'storage' not in r:
+                raise ValueError('cross EVK requires storage')
+            if has_site and (not site <= r.keys() or 'galois_elt' not in r):
+                raise ValueError('incomplete EVK site record')
             storage = self._storage(r['storage']) if 'storage' in r else self._full
             if storage.context_id is not None:
                 if context_id is not None and context_id != storage.context_id:
                     raise ValueError('EVK context ID mismatch')
                 context_id = storage.context_id
-                if kind == 'rot' and g == 1:
+            if kind == 'cross':
+                key = self._cross_key(r, storage)
+            else:
+                self._check_key(kind, g)
+                if storage.context_id is not None and kind == 'rot' and g == 1:
                     raise ValueError('identity rotation does not require an EVK')
-            suffix = f'.{kind}' + ('' if g is None else f'.{g}')
-            if storage.changed:
-                suffix += f'.p{len(storage.p)}.w{len(storage.partition[0])}'
-            if type(name) is not str:
-                raise ValueError('invalid EVK logical name')
-            keyset = r.get('keyset', name[:-len(suffix)])
-            if (type(keyset) is not str or not re.fullmatch('[A-Za-z_][A-Za-z0-9_.@-]*', keyset)
-                    or name != keyset + suffix):
-                raise ValueError('EVK keyset or logical name mismatch')
-            # Legacy deployment packs can have just a name, kind and Galois element.
-            if 'storage' in r or site.intersection(r):
-                if not site <= r.keys() or 'galois_elt' not in r:
-                    raise ValueError('incomplete EVK site record')
-                work = self._check_site(r, storage)
+                suffix = f'.{kind}' + ('' if g is None else f'.{g}')
+                if storage.changed:
+                    suffix += f'.p{len(storage.p)}.w{len(storage.partition[0])}'
+                keyset = r.get('keyset', name[:-len(suffix)])
+                if (type(keyset) is not str or not re.fullmatch('[A-Za-z_][A-Za-z0-9_.@-]*', keyset)
+                        or keyset.startswith('boot_sparse_') or name != keyset + suffix):
+                    raise ValueError('EVK keyset or logical name mismatch')
+                key = _Key(kind, g, storage)
+            if has_site:
+                work = self._check_site(r, key)
                 uses.setdefault(name, set()).update(work)
             size = 2 * self.N * len(storage.ids) * (len(storage.q) + len(storage.p)) * array(self._code).itemsize
             if 'byte_length' in r and (type(r['byte_length']) is not int or r['byte_length'] != size):
@@ -382,32 +482,39 @@ class CkksClient:
             if ((expected_digests is not None or 'expected_sha256' in r) and not _digest(pin)
                     or r.get('expected_sha256', pin) != pin):
                 raise ValueError(f'missing or invalid expected EVK digest for {name!r}')
-            key = kind, g, storage, size, pin
-            if keys.setdefault(name, key) != key:
+            entry = key, size, pin
+            if keys.setdefault(name, entry) != entry:
                 raise ValueError(f'conflicting EVK records for {name!r}')
-        for name, (_, _, storage, _, _) in keys.items():
-            if storage.context_id is not None and set(storage.q) != uses[name]:
+        for name, (key, _, _) in keys.items():
+            if key.storage.context_id is not None and set(key.storage.q) != uses[name]:
                 raise ValueError(f'EVK storage Q must exactly cover all uses of {name!r}')
         return keys
 
-    def _evk_chunks(self, kind, g, storage, name):
+    def _evk_chunks(self, key, name):
+        kind, g, storage, src, dst = key
         basis = self._basis(storage.q + storage.p)
-        s = basis.s_ntt
         relin = kind == 'relin'
-        source = relin, basis.primes
+        source = src, relin, basis.primes
         if source not in self._scaled_sources:
             p = prod(storage.p)
             factors = array(self._code)
             for q in basis.primes:
                 factors.extend(array(self._code, [p % q]) * self.N)
-            src = basis.op(MUL, s, s) if relin else s
-            self._scaled_sources[source] = basis.op(MUL, src, factors)
+            s = self._secret_ntt(basis, src)
+            self._scaled_sources[source] = basis.op(MUL, basis.op(MUL, s, s) if relin else s, factors)
         scaled = memoryview(self._scaled_sources[source])
-        dst = s if relin else basis.op(AUTOMORPHISM_NTT, s, arg=pow(g, -1, 2*self.N))
-        # Layout-only projections retain the v0 random tape, even for sparse
-        # original IDs. Changing P or the partition requires a fresh RLWE key.
-        label = (f'hefra:ckks:evk:v2:{self.seed}:{self.N}:{storage.scheme_id}:{name}' if storage.changed else
-                 f'hefra:ckks:evk:v1:{self.seed}:{self.N}:{kind}:{g}')
+        target = self._secret_ntt(basis, dst)
+        if g is not None:
+            target = basis.op(AUTOMORPHISM_NTT, target, arg=pow(g, -1, 2*self.N))
+        # Both cross directions need their own tapes, even on a fixed exit.
+        # Ordinary layout-only projections retain the v0 random tape.
+        if kind == 'cross':
+            label = (f'hefra:ckks:evk:cross:v1:{self.seed}:{self.N}:{storage.context_id}:'
+                     f'{src}:{dst}:{storage.scheme_id}:{name}')
+        elif storage.changed:
+            label = f'hefra:ckks:evk:v2:{self.seed}:{self.N}:{storage.scheme_id}:{name}'
+        else:
+            label = f'hefra:ckks:evk:v1:{self.seed}:{self.N}:{kind}:{g}'
         for d in storage.ids:
             msg = array(self._code, [0]) * basis.size
             msg_view = memoryview(msg)
@@ -415,7 +522,7 @@ class CkksClient:
                 if q in storage.partition[d]:
                     off = j * self.N
                     msg_view[off:off+self.N] = scaled[off:off+self.N]
-            b, a = map(memoryview, _rlwe(basis, msg, dst, f'{label}:{d}'))
+            b, a = map(memoryview, _rlwe(basis, msg, target, f'{label}:{d}'))
             for off in range(0, basis.size, self.N):
                 yield b[off:off+self.N]
                 yield a[off:off+self.N]
@@ -423,13 +530,14 @@ class CkksClient:
     def evk_blob(self, kind, galois_elt=None):
         """Full v0 key: [original digit][Q || P limb][b,a][coefficient]."""
         self._check_key(kind, galois_elt)
-        return b''.join(self._evk_chunks(kind, galois_elt, self._full, None))
+        return b''.join(self._evk_chunks(_Key(kind, galois_elt, self._full), None))
 
     def provision_evks(self, evk_records, evk_dir, *, expected_digests=None, workers=None):
         """Verify warm files, or derive/publish them atomically.
 
         Pass every Stage 1 use of a compact key: storage_Q covers exactly
-        their ordered union. Records without storage select the full v0 key.
+        their ordered union. Records without storage select the full v0 key;
+        cross-keyset references always require explicit storage.
         """
         keys = self._keys(evk_records, expected_digests)
         root = Path(evk_dir).resolve()
@@ -437,11 +545,13 @@ class CkksClient:
         index_dir.mkdir(parents=True, exist_ok=True)
         namespace = json.dumps([1, self._spec, self.residue_format, self.seed], sort_keys=True)
         ids, pending = {}, []
-        for name, (kind, g, storage, size, pin) in keys.items():
+        for name, (key, size, pin) in keys.items():
+            storage = key.storage
             # Preserve the legacy index. The compact index binds both the
             # cryptographic scheme and the physical axes, even for equal sizes.
             compact = storage.context_id is not None
-            spec = json.dumps([namespace, 'storage-v1', name, storage]) if compact else f'{namespace}:{kind}:{g}'
+            spec = (json.dumps([namespace, 'storage-v1', name, storage]) if compact
+                    else f'{namespace}:{key.kind}:{key.g}')
             pointer = index_dir / sha256(spec.encode()).hexdigest()
             # Preserve v0's bundled-file fast path. A compact pin alone is
             # not a spec binding; a cold index must be established by generation.
@@ -452,7 +562,7 @@ class CkksClient:
                 if bundled:
                     _index(pointer, digest, compact=False)
             else:
-                pending.append((name, kind, g, storage, pin, pointer))
+                pending.append((name, key, pin, pointer))
 
         limit = min(16, os.cpu_count() or 4) if workers is None else index(workers)
         if len(pending) >= 4 and limit > 1:
@@ -510,21 +620,21 @@ def _index(pointer, digest, compact):
 
 
 def _store(client, task):
-    name, kind, g, storage, expected, pointer = task
+    name, key, expected, pointer = task
     root = pointer.parent.parent
     h = sha256()
     f = NamedTemporaryFile(dir=root, delete=False)
     temp = Path(f.name)
     try:
         with f:
-            for chunk in client._evk_chunks(kind, g, storage, name):
+            for chunk in client._evk_chunks(key, name):
                 h.update(chunk)
                 f.write(chunk)
         digest = h.hexdigest()
         if expected is not None and digest != expected:
             raise ValueError(f'EVK digest mismatch for {name!r}: generated {digest}, expected {expected}')
         os.replace(temp, root / (digest + '.bin'))
-        _index(pointer, digest, compact=storage.context_id is not None)
+        _index(pointer, digest, compact=key.storage.context_id is not None)
     finally:
         temp.unlink(missing_ok=True)
     return name, digest

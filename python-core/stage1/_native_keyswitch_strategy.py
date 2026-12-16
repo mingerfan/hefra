@@ -49,12 +49,15 @@ class Selection:
     # including non-contiguous and non-uniform rows, with the original P.
     choices: tuple[tuple[int, int], ...]
 
-    def validate(self, fixed, allow_research):
+    def validate(self, fixed, allow_research, *, include_lift=False):
         uniform = check_strategy(self.strategy, allow_research)
         require(type(self.implementation_sha256) is str and re.fullmatch('[0-9a-f]{64}', self.implementation_sha256),
                 'invalid KeySwitch implementation fingerprint')
         for pair in self.choices:
-            require((not uniform or pair == uniform) and (self.strategy != FIXED or pair == (len(fixed.ordered_P), 0)),
+            # The pinned entrance is the only exception to fixed-on-ordinary-sites.
+            # Replay checks the association with each concrete requirement below.
+            require((not uniform or pair == uniform) and (self.strategy != FIXED or pair == (len(fixed.ordered_P), 0)
+                    or include_lift and pair == (2, 2)),
                     'KeySwitch strategy and selected scheme disagree')
 
 
@@ -82,19 +85,33 @@ def _options(fixed, work, pinned):
     return options
 
 
+def check_site(strategy, req, pair, fixed):
+    default = (len(fixed.ordered_P), 0)
+    if req.kind == 'cross':
+        require(pair == ((2, 2) if req.source_keyset == 'ks0' else default), 'invalid pinned SSE scheme')
+    elif strategy == FIXED:
+        require(pair == default, 'KeySwitch strategy and selected scheme disagree')
+
+
 def _problem(n, fixed, requests, fixed_only):
     # Share immutable arrays across repeated levels. A native pass gets no
     # application handles, raw buffers, or writable candidate state.
     rows, choices, cache = [], [], {}
     for r in requests:
-        key = r.working_basis, fixed_only or r.contract_id is not None
+        enter = r.kind == 'cross' and r.source_keyset == 'ks0'
+        key = r.working_basis, fixed_only or r.contract_id is not None or r.kind == 'cross', enter
         if key not in cache:
-            opts = _options(fixed, *key)
+            if enter:
+                opts = _options(variant(fixed, 2, 2), r.working_basis, True)
+                opts[0]['digit_width'] = 2
+            else:
+                opts = _options(fixed, *key[:2])
             cache[key] = attr(opts), tuple((o['p_count'], o['digit_width']) for o in opts)
         options, pairs = cache[key]
         choices.append(pairs)
+        name = f'{r.source_keyset}.cross.{r.destination_keyset}' if r.kind == 'cross' else fixed.bind(r).evk_id
         rows.append(ir.DictAttr.get(dict(site_id=attr(r.site_id), source_value_id=attr(r.source_value_id),
-                                         kind=attr(r.kind), key=attr(fixed.bind(r).evk_id),
+                                         kind=attr(r.kind), key=attr(name),
                                          q_count=attr(len(r.working_basis)), options=options)))
     return ir.DictAttr.get(dict(version=attr(1), N=attr(n), sites=ir.ArrayAttr.get(rows))), choices
 

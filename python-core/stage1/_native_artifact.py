@@ -178,7 +178,8 @@ def _port(ty, ctx):
         # against the defining EVK reference below, including equal-type keys.
         _split(b, ctx)
         kind, g, direction = d['evk_kind'], d['galois_elt'], (d['src'], d['dst'])
-        require((kind == 'relin' and g is None and direction == ('s^2', 's')) or
+        require((kind == 'cross' and g is None and d['src'] == d['keyset'] and logical_id(d['dst']) and
+                 d['dst'] != d['src']) or (kind == 'relin' and g is None and direction == ('s^2', 's')) or
                 (direction == ('s', 'inv_sigma_s') and type(g) is int and 0 < g < 2*ctx.N
                  and (kind == 'rot' and g % 4 == 1 or kind == 'conj' and g == 2*ctx.N-1)),
                 'invalid EVK kind, direction or Galois element')
@@ -251,6 +252,8 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     if lifts:
         require(manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown',
                 'uncertified centered lift cannot certify accuracy')
+    from ._native_sse import verify_lifts
+    regions = verify_lifts(ops, ports, ctx, manifest, allow_research)
     scopes = {}
     if 'bootstrap' not in manifest:  # B4.1 lifts and pre-strategy v1 artifacts
         return scopes
@@ -286,8 +289,15 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             require(inv.operands[0] == unpack_ct.results[j] and lift.operands[0] == inv.result and
                     fwd.operands[0] == lift.result and pack.operands[j] == fwd.result, 'bootstrap lift wiring mismatch')
         src = unpack_ct.operands[0]
+        finish = start+8
+        if contract.lift:
+            require(start in regions, 'missing bootstrap SSE lift')
+            lift, first, finish, enter, leave = regions.pop(start)
+            require(first >= end and lift == contract.lift, 'bootstrap SSE contract mismatch')
+            scopes[enter] = scopes[leave] = plan['site_id']
+            src, pack = ops[first].operands[0], ops[finish-1]
         t = info(src.type)
-        contract.profile.check(ctx, t, plan['target_level'])
+        contract.profile.check(ctx, t, plan['target_level'], contract.lift)
         require(t['keyset'] == plan['keyset'] and scale_bits(t['scale']) == plan['input_scale_bits'],
                 'bootstrap plan input mismatch')
         if p.input_level:
@@ -311,7 +321,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             require(port['keyset'] == plan['keyset'], 'bootstrap changed keyset')
             return levels.index(tuple(port['basis'])), port['scale_bits'], port['ncomp']
         require(state(pack.result) == (len(levels)-1, plan['input_scale_bits'], 2), 'bootstrap raised type mismatch')
-        end = start+8
+        end = finish
         schedule, keys = [], []
         while end < len(ops) and len(schedule) < len(plan['schedule']):
             op = ops[end]
@@ -328,6 +338,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')
+    require(not regions, 'unplanned bootstrap SSE lift')
     return scopes
 
 
@@ -423,6 +434,9 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         elif k == 'evk_ref':
             g, kind = out['galois_elt'], out['evk_kind']
             base = out['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+            if kind == 'cross':
+                require(allow_research is True and compact and variable, 'SSE requires research opt-in and compact v2')
+                base += '.' + out['dst']
             key_name = unpack(attrs['key_name'])
             work, p = _split(out['basis'], ctx)
             width = 0
@@ -477,7 +491,7 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
             if src in roles:
                 require((key['keyset'], 2 if key['evk_kind'] == 'relin' else 1) in roles[src],
                         'EVK source component or keyset mismatch')
-            if key['evk_kind'] != 'relin':
+            if key['evk_kind'] in ('rot', 'conj'):
                 switched.update((v, key['galois_elt']) for v in ys)
         elif k in ('rescale_basis', 'rescale_last'):
             levels = ctx.basis_at_level
@@ -491,6 +505,9 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         if k in ('ct_pack', 'ct_unpack'):
             parts, ct = (xs, out) if k == 'ct_pack' else (ys, ins[0])
             for i, v in enumerate(parts):
+                if k == 'ct_pack' and v in roles:
+                    require(any(key == ct['keyset'] for key, _ in roles[v]),
+                            'ct_pack cannot change a ciphertext keyset')
                 roles.setdefault(v, set()).add((ct['keyset'], i))
         elif k in ('ntt', 'intt', 'drop_limbs', 'mod_raise') and xs[0] in roles:
             roles[ys[0]] = roles[xs[0]].copy()

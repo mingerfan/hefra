@@ -308,6 +308,20 @@ LogicalResult RelinOp::verify() {
         "requires 3 -> 2 components with unchanged ctx/keyset/level/scale");
   return success();
 }
+LogicalResult KeySwitchOp::verify() {
+  auto in = getIn().getType(), out = getResult().getType();
+  if (getDestinationAttr() != out.getKeyset() ||
+      in.getKeyset() == out.getKeyset())
+    return emitOpError("destination must match the result keyset and differ "
+                       "from the source keyset");
+  if (in.getNcomp() != 2 || out.getNcomp() != 2 ||
+      in.getCtx() != out.getCtx() || !in.getLevel() ||
+      in.getLevel() != out.getLevel() || !in.getScale() ||
+      in.getScale() != out.getScale())
+    return emitOpError("requires two-component ciphertexts with unchanged ctx, "
+                       "level and scale bits");
+  return success();
+}
 LogicalResult RescaleNextOp::verify() {
   auto in = getIn().getType(), out = getResult().getType();
   if (!sameIdentity(in, out) || in.getNcomp() != out.getNcomp() ||

@@ -13,8 +13,7 @@ using namespace mlir;
 
 namespace hefra::rns {
 namespace {
-template <typename T>
-FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
+template <typename T> FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   SmallVector<T> ids;
   if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Square, [&] {
         return parser.parseInteger(ids.emplace_back());
@@ -23,8 +22,7 @@ FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   return ids;
 }
 
-template <typename T>
-void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
+template <typename T> void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
   printer << '[';
   llvm::interleaveComma(ids, printer);
   printer << ']';
@@ -160,8 +158,13 @@ LogicalResult EvkType::verify(EmitError err, FlatSymbolRefAttr ctx,
     if (kind == "conj" && *g != -1 &&
         (*g <= 0 || !llvm::isPowerOf2_64(static_cast<uint64_t>(*g) + 1)))
       return err() << "conjugation galois_elt must be -1 or 2N-1";
+  } else if (kind == "cross") {
+    if (g || src.getValue() != keyset.getValue() || dst.getValue().empty() ||
+        src.getValue() == dst.getValue())
+      return err() << "cross requires src equal to keyset, a distinct nonempty "
+                      "dst and no galois_elt";
   } else {
-    return err() << "expected EVK kind relin, rot or conj";
+    return err() << "expected EVK kind relin, rot, conj or cross";
   }
   return success();
 }

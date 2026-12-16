@@ -79,12 +79,18 @@ class BootstrapProfile:
                     template_sha256=digest(fft + '/exp-horner/square/imag/pt-u64-v1'),
                     evidence_sha256=digest('test-only-ternary; no numerical certificate'))
 
-    def check(self, ctx, port, target):
+    def check(self, ctx, port, target, lift=None):
         require(ctx.security_profile == 'test-only-ternary' and ctx.N == 2*self.slots,
                 'bootstrap reference profile requires test-only-ternary and full packing')
         levels = ctx.basis_at_level
-        feasible(ctx.catalog == 'single' and len(levels[0]) == 1,
-                 'bootstrap needs a nested single-prime catalog')
+        if lift is None:
+            feasible(ctx.catalog == 'single' and len(levels[0]) == 1,
+                     'bootstrap needs a nested single-prime catalog')
+        else:
+            lift.check(ctx)
+            feasible(ctx.catalog == 'single' and all(b[:-1] == a for a, b in zip(levels, levels[1:])),
+                     'SSE reference needs single-prime drops above Q2')
+        bottom = math.prod(levels[0])
         feasible(type(target) is int and 1 <= target <= len(levels)-1-self.depth,
                  'bootstrap target_level exceeds available working depth')
         feasible(ctx.ordered_P and math.prod(ctx.ordered_P) > max(map(math.prod, ctx.digit_partition)),
@@ -94,18 +100,18 @@ class BootstrapProfile:
                  port['domain'] == 'ntt' and tuple(port['basis']) == levels[0]),
                 'bootstrap requires a two-component level 0 ciphertext')
         scale = positive(port['scale'])
-        feasible(scale <= levels[0][0]/256, 'insufficient bootstrap input headroom')
+        feasible(scale <= bottom/256, 'insufficient bootstrap input headroom')
         # Narrow reference parameters: the tiny C2S weights lose precision at
         # low scales, and repeated squaring amplifies even small scale drift.
         if self.transform == 'dense':
-            feasible(levels[0][0].bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
+            feasible(bottom.bit_length() == 58 and abs(math.log2(scale)-49) <= .01 and
                      all(abs(math.log2(b[-1])-49) < 1e-6 for b in levels[1:]),
                      'bootstrap reference needs a 58-bit bottom, 49-bit drops and working scale')
         else:
             # Only the refresh segment runs at high precision. Lower levels
             # are reserved for the caller, including any final projection.
             work = len(levels)-1-self.depth
-            feasible(levels[0][0].bit_length() == 60 and abs(math.log2(scale)-51) <= .01 and
+            feasible(bottom.bit_length() == 60 and abs(math.log2(scale)-51) <= .01 and
                      all(abs(math.log2(b[-1]) - (51 if i <= work else 59)) < 1e-6
                          for i, b in enumerate(levels[1:], 1)),
                      'radix2 bootstrap needs 60-bit bottom, 51-bit work and 59-bit refresh primes')
@@ -176,7 +182,10 @@ class BootstrapSite:
         require(y.type == op.result.type, 'bootstrap converted output type mismatch')
         with ir.InsertionPoint(op):
             top, *pts = block.arguments
-            top.replace_all_uses_with(_lift(x, top.type))
+            lift = self.plan and self.plan.contract.lift
+            raised = (lift.inline(ctx, keyswitches, self.plan.symbol, x, op) if lift else _lift(x, top.type))
+            require(raised.type == top.type, 'bootstrap lift type mismatch')
+            top.replace_all_uses_with(raised)
             for arg, slots in zip(pts, literals, strict=True):
                 arg.replace_all_uses_with(_plaintext(arg.type, slots, ctx, sources))
         ret.erase()
@@ -186,12 +195,12 @@ class BootstrapSite:
         op.erase()
 
 
-def _body(site, ctx, numeric, port):
+def _body(site, ctx, numeric, port, lift=None):
     """Build an isolated FHE function (raised CT, public PTs...) -> CT."""
     from ._native_analysis import _hard_gate
     from ._native_plan import _Plan
     bp = site.profile
-    bp.check(ctx, port, site.target)
+    bp.check(ctx, port, site.target, lift)
     top = len(ctx.basis_at_level)-1
     ty = ct_type(keyset=port['keyset'], level=top, scale=port['scale'])
     module = ir.Module.create()
@@ -290,7 +299,7 @@ def _body(site, ctx, numeric, port):
             x = butterfly(x, half, 1., False, 2.**51 if 2*half == bp.slots else None)
         return x
 
-    scale, q0 = port['scale'], ctx.basis_at_level[0][0]
+    scale, q0 = port['scale'], math.prod(ctx.basis_at_level[0])
     pre = scale*(2*math.pi/(1 << bp.double_angle))/(2*bp.slots*q0)
     post = q0/(4j*math.pi*scale)
     with ir.InsertionPoint(block):

@@ -24,7 +24,7 @@ class KeySwitchRequirement:
 
     def __post_init__(self):
         object.__setattr__(self, 'working_basis', tuple(self.working_basis))
-        require((self.kind == 'relin' and self.galois_elt is None) or
+        require((self.kind in ('relin', 'cross') and self.galois_elt is None) or
                 (self.kind in ('rot', 'conj') and type(self.galois_elt) is int), 'invalid KeySwitch direction')
 
 
@@ -52,14 +52,18 @@ class KeySwitchScheme:
                 if (active := tuple(q for q in row if q in work))}
 
     def bind(self, req, width=0):
-        require(req.source_keyset == req.destination_keyset, 'fixed KeySwitch cannot change keyset')
+        cross = req.kind == 'cross'
+        require((req.source_keyset != req.destination_keyset) == cross, 'fixed KeySwitch cannot change keyset')
         active = self.active(req.working_basis)
         name = f'{req.source_keyset}.{req.kind}'
+        if cross:
+            name += '.' + req.destination_keyset
         if req.galois_elt is not None:
             name += f'.{req.galois_elt}'
-        if width:
-            require(req.contract_id is None and prod(self.ordered_P) > max(map(prod, active.values())),
+        if width or cross:
+            require(req.contract_id is None and active and prod(self.ordered_P) > max(map(prod, active.values())),
                     'invalid KeySwitch digit product or custom scheme')
+        if width:
             name += f'.p{len(self.ordered_P)}.w{width}'
         return KeySwitchPlan(req, self.scheme_id, tuple(active), name)
 
@@ -97,8 +101,11 @@ class KeySwitchPlan:
     def lowering(self, scheme):
         require(self.scheme_id == scheme.scheme_id, 'KeySwitch scheme binding mismatch')
         req = self.requirement
-        return dict(active_Q=req.working_basis, ordered_P=scheme.ordered_P, active_digit_ids=self.active_digit_ids,
-                    keyset=req.source_keyset, evk_id=self.evk_id)
+        fields = dict(active_Q=req.working_basis, ordered_P=scheme.ordered_P, active_digit_ids=self.active_digit_ids,
+                      keyset=req.source_keyset, evk_id=self.evk_id)
+        if req.kind == 'cross':
+            fields['destination_keyset'] = req.destination_keyset
+        return fields
 
 
 def galois_element(ctx, kind, step=None):
