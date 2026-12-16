@@ -3,6 +3,7 @@
 #include "hefra/Dialect/FHE/FHEDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/DynamicAPInt.h"
 #include "llvm/ADT/STLExtras.h"
 
 #include <limits>
@@ -28,6 +29,13 @@ int64_t rotationElement(int64_t n, int64_t step) {
   return g;
 }
 
+// The verified catalogue uses either bare primes (their own IDs) or records.
+IntegerAttr primeField(Attribute entry, StringRef field) {
+  if (auto record = dyn_cast<DictionaryAttr>(entry))
+    return record.getAs<IntegerAttr>(field);
+  return cast<IntegerAttr>(entry);
+}
+
 // The fixed scheme has exactly one legal plan. It is also the fallback for
 // direct native pass callers that do not run the Stage 1 planner.
 DictionaryAttr fixedPlan(rns::CtType ct, DictionaryAttr spec, StringRef kind,
@@ -35,11 +43,8 @@ DictionaryAttr fixedPlan(rns::CtType ct, DictionaryAttr spec, StringRef kind,
   auto q = ct.getBasis().getIds();
   llvm::SmallDenseSet<int64_t> working(q.begin(), q.end());
   SmallVector<Attribute> p;
-  for (Attribute entry : spec.getAs<ArrayAttr>("ordered_P")) {
-    if (auto record = dyn_cast<DictionaryAttr>(entry))
-      entry = record.get("id");
-    p.push_back(entry);
-  }
+  for (Attribute entry : spec.getAs<ArrayAttr>("ordered_P"))
+    p.push_back(primeField(entry, "id"));
   SmallVector<int64_t> active;
   for (auto [idx, row] :
        llvm::enumerate(spec.getAs<ArrayAttr>("digit_partition"))) {
@@ -59,6 +64,67 @@ DictionaryAttr fixedPlan(rns::CtType ct, DictionaryAttr spec, StringRef kind,
       builder.getNamedAttr("evk_id", builder.getStringAttr(key)),
       builder.getNamedAttr("keyset", builder.getStringAttr(keyset)),
   });
+}
+
+// Only the P prefix length and digit width are choices. Derive the rest from
+// the same ciphertext, catalogue and switch direction as the fixed plan.
+FailureOr<DictionaryAttr> variablePlan(Operation *op, DictionaryAttr spec,
+                                       DictionaryAttr fixed,
+                                       DictionaryAttr plan, Builder &builder) {
+  auto universe = spec.getAs<ArrayAttr>("working_prime_universe").getValue();
+  auto width = plan.getAs<IntegerAttr>("digit_width");
+  if (!width || !width.getType().isSignlessInteger(64) || width.getInt() < 1 ||
+      static_cast<uint64_t>(width.getInt()) > universe.size())
+    return op->emitOpError("expected hefra.keyswitch.digit_width to be an i64 "
+                           "in [1, size of working_prime_universe]");
+  auto p = plan.getAs<ArrayAttr>("ordered_P");
+  auto fullP = fixed.getAs<ArrayAttr>("ordered_P");
+  if (!p || p.empty() || p.getValue() != fullP.getValue().take_front(p.size()))
+    return op->emitOpError("expected hefra.keyswitch.ordered_P to be a "
+                           "nonempty prefix of context P");
+
+  llvm::DynamicAPInt pProduct(1);
+  auto catalogue = spec.getAs<ArrayAttr>("ordered_P").getValue();
+  for (Attribute entry : catalogue.take_front(p.size()))
+    pProduct *= primeField(entry, "value").getInt();
+
+  // Partition global Q first; only the row product and activity are local.
+  auto q = fixed.getAs<ArrayAttr>("active_Q");
+  llvm::SmallDenseSet<Attribute> working(q.begin(), q.end());
+  SmallVector<Attribute> rows;
+  SmallVector<int64_t> active;
+  while (!universe.empty()) {
+    auto block = universe.take_front(width.getInt());
+    universe = universe.drop_front(block.size());
+    SmallVector<Attribute> row;
+    llvm::DynamicAPInt product(1);
+    for (Attribute entry : block) {
+      auto id = primeField(entry, "id");
+      row.push_back(id);
+      if (working.contains(id))
+        product *= primeField(entry, "value").getInt();
+    }
+    if (product >= pProduct)
+      return op->emitOpError("hefra.keyswitch P product must exceed active "
+                             "digit product at row ")
+             << rows.size();
+    if (product != 1)
+      active.push_back(rows.size());
+    rows.push_back(builder.getArrayAttr(row));
+  }
+  if (p == fullP && builder.getArrayAttr(rows) == spec.get("digit_partition"))
+    return op->emitOpError("unchanged hefra.keyswitch scheme requires the "
+                           "five-field fixed plan");
+
+  std::string key = fixed.getAs<StringAttr>("evk_id").str();
+  key += ".p" + std::to_string(p.size());
+  key += ".w" + std::to_string(width.getInt());
+  NamedAttrList expected(fixed);
+  expected.set("ordered_P", p);
+  expected.set("digit_width", width);
+  expected.set("active_digit_ids", builder.getI64ArrayAttr(active));
+  expected.set("evk_id", builder.getStringAttr(key));
+  return expected.getDictionary(builder.getContext());
 }
 
 LogicalResult lowerKeySwitch(Operation *op, rns::CtType ct, DictionaryAttr spec,
@@ -82,7 +148,18 @@ LogicalResult lowerKeySwitch(Operation *op, rns::CtType ct, DictionaryAttr spec,
   auto plan = expected;
   if (attr) {
     plan = dyn_cast<DictionaryAttr>(attr);
-    if (!plan || plan.size() != expected.size())
+    if (plan && plan.get("digit_width")) {
+      if (!marker)
+        return op->emitOpError("variable hefra.keyswitch requires module "
+                               "hefra.keyswitch_planned = true");
+      if (plan.size() != expected.size() + 1)
+        return op->emitOpError(
+            "expected a six-field hefra.keyswitch dictionary");
+      auto variable = variablePlan(op, spec, expected, plan, r);
+      if (failed(variable))
+        return failure();
+      expected = *variable;
+    } else if (!plan || plan.size() != expected.size())
       return op->emitOpError(
           "expected a five-field hefra.keyswitch dictionary");
     // Exact attribute equality checks types (including i64 width), order and
@@ -117,8 +194,12 @@ LogicalResult lowerKeySwitch(Operation *op, rns::CtType ct, DictionaryAttr spec,
   auto coeffBP = poly(bp, "coeff"), nttBP = poly(bp, "ntt");
   Value coeff = rns::InttOp::create(r, loc, coeffB, parts.back());
   SmallVector<Value> digits;
+  auto width = plan.getAs<IntegerAttr>("digit_width");
   for (int32_t idx : active) {
-    Value up = rns::ModUpOp::create(r, loc, coeffBP, coeff, idx);
+    auto up = rns::ModUpOp::create(r, loc, coeffBP, coeff, idx);
+    // The same source, result basis and row ID may denote different CRT rows.
+    if (width)
+      up->setDiscardableAttr("hefra.digit_width", width);
     digits.push_back(rns::NttOp::create(r, loc, nttBP, up));
   }
   auto src = r.getStringAttr(relin ? "s^2" : "s");

@@ -5,7 +5,8 @@ from dataclasses import asdict, dataclass, replace
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
 from ._native_data import require
-from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element
+from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element, variant
+from ._native_keyswitch_strategy import Selection, scheme_table, select
 from ._native_mlir import attr, info, unpack
 
 KS_BINDING = 'hefra.keyswitch_plan_sha256'
@@ -27,11 +28,25 @@ class KeySwitchBindings:
     scheme: KeySwitchScheme | None
     sites: tuple[KeySwitchPlan, ...]
     inner_sites: tuple[int, ...]
+    selection: Selection | None = None
 
     def manifest(self):
         if self.sites:
-            return dict(version=1, scheme=asdict(self.scheme), sites=[asdict(p) for p in self.sites],
-                        inner_sites=self.inner_sites)
+            common = dict(sites=[asdict(p) for p in self.sites], inner_sites=self.inner_sites)
+            if self.selection:
+                return dict(version=2, strategy=self.selection.strategy,
+                            implementation_sha256=self.selection.implementation_sha256,
+                            schemes=scheme_table(self.scheme, self.selection), **common)
+            return dict(version=1, scheme=asdict(self.scheme), **common)
+
+    def width(self, site):
+        return self.selection.choices[site.requirement.site_id][1] if self.selection else 0
+
+    def lowering(self, site):
+        if not self.width(site):
+            return site.lowering(self.scheme)
+        count, width = self.selection.choices[site.requirement.site_id]
+        return site.lowering(variant(self.scheme, count, width)) | dict(digit_width=width)
 
     def renumber(self, actual):
         """Only after checking stable producer anchors across extra_passes."""
@@ -53,7 +68,7 @@ class KeySwitchBindings:
             if primitive(op, ctx):
                 site = next(sites, None)
                 require(site is not None, 'missing KeySwitch plan')
-                op.attributes[_PLAN] = attr(site.lowering(self.scheme))
+                op.attributes[_PLAN] = attr(self.lowering(site))
         require(next(sites, None) is None, 'unused KeySwitch plan')
 
     @staticmethod
@@ -79,7 +94,8 @@ def source_anchors(block, ctx):
     return sources
 
 
-def plan_keyswitches(module, ctx, calls, bootstrap, profile):
+def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), implementation=None,
+                     replay=None, allow_research=False):
     """Number CT definitions in *inlined* order, independent of MLIR names.
 
     A lift defines one CT. A private return aliases its returned SSA value;
@@ -149,4 +165,15 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile):
 
     walk(fn.regions[0].blocks[0])
     scheme = KeySwitchScheme.fixed(ctx) if requests else None
-    return KeySwitchBindings(scheme, tuple(scheme.bind(r) for r in requests), tuple(inner))
+    selection = replay.selection if replay is not None else None
+    if passes and requests:
+        require(replay is None, 'KeySwitch replay must not run a pass')
+        selection = select(ctx.N, scheme, requests, passes, implementation)
+    if selection is None:
+        sites = tuple(scheme.bind(r) for r in requests)
+    else:
+        require(scheme and len(selection.choices) == len(requests), 'KeySwitch count changed after planning')
+        selection.validate(scheme, allow_research)
+        sites = tuple(variant(scheme, count, width).bind(r, width)
+                      for r, (count, width) in zip(requests, selection.choices, strict=True))
+    return KeySwitchBindings(scheme, sites, tuple(inner), selection)

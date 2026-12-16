@@ -188,7 +188,8 @@ def test_legacy_without_either_binding(tmp_path):
         compile_stage1(model, tmp_path/'wrong', **opts)
 
 
-def test_template_reuses_one_declared_key_and_returns_an_alias(tmp_path):
+@pytest.mark.parametrize('passes', [None, ['hefra-ks-fixed']])
+def test_template_reuses_one_declared_key_and_returns_an_alias(tmp_path, passes):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import (CustomCall, CustomContract, CustomRegistry, EVKRequirement, NumericWarning,
                               RnsTemplate, TemplateStep, TemplateType, compile_stage1)
@@ -211,13 +212,15 @@ def test_template_reuses_one_declared_key_and_returns_an_alias(tmp_path):
     def graph(x: fhe.Ciphertext):
         return fhe.conjugate(fhe.custom_call(c.semantic_id, x))
     with pytest.warns(NumericWarning):
-        a = compile_stage1(graph, tmp_path/'template', context=ctx, custom_calls=registry)
+        a = compile_stage1(graph, tmp_path/'template', context=ctx, custom_calls=registry, keyswitch_passes=passes)
+    assert all(('storage' in k) == bool(passes) for k in a.manifest['evks'])
     ks = a.manifest['keyswitch']
     assert ks['inner_sites'] == [0, 0, 1] and len(a.manifest['evks']) == 2
     assert [p['requirement']['source_value_id'] for p in ks['sites']] == [0, 0]
 
 
-def test_opaque_evk_reuse_and_catalog_retry(tmp_path):
+@pytest.mark.parametrize('passes', [None, ['hefra-ks-uniform{p-count=1 digit-width=1}', 'hefra-ks-fixed']])
+def test_opaque_evk_reuse_and_catalog_retry(tmp_path, passes):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import (CustomCall, CustomContract, CustomRegistry, EVKRequirement, NumericWarning,
                               PrimeCatalog, compile_stage1)
@@ -231,8 +234,11 @@ def test_opaque_evk_reuse_and_catalog_retry(tmp_path):
         return y, fhe.custom_call(c.semantic_id, y)
     with pytest.warns(NumericWarning):
         a = compile_stage1(graph, tmp_path/'opaque', context=PrimeCatalog((replace(ctx, ordered_P=()), ctx)),
-                           custom_calls=registry, allow_research=True)
+                           custom_calls=registry, allow_research=True, keyswitch_passes=passes)
     ks = a.manifest['keyswitch']
+    if passes:
+        assert ks['strategy'] == 'hefra-ks-fixed' and a.manifest['evk_storage'] == 'compact'
+        assert 'storage' not in a.manifest['evks'][0]  # full provider ABI
     assert a.context == ctx and [p['requirement']['source_value_id'] for p in ks['sites']] == [0, 1]
     assert not ks['inner_sites'] and len(a.manifest['evks']) == 1 and len(a.manifest['imports']) == 2
 

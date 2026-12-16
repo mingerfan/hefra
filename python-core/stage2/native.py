@@ -373,8 +373,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 
-    Supply the full immutable EVK digest(s) by logical name. CUDA gathers only
-    each rank's live digit rows at the highest required basis (including P);
+    Supply the immutable EVK file digest(s) by logical name, matching the
+    Stage 1 storage layout (full v0 when absent). CUDA gathers only each
+    rank's live digit rows at the highest required basis (including its P);
     slot_bytes limits the projected slot, not the mounted key file. No key payloads,
     GPU driver or mounted device are needed to compile. CUDA uses reusable
     physical slots, an open-time table initializer and, when available, the

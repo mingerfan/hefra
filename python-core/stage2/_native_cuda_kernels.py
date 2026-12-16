@@ -32,7 +32,7 @@ import re
 from . import _hds
 from ._external_cuda import LinkedCudaEntry
 from ._native_geometry import CRT, CRT_LIFTS
-from ._native_kernels import _catalog, _crt_indices, _get, _info, _unbox, _unwrap
+from ._native_kernels import _catalog, _crt_indices, _evk_coordinates, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
 from ._native_schedule import pack
 from ._native_wire import slot_size
@@ -149,8 +149,6 @@ class _Planner:
 
     def length(self, ty):
         info = _info(ty)
-        if info['kind'] == 'rns.evk':
-            return self.row * 2 * len(self.catalog) * len(_get(self.ctx, 'digit_partition'))
         require(info['kind'] in ('rns.ct', 'rns.pt', 'rns.poly'), 'unsupported RNS binding type')
         return self.row * len(self.basis(ty)) * info.get('ncomp', 1)
 
@@ -483,8 +481,14 @@ class _Planner:
         for i, (span, ty) in enumerate(zip(ports, (*inputs, *outputs), strict=True)):
             if i == 0 and op.name == 'rns.encode_ckks':
                 fmt, size = (_I64, 8*self.n) if route == 'coeff' else (_F64, 8*ty.shape[0])
-            elif evk is not None and i == len(inputs)-1 and op.name == 'rns.key_switch_inner':
-                fmt, size = self.fmt, evk.size
+            elif i == len(inputs)-1 and op.name == 'rns.key_switch_inner':
+                # Ranked analysis still sees the logical file extent. After
+                # projection, each physical launch checks its own rank view.
+                if evk is None:
+                    basis, digits = _evk_coordinates(op, self.ctx, self.catalog)
+                    fmt, size = self.fmt, 2 * self.row * len(basis) * len(digits)
+                else:
+                    fmt, size = self.fmt, evk.size
             elif i == 0 and op.name == 'rns.mod_reduce':
                 fmt, size = _RAW, prod(ty.shape)*(ty.element_type.width//8)
             else:

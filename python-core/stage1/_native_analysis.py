@@ -19,7 +19,7 @@ from ._native_contracts import DEFAULT_CUSTOM_CALLS, logical_data
 from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error, feasible,
                            _fields, _integer, _nonnegative, _real_sequence,
                            positive, require)
-from ._native_keyswitch_plan import plan_keyswitches
+from ._native_keyswitch_plan import plan_keyswitches, primitive
 from ._native_mlir import info, unpack
 from ._native_plan import _close, _contract_attr, resolve_recipe_anchors
 from ._native_templates import function_layout
@@ -332,7 +332,7 @@ def _inline_values(op, count, raw_sources):
     return values
 
 
-def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn):
+def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed):
     env = _bounds_for_args(args, context, profile, input_bounds)
     literals, pending = {}, {}
     unknown = None
@@ -403,7 +403,12 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
         elif name == 'mod_drop':
             y = x
         elif name in ('rotate', 'conjugate', 'relin'):
-            y = replace(_scale_error(x, extra=profile.E_ks), coeffs=None)
+            if op in changed:
+                # The fixed-profile E_ks is not a proof for a different P or digit.
+                y = replace(x, error=math.inf, coeffs=None)
+                note(out, 'variable KeySwitch accuracy is not certified')
+            else:
+                y = replace(_scale_error(x, extra=profile.E_ks), coeffs=None)
         elif name == 'rescale_next':
             before, after = set(context.basis_at_level[src['level']]), set(context.basis_at_level[t['level']])
             divisor = Fraction(math.prod(before-after), math.prod(after-before))
@@ -465,8 +470,14 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
     """Reject structural errors and deterministic wrap; warn once on a failed proof."""
     with module.context, ir.Location.unknown():
         graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile)
+        changed = set()
         if keyswitches is not None:
-            require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile),
+            require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile,
+                                                     replay=keyswitches, allow_research=allow_research),
                     'Gate 1A: KeySwitch plan or source SSA changed')
+            if keyswitches.selection:
+                sites = (p for p in keyswitches.sites if p.requirement.scope is None and p.requirement.contract_id is None)
+                ops = (op for op in graph[1] if primitive(op, context))
+                changed = {op for op, p in zip(ops, sites, strict=True) if keyswitches.width(p)}
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
-                     {} if raw_sources is None else raw_sources, warn)
+                     {} if raw_sources is None else raw_sources, warn, changed)

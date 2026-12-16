@@ -92,13 +92,14 @@ def _evk(operand, plan, scheme, cache):
     g_field = '' if g is None else f'galois_elt={g}, '
     ty = ir.Type.parse(f'!rns.evk<ctx={ctx}, keyset={ks}, kind={kind}, {g_field}src="{src}", dst="{dst}", '
                        f'basis={bp}, active_digits={active}>')
-    if ty not in cache:
+    # Equal EVK types can still denote different digit partitions.
+    if (ty, key) not in cache:
         attrs = {'key_name': attr(key), 'kind': attr(kind), 'dir': attr(src+'->'+dst),
                  'basis': bp, 'active_digits': ir.DenseI32ArrayAttr.get(active)}
         if g is not None:
             attrs['galois_elt'] = attr(g)
-        cache[ty] = ir.Operation.create('rns.evk_ref', results=[ty], attributes=attrs).result
-    return cache[ty]
+        cache[ty, key] = ir.Operation.create('rns.evk_ref', results=[ty], attributes=attrs).result
+    return cache[ty, key]
 
 
 def _step_attrs(step):
@@ -153,7 +154,7 @@ def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_pr
             require(not op.regions and (op.name.startswith('rns.') or op.name in ('func.call', 'func.return')),
                     f'unexpected operation in converted function: {op.name}')
             if op.name == 'rns.evk_ref':
-                evks.setdefault(op.result.type, op.result)
+                evks.setdefault((op.result.type, unpack(op.attributes['key_name'])), op.result)
             if op.name not in ('func.call', 'rns.opaque_call'):
                 continue
             if op.name == 'func.call':

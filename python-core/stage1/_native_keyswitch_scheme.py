@@ -1,6 +1,7 @@
-"""Immutable logical requests and the fixed-v1 HYBRID compatibility adapter."""
-from dataclasses import asdict, dataclass
-from functools import cached_property
+"""Logical HYBRID schemes and physical source coverage are separate identities."""
+from dataclasses import asdict, dataclass, replace
+from functools import cached_property, lru_cache
+from math import prod
 
 from ._native_data import feasible, require
 from .nonlinear import digest
@@ -46,13 +47,44 @@ class KeySwitchScheme:
     def scheme_id(self):
         return digest(asdict(self))
 
-    def bind(self, req):
+    def active(self, work):
+        return {i: active for i, row in enumerate(self.digit_partition)
+                if (active := tuple(q for q in row if q in work))}
+
+    def bind(self, req, width=0):
         require(req.source_keyset == req.destination_keyset, 'fixed KeySwitch cannot change keyset')
-        active = tuple(i for i, row in enumerate(self.digit_partition) if any(q in req.working_basis for q in row))
+        active = self.active(req.working_basis)
         name = f'{req.source_keyset}.{req.kind}'
         if req.galois_elt is not None:
             name += f'.{req.galois_elt}'
-        return KeySwitchPlan(req, self.scheme_id, active, name)
+        if width:
+            require(req.contract_id is None and prod(self.ordered_P) > max(map(prod, active.values())),
+                    'invalid KeySwitch digit product or custom scheme')
+            name += f'.p{len(self.ordered_P)}.w{width}'
+        return KeySwitchPlan(req, self.scheme_id, tuple(active), name)
+
+    def storage(self, work):
+        # storage_Q in scheme_id is the full logical universe (the frozen v1
+        # convention). This smaller, physical coverage never changes sampling.
+        q = tuple(p for p in self.storage_Q if p in work)
+        require(q and set(q) == set(work), 'invalid KeySwitch storage basis')
+        return dict(version=1, context_id=self.context_id, scheme_id=self.scheme_id, storage_Q=q,
+                    ordered_P=self.ordered_P, digit_partition=self.digit_partition, digit_ids=tuple(self.active(q)))
+
+
+@lru_cache(maxsize=512, typed=True)
+def variant(fixed, count, width):
+    """A prefix of the approved auxiliary pool and a GLOBAL digit partition."""
+    q = fixed.storage_Q
+    require(type(count) is type(width) is int and 0 < count <= len(fixed.ordered_P) and 0 <= width <= len(q),
+            'invalid KeySwitch scheme dimensions')
+    if not width:
+        require(count == len(fixed.ordered_P), 'invalid fixed KeySwitch P')
+        return fixed
+    scheme = replace(fixed, ordered_P=fixed.ordered_P[:count],
+                     digit_partition=tuple(q[i:i+width] for i in range(0, len(q), width)))
+    require(scheme != fixed, 'fixed KeySwitch scheme must use its canonical identity')
+    return scheme
 
 
 @dataclass(frozen=True)

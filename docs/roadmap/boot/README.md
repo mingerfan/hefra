@@ -12,7 +12,7 @@
 | [B4.6.0 策略与联合规划](B4.6.0-strategy.md) | 显式选择有序原生 Pass 候选；自动或固定目标层，预检完整应用图，冻结并核对实际 SSA。L2 共享旋转链和 N=1024 连续刷新在 V100、A800 上与 CPU 逐余数一致。仍为 `Unknown`。 |
 | [B4.6.1 固定 KeySwitch 规划](B4.6.1-keyswitch.md) | 按真实 SSA 冻结需求、方案和调用点，原生下降与独立 Gate 1B 重放。V100 1/2 卡、A800 1/2/8 卡共 16 个配置，64 次调用与 CPU 逐余数一致。未改变密钥布局、P 或 Runtime。 |
 
-**[同步 main 后的基线与 B4.6.2 计划](B4.6.2-plan.md)**：已合入 `abc33bc` 的 CUDA EVK 投影、参数驻留、分片归约、Profiler 与全宽 u32。下文和 B4.6.1 的真机计时均为同步前记录。新版先复测固定方案，再做紧凑源文件和可变 P，不重复实现 CUDA 预取。
+**同步 main 后**：[1R 基线](../../../benchmarks/ckks_bootstrap/baseline.md) 已按 `abc33bc` 的投影、驻留、分片归约、Profiler 与全宽 u32 重新验收。下文和 B4.6.1 的计时是同步前记录。[B4.6.2 实现契约](B4.6.2-keyswitch.md) 区分固定 EVK 无损缩小、改变 P/digit 重新生成、原生策略试规划和 Stage 2 实际加载。[原计划与后续 SSE、实用配方路线](B4.6.2-plan.md) 保留为决策背景。
 
 ## B4.1：`rns.mod_raise`
 

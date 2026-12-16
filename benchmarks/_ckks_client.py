@@ -6,6 +6,7 @@ sys.modules before exec_module so process-pool workers can unpickle its name.
 """
 from array import array
 import cmath
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 import ctypes as ct
 from functools import lru_cache
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 from tempfile import NamedTemporaryFile
+from typing import NamedTuple, Optional
 from weakref import finalize
 
 
@@ -174,6 +176,30 @@ def _decode(coeff, primes, n, scale):
     return slots
 
 
+class _Storage(NamedTuple):
+    q: tuple
+    p: tuple
+    partition: tuple  # entire global Q partition
+    ids: tuple  # retained original row IDs, never renumbered by the projection
+    context_id: Optional[str] = None
+    scheme_id: Optional[str] = None
+    changed: bool = False
+
+
+def _ints(values):
+    if type(values) is not list or not values or not all(type(x) is int for x in values):
+        raise ValueError('expected a nonempty integer list in EVK record')
+    return tuple(values)
+
+
+def _digest(value):
+    return type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _active_ids(partition, work):
+    return tuple(i for i, row in enumerate(partition) if any(q in work for q in row))
+
+
 class CkksClient:
     def __init__(self, ctx_spec, residue_format, *, seed=0, runtime_lib=None):
         if (sys.byteorder != 'little' or ct.sizeof(_Call) != 80 or _Call.indices.offset != 24
@@ -184,6 +210,10 @@ class CkksClient:
         self._fmt, self._code = _FORMATS[residue_format]
         self.residue_format, self.seed = residue_format, index(seed)
         self._spec = spec = context_spec_dict(ctx_spec)
+        # A standalone deployment may carry only the public arithmetic fields.
+        # Gate 1B, not this reduced spec, checks the full context binding.
+        self._context_id = (ctx_spec.get('context_id') if isinstance(ctx_spec, dict)
+                            else getattr(ctx_spec, 'context_id', None))
         self.N = spec['N']
         self._q = tuple(spec['working_prime_universe'])
         self._p = tuple(spec['ordered_P'])
@@ -195,6 +225,7 @@ class CkksClient:
                 or any(not 2 < p < (1 << (32 if self._fmt == 1 else 60)) for p in self._extended)
                 or not all(self._digits) or sorted(flat) != sorted(self._q)):
             raise ValueError('invalid degree, modulus universe, or digit partition')
+        self._full = _Storage(self._q, self._p, self._digits, tuple(range(len(self._digits))))
         self.sk = tuple(_ternary(f'hefra:ckks:sk:v1:{self.seed}:{self.N}', self.N))
         self._path = None if runtime_lib is None else str(Path(runtime_lib).resolve(strict=True))
         self._rt = None
@@ -267,70 +298,161 @@ class CkksClient:
                 (kind == 'rot' and g % 4 == 1 or kind == 'conj' and g == 2*self.N-1)):
             raise ValueError(f'invalid EVK kind / Galois element: {(kind, g)!r}')
 
-    def _evk_chunks(self, kind, g):
-        self._check_key(kind, g)
-        basis = self._basis(self._extended)
+    def _storage(self, raw):
+        fields = {'version', 'context_id', 'scheme_id', 'storage_Q', 'ordered_P', 'digit_partition', 'digit_ids'}
+        if (type(raw) is not dict or raw.keys() != fields or type(raw['version']) is not int or raw['version'] != 1
+                or not _digest(raw['context_id']) or not _digest(raw['scheme_id'])
+                or type(raw['digit_partition']) is not list or not raw['digit_partition']):
+            raise ValueError('invalid EVK storage v1 schema')
+        q, p, ids = map(_ints, (raw['storage_Q'], raw['ordered_P'], raw['digit_ids']))
+        partition = tuple(map(_ints, raw['digit_partition']))
+        changed = p != self._p or partition != self._digits
+        width = len(partition[0])
+        # Only the fixed scheme may have irregular original rows. A .wW
+        # suffix always means consecutive width-W chunks of the global Q.
+        if (q != tuple(m for m in self._q if m in q) or p != self._p[:len(p)]
+                or (changed and partition != tuple(self._q[i:i+width] for i in range(0, len(self._q), width)))
+                or ids != _active_ids(partition, q)):
+            raise ValueError('invalid EVK storage basis, partition or original digit IDs')
+        # Scheme identity includes the entire working universe, never the file's Q subset.
+        scheme = dict(context_id=raw['context_id'], storage_Q=self._q, ordered_P=p,
+                      digit_partition=partition, gadget='hybrid-crt-idempotent')
+        scheme_id = sha256(json.dumps(scheme, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if raw['scheme_id'] != scheme_id:
+            raise ValueError('EVK scheme digest mismatch')
+        return _Storage(q, p, partition, ids, raw['context_id'], scheme_id, changed)
+
+    def _check_site(self, record, storage):
+        src, dst = ('s^2', 's') if record['kind'] == 'relin' else ('s', 'inv_sigma_s')
+        if (record['ctx'] != 'ctx0' or (record['src'], record['dst'], record['dir']) != (src, dst, src+'->'+dst)):
+            raise ValueError('EVK context or direction mismatch')
+        basis = _ints(record['basis'])
+        work = basis[:-len(storage.p)]
+        if (not storage.p or work != tuple(q for q in storage.q if q in work)
+                or list(work) not in self._spec['basis_at_level'] or basis != work + storage.p
+                or _ints(record['active_digits']) != _active_ids(storage.partition, work)):
+            raise ValueError('EVK working level, P or active digit mismatch')
+        if storage.changed:
+            # Test the digit as actually used at this site, not the union of
+            # several sites or the inactive portion of a global digit.
+            p = prod(storage.p)
+            if any(prod(q for q in row if q in work) >= p for row in storage.partition):
+                raise ValueError('EVK P product must exceed every active digit product')
+        return work
+
+    def _keys(self, records, expected_digests):
+        """Validate every reference before deduplication or any cache lookup."""
+        if expected_digests is not None and not isinstance(expected_digests, Mapping):
+            raise ValueError('expected a mapping of EVK digests')
+        keys, uses = {}, {}
+        context_id = self._context_id
+        site = {'ctx', 'keyset', 'basis', 'active_digits', 'src', 'dst', 'dir'}
+        fields = site | {'key_name', 'kind', 'galois_elt', 'storage', 'expected_sha256', 'byte_length'}
+        for r in records:
+            if type(r) is not dict or not {'key_name', 'kind'} <= r.keys() <= fields:
+                raise ValueError('invalid EVK record')
+            name, kind, g = r['key_name'], r['kind'], r.get('galois_elt')
+            self._check_key(kind, g)
+            storage = self._storage(r['storage']) if 'storage' in r else self._full
+            if storage.context_id is not None:
+                if context_id is not None and context_id != storage.context_id:
+                    raise ValueError('EVK context ID mismatch')
+                context_id = storage.context_id
+                if kind == 'rot' and g == 1:
+                    raise ValueError('identity rotation does not require an EVK')
+            suffix = f'.{kind}' + ('' if g is None else f'.{g}')
+            if storage.changed:
+                suffix += f'.p{len(storage.p)}.w{len(storage.partition[0])}'
+            if type(name) is not str:
+                raise ValueError('invalid EVK logical name')
+            keyset = r.get('keyset', name[:-len(suffix)])
+            if (type(keyset) is not str or not re.fullmatch('[A-Za-z_][A-Za-z0-9_.@-]*', keyset)
+                    or name != keyset + suffix):
+                raise ValueError('EVK keyset or logical name mismatch')
+            # Legacy deployment packs can have just a name, kind and Galois element.
+            if 'storage' in r or site.intersection(r):
+                if not site <= r.keys() or 'galois_elt' not in r:
+                    raise ValueError('incomplete EVK site record')
+                work = self._check_site(r, storage)
+                uses.setdefault(name, set()).update(work)
+            size = 2 * self.N * len(storage.ids) * (len(storage.q) + len(storage.p)) * array(self._code).itemsize
+            if 'byte_length' in r and (type(r['byte_length']) is not int or r['byte_length'] != size):
+                raise ValueError('EVK byte length mismatch')
+            pin = r.get('expected_sha256') if expected_digests is None else expected_digests.get(name)
+            if ((expected_digests is not None or 'expected_sha256' in r) and not _digest(pin)
+                    or r.get('expected_sha256', pin) != pin):
+                raise ValueError(f'missing or invalid expected EVK digest for {name!r}')
+            key = kind, g, storage, size, pin
+            if keys.setdefault(name, key) != key:
+                raise ValueError(f'conflicting EVK records for {name!r}')
+        for name, (_, _, storage, _, _) in keys.items():
+            if storage.context_id is not None and set(storage.q) != uses[name]:
+                raise ValueError(f'EVK storage Q must exactly cover all uses of {name!r}')
+        return keys
+
+    def _evk_chunks(self, kind, g, storage, name):
+        basis = self._basis(storage.q + storage.p)
         s = basis.s_ntt
         relin = kind == 'relin'
-        if relin not in self._scaled_sources:
-            p = prod(self._p)
+        source = relin, basis.primes
+        if source not in self._scaled_sources:
+            p = prod(storage.p)
             factors = array(self._code)
-            for q in self._extended:
+            for q in basis.primes:
                 factors.extend(array(self._code, [p % q]) * self.N)
             src = basis.op(MUL, s, s) if relin else s
-            self._scaled_sources[relin] = basis.op(MUL, src, factors)
-        scaled = memoryview(self._scaled_sources[relin])
+            self._scaled_sources[source] = basis.op(MUL, src, factors)
+        scaled = memoryview(self._scaled_sources[source])
         dst = s if relin else basis.op(AUTOMORPHISM_NTT, s, arg=pow(g, -1, 2*self.N))
-        for d, digit in enumerate(self._digits):
+        # Layout-only projections retain the v0 random tape, even for sparse
+        # original IDs. Changing P or the partition requires a fresh RLWE key.
+        label = (f'hefra:ckks:evk:v2:{self.seed}:{self.N}:{storage.scheme_id}:{name}' if storage.changed else
+                 f'hefra:ckks:evk:v1:{self.seed}:{self.N}:{kind}:{g}')
+        for d in storage.ids:
             msg = array(self._code, [0]) * basis.size
             msg_view = memoryview(msg)
-            for q in digit:
-                off = self._extended.index(q) * self.N
-                msg_view[off:off+self.N] = scaled[off:off+self.N]
-            label = f'hefra:ckks:evk:v1:{self.seed}:{self.N}:{kind}:{g}:{d}'
-            b, a = map(memoryview, _rlwe(basis, msg, dst, label))
+            for j, q in enumerate(storage.q):
+                if q in storage.partition[d]:
+                    off = j * self.N
+                    msg_view[off:off+self.N] = scaled[off:off+self.N]
+            b, a = map(memoryview, _rlwe(basis, msg, dst, f'{label}:{d}'))
             for off in range(0, basis.size, self.N):
                 yield b[off:off+self.N]
                 yield a[off:off+self.N]
 
     def evk_blob(self, kind, galois_elt=None):
         """Full v0 key: [original digit][Q || P limb][b,a][coefficient]."""
-        return b''.join(self._evk_chunks(kind, galois_elt))
+        self._check_key(kind, galois_elt)
+        return b''.join(self._evk_chunks(kind, galois_elt, self._full, None))
 
     def provision_evks(self, evk_records, evk_dir, *, expected_digests=None, workers=None):
-        """Verify warm content-addressed files, or derive/publish them atomically."""
+        """Verify warm files, or derive/publish them atomically.
+
+        Pass every Stage 1 use of a compact key: storage_Q covers exactly
+        their ordered union. Records without storage select the full v0 key.
+        """
+        keys = self._keys(evk_records, expected_digests)
         root = Path(evk_dir).resolve()
         index_dir = root / '.index'
         index_dir.mkdir(parents=True, exist_ok=True)
-        size = 2 * self.N * len(self._digits) * len(self._extended) * array(self._code).itemsize
         namespace = json.dumps([1, self._spec, self.residue_format, self.seed], sort_keys=True)
-        names, ids, pending = {}, {}, []
-        for record in evk_records:
-            name, kind, g = record['key_name'], record['kind'], record.get('galois_elt')
-            self._check_key(kind, g)
-            if name in names:
-                if names[name] != (kind, g):
-                    raise ValueError(f'conflicting EVK records for {name!r}')
-                continue  # the Stage 1 manifest may reference one key at many levels
-            names[name] = kind, g
-            spec_id = sha256(f'{namespace}:{kind}:{g}'.encode()).hexdigest()
-            pointer = index_dir / spec_id  # one short index entry per spec; concurrent writers never lose siblings
-            if expected_digests is not None:
-                digest = expected_digests.get(name)
-                if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
-                    raise ValueError(f'missing or invalid expected EVK digest for {name!r}')
-            else:
-                try:
-                    entry = pointer.read_bytes().strip()
-                    digest = entry.decode('ascii') if re.fullmatch(b'[0-9a-f]{64}', entry) else None
-                except FileNotFoundError:
-                    digest = None
-            if digest and _valid_file(root / (digest + '.bin'), size, digest):
+        ids, pending = {}, []
+        for name, (kind, g, storage, size, pin) in keys.items():
+            # Preserve the legacy index. The compact index binds both the
+            # cryptographic scheme and the physical axes, even for equal sizes.
+            compact = storage.context_id is not None
+            spec = json.dumps([namespace, 'storage-v1', name, storage]) if compact else f'{namespace}:{kind}:{g}'
+            pointer = index_dir / sha256(spec.encode()).hexdigest()
+            # Preserve v0's bundled-file fast path. A compact pin alone is
+            # not a spec binding; a cold index must be established by generation.
+            bundled = pin is not None and not compact
+            digest = pin if bundled else _read_index(pointer, compact)
+            if digest and pin in (None, digest) and _valid_file(root / (digest + '.bin'), size, digest):
                 ids[name] = digest
-                if expected_digests is not None:
-                    _index(pointer, digest)  # e.g. a bundled key first seen via a pinned digest
+                if bundled:
+                    _index(pointer, digest, compact=False)
             else:
-                pending.append((name, kind, g, digest if expected_digests is not None else None, pointer))
+                pending.append((name, kind, g, storage, pin, pointer))
 
         limit = min(16, os.cpu_count() or 4) if workers is None else index(workers)
         if len(pending) >= 4 and limit > 1:
@@ -356,33 +478,53 @@ def _valid_file(path, size, digest):
         return False
 
 
-def _index(pointer, digest):
+def _index_entry(pointer, digest, compact):
+    # Catch accidentally swapped compact entries, even at identical extents.
+    # Like the surrounding cache, this checksum is not a publisher signature.
+    if compact:
+        digest += ' ' + sha256(f'{pointer.name}:{digest}'.encode()).hexdigest()
+    return digest.encode('ascii')
+
+
+def _read_index(pointer, compact):
+    try:
+        entry = pointer.read_bytes().strip()
+    except FileNotFoundError:
+        return None
+    if re.fullmatch(b'[0-9a-f]{64}', entry[:64]):
+        digest = entry[:64].decode('ascii')
+        if entry == _index_entry(pointer, digest, compact):
+            return digest
+    return None
+
+
+def _index(pointer, digest, compact):
     f = NamedTemporaryFile(dir=pointer.parent, delete=False)
     temp = Path(f.name)
     try:
         with f:
-            f.write((digest + '\n').encode('ascii'))
+            f.write(_index_entry(pointer, digest, compact) + b'\n')
         os.replace(temp, pointer)
     finally:
         temp.unlink(missing_ok=True)
 
 
 def _store(client, task):
-    name, kind, g, expected, pointer = task
+    name, kind, g, storage, expected, pointer = task
     root = pointer.parent.parent
     h = sha256()
     f = NamedTemporaryFile(dir=root, delete=False)
     temp = Path(f.name)
     try:
         with f:
-            for chunk in client._evk_chunks(kind, g):
+            for chunk in client._evk_chunks(kind, g, storage, name):
                 h.update(chunk)
                 f.write(chunk)
         digest = h.hexdigest()
         if expected is not None and digest != expected:
             raise ValueError(f'EVK digest mismatch for {name!r}: generated {digest}, expected {expected}')
         os.replace(temp, root / (digest + '.bin'))
-        _index(pointer, digest)
+        _index(pointer, digest, compact=storage.context_id is not None)
     finally:
         temp.unlink(missing_ok=True)
     return name, digest

@@ -39,7 +39,7 @@ def _function(symbol, inputs, outputs):
                function_type=ir.TypeAttr.get(ir.FunctionType.get(inputs, outputs)))
 
 
-def _entry(module, ordinal, impl, ins, outs, route, geometry):
+def _entry(module, ordinal, impl, ins, outs, route, geometry, attrs):
     """Materialize the device implementation in the output module's symbol table."""
     symbol = f'm0_k{ordinal}'
     with ir.InsertionPoint(module.body):
@@ -55,7 +55,7 @@ def _entry(module, ordinal, impl, ins, outs, route, geometry):
                 fn = _function('entry', ins, outs)
             b = ir.Block.create_at_start(fn.regions[0], ins)
             with ir.InsertionPoint(b):
-                op = _op(impl.name, b.arguments, outs, **_attrs(impl))
+                op = _op(impl.name, b.arguments, outs, **attrs)
                 _op('func.return', op.results)
     # The launch operands belong to the site; these constants specialize
     # the executable and travel with its symbol through HAL cloning.
@@ -175,7 +175,16 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                              'rns.ct_pack', 'rns.ct_unpack', 'rns.pt_unpack', 'rns.mod_reduce'):
             raise ValueError(f'unsupported CPU instruction {op.name}')
         ins, outs = _types(args), _types(outputs)
-        key = (impl.name, ins, outs, tuple(sorted(_attrs(impl).items())), route)
+        attrs = _attrs(impl)
+        if op.name == 'rns.key_switch_inner':
+            # Bind before outlining: the cloned primitive sees only an entry
+            # block argument, and equal EVK types can have different files.
+            evk = params.parameters[external[args[-1]]]['evk']
+            if 'storage' in evk:
+                attrs['hefra.evk_source'] = ir.DictAttr.get(dict(
+                    basis=ir.DenseI64ArrayAttr.get(evk['basis']), digits=ir.DenseI32ArrayAttr.get(evk['active_digits']),
+                    scheme_id=ir.StringAttr.get(evk['storage']['scheme_id'])))
+        key = (impl.name, ins, outs, tuple(sorted(attrs.items())), route)
         if key not in entries:
             i = len(entries)
             if op.name == 'flow.extern_kernel':
@@ -184,7 +193,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             else:
                 geometry = plan_geometry(impl.name, ctx.N, len(_info(outs[0])['basis']), width,
                                          scratch_count(impl, ctx), hw, force_single_workgroup=force_single_workgroup)
-                ref = _entry(module, i, impl, ins, outs, route, geometry)
+                ref = _entry(module, i, impl, ins, outs, route, geometry, attrs)
                 work = workspace_size((impl, route) if route else impl, ctx)
             entries[key] = (i, ref, work, geometry)
             max_work = max(max_work, work)

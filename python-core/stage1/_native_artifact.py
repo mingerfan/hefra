@@ -26,6 +26,7 @@ from ._native_contracts import CustomContract, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
 from ._native_keyswitch_plan import KS_BINDING
+from ._native_keyswitch_scheme import KeySwitchScheme, variant
 from ._native_keyswitch_verify import verify_keyswitches
 from ._native_mlir import attr, info, unpack
 
@@ -115,7 +116,9 @@ def _check_metadata(m):
     require(_fields(m, ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
                         'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
                         'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status',
-                        'stat_index_sha256'), ('bootstrap', 'keyswitch')) and _same(m['version'], 1), 'invalid Stage 1 manifest schema')
+                        'stat_index_sha256'), ('bootstrap', 'keyswitch', 'evk_storage')) and _same(m['version'], 1),
+            'invalid Stage 1 manifest schema')
+    require('evk_storage' not in m or m['evk_storage'] == 'compact', 'invalid EVK storage marker')
     require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
     ctx = CryptoContext.from_dict(m['crypto_context'])
     ctx.security_check()
@@ -171,10 +174,9 @@ def _port(ty, ctx):
     if 'keyset' in d:
         require(logical_id(d['keyset']), 'invalid RNS keyset')
     if d['kind'] == 'rns.evk':
-        p = ctx.ordered_P
-        work = b[:-len(p)] if p else ()
-        require(p and work in ctx.basis_at_level and b == work + p and
-                list(ctx.active_digits(work)) == d['active_digits'], 'EVK basis/active digit mismatch')
+        # A type does not identify a digit partition. Check the active IDs
+        # against the defining EVK reference below, including equal-type keys.
+        _split(b, ctx)
         kind, g, direction = d['evk_kind'], d['galois_elt'], (d['src'], d['dst'])
         require((kind == 'relin' and g is None and direction == ('s^2', 's')) or
                 (direction == ('s', 'inv_sigma_s') and type(g) is int and 0 < g < 2*ctx.N
@@ -189,7 +191,8 @@ def _port(ty, ctx):
 _NO_ATTRS = ('poly_add', 'poly_sub', 'poly_neg', 'poly_mul', 'poly_madd', 'ntt', 'intt',
              'rescale_basis', 'rescale_last', 'mod_raise', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks')
 _OP_ATTRS = {k: () for k in _NO_ATTRS} | {
-    'drop_limbs': ('target_basis',), 'mod_up': ('digit_idx',), 'key_switch_inner': ('active_digit_ids',),
+    'drop_limbs': ('target_basis',), 'mod_up': ('digit_idx', 'hefra.digit_width'),
+    'key_switch_inner': ('active_digit_ids',),
     'automorphism': ('galois_elt',), 'mod_reduce': ('basis',),
     'evk_ref': ('key_name', 'kind', 'dir', 'basis', 'active_digits', 'galois_elt'),
     'raw_ref': ('raw_id', 'shape', 'dtype', 'sha256', 'byte_len'), 'pt_ref': ('pt_id', 'sha256', 'byte_len'),
@@ -320,7 +323,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             elif op.name == 'rns.evk_ref':
                 key = ports[op.result]
                 require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
-                work = tuple(key['basis'][:-len(ctx.ordered_P)])
+                work, _ = _split(key['basis'], ctx)
                 keys.append((key['evk_kind'], key['galois_elt'], levels.index(work)))
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
@@ -328,7 +331,15 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     return scopes
 
 
-def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None):
+def _split(basis, ctx):
+    q = tuple(p for p in basis if p in ctx.working_prime_universe)
+    p = tuple(basis[len(q):])
+    require(q in ctx.basis_at_level and p and p == ctx.ordered_P[:len(p)], 'invalid B || P transition')
+    return q, p
+
+
+def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
+          compact=False, variable=False):
     # Replay the registered C++ dialect verifiers before inspecting any assumed
     # operand arities or properties. C++ does not have the disk manifest.
     try:
@@ -372,6 +383,15 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
     # A key switch must use *the original digit IDs of the same source*;
     # matching the count and the common extended polynomial type is not enough.
     digits, roles, switched = {}, {}, {}
+    if manifest is not None:
+        compact = manifest.get('evk_storage') == 'compact'
+        variable = manifest.get('keyswitch', {}).get('version') == 2
+    # Immutable source coordinates cover every reference before Stage 2 CSE.
+    # A provider ABI has no way to consume a different stride: retain full
+    # storage for the entire key if even one opaque port needs it.
+    coverage, schemes, widths, opaque_keys = {}, {}, {}, set()
+    variable_ups, variable_downs = set(), set()
+    fixed = KeySwitchScheme.fixed(ctx) if any(op.name == 'rns.evk_ref' for op in ops) else None
     for op in ops[:-1]:
         k = op.name.removeprefix('rns.')
         attrs = op.attributes
@@ -385,6 +405,7 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         if k == 'opaque_call':
             require(research and allow_research is True, 'opaque call requires research opt-in')
             record = _opaque(op, ins, ctx, contracts)
+            opaque_keys.update(unpack(v.owner.attributes['key_name']) for v in xs if ports[v]['kind'] == 'rns.evk')
             dep.add(len(imports))
             imports.append(record)
         elif k in ('raw_ref', 'pt_ref'):
@@ -401,8 +422,19 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
                 pt.append(dict(rec, port=out))
         elif k == 'evk_ref':
             g, kind = out['galois_elt'], out['evk_kind']
-            key_name = out['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
-            require(unpack(attrs['key_name']) == key_name, 'EVK logical key name mismatch')
+            base = out['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+            key_name = unpack(attrs['key_name'])
+            work, p = _split(out['basis'], ctx)
+            width = 0
+            if key_name != base:
+                match = re.fullmatch(re.escape(base) + rf'\.p{len(p)}\.w([1-9][0-9]*)', key_name)
+                require(variable and match, 'EVK logical key name mismatch')
+                width = int(match[1])
+            scheme = variant(fixed, len(p), width)
+            require(list(scheme.active(work)) == out['active_digits'], 'EVK basis/active digit mismatch')
+            require(schemes.setdefault(key_name, scheme) == scheme, 'conflicting EVK scheme')
+            coverage.setdefault(key_name, set()).update(work)
+            widths[ys[0]] = width
             # C++ has compared every other op attribute to this exact type.
             evks.append(dict(ctx=out['ctx'], keyset=out['keyset'], key_name=key_name, kind=kind, galois_elt=g,
                              basis=out['basis'], active_digits=out['active_digits'], src=out['src'], dst=out['dst'],
@@ -416,17 +448,31 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         elif k in ('mod_up', 'mod_down'):
             short, long = (ins[0], out) if k == 'mod_up' else (out, ins[0])
             work = tuple(short['basis'])
-            require(ctx.ordered_P and work in ctx.basis_at_level and tuple(long['basis']) == work + ctx.ordered_P,
-                    'invalid B || P transition')
+            actual, p = _split(long['basis'], ctx)
+            require(work == actual and (p == ctx.ordered_P or variable), 'invalid B || P transition')
             if k == 'mod_up':
                 j = unpack(attrs['digit_idx'])
-                require(j in ctx.active_digits(work), 'inactive mod_up digit')
-                digits[ys[0]] = (xs[0], j)
+                width = 0
+                if 'hefra.digit_width' in attrs:
+                    width = unpack(attrs['hefra.digit_width'])
+                    require(variable and type(width) is int and width > 0 and attrs['hefra.digit_width'] == attr(width),
+                            'invalid KeySwitch ModUp digit width')
+                if width or p != ctx.ordered_P:
+                    require(fixed is not None and width, 'missing KeySwitch ModUp scheme')
+                    active = variant(fixed, len(p), width).active(work)
+                    variable_ups.add(ys[0])
+                else:
+                    active = ctx.active_digits(work)
+                require(j in active, 'inactive mod_up digit')
+                digits[ys[0]] = (xs[0], j, width)
+            elif p != ctx.ordered_P:
+                variable_downs.add(xs[0])
         elif k == 'key_switch_inner':
             key = ins[-1]
             entries = [digits.get(v) for v in xs[:-1]]
             require(all(entries) and [e[1] for e in entries] == key['active_digits']
                     and len({e[0] for e in entries}) == 1, 'key switch digit source/order mismatch')
+            require(all(e[2] == widths[xs[-1]] for e in entries), 'KeySwitch digit partition mismatch')
             src = entries[0][0]
             if src in roles:
                 require((key['keyset'], 2 if key['evk_kind'] == 'relin' else 1) in roles[src],
@@ -457,6 +503,19 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
             switched[ys[0]] = labels.pop()
         if dep:
             dependencies.update((v, dep) for v in ys)
+    # Variable projections only exist as part of a planned switch. Do not
+    # let a v2 (even fixed-only) table authorize stray CRT transitions.
+    if variable_ups or variable_downs:
+        require(allow_research is True, 'experimental KeySwitch strategy requires research opt-in')
+        for v in variable_ups:
+            uses = list(v.uses)
+            require(len(uses) == 1 and uses[0].owner.name == 'rns.ntt' and
+                    any(u.owner.name == 'rns.key_switch_inner' for u in uses[0].owner.result.uses),
+                    'unbound variable KeySwitch ModUp')
+        for v in variable_downs:
+            require(v.owner.operation.name == 'rns.intt' and
+                    v.owner.operation.operands[0].owner.operation.name == 'rns.key_switch_inner',
+                    'unbound variable KeySwitch ModDown')
     if manifest is not None:
         scopes = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
         plans = manifest.get('bootstrap', {}).get('plans')
@@ -465,7 +524,12 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         require((KS_BINDING in a) == ('keyswitch' in manifest), 'missing KeySwitch plan binding')
         if KS_BINDING in a:
             require(a[KS_BINDING] == attr(_sha(canonical_json(manifest['keyswitch']))), 'KeySwitch plan digest mismatch')
-            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes)
+            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research)
+    if compact:
+        layouts = {k: schemes[k].storage(work) for k, work in coverage.items() if k not in opaque_keys}
+        for key in evks:
+            if key['key_name'] in layouts:
+                key['storage'] = layouts[key['key_name']]
     returns = list(ops[-1].operands)
     outputs = [ports[v] for v in returns]
     require(all(t['kind'] in ('rns.ct', 'rns.pt') for t in outputs), 'invalid function output type')
@@ -556,7 +620,8 @@ def _collect(directory, m, sources, staged):
 
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
                               input_names, input_records, recipes, custom_contracts, host_pipeline=None,
-                              allow_research=False, cache_key=None, bootstrap_plans=(), keyswitches=None):
+                              allow_research=False, cache_key=None, bootstrap_plans=(), keyswitches=None,
+                              evk_storage='full'):
     """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
     root = Path(root)
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -582,14 +647,18 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
                 v.set_location(loc)
             for op in block.operations:
                 op.operation.location = loc
+            require(evk_storage in ('full', 'compact'), 'expected full or compact EVK storage')
             derived = _scan(module, context, list(input_names), list(input_records), contracts,
-                            list(analysis.pending.values()), allow_research)
+                            list(analysis.pending.values()), allow_research, compact=evk_storage == 'compact',
+                            variable=keyswitches is not None and keyswitches.selection is not None)
             index = canonical_json(_index(derived['raw_blobs']))
             m = dict(version=1, cache_key=cache_key, context_id=context.context_id, crypto_context=context.to_dict(),
                      profile=profile.manifest(), recipes=recipes, custom_contracts=custom_contracts,
                      host_pipeline=[] if host_pipeline is None else host_pipeline, numerical_status=analysis.conclusion,
                      diagnostic=analysis.diagnostic, conditional_status=analysis.conditional_conclusion,
                      stat_index_sha256=_sha(index), **derived)
+            if evk_storage == 'compact':
+                m['evk_storage'] = evk_storage
             if bootstrap_plans:
                 m['bootstrap'] = _bootstrap_record(fn, bootstrap_plans)
             if keyswitches is not None:

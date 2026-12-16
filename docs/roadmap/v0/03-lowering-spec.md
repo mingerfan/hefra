@@ -73,6 +73,7 @@
 5. **`fhe.bootstrap` 实验分解**：显式传入 [B4.6.0 `bootstrap_passes`](../boot/B4.6.0-strategy.md) 或兼容入口 `bootstrap_profile`，两者互斥。按目录、策略顺序在隔离模块上试规划全图；只有 `PlanningUnsat` 允许回退。可先按契约执行实际 `mod_drop`，升基入口仍须为 level 0 两分量密文。规划器以原生 FHE 子图前向计算可行目标层与 `scale_bits`，临时私有签名绑定冻结的策略计划；Gate 1A 独立复验内部边、外部签名、输入 SSA 与参考域。转换时绑定两个分量的 `INTT → mod_raise → NTT` 及离线复数 `rns.pt_ref`，在 Gate 1B 前完全内联。`dense` 与 `radix2` 使用独立配方指纹，进入 Stage 1 缓存键与工件。后者以 pow5 蝶形的循环对角线分解两次线性变换，每层累加后仅重缩放一次；精度切换必须由实际明文乘法和重缩放完成。无可用数值证书时保留理想参考域并将输出误差置为无界，禁止将刷新当成新鲜密文；本实验配方一律 `Unknown`。任意残余 `fhe.bootstrap` 仍由原生 Gate 1A 拒绝。
 6. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
 7. **[固定 KeySwitch 规划](../boot/B4.6.1-keyswitch.md)**：在每次完整候选中，从应用、冻结的 Bootstrap FHE 子图及自定义契约收集真实需求。用 Context 的完整存储 Q、P、原始 digit 分区和 gadget 冻结方案及逐站点活动投影，不将密钥去重数当作切换次数。Gate 1A 重放 SSA；受检的原生转换使用临时 `hefra.keyswitch`，不改变外部 level 或 scale。Stage 1 缓存绑定实际计划；含密钥的新 `compile_stage1` 工件以可选 `keyswitch` 与模块 `hefra.keyswitch_plan_sha256` 双向绑定，Gate 1B 独立检查来源、切换方向、两路 ModDown 和输出。旧 v1 工件沿用原有校验。
+8. **[紧凑源与多方案 KeySwitch](../boot/B4.6.2-keyswitch.md)**：上述为默认方案。显式 `evk_storage='compact'` 可按同一把密钥全部工作基的有序并集缩小源，保留原始行号。显式 `keyswitch_passes` 在全图候选内选择并冻结方案，变化方案仅允许有序 P 前缀和受检全局分区，要求独立生成、研究授权和两种 `Unknown`。`keyswitch.version=2` 记录策略、实现指纹和逐站点 Scheme；`rns.mod_up` 的 `hefra.digit_width` 只对变体出现，不能被忽略或跨分区 CSE。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：
@@ -186,7 +187,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 1. **队列划分**：每卡分配 `0=compute`、`1=copy`、`2=comm`（可映射到独立流或串行流）。
 2. **显式静态 N 槽预取环（覆盖 `@evk` 与 `@raw/@coeff/@pt`）**：
-   - CUDA 在简化后按真实 KeySwitch 读操作，按完整密钥身份和 `digit_id % G` 的 owner 汇总所需 digit 及有序目标基。嵌套 Q 链取该卡该 key 实际使用的最高层，保留完整 P；不按输出 Q 的分片位置截断目标基。以原始 digit、素数的目录顺序紧凑加载，对每个调用点重映射 digit、limb 下标及 stride。无活动 digit 的卡不加载该 key。`slot_bytes` 约束投影后的最大单卡字节数，不约束完整 EVK 文件；CPU 仍使用全量布局。
+   - CUDA 在简化后按真实 KeySwitch 读操作，按完整密钥身份和 `digit_id % G` 的 owner 汇总所需 digit 及有序目标基。嵌套 Q 链取该卡该 key 实际使用的最高层，保留完整 P；不按输出 Q 的分片位置截断目标基。以原始 digit、素数的目录顺序紧凑加载，对每个调用点重映射 digit、limb 下标及 stride。无活动 digit 的卡不加载该 key。`slot_bytes` 约束投影后的最大单卡字节数，不约束 EVK 源文件。此处完整 P 指选中方案的全部 P。CPU 按源文件的实际布局、原始 digit 与素数坐标取数；CUDA 从同一源进一步按真实用途投影。
    - `compile_stage2_cuda(..., parameter_residency="streaming")` 保留默认流式预取策略。`"resident"` 在投影和打包后为每个参数保留专用只读槽，仅在实际读取该参数的 rank 上于 Session 初始化时加载一次，不在推理图中加载或覆写。适用于单队列 HDS1 v2 和异步 v3/v4。槽数受 `num_slots` 和 4096 格式上限约束，单槽受 `slot_bytes` 约束，所有槽的每卡容量之和受可选的 `parameter_budget_bytes` 及目标显存剩余预算约束（不包括主机 staging）。显式常驻超限拒编，不静默改变策略。
    - `parameter_residency="auto"` 按每卡 `min(parameter_budget_bytes, memory_bytes - arena - workspace - persistent)` 离线决策（未给显式上限则仅用后者），同时遵守槽数上限。能全驻留则与 `resident` 相同；否则按打包后的使用频次、大小和序号决定优先级，为剩余参数预留可容纳同时读集合的流式槽。每个站点至多读取一个参数时，按流式槽内的连续使用段计次，不把同一明文 slab 的多次子视图读取算作多次上传；预算允许时分开 EVK 和明文槽，或对共享槽使用双缓冲。最低容量也不足时拒编。常驻槽和流式槽不重叠。它不查询部署机空闲显存，不保证最优命中率；需为驱动、其他进程等预留空间时请显式下调预算。CLI 对应 `hefra compile ... --parameter-residency auto --parameter-budget-bytes 402653184`（每卡 384 MiB 参数预算）。
    - 编译器根据每卡显存预算分配固定 $K$ 个 `!stream.resource<slot>`；

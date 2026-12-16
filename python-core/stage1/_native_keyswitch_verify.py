@@ -5,7 +5,8 @@ from ..cache import canonical_json
 from ..mlir import ir
 from ._native_contracts import CustomContract
 from ._native_data import require
-from ._native_keyswitch_scheme import KeySwitchRequirement, KeySwitchScheme, galois_element
+from ._native_keyswitch_scheme import KeySwitchRequirement, KeySwitchScheme, galois_element, variant
+from ._native_keyswitch_strategy import Selection, scheme_table
 from ._native_mlir import unpack
 
 
@@ -51,15 +52,35 @@ def _primitive(ops, pos, source, ports, digits, req):
     require(ports[y] == dict(ports[source], ncomp=2), 'KeySwitch changed output port')
 
 
-def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes):
+def _choices(record, fixed, manifest, allow_research):
+    """Reconstruct schemes from the catalogue, not file lengths or policy code."""
+    require(type(record) is dict and type(record.get('version')) is int, 'invalid KeySwitch record')
+    if record['version'] == 1:
+        require(set(record) == {'version', 'scheme', 'sites', 'inner_sites'} and
+                canonical_json(record['scheme']) == canonical_json(asdict(fixed)), 'invalid fixed KeySwitch scheme')
+        return {fixed.scheme_id: (fixed, 0)}
+    require(record['version'] == 2 and set(record) == {'version', 'strategy', 'implementation_sha256', 'schemes',
+                                                     'sites', 'inner_sites'} and type(record['schemes']) is list,
+            'invalid KeySwitch scheme table')
+    pairs = tuple((s['p_count'], s['digit_width']) for s in record['schemes'])
+    selection = Selection(record['strategy'], record['implementation_sha256'], pairs)
+    selection.validate(fixed, allow_research)
+    require(canonical_json(record['schemes']) == canonical_json(scheme_table(fixed, selection)),
+            'invalid KeySwitch scheme table or identifier')
+    if any(width for _, width in pairs):
+        require(manifest.get('evk_storage') == 'compact' and
+                manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown',
+                'variable KeySwitch requires compact EVKs and uncertified accuracy')
+    return {s['scheme_id']: (variant(fixed, p, w), w) for s, (p, w) in zip(record['schemes'], pairs, strict=True)}
+
+
+def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research):
     record = manifest['keyswitch']
-    scheme = KeySwitchScheme.fixed(ctx)
-    require(type(record) is dict and set(record) == {'version', 'scheme', 'sites', 'inner_sites'} and
-            type(record['version']) is int and record['version'] == 1 and
-            canonical_json(record['scheme']) == canonical_json(asdict(scheme)), 'invalid fixed KeySwitch scheme')
+    schemes = _choices(record, KeySwitchScheme.fixed(ctx), manifest, allow_research)
     sites, inner = record['sites'], record['inner_sites']
     require(type(sites) is list and sites and type(inner) is list and
             all(type(i) is int and 0 <= i < len(sites) for i in inner), 'invalid KeySwitch site mapping')
+    require({s.get('scheme_id') for s in sites} == schemes.keys(), 'KeySwitch missing or unused scheme')
     contracts = {r['contract']['semantic_id']: (r['fingerprint']['route'], CustomContract.from_manifest(r['contract']))
                  for r in manifest['custom_contracts']}
     cts = [v for v in fn.regions[0].blocks[0].arguments if ports[v]['kind'] == 'rns.ct']
@@ -72,8 +93,9 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes):
         require(type(j) is int and 0 <= j < len(cts) and type(req.site_id) is int and req.site_id == i,
                 'invalid KeySwitch site or source')
         t = ports[cts[j]]
+        scheme, width = schemes[site['scheme_id']]
         require(req.source_keyset == t['keyset'] and req.working_basis == tuple(t['basis']) and
-                canonical_json(site) == canonical_json(asdict(scheme.bind(req))), 'KeySwitch fixed plan mismatch')
+                canonical_json(site) == canonical_json(asdict(scheme.bind(req, width))), 'KeySwitch plan mismatch')
         if req.contract_id is None:
             require(req.contract_port is None, 'unexpected KeySwitch contract port')
             ordered.append(i)
@@ -88,11 +110,11 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes):
             if route == 'B':
                 opaque.append(i)
                 ordered.append(i)
-        expected.append((req, cts[j], (site['evk_id'], req.working_basis)))
+        expected.append((req, cts[j], (site['evk_id'], req.working_basis + scheme.ordered_P)))
 
     def signature(v):
         t = ports[v]
-        return unpack(v.owner.attributes['key_name']), tuple(t['basis'][:-len(ctx.ordered_P)])
+        return unpack(v.owner.attributes['key_name']), tuple(t['basis'])
 
     # _scan already verifies the name, direction, ordered P and original rows
     # of every reference. A custom call may share one with another consumer.

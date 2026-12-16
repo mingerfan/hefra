@@ -144,16 +144,19 @@ class _Rank(_Planner):
         self.special = tuple(self.catalog.values())[nwork:]
         self.local_bases = {}
 
+    def split_basis(self, basis):
+        # Replicate exactly the P prefix of this value, not the context's
+        # maximum P. A rank with no working limb has no ModDown to perform.
+        n = next((i for i, q in enumerate(basis) if q in self.special), len(basis))
+        special = basis[n:]
+        require(n and special == self.special[:len(special)], 'unsupported partial special basis')
+        return basis[:n], special
+
     def basis(self, ty):
         if ty not in self.local_bases:
-            qs = self.logical.basis(ty)
-            p = self.special
-            if p and qs[-len(p):] == p:
-                work = qs[:-len(p)][self.rank::self.g]
-                self.local_bases[ty] = work + p if work else ()
-            else:
-                require(not set(qs).intersection(p), 'unsupported partial special basis')
-                self.local_bases[ty] = qs[self.rank::self.g]
+            work, special = self.split_basis(self.logical.basis(ty))
+            local = work[self.rank::self.g]
+            self.local_bases[ty] = local + special if local else ()
         return self.local_bases[ty]
 
     def flush(self, commands):
@@ -213,7 +216,7 @@ class _Rank(_Planner):
             src = self.basis(s.inputs[0])
             full = self.logical.basis(s.inputs[0])
             rad = tuple(full[i] for i in _crt_indices(s.op, self.ctx))
-            require(rad == self.special, 'expected ModDown by replicated special primes')
+            require(rad == self.split_basis(full)[1], 'expected ModDown by replicated special primes')
             self.crt_rows(name, reads[0], tuple(map(src.index, rad)), rad, qs, writes[0], reads[0],
                           tuple(map(src.index, qs)))
         else:
@@ -297,7 +300,8 @@ def _digit_up(s, ranks, cmds, hcg, gathers):
     p = ranks[s.digit % g]
     qs = p.logical.basis(s.inputs[0])
     E = p.logical.basis(s.outputs[0])
-    require(E == qs + p.special, 'digit ModUp must produce working basis || P')
+    work, special = p.split_basis(E)
+    require(work == qs and special, 'digit ModUp must produce working basis || P')
     selection = _crt_indices(s.op, p.ctx)
     # Use a single source for the whole digit family on the paired path:
     # the common wait allows both ranks' Garner launches to share a range.
@@ -334,7 +338,9 @@ def _switch(s, ranks, views, layouts, cmds, hcg, peer):
     owners = {d % g for d in active}
     E = logical.basis(s.outputs[0])
     require(len(s.writes) == 2 and len(layouts) == g, 'invalid KeySwitch signature')
-    q = len(E) - len(ranks[0].special)
+    work, special = ranks[0].split_basis(E)
+    require(special, 'KeySwitch requires a special basis')
+    q = len(work)
     scatter = peer and len(owners) > 1 and 0 < q < len(E) <= 128
     sends, recvs = [], []
     for p in ranks:
@@ -667,7 +673,8 @@ def parameter_uses(order, sites, kernels, planner, ranks):
             uses[p].add((tuple(info['basis']), tuple(info['active_digits'])))
             keys[i] = p
     for p, live in uses.items():
-        planner.parameters[p]['_layouts'] = project_evk(planner.ctx, planner.word_bytes, ranks, live)
+        rec = planner.parameters[p]
+        rec['_layouts'] = project_evk(planner.ctx, planner.word_bytes, ranks, live, rec['evk'].get('storage'))
     evks = {i: planner.parameters[p]['_layouts'] for i, p in keys.items()}
     if ranks == 1:
         # Both v2 and scheduled single-GPU sites consume the compact binding.

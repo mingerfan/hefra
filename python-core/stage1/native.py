@@ -27,6 +27,7 @@ from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFA
 from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
                            _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
 from ._native_keyswitch_plan import plan_keyswitches, source_anchors
+from ._native_keyswitch_strategy import candidates as keyswitch_candidates
 from ._native_mlir import info, unpack
 from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
 from ._native_templates import finish_templates
@@ -57,7 +58,8 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
                 src = set(context.basis_at_level[info(op.operands[0].type)['level']])
                 dst = set(context.basis_at_level[info(op.result.type)['level']])
                 require(dst < src and len(src - dst) in (1, 2), 'rational/unsupported rescale is not enabled')
-        actual = plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile)
+        actual = plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile,
+                                  replay=keyswitches, allow_research=allow_research)
         if keyswitches is None:  # Direct low-level conversion, without compile_stage1.
             keyswitches = actual
         require(actual == keyswitches, 'KeySwitch plan mismatch before conversion')
@@ -107,7 +109,8 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
-def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research):
+def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
+                 ks_passes, implementation):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if candidates[0] is not None or len(contexts) > 1:
@@ -133,7 +136,8 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                             bindings = BootstrapBindings(tuple(trial.plans))
                             block = _function(scratch, calls, bindings).regions[0].blocks[0]
                             bindings = replace(bindings, input_digest=bindings.origins(block))
-                        switches = plan_keyswitches(scratch, ctx, calls, bindings, profile)
+                        switches = plan_keyswitches(scratch, ctx, calls, bindings, profile, passes=ks_passes,
+                                                   implementation=implementation, allow_research=allow_research)
                         if trial:
                             verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
                                                        raw_sources=sources, allow_research=allow_research, recipes=recipes,
@@ -155,19 +159,22 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
 
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
-                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None):
+                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None,
+                   keyswitch_passes=None, evk_storage=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
     must be on the same filesystem for zero-payload-read publication.
     Bootstrap requires either a test-only BootstrapProfile or an ordered
     bootstrap_passes candidate list. External strategies require allow_research.
-    KeySwitch uses the selected context's fixed scheme; its per-site plans
-    are frozen before lowering and checked on every artifact reload.
+    The default is the original fixed KeySwitch with full EVKs. Select
+    evk_storage='compact' for lossless source projection, or give an ordered
+    keyswitch_passes list (compact by default) to plan a scheme at each site.
     """
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
     require(type(allow_research) is bool, 'research authorization must be boolean')
+    ks_passes, storage = keyswitch_candidates(keyswitch_passes, evk_storage, allow_research)
     contexts = catalog_candidates(context)
     first = contexts[0]
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -230,14 +237,15 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
-            if cache_dir is not None or boot_count:
+            if cache_dir is not None or boot_count or ks_passes:
                 build, extensions = _native_identity()
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
-            implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count else None
+            implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count or ks_passes else None
             candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
-                                                                recipes, custom_calls, allow_research)
+                                                                recipes, custom_calls, allow_research,
+                                                                ks_passes, implementation)
             # Planning replaces the original function, possibly the entire module.
             block = _function(module, custom_calls, bindings).regions[0].blocks[0]
             plans = []
@@ -256,10 +264,12 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     _run(module, pipeline)
                 block = _function(module, custom_calls, bindings).regions[0].blocks[0]
                 require(anchors == source_anchors(block, ctx), 'KeySwitch or private call input SSA changed')
-                switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile))
+                switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile,
+                                                              replay=switches, allow_research=allow_research))
             key, dest = None, root
             if cache_dir is not None:
-                passes.append(dict(name='keyswitch-fixed-v1', options=dict(plan=switches.manifest())))
+                passes.append(dict(name='keyswitch-search-v2', options=dict(candidates=ks_passes, storage=storage,
+                                                                           plan=switches.manifest())))
                 key = stage1_key(source_ir=normalized, raw_weights=weights,
                                  input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
                                  output_budget=profile.manifest(), orchestration_contract=host,
@@ -273,6 +283,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 if dest.exists():
                     cached = verify_rns_artifact(dest, allow_research=allow_research)
                     require(cached.manifest['cache_key'] == key and
+                            cached.manifest.get('evk_storage', 'full') == storage and
                             canonical_json(cached.manifest.get('keyswitch')) == canonical_json(switches.manifest()) and
                             canonical_json(cached.manifest.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
                             'cached artifact key mismatch')
@@ -287,7 +298,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                                    raw_sources=raw, staged=store, input_names=names, input_records=records,
                                                    recipes=fingerprints, custom_contracts=contracts, host_pipeline=host,
                                                    allow_research=allow_research, cache_key=key, bootstrap_plans=plans,
-                                                   keyswitches=switches)
+                                                   keyswitches=switches, evk_storage=storage)
             except OSError:
                 if cache_dir is None or not dest.is_dir():
                     raise
