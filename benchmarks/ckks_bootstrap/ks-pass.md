@@ -15,7 +15,7 @@
 
 ## 数据边界
 
-输入为空模块，只有 discardable 字典 `hefra.keyswitch_problem = {version, N, sites}`，版本为 1。`sites` 各项为 `{site_id, source_value_id, key, kind, q_count, options}`。`key` 为不带方案后缀的原始逻辑名称，`kind` 为 `rot`、`conj` 或 `relin`。`options` 每项恰有 `{p_count, digit_width, digits, active_digit_ids, margin_millibits}`。数字为 `i64`，列表为 `ArrayAttr`。选项 0 的宽度 0 指原始全局分区，不代表分区长度；固定项即使余量为负也可用。合法性由 L0 以精确乘积等条件检查，不从舍入的余量推断。
+输入为空模块，只有 discardable 字典 `hefra.keyswitch_problem = {version, N, sites}`，版本为 1。`sites` 各项为 `{site_id, source_value_id, key, kind, q_count, options}`。`key` 为不带方案后缀的原始逻辑名称，`kind` 为 `rot`、`conj`、`relin` 或 B4.6.3 的 `cross`。`options` 每项恰有 `{p_count, digit_width, digits, active_digit_ids, margin_millibits}`。数字为 `i64`，列表为 `ArrayAttr`。普通站点选项 0 的宽度 0 指原始全局分区，不代表分区长度；普通固定项即使余量为负也可用。`cross` 只有合同指定的一项：切入 Q2/P2/w2、原始行 `[0]`，或切回 Qtop/完整 P/宽度 0、全部原始行。两端都要求严格正的精确乘积裕量。两次刷新时同一方向的 EVK 只计一份容量，工作量计两次，见 [SSE 结果](sse-results.md)。合法性由 L0 以精确乘积等条件检查，不从舍入的余量推断。
 
 输出只增加 `hefra.keyswitch_choice = {version = 1 : i64, indices = [...]}`，逐站点按**输入顺序**返回本地选项下标（`ArrayAttr<i64>`）。比较和共享时用 `(p_count, digit_width)`，不把不同站点的同一下标当作同一方案。非空问题上，预算内未找到方案返回空数组供上层尝试下一候选；非法参数或错误输入结构导致 Pass 失败，不覆盖原模块。Pass 不读取应用图、文件或 GPU，不执行 Python 回调。
 

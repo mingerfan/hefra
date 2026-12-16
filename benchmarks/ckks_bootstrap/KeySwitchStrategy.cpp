@@ -105,8 +105,10 @@ bool readProblem(ModuleOp module, int ranks, std::vector<Site> &sites,
     auto kind = request.getAs<StringAttr>("kind");
     auto options = request.getAs<ArrayAttr>("options");
     if (!key || key.getValue().empty() || hasSchemeSuffix(key.getValue()) ||
-        !kind || (kind != "rot" && kind != "conj" && kind != "relin") ||
-        !options || options.empty())
+        !kind ||
+        (kind != "rot" && kind != "conj" && kind != "relin" &&
+         kind != "cross") ||
+        !options || options.empty() || (kind == "cross" && options.size() != 1))
       return false;
     auto &site = sites.emplace_back();
     site.key = key.getValue();
@@ -119,8 +121,10 @@ bool readProblem(ModuleOp module, int ranks, std::vector<Site> &sites,
       if (!fields || fields.size() != 5 || !i64(fields.get("p_count"), p) ||
           p <= 0 || (!fixed && p > site.options.front().scheme.p) ||
           !i64(fields.get("digit_width"), width) || width < 0 ||
-          (width == 0) != fixed || !i64(fields.get("digits"), digits) ||
-          digits <= 0 || digits > q ||
+          !i64(fields.get("digits"), digits) || digits <= 0 || digits > q ||
+          (kind == "cross" ? (q == 2 ? width != 2 || p != 2 || digits != 1
+                                     : q < 3 || p < 3 || width != 0)
+                           : (width == 0) != fixed) ||
           !i64(fields.get("margin_millibits"), margin))
         return false;
       auto ids = fields.getAs<ArrayAttr>("active_digit_ids");
@@ -141,7 +145,9 @@ bool readProblem(ModuleOp module, int ranks, std::vector<Site> &sites,
       uint64_t peak = 0;
       for (Attribute a : ids) {
         int64_t d;
+        // Both pinned directions enumerate all their active rows from 0.
         if (!i64(a, d) || d < 0 ||
+            (kind == "cross" && uint64_t(d) != option.ids.size()) ||
             (!option.ids.empty() && d <= option.ids.back()))
           return false;
         option.ids.push_back(d);

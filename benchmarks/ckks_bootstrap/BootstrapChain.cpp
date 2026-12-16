@@ -61,9 +61,11 @@ public:
     auto phase = module->getAttrOfType<StringAttr>("hefra.bootstrap_phase");
     if (phase && phase.getValue() == "propose") {
       Builder b(&getContext());
+      auto templateName = sse ? (radix2 ? "sse_radix2" : "sse_dense")
+                              : (radix2 ? "radix2" : "dense");
       auto proposal = b.getDictionaryAttr({
           b.getNamedAttr("version", b.getI64IntegerAttr(1)),
-          b.getNamedAttr("template", b.getStringAttr("dense")),
+          b.getNamedAttr("template", b.getStringAttr(templateName)),
           b.getNamedAttr("max_abs_input", b.getF64FloatAttr(1.0)),
       });
       module->setAttr("hefra.bootstrap_proposal", proposal);
@@ -73,11 +75,16 @@ public:
       module.emitError("expected hefra.bootstrap_phase 'propose' or 'rewrite'");
       return signalPassFailure();
     }
-    if (chain)
+    if (chain && !radix2)
       module.walk([](Block *block) { chainRotations(*block); });
   }
 
 private:
+  Pass::Option<bool> sse{*this, "sse", llvm::cl::init(false),
+                         llvm::cl::desc("Request the pinned Q2 sparse lift")};
+  Pass::Option<bool> radix2{
+      *this, "radix2", llvm::cl::init(false),
+      llvm::cl::desc("Use radix2 instead of dense chains")};
   Pass::Option<bool> chain{*this, "chain", llvm::cl::init(true),
                            llvm::cl::desc("Chain positive rotations by one")};
 };

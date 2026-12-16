@@ -1,5 +1,11 @@
 # CKKS 刷新：策略示例与大环实验
 
+## B4.6.3：跨密钥切换与稀疏升基
+
+[真机测量与复现](sse-results.md) · [104 个配置](sse-results.csv) · [进位尾部与低阶 EvalMod](sse-analysis.md) · [L0 契约](../../docs/roadmap/boot/B4.6.3-sse.md)
+
+`sse.py` 在 N=65536 对比直接升基和 H32 的封闭 `切入 → ModRaise → 切回`。样本最大绝对进位从 251 降至 7–8，代价是两次额外 KeySwitch。**这不是完整刷新**。`ks_matrix.py --cases sse_dense sse_radix2 --policies compact adaptive` 另在 N=8/1024 通过原生 `fhe.bootstrap` 连续刷新两次，两把跨密钥 EVK 均可复用。只作研究，数值和条件状态仍为 `Unknown`。
+
 ## B4.6.2：紧凑 EVK 与可变 KeySwitch
 
 [策略 Pass](ks-pass.md) · [完整测量与复现](ks-results.md) · [160 个真机配置](ks-results.csv) · [编译契约](../../docs/roadmap/boot/B4.6.2-keyswitch.md)

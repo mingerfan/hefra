@@ -139,6 +139,78 @@ class KeySwitchPassTests(unittest.TestCase):
         for ranks, index in ((1, 0), (2, 1), (3, 0), (2, 1)):
             self.assertEqual(self.choose(f'adaptive{{ranks={ranks}}}', same_bytes), [index])
 
+    def test_cross_schemes_are_pinned_and_shared(self):
+        enter = site(0, 2, option(2, 2, 0), key='ks0.cross.boot_sparse_h32', kind='cross')
+        leave = site(1, 43, *TOP['options'], key='boot_sparse_h32.cross.ks0', kind='cross')
+        twice = [enter, leave, enter | dict(site_id=2, source_value_id=4), leave | dict(site_id=3, source_value_id=6)]
+        for policy in POLICIES:
+            self.assertEqual(self.choose(policy, *twice), [0]*4)
+        self.assertEqual(self.choose('adaptive{budget-mib=220}', *twice), [0]*4)
+        self.assertEqual(self.choose('adaptive{budget-mib=219}', *twice), [])
+        for s, opts in ((enter, [option(3, 2, 0)]), (enter, [option(2, 0, 0)]), (enter, [option(2, 2, 1)]),
+                        (enter, [option(2, 2, 0, 1)]), (leave, [option(11, 11, 0, 1, 2, 3)]),
+                        (leave, [option(2, 0, 0)]), (leave, Q24)):
+            with self.subTest(opts=opts), self.assertRaisesRegex(ir.MLIRError, PROBLEM):
+                self.choose('bytes', s | dict(options=opts))
+
+    def test_sse_template_and_replay(self):
+        from tempfile import TemporaryDirectory
+        from benchmarks.ckks_bootstrap import ks_matrix, verify
+        from hefra.stage1 import NumericWarning, verify_rns_artifact
+        with TemporaryDirectory() as folder, self.assertWarns(NumericWarning):
+            root = Path(folder)
+            a, row, _, _, ids, _ = ks_matrix.execute(root/'compiled', root/'cache', 'sse_dense', 'adaptive', 1, 0, {})
+            row['input_scale_bits'] = a.manifest['interface']['inputs'][0]['scale_bits']
+            row['output_scale_bits'] = [p['scale_bits'] for p in a.manifest['interface']['outputs']]
+            self.assertEqual(verify._matrix(row), 3)
+            self.assertEqual(len([k for k in ids if '.cross.' in k]), 2)
+            m = verify_rns_artifact(a.root, allow_research=True).manifest
+            self.assertEqual([p['proposal']['template'] for p in m['bootstrap']['plans']], ['sse_dense']*2)
+            cross = [s for s in m['keyswitch']['sites'] if s['requirement']['kind'] == 'cross']
+            self.assertEqual([s['evk_id'] for s in cross], [cross[0]['evk_id'], cross[1]['evk_id']]*2)
+            row['keyswitch']['coverage'][cross[0]['evk_id']]['references'] = 1
+            with self.assertRaises(AssertionError):
+                verify._matrix(row)
+
+    def test_small_sse_witness(self):
+        from contextlib import closing
+        from tempfile import TemporaryDirectory
+        from benchmarks.ckks_bootstrap import sse, wide
+        from benchmarks._ckks_client import CkksClient
+        from hefra.stage1 import CryptoContext
+        from hefra.stage1._native_sse import compile_sse_lift
+        from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
+        from hashlib import sha256
+        from array import array
+
+        q, p = wide.Q43[:6], wide.P22[:3]
+        ctx = CryptoContext(64, q, p, (q[:2], q[:4], q), (q[:3], q[3:]), catalog='rational',
+                            security_profile='test-only-ternary')
+        reports = []
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            a = compile_sse_lift(root/'lift', context=ctx, scale=wide.SCALE, allow_research=True)
+            for fmt in wide.WORDS:
+                with closing(CkksClient(ctx, fmt, seed=17)) as c:
+                    x = c.encrypt([.25-.125j]*32, q[:2], wide.SCALE, nonce=43)
+                    ids, mounts = c.provision_evks(a.manifest['evks'], root/'keys', workers=1)
+                    key = Path(mounts['evk', ids['ks0.cross.boot_sparse_h32.p2.w2']])
+                    bundle = compile_stage2_cpu(a.root, root/(fmt+'.hefra'), residue_format=fmt,
+                                                evk_content_ids=ids, allow_research=True)
+                    words, _, stats = run_cpu_bundle(bundle, x, bundle_sha256=sha256(bundle.read_bytes()).digest(),
+                                                     residue_format=fmt, mounts=mounts, allowlist=sse.CPU_BUILTINS,
+                                                     output_words=2*ctx.N*len(q))
+                    self.assertFalse(stats.live_allocations)
+                    y = array(x.typecode, words)
+                    report = sse.witness(c, ctx, 32, x, y, key)
+                    self.assertGreater(report['total']['max_abs'], 0)
+                    self.assertLessEqual(report['carry']['max_abs'], 16)
+                    reports.append(report)
+                    y[0] ^= 1
+                    with self.assertRaises(AssertionError):
+                        sse.witness(c, ctx, 32, x, y, key)
+        self.assertEqual(reports[0], reports[1])
+
     def test_invalid_options_fail_not_abstain(self):
         for bad in ('ranks=0', 'ranks=-2', 'budget-mib=-1'):
             with self.subTest(bad=bad), self.assertRaisesRegex(ir.MLIRError, 'ranks > 0'):

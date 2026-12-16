@@ -33,6 +33,18 @@ def _matrix(row):
         assert row['input_limbs'] == ([6] if case == 'low' else [24])
         assert row['output_limbs'] == ([6] if case == 'low' else [2, 2, 6, 6, 6])
         assert row['switches'] == (1 if case == 'low' else 8) and row['pt_bytes'] == 0
+    elif case in ('sse_dense', 'sse_radix2'):
+        assert n == (8 if case == 'sse_dense' else 1024) and row['security_profile'] == 'test-only-ternary'
+        assert row['numerical_status'] == 'Unknown' and row['input_limbs'] == [2] and row['output_limbs'] == [4, 2, 3]
+        key = 'boot_sparse_h4' if n == 8 else 'boot_sparse_h32'
+        enter = counts['coverage'][f'ks0.cross.{key}.p2.w2']
+        leave = counts['coverage'][f'{key}.cross.ks0']
+        assert (enter['q'], enter['p'], enter['digits']) == (2, 2, [0])
+        assert (leave['q'], leave['p']) == ((22, 3) if n == 8 else (45, 7))
+        assert leave['digits'] == list(range(8)) and counts['policy'] != 'full'
+        assert sum('.cross.' in name for name in counts['coverage']) == 2
+        assert enter['references'] == leave['references'] == 2 and row['pt_bytes'] > 0
+        assert row['output_scale_bits'][1] != row['input_scale_bits']
     else:
         assert case in ('dense', 'chain', 'double', 'radix2') and n == (1024 if case == 'radix2' else 8)
         assert row['security_profile'] == 'test-only-ternary' and row['numerical_status'] == 'Unknown'

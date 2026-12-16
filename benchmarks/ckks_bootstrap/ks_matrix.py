@@ -19,7 +19,8 @@ from benchmarks._single_track_driver import CPU_BUILTINS, empty_export_dir
 from benchmarks.ckks_bootstrap import run, strategy_demo, wide
 
 POLICIES = ('full', 'compact', 'digits', 'bytes', 'moddown', 'reuse', 'hoist', 'adaptive')
-CASES = ('low', 'mixed', 'dense', 'chain', 'double', 'radix2', 'refresh')
+SSE_CASES = ('sse_dense', 'sse_radix2')
+CASES = ('low', 'mixed', 'dense', 'chain', 'double', 'radix2', 'refresh', *SSE_CASES)
 
 
 def radix_context():
@@ -35,6 +36,21 @@ def radix_context():
     q = primes(60, 1) + primes(51, 2) + high[:depth]
     return CryptoContext(n, q, high[depth:], tuple(q[:i+1] for i in range(len(q))),
                          tuple(q[i:i+6] for i in range(0, len(q), 6)), security_profile='test-only-ternary')
+
+
+def sse_context(radix):
+    """Split only the bottom product; real 49 or 51/59 bit tail drops are unchanged."""
+    from dataclasses import replace
+    from hefra.stage1._native_data import _is_prime
+    ctx = radix_context() if radix else strategy_demo.toy_context()
+    step = 2*ctx.N
+    bits = 30 if radix else 29
+    bottom = tuple(islice(filter(_is_prime, range(2**bits-step+1, 1, -step)), 2))
+    q = bottom + ctx.working_prime_universe[1:]
+    p = ctx.ordered_P if radix else tuple(islice(filter(_is_prime, range(2**59-step+1, 1, -step)), 3))
+    width = 6 if radix else 3
+    return replace(ctx, working_prime_universe=q, ordered_P=p, basis_at_level=tuple(q[:j] for j in range(2, len(q)+1)),
+                   digit_partition=tuple(q[i:i+width] for i in range(0, len(q), width)))
 
 
 def circuit(case):
@@ -60,14 +76,18 @@ def circuit(case):
 
         return ctx, graph, dict(profile=Profile(bottom_scale=wide.SCALE)), level
 
-    radix = case == 'radix2'
-    ctx = radix_context() if radix else strategy_demo.toy_context()
-    boot = 'bench-ckks-bootstrap-chain' if case == 'chain' else 'hefra-bootstrap-' + ('radix2' if radix else 'dense')
+    radix = case in ('radix2', 'sse_radix2')
+    if case in SSE_CASES:
+        ctx = sse_context(radix)
+        boot = 'bench-ckks-bootstrap-chain{sse=true radix2='+str(radix).lower()+'}'
+    else:
+        ctx = radix_context() if radix else strategy_demo.toy_context()
+        boot = 'bench-ckks-bootstrap-chain' if case == 'chain' else 'hefra-bootstrap-' + ('radix2' if radix else 'dense')
 
     @fhe_func(logN=ctx.N.bit_length()-1, input_bounds={'x': 1.})
     def graph(x: fhe.Ciphertext):
         y = fhe.bootstrap(x, target_level=2)
-        if case in ('double', 'radix2'):
+        if case in ('double', 'radix2', *SSE_CASES):
             z = y**4
             return y, z, fhe.bootstrap(z, target_level=1)
         return y
@@ -83,7 +103,7 @@ def reference(case, values):
             return [first]
         return [first, values[2:] + values[:2], values[4:] + values[:4],
                 [v.conjugate() for v in values], [v*v for v in values]]
-    if case in ('double', 'radix2'):
+    if case in ('double', 'radix2', *SSE_CASES):
         fourth = [z**4 for z in values]
         return [values, fourth, fourth]
     return [values]
@@ -172,6 +192,12 @@ def execute(folder, cache, case, policy, ranks, budget, baseline):
     assert not (m['imports'] or m['research']) and ks['inner_sites'] == list(range(len(ks['sites'])))
     if 'keyswitch_passes' in opts:
         assert ks['strategy'] == strategy
+    if case in SSE_CASES:
+        plans = m['bootstrap']['plans']
+        assert len(plans) == 2 and plans[0]['input_scale_bits'] != plans[1]['input_scale_bits']
+        assert all(p['proposal']['template'] == case for p in plans)
+        cross = [k['key_name'] for k in m['evks'] if k['kind'] == 'cross']
+        assert len(cross) == 4 and cross[:2] == cross[2:] and len(set(cross)) == 2
     counts = describe(a, policy)
     src, = m['interface']['inputs']
     ports = m['interface']['outputs']
@@ -246,6 +272,8 @@ def main():
     for seq in (args.cases, args.policies, [t.stem for t in args.targets or ()]):
         if len(set(seq)) != len(seq):
             parser.error('duplicate case, policy or target')
+    if 'full' in args.policies and set(args.cases).intersection(SSE_CASES):
+        parser.error('SSE requires compact storage: use --policies compact adaptive')
     if 'refresh' in args.cases and (len(args.policies) != 1 or args.policies[0] not in ('compact', 'adaptive', 'reuse')):
         parser.error('one large refresh policy per pack: compact, adaptive or reuse; use run.py for the full control')
     root = empty_export_dir(args.export_dir) if args.export_dir else None
