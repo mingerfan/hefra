@@ -21,6 +21,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set(HEFRA_COMPONENT_OUTPUT_DIR "${PROJECT_BINARY_DIR}/generated")
 set(_hefra_selection
   "--project-root=${PROJECT_SOURCE_DIR}")
+if(HEFRA_ENABLE_PROFILER)
+  list(APPEND _hefra_selection "--runtime-profiler")
+endif()
 if(NOT "${HEFRA_DIALECTS}" STREQUAL "")
   list(APPEND _hefra_selection "--dialects=${HEFRA_DIALECTS}")
 endif()

@@ -1,4 +1,5 @@
 #include "hefra_rt/hal.h"
+#include "../profiler/trace.h"
 #include "hefra_rt/bundle.h"
 
 #include <algorithm>
@@ -392,13 +393,19 @@ HefraStatus HefraCommandBuffer::copy_buffer(Buffer src, uint64_t so, Buffer dst,
   if (src->root_alloc_id == dst->root_alloc_id && a != b && (a < b ? b - a : a - b) < bytes)
     return invalid("overlapping copy spans");
   return checked([&] { return callback([=](void *stream) {
-    return src->owner_device->backend()->copy(stream, at(dst,d), at(src,so), bytes);
+    HEFRA_TRACE(profile::Activity activity(profile::Kind::Copy, stream ? "D2D" : "CPU copy",
+                                          a == b ? 0 : bytes, profile::host, profile::host);)
+    auto st = src->owner_device->backend()->copy(stream, at(dst,d), at(src,so), bytes);
+    HEFRA_TRACE(if (st.code) activity.failed();)
+    return st;
   }); });
 }
 HefraStatus HefraCommandBuffer::fill_buffer(Buffer dst, uint64_t off, uint64_t bytes, uint64_t pattern) {
   if (!dst || dst->owner_device != device_ || !(dst->usage_flags & HEFRA_BUFFER_USAGE_TRANSFER) ||
       !in_range(dst->byte_length, off, bytes)) return invalid("invalid fill span");
   return checked([&] { return callback([=](void *stream) {
+    // A nonuniform CUDA fill may expand to several ordered D2D copies.
+    HEFRA_TRACE(profile::Activity activity(profile::Kind::Fill, "Fill", bytes);)
     return dst->owner_device->backend()->fill(stream, at(dst,off), bytes, pattern);
   }); });
 }
@@ -440,8 +447,11 @@ HefraStatus HefraCommandBuffer::dispatch(Executable exe, uint32_t ordinal, Dim3 
     }
     // Binding handles (not just the ABI pointer slots) and code live in the
     // command's captures. Even a caller discarding its signal cannot unpin them.
-    return callback([exe = std::move(exe), ordinal, launch = std::move(launch), retained = bindings](void *stream) {
+    return callback([exe = std::move(exe), ordinal, launch = std::move(launch), retained = bindings
+                     HEFRA_TRACE(, site = profile::recording_site)](void *stream) {
       (void)retained;
+      HEFRA_TRACE(profile::Activity activity(profile::Kind::Launch, stream ? "Kernel launch" : "CPU kernel",
+                                            ordinal, site);)
       return exe->launch(stream, ordinal, launch);
     });
   });

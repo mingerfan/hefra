@@ -10,15 +10,16 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ._external_cuda import LinkedCudaEntry, LocalCudaCall
+from ._native_communication import (BROADCAST as _BROADCAST, GATHER as _GATHER, GATHER_LIMBS as _GATHER_LIMBS,
+                                    REDUCE as _REDUCE, SCATTER, append_transfer as _transfer)
 from ._native_cuda_kernels import (_ARITH, _ALIGN, _PERSISTENT, _U32, _U64, _Planner, _sub,
                                   plan_cuda_sites, slot_schedule)
 from ._native_kernels import _crt_indices, _get, _info
 from ._native_math import require
 from ._native_schedule import pack
-from ._native_wire import FENCE_SLOTS
+from ._native_params import project_evk
+from ._native_wire import FENCE_SLOTS, slot_size
 from ._sync_host import HostSite
-
-_BROADCAST, _GATHER, _REDUCE, _GATHER_LIMBS = 1, 2, 3, 4
 
 
 def contract_multiply_add(module):
@@ -87,7 +88,6 @@ def _analyze(logical, kernels, sites, inputs, results, g):
     latest = {tuple(s): (-1, i) for i, s in enumerate(inputs)}
     external = set(latest.values())
     digits, nodes = {}, []
-    sizes, first, last = {}, {}, {}
     for i, site in enumerate(sites):
         if isinstance(site, HostSite):
             op, route = site, None
@@ -116,10 +116,6 @@ def _analyze(logical, kernels, sites, inputs, results, g):
         tags = tuple(digits.get(u) for u in uses)
         if op.name == 'rns.mod_up':
             require(uses[0] is not None and tags == (None,), 'expected striped working-basis ModUp source')
-            src = uses[0]
-            sizes[src] = g * _ceil(len(logical.basis(s.inputs[0])), g) * logical.row
-            first.setdefault(src, i)
-            last[src] = i
             s.digit = int(op.attributes['digit_idx'])
         elif op.name == 'rns.ntt' and tags[0] is not None:
             kind, s.digit = tags[0]
@@ -137,11 +133,7 @@ def _analyze(logical, kernels, sites, inputs, results, g):
         nodes.append(s)
     require(nodes and results and all(tuple(v) in latest for v in results), 'missing final CUDA result')
     external.update(latest[tuple(v)] for v in results)
-    # Gather buffers live across site boundaries (including intervening
-    # non-KS operations); only disjoint logical intervals may reuse bytes.
-    offsets, reserved = pack(sizes, first, last)
-    gathers = {k: (1, logical.fmt, off, sizes[k]) for k, off in offsets.items()}
-    return nodes, external, first, gathers, reserved
+    return nodes, external
 
 
 class _Rank(_Planner):
@@ -264,6 +256,10 @@ def gather_results(groups, hcg, ranks, results, types, arena_bytes, degree, widt
         dst = (ends[root] + 63) & ~63
         ends[root] = dst + length
         outputs.append((root, dst, length))
+        if limbs == 1:
+            # Only this case has no holes between components on rank zero.
+            _transfer(groups[-1], hcg, 0, root, (0, 0, off, length), (0, 0, dst, length))
+            continue
         for component in range(components):
             source = (0, 0, off + component * _ceil(limbs, ranks) * row_bytes)
             target = (0, 0, dst + component * limbs * row_bytes)
@@ -272,66 +268,109 @@ def gather_results(groups, hcg, ranks, results, types, arena_bytes, degree, widt
     return outputs, max(ends)
 
 
-def _digit_up(s, ranks, first, gathers, cmds, hcg):
+def _pair_gathers(nodes, logical):
+    """Amortize repeated two-way digit exchanges over the same definition.
+
+    A two-rank AllGather uses exactly the same two links and one group
+    submission. Never widen a one-way exchange or gather across idle ranks.
+    The gathered view is live from the first to the last ModUp of that SSA
+    definition, not until the next reuse of its original arena offset.
+    """
+    directions, first, last, sizes = defaultdict(set), {}, {}, {}
+    for s in nodes:
+        if s.op.name != 'rns.mod_up':
+            continue
+        source, = s.uses
+        owner = s.digit % 2
+        first.setdefault(source, s.index)
+        last[source] = s.index
+        if any(k % 2 != owner for k in _crt_indices(s.op, logical.ctx)):
+            directions[source].add(owner)
+            if len(directions[source]) == 2:
+                sizes[source] = 2 * _ceil(len(logical.basis(s.inputs[0])), 2) * logical.row
+    offsets, peak = pack(sizes, first, last)
+    return {d: (first[d], (1, logical.fmt, offset, sizes[d])) for d, offset in offsets.items()}, peak
+
+
+def _digit_up(s, ranks, cmds, hcg, gathers):
     g = len(ranks)
     p = ranks[s.digit % g]
     qs = p.logical.basis(s.inputs[0])
     E = p.logical.basis(s.outputs[0])
     require(E == qs + p.special, 'digit ModUp must produce working basis || P')
-    padded = _ceil(len(qs), g)
-    source, = s.uses
-    gathered = gathers[source]
-    if first[source] == s.index:
-        # The original full arena span bounds this read even on a rank with
-        # no local rows. The gather never interprets the unused padding, and
-        # none of the Garner indices below can reference it.
-        send = _sub(s.reads[0], 0, padded*p.row)
-        _collective(cmds, hcg, _GATHER, 0, padded, p.n, (), [send]*g, [gathered]*g)
     selection = _crt_indices(s.op, p.ctx)
-    rows = tuple((k % g)*padded + k//g for k in selection)
-    p.crt_rows(s.op.name, gathered, rows, tuple(qs[k] for k in selection), E, s.writes[0])
+    # Use a single source for the whole digit family on the paired path:
+    # the common wait allows both ranks' Garner launches to share a range.
+    if s.uses[0] in gathers:
+        first, source = gathers[s.uses[0]]
+        padded = _ceil(len(qs), g)
+        if s.index == first:
+            # The original arena span bounds the padded final row. As in
+            # the upload layout, no index below ever consumes that row.
+            send = _sub(s.reads[0], 0, padded * p.row)
+            _collective(cmds, hcg, _GATHER, 0, padded, p.n, (), [send]*g, [source]*g)
+        rows = tuple((k % g)*padded + k//g for k in selection)
+    elif all(k % g == p.rank for k in selection):
+        source = _sub(s.reads[0], 0, len(p.basis(s.inputs[0])) * p.row)
+        rows = tuple(k // g for k in selection)
+    else:
+        source = p.alloc_rows(len(selection))
+        rows = tuple(range(len(selection)))
+        for j, k in enumerate(selection):
+            send = _sub(s.reads[0], (k // g) * p.row, p.row)
+            recv = _sub(source, j * p.row, p.row)
+            if k % g == p.rank:
+                p.copy(send, recv, (qs[k],))
+            else:
+                _transfer(cmds, hcg, k % g, p.rank, send, recv)
+    p.crt_rows(s.op.name, source, rows, tuple(qs[k] for k in selection), E, s.writes[0])
     p.flush(cmds)
 
 
-def _switch(s, ranks, views, cmds, hcg):
+def _switch(s, ranks, views, layouts, cmds, hcg, peer):
     g = len(ranks)
     logical = ranks[0].logical
     active = tuple(_info(s.inputs[-1])['active_digits'])
     owners = {d % g for d in active}
-    E, full = logical.basis(s.outputs[0]), tuple(logical.catalog.values())
-    ndigit = len(_get(logical.ctx, 'digit_partition'))
-    require(len(s.writes) == 2 and all(0 <= d < ndigit for d in active), 'invalid KeySwitch signature')
-    stride = 2*len(full)*logical.row
+    E = logical.basis(s.outputs[0])
+    require(len(s.writes) == 2 and len(layouts) == g, 'invalid KeySwitch signature')
+    q = len(E) - len(ranks[0].special)
+    scatter = peer and len(owners) > 1 and 0 < q < len(E) <= 128
     sends, recvs = [], []
     for p in ranks:
-        send = p.alloc_rows(2*len(E))
+        send = p.alloc_rows(2*len(E)) if not scatter or p.rank in owners else None
         sends.append(send)
-        recvs.append(p.alloc_rows(2*len(E)))
+        rows = len(p.basis(s.outputs[0])) if scatter else len(E)
+        recvs.append(p.alloc_rows(2*rows) if rows else None)
         if p.rank not in owners:
-            cmds.append(('fill', p.rank, send[0], send[2], send[3], 0))
+            if not scatter:
+                cmds.append(('fill', p.rank, send[0], send[2], send[3], 0))
             continue
         evk = _view(views, s.index, len(active), p.rank, g, s.reads[-1])
-        # Full immutable EVK mount, or a rank shard retaining all original
-        # d%G rows, in increasing digit order, each on the FULL catalog basis.
-        whole = evk[3] == ndigit*stride
-        require(whole or evk[3] == len(range(p.rank, ndigit, g))*stride, 'incorrect ranked EVK extent')
-        rows = p.indices(map(full.index, E))
         parts = tuple(_sub(send, c*len(E)*p.row, len(E)*p.row) for c in range(2))
-        acc = 0
-        for span, d in zip(s.reads[:-1], active, strict=True):
-            if d % g != p.rank:
-                continue
-            p.static('key_switch_inner', (span, evk, rows, p.mods(E)), parts,
-                     (p.n, len(full), d if whole else d//g, acc), gy=len(E),
-                     aligns=(p.width, p.width, 4, p.width, p.width, p.width))
-            acc = 1
+        local = [(span, d) for span, d in zip(s.reads[:-1], active, strict=True) if d % g == p.rank]
+        p.key_switch(local, evk, layouts[p.rank], parts, E)
         p.flush(cmds)
-    op = _BROADCAST if len(owners) == 1 else _REDUCE
-    _collective(cmds, hcg, op, min(owners) if op == _BROADCAST else 0, 2*len(E), logical.n,
-                () if op == _BROADCAST else E+E, sends, recvs)
+    if scatter:
+        # Fused ReduceScatterMod(Q) + AllReduceMod(P). Contribution and
+        # consumption are independent: an empty Q shard can still own a digit.
+        bindings = tuple((a[0] if a else 0, b[0] if b else 0, a[2] if a else 0, b[2] if b else 0)
+                         for a, b in zip(sends, recvs, strict=True))
+        require(len(hcg) < 16384, 'too many HCG1 records')
+        cmds.append(('collective', len(hcg)))
+        hcg.append((SCATTER, 0, len(E), logical.n, E, bindings, q, sum(1 << r for r in owners)))
+    else:
+        op = _BROADCAST if len(owners) == 1 else _REDUCE
+        _collective(cmds, hcg, op, min(owners) if op == _BROADCAST else 0, 2*len(E), logical.n,
+                    () if op == _BROADCAST else E+E, sends, recvs)
     for p, received in zip(ranks, recvs, strict=True):
         local = p.basis(s.outputs[0])  # cyclic working limbs, then replicated P
-        if local:
+        if scatter and local:
+            size = len(local) * p.row
+            for c, out in enumerate(s.writes):
+                p.copy(_sub(received, c * size, size), _sub(out, 0, size), local)
+            p.flush(cmds)
+        elif local:
             x, m = p.indices(map(E.index, local)), p.mods(local)
             for c, out in enumerate(s.writes):
                 src = _sub(received, c*len(E)*p.row, len(E)*p.row)
@@ -346,18 +385,24 @@ def _distributed_crt(s, ranks, cmds, hcg):
     src = logical.basis(s.inputs[0])
     selection = _crt_indices(s.op, logical.ctx)
     rad = tuple(src[k] for k in selection)
-    # Broadcast the removed rows for rescale, or ALL source rows for a
-    # centered lift. Keep the original CRT order even across different roots.
-    received = [p.alloc_rows(len(selection)) for p in ranks]
+    # Keep the removed rows (rescale) or ALL source rows (centered lift)
+    # live in CRT order until Garner reads them, only on ranks with output.
+    consumers = [p for p in ranks if p.basis(s.outputs[0])]
+    received = [p.alloc_rows(len(selection)) for p in consumers]
     for j, k in enumerate(selection):
         root = k % g
         send = _sub(s.reads[0], (k//g)*logical.row, logical.row)
         rows = [_sub(buf, j*logical.row, logical.row) for buf in received]
-        _collective(cmds, hcg, _BROADCAST, root, 1, logical.n, (), [send]*g, rows)
-    for p, buf in zip(ranks, received, strict=True):
+        if len(consumers) == g:
+            _collective(cmds, hcg, _BROADCAST, root, 1, logical.n, (), [send]*g, rows)
+        else:
+            for p, recv in zip(consumers, rows, strict=True):
+                if p.rank == root:
+                    p.copy(send, recv, (src[k],))
+                else:
+                    _transfer(cmds, hcg, root, p.rank, send, recv)
+    for p, buf in zip(consumers, received, strict=True):
         dst = p.basis(s.outputs[0])
-        if not dst:
-            continue
         keep_src = keep = None
         if s.op.name != 'rns.mod_raise':
             local = p.basis(s.inputs[0])
@@ -464,30 +509,32 @@ def _buffer_call(s, ranks, external, commands):
 
 
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
-                    *, tile_mappings=None, external_images=None):
+                    *, evks, tile_mappings=None, external_images=None, transport=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
 
     groups[i] replaces logical site i. Commands are ('launch', rank, Launch),
-    ('collective', group_id), or ('fill', rank, resource, offset, bytes, value).
+    ('collective'|'transfer', record_id), buffer calls or zero fills.
     init contains only launches. Capacities are maxima *per rank*. HCG entries
-    are (op, root, limbs, coeffs, moduli, bindings) in communication order.
+    are Transfer or (op, root, limbs, coeffs, moduli, bindings, *extra) in issue order.
     Parameter bindings use the supplied physical (slot resource, fmt, offset,
-    length); this function does not schedule loads, dependencies, or transfers.
+    length); this function does not schedule loads or completion edges.
     """
     require(type(G) is int and 1 <= G <= 64, 'expected 1..64 CUDA ranks')
     if G == 1:
         # Same specialized NVPTX/static kernel selection as the v2 planner,
         # but with rank-0 slab subviews and the static schedule capacity.
-        rebased = []
+        rebased, layouts = [], {}
         for i, site in enumerate(sites):
             if isinstance(site, HostSite):
                 continue
             *prefix, bindings = site
             bs = [_view(param_views, i, j, 0, 1, span) if span[0] >= 2 else span
                   for j, span in enumerate(bindings)]
+            if i in evks:
+                layouts[len(rebased)] = evks[i][0]
             rebased.append((*prefix, bs))
         plan = plan_cuda_sites(kernels, rebased, ctx, width, fused_names, v3=True, external_images=external_images,
-                               host_boundaries=len(rebased) != len(sites))
+                               host_boundaries=len(rebased) != len(sites), evks=layouts)
         launches = iter(plan.groups)
         groups = []
         for site in sites:
@@ -504,7 +551,8 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     require(images.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)},
             'invalid ranked external CUDA image mapping')
     logical = _Planner(ctx, width, v3=True)
-    nodes, external, first, gathers, reserved = _analyze(logical, kernels, sites, input_spans, result_spans, G)
+    nodes, external = _analyze(logical, kernels, sites, input_spans, result_spans, G)
+    gathers, reserved = _pair_gathers(nodes, logical) if G == 2 and transport == 'p2p' else ({}, 0)
     tiles, skip, exports = {}, set(), {}
     if tile_mappings is not None:
         tiles, skip, exports, reserved = _plaintext_tiles(nodes, logical, G, param_views, tile_mappings, reserved)
@@ -514,7 +562,7 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     for s in nodes:
         cmds = []
         for p in ranks:
-            p.scratch.end = reserved  # site-local scratch cannot clobber a live gather
+            p.scratch.end = reserved  # protect live digit gathers and plaintext tiles
         if isinstance(s.op, HostSite):
             _buffer_call(s, ranks, external, cmds)
         elif isinstance(s.op, LocalCudaCall):
@@ -529,13 +577,13 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
         elif s.index in skip:
             pass  # definitions are views into the still-live tile
         elif s.op.name == 'rns.mod_up':
-            _digit_up(s, ranks, first, gathers, cmds, hcg)
+            _digit_up(s, ranks, cmds, hcg, gathers)
         elif s.digit is not None:
             p = ranks[s.digit % G]
             p.ntt(s.reads[0], s.writes[0], logical.basis(s.outputs[0]), False)
             p.flush(cmds)
         elif s.op.name == 'rns.key_switch_inner':
-            _switch(s, ranks, param_views, cmds, hcg)
+            _switch(s, ranks, param_views, evks[s.index], cmds, hcg, transport == 'p2p')
         elif s.op.name in ('rns.rescale_last', 'rns.rescale_basis', 'rns.mod_raise'):
             _distributed_crt(s, ranks, cmds, hcg)
         else:
@@ -566,7 +614,7 @@ def _physical_slots(readers, params, target, num_slots):
     """Separate EVK cache and ping-pong weight slots unless the caller caps the pool."""
     require(num_slots is None or type(num_slots) is int and num_slots >= 1, 'slot count must be positive')
     if num_slots is None:
-        max_key = max((p['byte_length'] for p in params if p['scope'] == 'evk'), default=1)
+        max_key = max((slot_size(p) for p in params if p['scope'] == 'evk'), default=1)
         # Keep the default per-rank EVK cache and VRAM budget unchanged when
         # the session-wide fence bank grows.
         keys = max(2, min(59, target.limits.memory_bytes // (4 * max_key)))
@@ -587,22 +635,59 @@ def _physical_slots(readers, params, target, num_slots):
     return mappings, caps
 
 
-def bind_parameters(order, sites, planner, target, num_slots, pack_slabs):
-    """Resolve logical immutable inputs before merging blobs and reassigning slots."""
+def parameter_uses(order, sites, kernels, planner, ranks):
+    """Resolve immutable identities before packing or reassigning physical slots."""
     resident, operands = {}, []
     for command, *args in order:
         if command == 'param.load_slot':
             param, slot = args
             resident[2 + slot] = param
+        elif command in ('sync.host_call', 'sync.host_result'):
+            continue  # v2 host views do not have a logical device site
         elif command == 'sync.buffers':
             require(args == [len(operands)] and isinstance(sites[args[0]], HostSite), 'invalid buffer call order')
             operands.append({})
         else:
             require(command == 'hal.dispatch' and args == [len(operands)], 'invalid CUDA submission order')
             operands.append({j: resident[r] for j, (r, *_) in enumerate(sites[args[0]][-1]) if r >= 2})
+    # A kernel ordinal or reusable slot can refer to several distinct keys.
+    # Only actual dispatch operands contribute to a key's maximum live basis.
+    uses, keys = defaultdict(set), {}
+    for i, row in enumerate(operands):
+        for j, p in row.items():
+            rec = planner.parameters[p]
+            if rec['scope'] != 'evk':
+                continue
+            op, inputs, outputs, *_ = kernels[sites[i][0]]
+            require(op.name == 'rns.key_switch_inner' and j == len(inputs) - 1 and
+                    sites[i][-1][j][2:] == (0, rec['byte_length']), 'expected a whole logical EVK binding')
+            info = _info(inputs[j])
+            require(info['kind'] == 'rns.evk' and info['basis'] == _info(outputs[0])['basis'],
+                    'EVK and KeySwitch output bases disagree')
+            uses[p].add((tuple(info['basis']), tuple(info['active_digits'])))
+            keys[i] = p
+    for p, live in uses.items():
+        planner.parameters[p]['_layouts'] = project_evk(planner.ctx, planner.word_bytes, ranks, live)
+    evks = {i: planner.parameters[p]['_layouts'] for i, p in keys.items()}
+    if ranks == 1:
+        # Both v2 and scheduled single-GPU sites consume the compact binding.
+        for i, layouts in evks.items():
+            j = len(kernels[sites[i][0]][1]) - 1
+            bindings = sites[i][-1]
+            bindings[j] = _sub(bindings[j], 0, layouts[0].size)
+    return operands, evks
+
+
+def bind_parameters(operands, sites, planner, target, num_slots, pack_slabs, *, dedicated=False):
     index, slices = planner.finalize_cuda((p for row in operands for p in row.values()), len(target.devices), pack_slabs)
     readers = [tuple(index[p] for p in row.values()) for row in operands]
-    mappings, caps = _physical_slots(readers, planner.parameters, target, num_slots)
+    if dedicated:
+        # Keep packed ordinals as resource IDs through rank expansion. No
+        # eviction, spare ping-pong slot or inference fence per resident key.
+        mappings = [{p: p for p in row} for row in readers]
+        caps = [slot_size(p) for p in planner.parameters]
+    else:
+        mappings, caps = _physical_slots(readers, planner.parameters, target, num_slots)
     views = {(i, j): [(2 + mapping[index[p]], sites[i][-1][j][1], off, n) for off, n in slices[p]]
              for i, (row, mapping) in enumerate(zip(operands, mappings, strict=True)) for j, p in row.items()}
     return views, mappings, caps

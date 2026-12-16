@@ -107,6 +107,29 @@ def test_refresh_and_continue(tmp_path, n, seed):
     _fixture(tmp_path, n, seed)
 
 
+def _live_switches(artifact):
+    """Capture logical digit work after CSE, before any hardware placement."""
+    from collections import Counter
+    from hefra.mlir import inspect_type, ir
+    from hefra.stage2._native_params import ParamPlanner
+    from hefra.stage2._native_simplify import simplify_rns
+
+    # Simplify only our in-memory copy. Each target reloads the original .s1.
+    module = artifact.module
+    with module.context, ir.Location.unknown():
+        simplify_rns(module, ParamPlanner(artifact, 8, 'auto', None))
+        live = []
+        for op in _ops(module, 'rns.key_switch_inner'):
+            key = inspect_type(op.operands[-1].type)
+            live.append((len(key['basis']), tuple(key['active_digits'])))
+    ks = artifact.manifest['keyswitch']
+    special = len(artifact.context.ordered_P)
+    planned = Counter((len(site['requirement']['working_basis']) + special, tuple(site['active_digit_ids']))
+                      for site in (ks['sites'][i] for i in ks['inner_sites']))
+    assert live and Counter(live) <= planned
+    return live
+
+
 def _export(args):
     """Send only HVM1, mounted public parameters and ciphertext vectors."""
     from pathlib import Path
@@ -148,10 +171,12 @@ def _export(args):
                        inputs=[save('input', words)], output_limbs=[len(y['basis']) for y in face['outputs']],
                        cpu_expected=[save(f'cpu.{i}', v) for i, v in enumerate(results)])
             fixture = artifact.root, dict(residue_format=U64, evk_content_ids=ids), mounts, row
+            switches = _live_switches(artifact)
             for ranks in args.ranks:
                 for transport in ((None,) if ranks == 1 else ('p2p', 'host_staged')):
                     name = f'boot_n{n}_{ranks}x_{transport or "local"}'
-                    case = _m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name)
+                    case = _m2_variant(root, work, args, fixture, args.target_sm, ranks, transport, name,
+                                       bootstrap_switches=switches)
                     verify_bundle((root/case['bundle']).read_bytes(), U64)
                     _m2_expected(root, case)
                     cases.append(case)

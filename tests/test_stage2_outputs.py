@@ -168,13 +168,16 @@ def test_bounded_output_signature(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which(os.environ.get('HEFRA_NVCC', 'nvcc')), reason='needs offline nvcc')
-@pytest.mark.parametrize('ranks,async_queues', [(1, False), (1, True), (3, True)])
-def test_cuda_complete_results(tmp_path, ranks, async_queues):
+@pytest.mark.parametrize('ranks,async_queues,passthrough', [
+    (1, False, False), (1, True, False), (3, True, False), (2, True, False), (2, True, True),
+])
+def test_cuda_complete_results(tmp_path, ranks, async_queues, passthrough):
     from hefra.stage2 import compile_stage2_cuda, inspect_bundle
-    from test_stage2_multigpu import _mesh
+    from test_m2_multigpu_golden import (_async_hds, _check_arithmetic, _check_upload_fanout, _m2_calls, _m2_target,
+                                          _output_layouts, _plan_hcg, _result_prefix)
     from test_stage2_cuda import TARGET, _vm_functions
-    artifact, inputs, expected = _example(tmp_path)
-    target = TARGET[80] if ranks == 1 else _mesh(ranks, 'p2p')
+    artifact, inputs, expected = _example(tmp_path, passthrough=passthrough)
+    target = TARGET[80] if ranks == 1 else _m2_target(tmp_path, 80, ranks, 'p2p')
     path = compile_stage2_cuda(artifact, tmp_path/'results.hefra', hw_query=target, async_queues=async_queues,
                                fuse_pointwise_nvptx=False, ir_dump_dir=tmp_path/'ir')
     data, report = path.read_bytes(), inspect_bundle(path)
@@ -191,4 +194,61 @@ def test_cuda_complete_results(tmp_path, ranks, async_queues):
     if ranks > 1:
         assert 'gather_limbs' in (tmp_path/'ir/scheduled.stream.mlir').read_text()
         assert 'gather_limbs' in (tmp_path/'ir/scheduled.hal.mlir').read_text()
-        assert plan['collective_groups'] >= 2 * (len(expected)-1)
+        resources = meta['resources']
+        row = dict(N=8, ranks=ranks, residue_format=U64, transport=2, output_spans=spans,
+                   output_limbs=[len(x) // 16 for x in expected],
+                   root_bytes=[int(resources[k]) for k in ('arena_bytes', 'workspace_bytes')])
+        calls = list(_m2_calls(sections[meta['vm_code_id']], imports, outputs=[(2, len(x)) for x in expected],
+                               input_count=ranks*len(inputs)))
+        _check_upload_fanout(calls, ranks, len(inputs))
+        records = _plan_hcg(plan, sections[meta['collective_table_id']], row, calls)
+        prefix = _result_prefix(records, row, _output_layouts(row))
+        if passthrough:
+            # All three results are wide: no arithmetic and no point-to-point transfers.
+            assert not prefix and plan['transfer_count'] == 0 and plan['collective_version'] == 1
+        else:
+            _, descriptors, order = _async_hds(sections[meta['dispatch_table_id']], ranks)
+            assert _check_arithmetic(prefix, row, descriptors, order, calls) == [2, 2, 1, 1]
+            # Result 3 has one limb. On a 3-rank mesh it stays local; on two
+            # ranks the complete ciphertext is sent to rank 1 in one operation.
+            assert sum(r.op == 5 for r in records[len(prefix):]) == int(ranks == 2)
+
+
+@pytest.mark.skipif(not shutil.which(os.environ.get('HEFRA_NVCC', 'nvcc')), reason='needs offline nvcc')
+@pytest.mark.parametrize('remote', [False, True])
+def test_cuda_one_limb_passthrough(tmp_path, remote):
+    """No mesh required: either no communication, or just the peer reading rank zero's upload."""
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1.native import CryptoContext, Profile, compile_stage1
+    from hefra.stage2 import compile_stage2_cuda, inspect_bundle
+    from test_m2_multigpu_golden import (_check_upload_fanout, _m2_calls, _m2_target, _output_layouts,
+                                          _plan_hcg, _result_prefix)
+    base, _ = _catalog()
+    q = base.basis_at_level[0]
+    ctx = CryptoContext(8, q, base.ordered_P, (q,), (q,), 'single', 'test-only-ternary')
+
+    @fhe_func(logN=3, input_bounds={'x': .5})
+    def model(x: fhe.Ciphertext):
+        return (x, x) if remote else x
+
+    artifact = compile_stage1(model, tmp_path/'stage1', context=ctx, profile=Profile(bottom_scale=2.**40))
+    mesh = _m2_target(tmp_path, 80, 2, 'p2p').read_text()
+    target = tmp_path/'sparse.toml'
+    target.write_text(mesh.replace('peer_access = true', 'peer_access = false', 1 if remote else 2))
+    path = compile_stage2_cuda(artifact, tmp_path/'results.hefra', hw_query=target, fuse_pointwise_nvptx=False)
+    data, report = path.read_bytes(), inspect_bundle(path)
+    plan, = report['plans'].values()
+    meta = plan['metadata']
+    res = meta['resources']
+    sections = {r['id']: data[r['offset']:r['offset']+r['length']] for r in report['toc']}
+    calls = list(_m2_calls(sections[meta['vm_code_id']], sections[meta['imports_id']],
+                           outputs=[(2, 16)] * (1 + remote), input_count=2))
+    _check_upload_fanout(calls, 2, 1)
+    assert calls[-1] == ('hal.download_results', (1,))
+    row = dict(N=8, ranks=2, residue_format=U64, transport=2, output_limbs=[1] * (1 + remote),
+               output_spans=res['output_spans'], root_bytes=[int(res[k]) for k in ('arena_bytes', 'workspace_bytes')])
+    records = _plan_hcg(plan, sections.get(meta.get('collective_table_id')), row, calls)
+    assert not _result_prefix(records, row, _output_layouts(row))
+    assert plan['collective_groups'] == plan['transfer_count'] == int(remote)
+    if remote:
+        assert records[0].src_offset == next(a[2] for op, a in calls if op == 'hal.upload_rank' and a[0] == 0)

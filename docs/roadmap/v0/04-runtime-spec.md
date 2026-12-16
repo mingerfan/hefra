@@ -45,14 +45,16 @@ typedef struct HefraTocEntry {
 - S2 单设备 CUDA Plan 使用 `HDS1` v2：每个 `EXEC_META.image_id` 指向 `CUDA_CUBIN`，`cuda_meta_id`（与 `cpu_launch_id` 互斥）指向独占的 `HCK1` RODATA。部署只绑定可信整包摘要、import allowlist、所选 Plan 的非零 CUDA UUID 和可选 mounts；`exec_count=0, executables=NULL`。逐个镜像加载一次，校验 ELF64、精确 SM/feature 和紧凑 8 字节参数槽，不走 PTX JIT。
   - `HCK1`（小端、无填充/尾随字节、≤16 MiB）：`<4sIIIII>` = `HCK1,1,0,target_sm,target_feature_flags,kernel_count`（1..16384）。按 ordinal 顺序，每核 `<8I>` = `binding_count,constant_count,fixed_block[3],max_dynamic_shared_bytes,in_place_pair_count,0`；随后依次为逐 binding 的 `u8 access`、`u8 format`、`u32 min_align` 数组、`<2H>` 的 `(RO,RW)` 原位对数组和 `u8` 长度前缀的 ASCII 名。binding/constant/pair 上限分别为 4096/64/4096。
   - `HDS1` v2 头 `<4sIIIQ>` = `HDS1,2,0,site_count,cpu_target_hash`（1..16384 点；CPU 为宿主基线，CUDA 为 0）。每点 `<14I>` = `exec_meta_id,kernel_ordinal,rank=0,queue,grid[3],block[3],shared_bytes,constant_count,binding_count,site_flags`，后接与 v1 相同的绑定和入口名。仅定义 `site_flags & 1` (`init_only`)，拒绝未知位；v1 仍仅支持 CPU 且该字段必须为零。
-  - 多卡或多密文输出使用有序 `resources.output_spans`，包括无 HDS1 和设备镜像的纯宿主 Plan。多卡最终输出按需通过 HCG1 `gather_limbs` 归集，与回调内部的数据搬运无关。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
+  - 多卡或多密文输出使用有序 `resources.output_spans`，包括无 HDS1 和设备镜像的纯宿主或纯通信 Plan。多卡最终输出按需通过 HCG1 `gather_limbs` 或连续 Transfer 归集，与回调内部的数据搬运无关。每项为 `{"byte_length":"384","offset":"64","rank":0}`，长度和偏移是十进制 u64 字符串，`rank` 为设备下标；单设备只能是 0。必须有 1..64 项，完整覆盖各自一个密文，正长度、整留数对齐、在本卡 Arena 内；同卡可完全重复，不得部分重叠。所有输出累计不超过 64 MiB，重复项也计费。Session 链接时按顺序检查 HIM1 的 HOST_VIEW 个数、类型、秩一形状和字节数。单设备单输出保留原下载 ABI，无需此字段。
   - `resources.persistent_bytes` 为可选十进制 u64 字符串，默认 `"0"`。正值预留独立清零的根，资源号 `HEFRA_RESOURCE_PERSISTENT=0xFFFFFFFF`。打开时按实际核契约拒绝非 `init_only` 点的 RW 绑定；运行时只允许在 `vm.initializer` 中提交 `init_only` 点。推理只能通过 RO 调度绑定读取常驻表；传输类 builtin 不可寻址该根。
   - `resources.slot_bytes` 可选（1..4096 个正 u64 十进制字符串）；声明时，`2+s` 是容量固定、可按子跨度定型的物理参数槽。受 allowlist 控制的 `param.load_slot(i64 ordinal,i64 slot_idx) -> ()` 检查挂载描述符、槽容量及目标跨度后按序装载。`param.load(i)` 等价于选槽 `i`；未声明数组时保留每个参数一个定型槽。
 - S3a `HDS1` v3 沿用 v2 的头和站点布局，CPU 与精确 SM 的 CUDA 均可用。单设备 `rank=0`；显式域中 `rank` 是 `logical_ranks` 的**下标**（不是逻辑 ID 或 CUDA ordinal）。每表 1..262144 点、≤64 MiB（CPU v1 同此上限；v2 仍为 1..16384 点、≤16 MiB）。除 `INIT_ONLY` 外，仅允许位 `HEFRA_SITE_FLAG_STATIC_CONSTANTS = 1 << 1`；置位时，入口名之后紧跟 `constant_count` 个小端 `u64`，验证阶段即检查所有绑定的 `min_bytes + bytes_per_constant * c`。无尾随字节。每个镜像在各 rank 上分别链接；CPU ELF 只物化一次。
 - `HDS1` v4 将**调度位置**与**启动描述**分开。小端头 `<4sIIIQII>` = `HDS1,4,0,N,cpu_target_hash,U,D`（32 字节），后接 D 字节的 U 条完整 v3 记录，再接 N 个小端 `u32` 描述 ID，无填充及尾随字节。`1 ≤ N ≤ 2097152`（含初始化），`1 ≤ U ≤ min(N,262144)`，`32+D+4N ≤ 64 MiB`。每个 ID 都小于 U，首用顺序必须完整覆盖 `0..U-1`。记录不可越过 D 的边界。沿用 v3 的 CPU/CUDA、显式域、标志、常量与绑定校验。
   - VM 中 `site_id` 和 `start,count` 一律索引 N 个**位置**，不是字典下标。Session 只链接、干跑 U 份描述并持有自己的索引。调用按位置逐次检查阶段和动态常量、记录和计数；槽内容变化不改变描述，也不能消除提交。v4 单批按每次引用的记录原始字节数累计，超过 64 MiB 或单批点数上限时整批拒绝，不能先提交前缀。
 - 多卡 Plan 可通过 `PLAN_META.collective_table_id`（规范 JSON 中在 `dispatch_table_id` 之前）独占一个 `HCG1` RODATA；不可复用为 VM 常量或其他 launch 元数据。仅限有 `logical_ranks` 和 `transport` 的显式域。部署方提供 `(logical_rank, uuid)` 映射，`collective_count=0, collectives=NULL`；不允许覆盖内嵌组。`p2p` 不会静默回退为 `host_staged`，`nccl` 拒载。
-  - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,1,0,group_count`（1..16384）。按 group ID 顺序，每组 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)、单根循环行收集(4)，仅 (1)、(4) 可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^30/2^60）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
+  - `HCG1`（小端、无填充/尾随字节、≤16 MiB）：头 `<4sIII>` = `HCG1,version,0,record_count`（1..16384）。无新记录时仍发 v1。v2 可交错存放新旧记录，所有 VM 调用共用按提交顺序编号的表下标。v1/v2 的原集合操作均为 `<4IQ>` = `op,root,limbs,0,coeffs`；`op` 为广播(1)、全收集(2)、模加全归约(3)、单根循环行收集(4)，仅 (1)、(4) 可指定非零根下标。归约额外编码 `limbs` 个小端 `u64` 模数（奇数且大于 2，u32/u64 分别小于 2^32/2^60，在截断前校验）。随后按域顺序，每 rank 一条 `<IIQQ>` = `send_resource,recv_resource,send_offset,recv_offset`。单份载荷为 `limbs * coeffs` 个留数，全收集接收 `rank_count` 份；校验非零尺寸、乘积、元素对齐、资源容量与收发不重叠。广播非根的发送资源/偏移必须全零。可用 Arena、workspace、格式匹配的参数槽或可复用的 raw 槽，不可用常驻根。
+  - v2 `TRANSFER` (5)，固定 48 B `<6I3Q>`：`5,src_rank,dst_rank,src_resource,dst_resource,0,src_offset,dst_offset,byte_length`。两个不同的域内下标，资源只可为 Arena (0) 或 workspace (1)，偏移及长度按留数宽度对齐，区间非空且不得越界。不能用 `hal.collective_async` 访问该记录，反向亦然。`inspect_bundle` 的 `collective_groups` 保留表记录总数，另列 `collective_version`、`transfer_count`、`reduce_scatter_count`。
+  - v2 `REDUCE_SCATTER_MOD` (6)，仅用于 CUDA P2P。头 `<4IQQ>`：`6,Q,E,0,N,contributors`，`0<Q<E≤128`、`1≤N≤65536`、非零 u64 贡献者掩码不越域；随后 E 个已校验模数和每 rank 一个 `<IIQQ>`，仅限 Arena/workspace。置位者发送 `[2,E,N]`；有 `k=|range(rank,Q,G)|>0` 行的 rank 接收 `[2,k+E-Q,N]`（本地 Q 后接完整 P）。空端资源号和偏移均为 0。每个消费者在自己的通信流启动一个网格，仅读所需行，按模数逐项加；不以部分和不溢出为前提。`collective_p2p_bytes` 含拷贝字节与该核请求的远端操作数字节，不是硬件链路计数器。
   - `GATHER_LIMBS` (4) 每组处理一个密文分量。rank `r` 的连续本地行 `j` 对应全局行 `j*G+r < limbs`；不发送 padding。只有 root 接收一份 `[limbs,coeffs]`，按全局行序直接写入，root 也可以没有发送行。空发送和非根接收的资源号与偏移必须均为零。P2P 区分本地 D2D 和远端字节；`host_staged` 逐块中转而不在宿主拼接完整结果，含本地行的中转 D2H/H2D 都是执行成本。
 - 同步 `hal.dispatch(site_id)`、`hal.dispatch_range(start,count)` 接受零常量或内嵌静态常量点；区间不得越过已验证站点表（同步单批 v1/v3 最多 262144 点，v2/v4 最多 16384 点），逐点提交并等待，遇错即停。`hal.dispatch_c1..c4(site_id,常量...)` 只用于动态常量。
 - 外部 `@raw / @coeff / @pt / @evk` 只能引用受控 `ParamStore` 中的内容 ID 或受信 keyset manifest，**禁止在 Bundle 中嵌入任意宿主机绝对路径**；
@@ -77,6 +79,7 @@ typedef struct HefraTocEntry {
 | `param.load_slot_async_on(r,ordinal,slot,queue,w,s)` | 单次装载使用指定逻辑队列；`queue` 必须在该 Plan 的 `queue_count` 内，否则拒绝，不回退到 Queue 0/1。与五参版本是不同的授权名；HIM1 签名增加，不改变 HVM1 的 `CALL_IMPORT` 或 C host-call ABI。 |
 | `hal.upload_rank(r,res,off,w,s; host_view)` / `hal.download_like_rank(r,res,off,w; template_view) -> host_view` | CUDA 走 copy 队列，上传保活输入直到 DMA 完成；下载仅等指定依赖与本次 D2H，返回同形同类型的新视图。CPU 在指定依赖完成后 memcpy。 |
 | `hal.download_results(w) -> host_view...` | 一个 i64 入参，无模板或其他引用输入，按 `output_spans` 返回多个独立 HOST_VIEW。`w=0` 用同步隐式链，异步取最终 Fence 槽；等待计算与归集完成后才开始最终下载。 |
+| `hal.transfer_async(id,w,s)` | 独立授权的 HCG1 v2 跨卡拷贝。仅目标设备的私有通信流提交，`s` 同时保护源和目的；不读取、更新域 tail 或递增集合序号。CPU 模拟、显式 `host_staged` 同步等 `w`，完成后发布空信号。 |
 | `hal.collective_async(group,w,s)` | Session P2P 把 `w` 与域上一组完成点合并，交给独立通信线程在各卡私有通信流成组提交；返回时 `s` 覆盖所有 rank 的逻辑完成点，不表示已入流或 GPU 已完成。CPU 和 `host_staged` 仍等 `w`，同步完成后发布空信号。均不 drain 无关预取。旧 sidecar 的 `hal.collective.<i>` 仍是全局屏障。 |
 
 **同步交付与计时**：`hefra_session_invoke` 在所有下载完成、输出引用与声明顺序一致、最终 drain 成功后一次性交付。每项是独立宿主缓冲，重复密文也各持一份引用；可选宿主扩展结果在最后。任一项失败都不发布部分结果。`hefra_session_inspect_timing(session, &execution_ns, &end_to_end_ns)` 返回累计纳秒，关闭后仍可查。`end_to_end_ns` 等于原 `invocation_wall_ns`，含 VM、输入上传、计算、归集和最终下载，不含 Session 创建、加解密或 Python 转换；`execution_ns` 仅扣除计算就绪后的终端下载阶段。稳态用预热后相邻快照的差，不能把整条 D2H 链路（包括中转和等生产者）从执行时间扣除。
@@ -218,13 +221,21 @@ public:
 
 ---
 
+### 2.5 可选 Runtime Profiler（实验）
+
+`HEFRA_ENABLE_PROFILER` 与 `HEFRA_ENABLE_CUPTI` 默认均关闭。开启采集不改变部署 ABI、Bundle、Fence 语义或提交顺序约束，不为计时额外插入设备同步。默认每个进程只选一次已准入的调用。显式 `HEFRA_TRACE_SERIES=1` 允许串行驱动逐次提供新的输出路径；只在设置路径时采集，每次独立分配、关联并导出。拒绝同时采集和复用路径，不承诺并发 Session 的 CUPTI 隔离。记录 VM import、任务、物理票据、等待和传输，通过已有 drain 确认记录者退出，再关联并导出 Perfetto。硬件活动只在显式请求时通过 CUPTI 获取。记录丢失和导出失败属于诊断错误，不作为计算失败或成功的证据。当前原型同步导出，导出在 `invocation_wall_ns` 计时之外、C API 返回之前。字段、限制和复现命令见 [Runtime Profiler](../../runtime-profiler.md)。
+
+---
+
 ## 三、单进程多卡 `HefraChannel` 与成组提交协议
 
-**当前实现：Session P2P**。仅当 P2P Plan 链接了 `hal.collective_async` 时，才在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时要求事件池至少容纳一个整组。公开 C API `hefra_channel_collective` 仍是同步接口。
+**当前实现：Session P2P**。P2P Plan 只要链接了 `hal.collective_async` 或 `hal.transfer_async`，即使没有 HDS1，也在每个 rank 的公开 `queue_count` 之后增加一条 HAL 内部队列，不能通过 HDS 或 `param.load_slot_async_on` 选择。打开时按最大成组提交宽度检查事件池：完整组为域大小，纯 Transfer 为 1。Session 按内嵌表非空收发范围并集探测并租用 `dst → src` peer 权限；旧 sidecar 及公开通道仍使用全连接契约。公开 C API `hefra_channel_collective` 仍是同步接口。
 
 1. **先等生产者，再发整组**：`queue_execute_group` 在每条目标流插入全域依赖。远端读取由目标卡发起，不能只等本卡生产者。广播、拼接与精确模加复用已有 P2P 拷贝和模加核；归约的暂存分块与后继模加在同一目标流内 FIFO。
 2. **完成点覆盖远端读者**：VM 可先持有所有 rank 的逻辑完成点的 join；所有操作入流且各卡事件都 record 后，才能在同一临界区把这些点全部标为 `published`。即使 `s=0`，域也保存该 join 供下组使用。提交不要求等待 GPU 完成，但事件池背压、宿主中转和调用末尾 drain 仍可能阻塞。
 3. **保活及故障**：在途组共同持有域、通道、描述符和收发缓冲。部分提交失败不发布完成点；通道标记失败，HAL 排空或隔离未确认停止的工作，不复用可能仍被 DMA 读取的存储。调用结束 drain 后重置 Fence 槽和域尾，序号仍按通道递增。
+
+4. **点对点例外**：Transfer 复用同一个通信 Worker，但 `queue_execute_group` 只有一个目标，`cudaMemcpyPeerAsync` 在该流上执行，成功记录事件后才计字节；上面整组 tail 和序号规则不适用于它。目标流的事件覆盖源远端读取，故不能以源设备本地计算完成为由提前覆写。`host_staged` 以最多 256 KiB 的 pinned 块同步中转，失败时也先排空或隔离。
 
 下面的 NCCL / SPMD 接口是规划，不是当前可选 transport。
 
@@ -264,6 +275,65 @@ public:
 
 ## 四、外部参数仓 `HefraParamStore`（多 Scope + 多 Span + 单一所有权预取）
 
+**CUDA 参数常驻。** 专用槽与普通槽使用相同的挂载和分配 ABI。编译器把常驻参数的加载写入 `vm.initializer`，异步模式复用初始化私有 Fence 1 串接加载并在返回前等待。Session 在初始化后 drain、重置 Fence，推理只读这些槽，不引用初始化 Fence。每次新开 Session 都会重新加载；挂载、加载、初次调用和重复调用须分开计量。`file_bytes_read`、`parameter_loads`、`h2d_bytes` 是累计值，计算每次推理的流量须取相邻快照之差，参数常驻不消除输入密文上传或通信。
+
+**可选锁页参数挂载（ABI v1 扩展）。** 默认 `hefra_session_open` 仍只接受文件。部署端也可以调用 `hefra_session_open_with_pinned(bytes, size, options, pinned, count, out)`，附加 `HefraPinnedMount[]`（见 `runtime/include/hefra_rt/runtime.h`），同一 Bundle、同一调度可同时使用文件和锁页源。未改变 `HefraSessionMount`、`HefraSessionOptions` 等旧结构的长度、对齐或版本；使用新入口前须部署提供该符号的 Runtime。
+
+- `(plan_id, mount_index)` 唯一标识计划内 `PARAM_INDEX` 条目，**不是**可信 `manifest_entry`、物理槽或 rank。保留原 `mount_count`、`manifest_entry`、`binding_format` 和可信目录；仅将对应的 `immutable_path` 置空。重复、缺失、冲突或描述符不匹配的挂载均拒绝。路径和指针均由受信部署端提供，不能来自 Bundle。
+- `data` 和 `byte_length` 必须覆盖原始不可变内容的完整字节范围，包括未传输的 EVK 部分。CUDA 部署端用 `cuMemHostAlloc(..., CU_MEMHOSTALLOC_PORTABLE)` 提前置备，可用同一大块内存的多个子区间；Runtime 在目标上下文检查起始地址的 portable 标记，完整范围、内容和分配上下文的存活由调用方保证。CPU 模拟直接复制宿主字节，不要求 CUDA。启动校验不遍历或重哈希 payload。
+- 调用方在整个 open 期间保留独立引用。每个被采用的逻辑条目执行一次 `retain(owner)`，对应一次 `release(owner)`；候选失败也释放已取得的租约。最后一次使用包括在途 DMA；硬件状态不确定时租约可能无限期隔离，不能按函数返回推断可释放。两个回调都必须线程安全、非阻塞、不抛异常、不能重入 Hefra；建议回调仅更新引用计数，由拥有者在安全时机回收锁页分配。
+- 锁页源按 `spans` / `rank_spans` 从源地址直接异步上传，不经过 staging。仅当仍有文件源时才需要参数 staging 环；全部使用锁页源时 `staging_bytes=0`，调用方持有的锁页内存不计入该字段。`file_bytes_read` 只计 Runtime 的实际 `pread`，**不等于**参数 H2D；直传仍计入 `h2d_bytes` 和 `parameter_loads`。部署端的分配、填充、释放时间与 Session 初始化、首次和稳态推理分别计量。常驻模式稳态不再加载参数，锁页直传主要影响其初始化。
+
+例如，只将第 `i` 项改为锁页源（`mounts` 是 `deployment.mounts` 所指的可写部署记录数组，`lease` 由部署端持有）：
+
+```cpp
+mounts[i].immutable_path = nullptr;  // 其他字段及其他挂载保持不变
+HefraPinnedMount pin{deployment.plan_id, i, data, full_bytes, lease, retain, release};
+HefraSession *session = nullptr;
+HefraStatus status = hefra_session_open_with_pinned(bundle, size, &options, &pin, 1, &session);
+// 打开成功后仍使用原有 invoke / close / destroy。不要在 release 回调中直接执行 CUDA 清理。
+```
+
+可运行示例见 `runtime/tests/test_session_cuda.cpp`，包括从同一锁页分配挂载两个区间、混合挂载与流量核对。
+
+### 参数文件的自适应 staging
+
+`hefra_session_open`、`hefra_session_open_with_pinned` 和 `hefra_session_open_with_staging(..., staging=nullptr, ...)` 均在打开每个候选 Plan 时自动选择**主机**参数池。无需重新编译，也不更改参数投影、设备槽、队列、通信或编译期的 `parameter_residency`。这不是运行期缓存或淘汰策略；选定的布局在推理期间不变。
+
+- 只对有 CUDA 多卡提交 Worker 的候选尝试并行读取。CPU、单卡、仅初始化加载、流量太小或估算不可靠时沿用原 Plan 的共享环，VM 同步填充。全锁页时不分配环、不建读取线程；混合挂载仅统计仍从文件加载的部分。
+- 只分析已验证、已链接的唯一推理导出，不执行 VM、不读参数内容。按每次实际 `param.load*` 的 rank、参数序号及 `spans` / `rank_spans` 累加单次推理文件字节数，重复加载重复计，不含 `vm.initializer`。多导出、分支、循环、内部函数调用、无法确定的内建调用整数操作数或计数溢出均放弃估算。该分析不替代调用时的校验。
+- 当前启发式按下表从大到小尝试。两档均要求文件读量至少为候选池总量的 4 倍，且候选池不小于原共享环、每 Session 不超过 512 MiB。池总量按全部 rank 计算，即使某些 rank 不读文件。各 Session 独立分配，**不是**进程级资源上限；并发部署应合计锁页和线程开销。
+
+| 单次推理文件读量（所有 rank 合计） | 每 rank 环 | 每 Session 共享读取线程 |
+|---|---|---|
+| ≥ 2 GiB | 2 MiB × 32 块 | 4 |
+| ≥ 128 MiB | 2 MiB × 4 块 | 4 |
+
+自动模式下，分配候选池遇到内存不足时尝试符合条件的更小池，最后退回原 Plan；原 Plan 也无法分配则该候选失败。其他设备错误直接传播。初始化仍使用原共享分块，借用同一块锁页内存的前缀；初始化 drain 后先启动必需的提交 Worker，再启动读取线程并切换环布局。读取线程资源不足时收回已启动的读取线程，继续用共享前缀，不重跑初始化，也不释放已预留的整块内存。推理期间的 I/O 或 DMA 错误不触发回退。
+
+**显式覆盖与查询。** `HefraStagingOptions{}`（全零、传非空指针）强制原 Plan 的共享环。非零配置严格执行，下例为每个 rank 预留 64 MiB，整个 Session 共享 4 个读取线程：
+
+```cpp
+HefraStagingOptions staging{2ull << 20, 32, 4};  // 块字节数、每卡块数、读取线程总数
+HefraSession *session = nullptr;
+HefraStatus status = hefra_session_open_with_staging(
+    bundle, size, &options, nullptr, 0, &staging, &session);
+if (!status.code) {
+    HefraStagingOptions effective{};
+    status = hefra_session_inspect_staging(session, &effective);
+    // 使用完 Session 后仍按原约定 close / destroy。
+}
+```
+
+- 任一入口打开后，`hefra_session_inspect_staging` 返回实际推理配置（关闭后、销毁前仍可查）。全零表示共享环或无环；用 `hefra_session_inspect` 的 `staging_bytes` 区分。该字段保留实际预留的主机参数池总量，不是每卡显存、累计传输量或通信中转池。按 rank 分环时总量是 `rank_count × chunks_per_rank × chunk_bytes`。
+- 显式配置也支持用 `pinned, count` 替换 `nullptr, 0`。有文件 staging 时，非零配置从初始化起便按 domain ordinal 将一块 portable 锁页内存分成互不借用的环。`chunk_bytes > 0`、每卡块数 1–65536，总长度不能超过 `PTRDIFF_MAX`。`read_threads` 为 0–64 且不超过总块数；0 仅改变分块与环布局，不是强制原共享环。非零线程数要求多卡 CUDA 提交 Worker；CPU 不支持分环覆盖。未满足条件或资源不足时拒绝该候选，不静默降级。
+- 初始化仍由 VM 填充。初始化 drain 后启动读取线程；推理时 VM 等待**本块**上一笔 DMA 的完成点，再把该块交给后台线程用 `pread` 填充。提交 Worker 在发出对应 H2D 前检查读取结果，读取线程从不等待 HAL。数据可乱序读完，但实际 DMA 沿用原 queue/Fence 顺序与每次加载的最终完成点。不沿 VM 控制流猜测未来读取，也不缓存已用参数。
+- 任务和 DMA 各自保活源与锁页分配；短读等错误经 HAL 传播，失败的调用不交付结果。取消提交不等于读取已结束：失败 drain 后在关闭 Profiler 采集前收回读取线程。见 `runtime/tests/test_session_multi_gpu.cpp` 和 `runtime/tests/test_runtime_cpu.cpp`。
+
+### 参数投影与身份
+
+**CUDA EVK 投影。** `PARAM_INDEX` 的 `byte_length`、摘要和有序坐标始终描述完整挂载文件。单卡使用 `spans`；多卡按需以 `rank_spans` 替代它，按 domain 序号（非设备 UUID 或物理编号）给出每卡的 span 数组。二者互斥，均不参与逻辑身份。`rank_spans` 仅适用于带物理槽的多卡 CUDA EVK；每卡目标必须从 0 连续写入，空数组禁止该卡加载，`slot_bytes` 等于最大目标前缀。旧 `spans` 包仍按原规则加载，新字段需要支持它的 Runtime；不认识该字段的旧 Runtime 拒载。
+
 **内容与参数身份分离。** `content_id = SHA256(payload)` 只寻址物理内容，仍按 `<scope>/<content_id>.bin` 发布。逻辑身份是完整 `HefraParamDescriptor`（含 scope、content_id、字节长度和该表示的全部类型字段），不含 `slot_bytes`、`spans`、路径或槽号。相同文件可供多个精确 `scale_bits` 不同的参数使用；重复的完整逻辑身份拒绝。计划与受信挂载目录按完整描述符匹配，不要求顺序相同。Stream、HAL 和 VM 引用所选表的序号，不从内容摘要反查唯一参数。CUDA 打包仅在物理布局一致时复用只读切片。无需第二个持久化摘要；旧包兼容，新包若有同内容多描述符，旧 Runtime 会拒绝。
 
 支持 `scope ∈ {"raw", "coeff", "pt", "evk"}`，**严格只负责异步搬运字节，绝不在 `ParamStore` 内部调用编码器**（所有 `coeff_gpu` / `online_gpu` 编码均作为常规 `HefraExecutable` Dispatch 经现有 `CommandBuffer` 与 `Fence` 执行，零新增 HAL 对象或 VM opcode）：
@@ -293,7 +363,7 @@ public:
 };
 ```
 - **不可变挂载与只读期限**：`@raw / @coeff / @pt / @evk` 文件以不可变版本方式挂载，Session 及在途 DMA 保活同一只读 `fd`（轮换密钥时发布新版本而非原地覆写旧文件）；`mount_memory_entry` 除保活回调外，要求调用方保证至硬件 drain 结束前内存字节不被改写（无法保证只读时须由调用方或加载入口做快照）。
-- **Pinned Staging Ring Buffer**：源为非 pinned 的 mmap 文件时，通过固定容量的 pinned staging 分块流水线搬运；**每块 staging chunk 绑定其读取者 H2D 的 `HefraEventRecord`**，仅在该事件完成后才允许写入下一块文件数据；
+- **Pinned Staging Ring Buffer**：文件源通过 `pread`、普通内存源通过 `memcpy` 填充固定容量的 pinned staging，分块流水线搬运；**每块 staging chunk 绑定其读取者 H2D 的 `HefraEventRecord`**，仅在该事件完成后才允许写入下一块文件数据；
 - **源句柄保活**：每次 `async_load_spans` 自动 retain `ParamStore` 源句柄至 `out_signal_fence` 完成，杜绝 DMA 进行中被上层卸载。
 
 ---

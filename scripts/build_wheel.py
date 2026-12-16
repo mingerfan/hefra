@@ -65,6 +65,8 @@ _REQUIRED_LICENSE_FILES = (
     "LLVM-BLAKE3-LICENSE.txt",
     "NANOBIND-LICENSE",
     "ROBIN-MAP-LICENSE.txt",
+    "GOOGLE-SANS-FLEX-OFL.txt",
+    "MATERIAL-SYMBOLS-LICENSE.txt",
     "THIRD_PARTY_NOTICES.txt",
 )
 _DT_NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
@@ -243,10 +245,14 @@ def collect_third_party_licenses(repo_root: Path) -> dict[str, bytes]:
             "Required tsl::robin_map MIT notice could not be extracted from installed nanobind headers."
         )
 
+    from hefra._native import _profile_m3e
+
     collected["NANOBIND-LICENSE"] = nanobind_license_bytes
     collected["ROBIN-MAP-LICENSE.txt"] = robin_map_license_bytes
+    collected["GOOGLE-SANS-FLEX-OFL.txt"] = _profile_m3e.GOOGLE_SANS_FLEX_OFL.encode("utf-8")
+    collected["MATERIAL-SYMBOLS-LICENSE.txt"] = _profile_m3e.MATERIAL_SYMBOLS_LICENSE.encode("utf-8")
     collected["THIRD_PARTY_NOTICES.txt"] = (
-        "Hefra binary wheels redistribute compiled code from the following third-party projects:\n"
+        "Hefra binary wheels redistribute compiled code and offline profiler UI assets from the following third-party projects:\n"
         "\n"
         f"1. LLVM Project & MLIR ({llvm_version})\n"
         "   License: Apache-2.0 WITH LLVM-exception\n"
@@ -260,6 +266,14 @@ def collect_third_party_licenses(repo_root: Path) -> dict[str, bytes]:
         "3. tsl::robin_map (embedded in nanobind runtime)\n"
         "   License: MIT\n"
         "   Notice: ROBIN-MAP-LICENSE.txt\n"
+        "\n"
+        "4. Google Sans Flex (embedded WOFF2 subset for offline profiler reports)\n"
+        "   License: SIL Open Font License 1.1\n"
+        "   Notice: GOOGLE-SANS-FLEX-OFL.txt\n"
+        "\n"
+        "5. Material Symbols Rounded (SVG icon paths for offline profiler reports)\n"
+        "   License: Apache-2.0\n"
+        "   Notice: MATERIAL-SYMBOLS-LICENSE.txt\n"
     ).encode("utf-8")
     return collected
 

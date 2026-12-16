@@ -192,7 +192,7 @@ class CkksClient:
         flat = [q for digit in self._digits for q in digit]
         if (not 2 <= self.N <= 1 << 31 or self.N & (self.N - 1) or not self._q
                 or len(set(self._extended)) != len(self._extended)
-                or any(not 2 < p < (1 << (30 if self._fmt == 1 else 60)) for p in self._extended)
+                or any(not 2 < p < (1 << (32 if self._fmt == 1 else 60)) for p in self._extended)
                 or not all(self._digits) or sorted(flat) != sorted(self._q)):
             raise ValueError('invalid degree, modulus universe, or digit partition')
         self.sk = tuple(_ternary(f'hefra:ckks:sk:v1:{self.seed}:{self.N}', self.N))

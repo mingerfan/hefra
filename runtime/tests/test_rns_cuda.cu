@@ -495,6 +495,10 @@ template <class T> void suite(int device, u32 n, const std::vector<u64> &q) {
     case 5:
       a.h[k] = m / 2 + 2;
       break;
+    case 6:
+      // For 4267442177, dropping REDC bit 64 gives 1406 instead of 1369.
+      a.h[k] = b.h[k] = m - 37;
+      break;
     }
   }
   a.upload(f.stream);
@@ -627,9 +631,10 @@ int main() {
     return 77;
   }
   cu(e);
-  // All primes are 1 modulo 131072. Route B uses physical primes < 2^30;
-  // the wide context also exercises the full 60x60-bit product.
+  // All primes are 1 modulo 131072. Mix 30/31/32-bit primes in both
+  // the working and auxiliary rows, including Poseidon's ConvBN q[8].
   const std::vector<u64> narrow{1073479681, 1065484289, 1070727169, 1068236801, 1071513601};
+  const std::vector<u64> full{4267442177, 4293918721, 1073479681, 2147352577, 4266393601};
   const std::vector<u64> wide{1152921504598720513ULL, 1125899903827969ULL, 1152921504606584833ULL,
                               288230376147386369ULL, 1152921504595968001ULL};
   for (int device = 0; device < devices; ++device) {
@@ -645,6 +650,7 @@ int main() {
     pairDrop(device);
     for (u32 n : {2u, 64u, 1024u, 65536u}) {
       suite<u32>(device, n, narrow);
+      suite<u32>(device, n, full);
       suite<u64>(device, n, wide);
     }
     std::printf("CUDA device %d: RNS oracle and differential tests passed (u32/u64, N through 65536)\n", device);

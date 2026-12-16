@@ -653,6 +653,70 @@ void test_typed_aliases(const Bytes &elf) {
   mounts[1].immutable_path = "/proc/self/fd/-1";
   a.reject("shared content bypassed the second trusted path");
   mounts[1].immutable_path = path.c_str();
+  // The two typed views share one source but have independent leases and
+  // reversed catalog ordinals. The second destination starts at offset 8.
+  struct Leases { int acquired = 0, released = 0; } leases;
+  HefraPinnedMount pins[2]{};
+  for (uint32_t i = 0; i < 2; ++i)
+    pins[i] = {2, 1-i, &coeff, sizeof(coeff), &leases,
+               [](void *o) { ++static_cast<Leases *>(o)->acquired; },
+               [](void *o) { ++static_cast<Leases *>(o)->released; }};
+  auto open = [&](const HefraPinnedMount *p, uint32_t n, HefraSession **out) {
+    return hefra_session_open_with_pinned(a.file.data(), a.file.size(), &a.opts, p, n, out);
+  };
+  auto reject = [&](const HefraPinnedMount *p, uint32_t n) {
+    check(open(p, n, &invalid).code && !invalid && leases.acquired == leases.released,
+          "accepted invalid memory mount or leaked a lease");
+  };
+  reject(nullptr, 1);
+  reject(pins, UINT32_MAX); // surplus count must fail before indexing
+  reject(pins, 1); // ambiguous path + memory
+  mounts[1].immutable_path = nullptr;
+  a.reject("file-only open accepted missing path");
+  auto bad = pins[0];
+  bad.plan_id = 99;
+  reject(&bad, 1);
+  bad = pins[0]; bad.mount_index = 2;
+  reject(&bad, 1);
+  bad = pins[0]; bad.byte_length--;
+  reject(&bad, 1);
+  bad = pins[0]; bad.release = nullptr;
+  reject(&bad, 1);
+  bad = pins[0]; bad.retain = nullptr;
+  reject(&bad, 1);
+  bad = pins[0]; bad.data = nullptr;
+  reject(&bad, 1);
+  bad = pins[0]; bad.data = reinterpret_cast<const void *>(UINTPTR_MAX - 2);
+  reject(&bad, 1);
+  HefraPinnedMount dup[]{pins[0], pins[0]};
+  reject(dup, 2);
+  mounts[0].immutable_path = nullptr;
+  mounts[1].manifest_entry = 1;
+  reject(pins, 2); // after acquiring the first lease
+  mounts[1].manifest_entry = 0;
+  mounts[1].binding_format = HEFRA_FORMAT_RAW_BYTES;
+  reject(pins, 2); // after acquiring both
+  mounts[1].binding_format = HEFRA_FORMAT_I64_LE;
+  check(leases.acquired == 3, "unexpected partial open leases");
+  for (unsigned n : {2u, 1u}) {
+    if (n == 1) mounts[0].immutable_path = path.c_str();
+    HefraSession *raw = nullptr;
+    must(open(pins, n, &raw));
+    Session pinned(raw, hefra_session_destroy);
+    check(leases.acquired - leases.released == int(n), "wrong live lease count");
+    for (int64_t i : {0, 1, 1, 0}) {
+      must(invoke(pinned, 0, {i}));
+      int64_t value = 0;
+      must(invoke(pinned, 1, {2+i, 8*i}, &value));
+      check(value == coeff, "wrong pinned coefficient or span");
+    }
+    auto snapshot = stats(pinned);
+    check(snapshot.file_bytes_read == (2-n)*16 && snapshot.staging_bytes == (2-n)*8 &&
+          snapshot.parameter_loads == 4, "wrong mixed transfer accounting");
+    must(hefra_session_close(raw));
+    check(leases.acquired == leases.released, "leaked pinned leases on close");
+  }
+  mounts[1].immutable_path = path.c_str();
   auto s = a.open();
   unsigned handles = 0;
   for (const auto &fd : std::filesystem::directory_iterator("/proc/self/fd")) {

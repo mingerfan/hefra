@@ -13,9 +13,9 @@ import pytest
 from oracle.crypto_context import scale_bits
 from oracle.rns_math import Poly, centered_crt, ntt
 from test_m0_golden import BUILTINS, U32, U64, _catalog, _flatten
-from test_m2_multigpu_golden import _async_hds, _m2_target
+from test_m2_multigpu_golden import _async_hds, _decode_hcg, _m2_target
 from test_stage2_cuda import GPU
-from test_stage2_multigpu import OFFLINE, _collective_ops, _verify, cubin_cache
+from test_stage2_multigpu import OFFLINE, _verify, cubin_cache
 
 pytestmark = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
 SCALE = 2**25 + .125
@@ -122,7 +122,7 @@ def cuda_program(request, tmp_path, cubin_cache, ranks, monkeypatch):
     ctx = _context(fmt, bottom)
     s1 = _artifact(tmp_path/'lift.s1', ctx)
     sm = int(os.environ.get('HEFRA_CUDA_ARCH', '80'))
-    transport = {1: None, 2: 'p2p', 3: 'host_staged'}[ranks]
+    transport = {1: None, 2: 'p2p', 3: 'host_staged', 8: 'p2p'}[ranks]
     target = _m2_target(tmp_path, sm, ranks, transport)
     with monkeypatch.context() as offline:
         offline.setenv('CUDA_VISIBLE_DEVICES', '')
@@ -132,7 +132,7 @@ def cuda_program(request, tmp_path, cubin_cache, ranks, monkeypatch):
 
 
 @OFFLINE
-@pytest.mark.parametrize('ranks', [1, 2, 3])
+@pytest.mark.parametrize('ranks', [1, 2, 3, 8])
 def test_offline_mod_raise(cuda_program, ranks):
     from hefra.stage2 import inspect_bundle
     path, ctx, fmt, sm = cuda_program
@@ -149,16 +149,29 @@ def test_offline_mod_raise(cuda_program, ranks):
     _, desc, order = _async_hds(sections[meta['dispatch_table_id']], ranks)
     kernel = 'hefra_mod_up_u32' if fmt == U32 else 'hefra_mod_up_u64'
     sites = [desc[i] for i in order if desc[i].name == kernel]
-    assert sorted(s.rank for s in sites) == [rank for rank in range(ranks) for _ in range(2)]
+    live = min(ranks, len(ctx.basis_at_level[-1]))
+    assert sorted(s.rank for s in sites) == [rank for rank in range(live) for _ in range(2)]
     for site in sites:
         assert site.nconst == 2 and site.flags & 2  # static (N, number of CRT radices)
         assert struct.unpack('<QQ', site.record[-16:]) == (ctx.N, bottom)
     if ranks == 1:
         assert plan['collective_groups'] == 0
     else:
-        # Broadcast each source row, then gather the two striped results.
-        assert plan['collective_groups'] == 2*bottom + 2
-        assert _collective_ops(sections[meta['collective_table_id']], ranks, plan['collective_groups']) == {1, 4}
+        res = meta['resources']
+        row = dict(ranks=ranks, N=ctx.N, residue_format=fmt,
+                   root_bytes=[int(res[k]) for k in ('arena_bytes', 'workspace_bytes')])
+        records = _decode_hcg(sections[meta['collective_table_id']], plan['collective_groups'], row)
+        assert [r.op for r in records[-2:]] == [4, 4]  # Gather both striped results.
+        lifts = records[:-2]
+        if live == ranks:
+            assert [(r.op, r.root, r.limbs) for r in lifts] == [(1, k % ranks, 1) for k in range(bottom)] * 2
+        else:
+            # Empty destination ranks must not receive CRT rows. Local copies
+            # stay on the device and are not HCG transfers.
+            width = 4 if fmt == U32 else 8
+            assert all(r.op == 5 and r.length == ctx.N * width for r in lifts)
+            pairs = [(k % ranks, dst) for k in range(bottom) for dst in range(live) if k % ranks != dst]
+            assert sorted((r.src, r.dst) for r in lifts) == sorted(pairs * 2)
 
 
 @GPU

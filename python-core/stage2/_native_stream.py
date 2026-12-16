@@ -64,6 +64,34 @@ def _entry(module, ordinal, impl, ins, outs, route, geometry):
     return ir.SymbolRefAttr.get([symbol, 'entry'])
 
 
+def lower_tensor_transfer(op, placements, target, commands, hcg):
+    """Bufferize a placed Flow transfer into the ranked Stream schedule.
+
+    The allocator supplies exact (rank, resource, byte offset, byte length)
+    views for the input and result SSA values. A padded shard is not a dense
+    tensor: the layout planner must split it into contiguous rows first.
+    """
+    from ._native_communication import append_transfer
+    require(op.name == 'flow.tensor_transfer' and op.verify(), 'expected a verified Flow tensor transfer')
+    require(op.attributes['route'].value == target.transport, 'transfer route disagrees with target')
+    ty = op.result.type
+    require(isinstance(ty, ir.RankedTensorType) and ty.has_static_shape and
+            isinstance(ty.element_type, ir.IntegerType) and ty.element_type.width == target.width * 8,
+            'expected a static tensor of target residue words')
+    size = prod(ty.shape) * target.width
+    endpoints = []
+    for value, attr in ((op.operands[0], 'src_affinity'), (op.result, 'dst_affinity')):
+        require(value in placements, 'missing transfer placement')
+        rank, resource, offset, length = placements[value]
+        loc = inspect_attr(op.attributes[attr])
+        require(0 <= rank < len(target.devices) and loc['device'] == target.devices[rank] and loc['queues'] == [0],
+                'transfer affinity disagrees with placement')
+        require(length == size, 'non-contiguous or wrong-size transfer placement')
+        endpoints.append((rank, (resource, 0, offset, length)))
+    (src, send), (dst, recv) = endpoints
+    append_transfer(commands, hcg, src, dst, send, recv)
+
+
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
               reusable_slots=False, externals=None):
     fn = _host(flow)

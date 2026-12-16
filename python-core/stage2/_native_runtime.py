@@ -26,7 +26,7 @@ from . import _hds, _native_wire as wire
 CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.download_results', 'hal.fill_rank', 'hal.copy_rank',
                        'hal.fence_join', 'hal.fence_await', 'param.load_slot_async', 'hal.dispatch_async',
                        'hal.dispatch_range_async', 'param.load_slot_async_on')
-MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async')
+MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, 'hal.collective_async', 'hal.transfer_async')
 
 
 class _SessionRank(ct.Structure):
@@ -125,9 +125,11 @@ def _read_plan(lib, bundle, residue_format, backend, enabled_features):
         entries = record(index, wire.PARAM_INDEX)['entries'] if index else []
         ordinal, nargs, degree = 0, None, None
         if backend == 'cuda' or 'output_spans' in plan['resources']:
+            host_only = 'host_imports' in plan and (
+                'logical_ranks' not in plan['resources'] or plan.get('host_buffer_sites'))
+            communication_only = plan.get('collective_table_id') and plan['resources'].get('output_spans')
             if not plan.get('dispatch_table_id') and not (
-                    'host_imports' in plan and not plan['exec_meta_ids'] and
-                    ('logical_ranks' not in plan['resources'] or plan.get('host_buffer_sites'))):
+                    not plan['exec_meta_ids'] and (host_only or communication_only)):
                 raise ValueError('scheduled execution requires an embedded HDS1 table')
             vm = section(plan['vm_code_id'], wire.CODE)
             header = ct.string_at(vm.data, min(vm.length, 1024))
@@ -426,7 +428,8 @@ def run_multigpu_bundle(path, *ciphertexts, cuda_uuids=None, runtime_lib=None, b
     cuda_uuids pins full UUIDs in PLAN_META logical_ranks order. Omit to
     discover exact-SM devices, without any transport or backend fallback.
     poly_degree is N; when omitted, use a compiled modulus initializer or
-    the verified degree of the borrowed-buffer sites.
+    the verified degree of the borrowed-buffer sites. A communication-only
+    plan has neither; pass poly_degree explicitly (byte ranges do not encode N).
     A host pipeline's optional summary view is shared (not sharded); when
     supplied, the host result is returned between the words and inspection.
     """

@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 /* Immutable ordered CKKS basis. Distinct primes are 1 mod 2N and below
- * 2^30 for canonical u32 (route B), below 2^60 for canonical u64. */
+ * 2^32 for canonical u32, below 2^60 for canonical u64. */
 typedef struct HefraRnsContext HefraRnsContext;
 typedef struct HefraCudaRnsContext HefraCudaRnsContext;
 typedef enum HefraRnsOp {

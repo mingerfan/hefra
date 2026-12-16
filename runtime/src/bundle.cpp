@@ -1,6 +1,7 @@
 #include "hefra_rt/bundle.h"
 #include "hefra_rt/channel.h"
 #include "hefra_rt/param_store.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -310,6 +311,22 @@ std::vector<uint32_t> ordered_ids(Json &j) {
   return values;
 }
 
+std::vector<hefra::rt::HefraParamSpan> param_spans(Json &j) {
+  std::vector<hefra::rt::HefraParamSpan> spans;
+  j.array([&] {
+    Fields span(j);
+    span.key("byte_length");
+    uint64_t len = j.u64();
+    span.key("dst_byte_offset");
+    uint64_t dst = j.u64();
+    span.key("src_byte_offset");
+    uint64_t src = j.u64();
+    span.end();
+    spans.push_back({src, dst, len});
+  });
+  return spans;
+}
+
 HefraParamRequirement param_entry(Json &j) {
   HefraParamRequirement r{};
   auto &d = r.descriptor;
@@ -329,6 +346,13 @@ HefraParamRequirement param_entry(Json &j) {
   if (f.opt("keyset_id")) d.keyset_id = name(j);
   if (f.opt("level")) d.level = j.u32();
   if (f.opt("ordered_prime_ids")) d.ordered_prime_ids = ordered_ids(j);
+  if (f.opt("rank_spans")) {
+    j.array([&] {
+      check(r.rank_spans.size() < 64, "too many EVK ranks");
+      r.rank_spans.push_back(param_spans(j));
+    });
+    check(!r.rank_spans.empty(), "empty ranked parameter table");
+  }
   if (f.opt("residue_format")) {
     View format = j.str();
     check(format == "canonical_u32_le" || format == "canonical_u64_le",
@@ -345,18 +369,10 @@ HefraParamRequirement param_entry(Json &j) {
   f.key("slot_bytes");
   r.slot_bytes = j.u64();
   if (f.opt("slot_order")) d.slot_order = name(j);
-  f.key("spans");
-  j.array([&] {
-    Fields span(j);
-    span.key("byte_length");
-    uint64_t len = j.u64();
-    span.key("dst_byte_offset");
-    uint64_t dst = j.u64();
-    span.key("src_byte_offset");
-    uint64_t src = j.u64();
-    span.end();
-    r.spans.push_back({src, dst, len});
-  });
+  if (r.rank_spans.empty()) {
+    f.key("spans");
+    r.spans = param_spans(j);
+  }
   f.end();
   if (auto st = hefra::rt::check_param_requirement(r); st.code) throw st;
   return r;
@@ -404,11 +420,13 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
     check(!m.ranks.empty(), "empty collective domain");
   }
   if (f.opt("output_spans")) {
-    // A pure host plan has no device image or HDS1. It still uses the same
-    // ordered result import and, on multiple GPUs, the final HCG1 gathers.
+    // Host-only and communication-only plans have no image or HDS1, but
+    // still use the same ordered result import.
     const bool host_only = m.has_host_imports && m.executables.empty() &&
                            (m.ranks.empty() || !m.buffer_sites.empty());
-    check((m.dispatch_table_id || host_only) && m.fields.imports_id, "output spans require a scheduled plan with imports");
+    const bool communication_only = m.collective_table_id && m.executables.empty();
+    check((m.dispatch_table_id || host_only || communication_only) && m.fields.imports_id,
+          "output spans require a scheduled plan with imports");
     const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
     const auto ranks = m.ranks.empty() ? 1 : m.ranks.size();
     uint64_t remaining = 64u << 20; // cumulative host-view allocation budget, not per result
@@ -511,7 +529,7 @@ void validate_buffer_calls(const Metadata &m) {
   for (const auto &s : m.buffer_sites) {
     names.insert(s.symbol);
     for (auto q : s.basis)
-      check(q > 2 && q < (uint64_t(1) << (width == 4 ? 30 : 60)) && q % (2ull * s.degree) == 1,
+      check(hefra::rt::fits_rns_profile(q, m.fields.residue_format) && q % (2ull * s.degree) == 1,
             "invalid buffer call modulus");
     // ncomp <= 16, limbs <= 4096 and degree is u32, so all products fit u64.
     uint64_t size = width * s.degree * s.basis.size() * s.ncomp;
@@ -849,68 +867,102 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
   const uint64_t width = p.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
   LaunchReader in(target(v, plan.collective_table_id));
   const auto *h = in.take(16);
-  check(!std::memcmp(h, "HCG1", 4) && le32(h + 4) == 1 && !le32(h + 8), "invalid HCG1 header");
-  const uint32_t count = le32(h + 12);
-  check(count && count <= 16384 && count <= in.left / (24 + 24 * n), "invalid HCG1 group count");
-  out.table.groups.resize(count);
-  out.storage.resize(count);
+  const uint32_t version = le32(h + 4), count = le32(h + 12);
+  check(!std::memcmp(h, "HCG1", 4) && (version == 1 || version == 2) && !le32(h + 8), "invalid HCG1 header");
+  const size_t minimum = version == 1 ? 24 + 24 * n : 48;
+  check(count && count <= 16384 && count <= in.left / minimum, "invalid HCG1 record count");
+  out.table.records.reserve(count);
+  out.storage.reserve(count);
+  auto check_span = [&](uint32_t resource, uint64_t offset, uint64_t bytes) {
+    check(offset % width == 0, "unaligned HCG1 operand span");
+    check_resource_span(plan, params, resource, p.residue_format, offset, bytes, false);
+  };
   for (uint32_t i = 0; i < count; ++i) {
     const auto *r = in.take(24);
-    auto &g = out.table.groups[i];
-    auto &storage = out.storage[i];
-    g = {le32(r), le32(r + 4), le32(r + 8), n, le64(r + 16), nullptr, nullptr};
+    if (version == 2 && le32(r) == 5) {
+      const auto *span = in.take(24);
+      hefra::rt::TransferRecord t{le32(r + 4), le32(r + 8), le32(r + 12), le32(r + 16),
+                                  le64(span), le64(span + 8), le64(span + 16)};
+      check(!le32(r + 20) && t.src_rank < n && t.dst_rank < n && t.src_rank != t.dst_rank &&
+                t.src_resource < 2 && t.dst_resource < 2 && t.byte_length &&
+                t.byte_length <= PTRDIFF_MAX && !(t.byte_length % width), "invalid HCG1 transfer");
+      check_span(t.src_resource, t.src_offset, t.byte_length);
+      check_span(t.dst_resource, t.dst_offset, t.byte_length);
+      out.table.peer_sources[t.dst_rank] |= UINT64_C(1) << t.src_rank;
+      out.table.records.emplace_back(t);
+      continue;
+    }
+    auto &storage = out.storage.emplace_back();
+    HefraSessionCollective g{le32(r), le32(r + 4), le32(r + 8), n, le64(r + 16), nullptr, nullptr};
     const bool broadcast = g.op == HEFRA_COLLECTIVE_BROADCAST;
     const bool all_gather = g.op == HEFRA_COLLECTIVE_ALL_GATHER;
     const bool reduce = g.op == HEFRA_COLLECTIVE_ALL_REDUCE_MOD;
     const bool gather_limbs = g.op == HEFRA_COLLECTIVE_GATHER_LIMBS;
-    check((broadcast || all_gather || reduce || gather_limbs) && !le32(r + 12) && g.root < n &&
-              (broadcast || gather_limbs || !g.root),
-          "invalid HCG1 operation/root/flags");
+    const bool scatter = version == 2 && g.op == hefra::rt::channel::scatter_mod;
+    check(!le32(r + 12) && (scatter || ((broadcast || all_gather || reduce || gather_limbs) &&
+              g.root < n && (broadcast || gather_limbs || !g.root))), "invalid HCG1 operation/root/flags");
+    const uint64_t contributors = scatter ? le64(in.take(8)) : 0;
+    if (scatter)
+      check(plan.transport == HEFRA_PLAN_P2P && g.root && g.root < g.limbs &&
+                g.limbs <= hefra::rt::channel::max_scatter_basis && g.coeffs <= 65536 &&
+                contributors && (n == 64 || !(contributors >> n)), "invalid HCG1 reduce-scatter");
     check(g.limbs && g.coeffs && g.coeffs <= uint64_t(PTRDIFF_MAX) / width / g.limbs,
           "invalid HCG1 dimensions");
     const uint64_t row_bytes = width * g.coeffs, payload = row_bytes * g.limbs, parts = all_gather ? n : 1;
     check(payload <= uint64_t(PTRDIFF_MAX) / parts, "HCG1 output size overflow");
-    const uint64_t output = payload * parts;
-    if (reduce) {
+    if (reduce || scatter) {
       const auto *words = in.take(size_t(g.limbs) * 8);
-      const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
       storage.moduli.resize(g.limbs);
       for (uint32_t l = 0; l < g.limbs; ++l) {
         uint64_t q = le64(words + size_t(l) * 8);
-        check(q > 2 && (q & 1) && q < limit, "invalid HCG1 modulus");
+        check(hefra::rt::fits_rns_profile(q, p.residue_format), "invalid HCG1 modulus");
         storage.moduli[l] = q;
       }
       g.moduli = storage.moduli.data();
     }
     const auto *ops = in.take(24 * n);
     storage.operands.resize(n);
-    auto check_span = [&](uint32_t resource, uint64_t offset, uint64_t bytes) {
-      check(offset % width == 0, "unaligned HCG1 operand span");
-      check_resource_span(plan, params, resource, p.residue_format, offset, bytes, false);
-    };
+    uint64_t senders = 0;
     for (uint32_t rank = 0; rank < n; ++rank) {
       const auto *o = ops + 24 * rank;
       auto &operand = storage.operands[rank];
       operand = {le32(o), le32(o + 4), le64(o + 8), le64(o + 16)};
-      const bool receives = !gather_limbs || rank == g.root;
+      uint64_t output = gather_limbs && rank != g.root ? 0 : payload * parts;
       uint64_t send = broadcast && rank != g.root ? 0 : payload;
+      if (scatter) {
+        check(operand.send_resource < 2 && operand.recv_resource < 2, "invalid HCG1 reduce-scatter resource");
+        send = (contributors >> rank) & 1 ? 2 * payload : 0;
+        output = 2 * row_bytes * hefra::rt::channel::scatter_rows(g.root, g.limbs, n, rank);
+      }
       if (gather_limbs)
         send = row_bytes * hefra::rt::channel::gather_limb_rows(g.limbs, n, rank);
-      if (receives)
+      if (output)
         check_span(operand.recv_resource, operand.recv_offset, output);
       else
         check(!operand.recv_resource && !operand.recv_offset, "noncanonical unused HCG1 recv");
-      if (send)
+      if (send) {
         check_span(operand.send_resource, operand.send_offset, send);
-      else
+        senders |= UINT64_C(1) << rank;
+      } else {
         check(!operand.send_resource && !operand.send_offset, "noncanonical unused HCG1 send");
+      }
       // Different ranks have disjoint allocations, even for the same resource id.
-      if (send && receives && operand.send_resource == operand.recv_resource)
+      if (send && output && operand.send_resource == operand.recv_resource)
         check(operand.send_offset + send <= operand.recv_offset ||
                   operand.recv_offset + output <= operand.send_offset,
               "overlapping HCG1 operands");
     }
+    // A receiving stream reads every active send, except its own via D2D.
+    for (uint32_t dst = 0; dst < n; ++dst)
+      if ((!gather_limbs || dst == g.root) && (!scatter || dst < g.root))
+        out.table.peer_sources[dst] |= senders & ~(UINT64_C(1) << dst);
     g.operands = storage.operands.data();
+    if (scatter) {
+      out.table.records.emplace_back(hefra::rt::ScatterRecord{g, contributors});
+    } else {
+      out.table.records.emplace_back(uint32_t(out.table.groups.size()));
+      out.table.groups.push_back(g);
+    }
   }
   check(!in.left, "trailing bytes in HCG1 records");
 }
@@ -1005,7 +1057,14 @@ void parse_metadata(HefraVerifiedBundle &v, uint64_t enabled) {
       for (const auto &param : v.params.at(plan.param_index_id))
         check(param.slot_bytes <= capacity, "parameter fits no physical slot");
     }
-    if (plan.param_index_id) compatible(plan.param_index_id);
+    if (plan.param_index_id) {
+      compatible(plan.param_index_id);
+      for (const auto &param : v.params.at(plan.param_index_id))
+        if (!param.rank_spans.empty())
+          check(plan.resources.device_kind == HEFRA_PLAN_CUDA && !slots.empty() &&
+                    param.rank_spans.size() == kv.second.ranks.size(),
+                "ranked EVK requires matching CUDA domain and physical slots");
+    }
     check(!launch_sections.count(plan.rodata_id), "launch metadata reused as VM constants");
     if (kv.second.dispatch_table_id)
       parse_dispatch_table(v, kv.second, v.dispatch_tables[kv.first]);
