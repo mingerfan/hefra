@@ -56,6 +56,8 @@ Profiler 选项放在目标前；目标后仍是原参数。B1–B3 默认排除
 
 研究态 `fhe.custom_call` 和保留定型 FHE 的内建算子可在 Stage 2 通过 `kernel_bindings` 逐调用点选择实现。`SyncHostFunction.ports` 支持静态多输入、多输出 CT/PT，一次借用所有 rank 的分片；`CpuKernel` / `CudaKernel` 仍是单设备 dispatch。无需修改 CMake，不静默回退。参见[外部核链接指南](docs/external-kernels.md)、[黑盒作者契约](docs/black-box-author.md)和[独立 butterfly 示例](benchmarks/buffer_butterfly/README.md)。
 
+可选的 [Poseidon GPU 适配器](apis/poseidon/README.md#显式构建与部署) 可通过 `make -C apis/poseidon install` 安装，再执行 `source build/poseidon/env.sh`。该命令独立获取并构建固定版本的上游库，不是默认构建或使用 Hefra Wheel 的前置步骤。
+
 ## 选择 MLIR 组件
 
 在 [`python-core/_build/components/`](python-core/_build/components/) 中维护上游方言、Pass 的声明，内容只包括

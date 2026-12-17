@@ -51,9 +51,54 @@ compile_stage2_cuda('model.s1', 'model.hefra', hw_query='targets/1x_v100_pcie.to
 
 ## 显式构建与部署
 
-要求 Linux、C++20、CUDA toolkit/driver、OpenSSL、GMP、spdlog/fmt 和已构建的、
-ABI 匹配的 Poseidon GPU 源码树（含 RMM、CCCL、NVTX 子模块、生成头文件、
-`libposeidon_gpu.a` 及 `libposeidon_shared.so`）。在仓库根目录执行：
+### 一键安装（源码仓库，非必需）
+
+在 Hefra 仓库根目录执行，无需 `sudo`：
+
+```bash
+make -C apis/poseidon install
+source build/poseidon/env.sh
+# 可选：在获准使用的 GPU 上，只用安装好的头文件、库和客户端跑密文对拍
+CUDA_VISIBLE_DEVICES="${APPROVED_GPU_UUID:?set APPROVED_GPU_UUID first}" make -C apis/poseidon check-install
+```
+
+需要 Linux、Bash、GNU Make、`flock`、Git、CMake ≥ 3.26.4、支持 C++20 和 OpenMP 的
+CUDA 兼容主机编译器、CUDA Toolkit、NVIDIA 驱动，以及 GMP（含 gmpxx）和 OpenSSL 开发包。
+从 `PATH` 中的 `nvcc` 定位 Toolkit，从 `nvidia-smi` 探测架构。无卡编译或混合架构主机请显式
+传 `SM=70`（V100）或 `SM=80`（A800），选择支持该架构的 Toolkit（V100 用 CUDA 12.x）。
+安装不执行 GPU 测试；`check-install` 另需 Python 3.10+ 和一张可用 GPU。它直接调用桥接库，
+通过并不表示 Hefra Runtime 支持该卡的 SM；整条链路请用下文的 `check-session` 验证。
+
+首次安装从 [Poseidon](https://github.com/mingerfan/poseidon) 浅拉取固定提交
+`b37549293ca443a357929326dabc733f738a05f7`，使用随源码提供的 fmt、spdlog 和 RMM 依赖，
+构建 `poseidon_gpu`、`poseidon_shared` 及本适配器。无需 CKKS Runtime 子模块。重复执行会
+校验托管检出并复用 `build/poseidon/.build/` 的源码和增量构建，不跟随上游分支更新。
+只在显式 `install` 时获取源码；标准 Hefra Wheel、默认构建和其他 Benchmark 不依赖它。
+
+- `lib/libposeidon_bridge.so`（`$POSEIDON_BRIDGE`）与 `lib/libposeidon_shared.so` 放在一起；
+  `bin/poseidon-prepare` 是可信客户端，`include/` 有服务 C 头文件和 Hefra ABI 头。
+- `env.sh` 只影响当前 Bash 及其子进程，设置 `PATH`、`LD_LIBRARY_PATH` 及下文构建/测试用的
+  `POSEIDON_*`、`CUDA_HOME`、`SM`。新终端需重新 `source`。不生成密钥、不自动注册或授权。
+  在源码环境中导入 Python 选择器仍需 `hefra --extra-ext apis/poseidon ...`。
+- 可用 `PREFIX=/absolute/path` 改安装位置（相对路径以 `apis/poseidon/` 为基准，路径不要含空格），
+  `JOBS=4` 控制并行度，`CMAKE=/path/to/cmake`、`CUDA_HOME=/path/to/cuda` 选择工具链。
+  一个前缀同时只安装一套库，切换工具链或部署多套版本时建议用不同前缀。
+- `POSEIDON_REPO` 可指向含固定提交的 Git 镜像。在未激活其他安装的终端指定 `POSEIDON_SRC` 则使用受信本地源码，
+  跳过 Git 下载和版本校验；额外指定 `POSEIDON_BUILD` 会直接复用已构建的上游库和生成头，
+  不改写该构建树。自备版本须自行确保 ABI、架构和依赖匹配。此处不是 ResNet20 Superopt 安装器。
+
+```bash
+# 离线：源码含完整 third_party/，仍由安装器构建上游库
+make -C apis/poseidon install POSEIDON_SRC=/path/to/poseidon SM=80 JOBS=8
+# 或使用已有的 ABI 匹配构建，非系统 spdlog/fmt 前缀可通过 POSEIDON_DEPS 指定
+make -C apis/poseidon install POSEIDON_SRC=/path/to/poseidon \
+  POSEIDON_BUILD=/path/to/poseidon-build POSEIDON_DEPS=/path/to/deps SM=70
+```
+
+### 仅编译桥接库（不安装）
+
+已有兼容的 Poseidon GPU 源码、`libposeidon_gpu.a`、`libposeidon_shared.so`、生成头文件
+和 spdlog/fmt 时，也可在未激活 `env.sh` 的终端沿用原命令，不触发下载或上游构建：
 
 ```bash
 export POSEIDON_SRC=/path/to/poseidon POSEIDON_BUILD=/path/to/poseidon-build
@@ -65,19 +110,22 @@ make -C apis/poseidon -j2
 `build/poseidon-sm$SM/`；生产服务需自行配置可信动态库搜索路径，固定桥接库及其依赖的版本。
 不要将此依赖 CUDA Runtime 和 Poseidon 的库作为嵌入式宿主镜像提交给 Hefra。
 
+### 密钥准备与服务注册
+
 1. 在 Stage 2 的 `evk_content_ids(requirements)` 回调中用
    `ops.engine_request(requirements, context)` 获取 `degree, q, p, steps, keyset, context_id`。
    该函数只收集上表的五种实现；没有选中时返回 `None`。旋转密钥去重，站点参数及输出次序不变。
    选中 `relin_x2` 时另返回 `relin_p`（可由调用者显式指定），独立生成并审批另一份密钥。
    `requirements['evks']` 里的原生密钥仍需另外置备，并返回其逻辑名称到内容 ID 的映射。
 2. **可信客户端**用加密输入所用的同一个秘密多项式生成密钥；不能复用 Hefra EVK 字节，
-   也不能只匹配 seed 或逻辑 `ks0`。`prepare` 从标准输入读取按系数顺序的恰好 `N` 个
+   也不能只匹配 seed 或逻辑 `ks0`。`poseidon-prepare`（仅编译时为 `build/poseidon-sm$SM/prepare`）
+   从标准输入读取按系数顺序的恰好 `N` 个
    有符号 int8（`-1,0,1`），在 Poseidon Q/P 上做 NTT，生成并保存 Galois 或重线性化密钥。例如：
 
    ```bash
-   build/poseidon-sm70/prepare 4096 4255252481,4255645697,4258922497,4260364289 \
+   poseidon-prepare 4096 4255252481,4255645697,4258922497,4260364289 \
      4261675009,4264427521 1,-2,3 galois.pkg < secret.i8
-   build/poseidon-sm70/prepare 4096 4255252481,4255645697,4258922497,4260364289 \
+   poseidon-prepare 4096 4255252481,4255645697,4258922497,4260364289 \
      4261675009,4264427521,4265476097 relin relin.pkg < secret.i8
    ```
 
@@ -135,7 +183,7 @@ PYTHONPATH="$PWD/tests:$PWD" HEFRA_PROFILE=aot-cuda uv run --locked hefra --extr
   apis/poseidon/tests/mixed.py export build/mixed targets/1x_v100_pcie.toml
 # 用可信导出端打印的 SHA-256。执行端需要 Hefra Python 模块和独立 Runtime；不需要编译器。
 export LD_LIBRARY_PATH="$POSEIDON_BUILD:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
-python apis/poseidon/tests/mixed.py check build/mixed build/poseidon-sm70 \
+python apis/poseidon/tests/mixed.py check build/mixed "${POSEIDON_BRIDGE_BUILD:-build/poseidon-sm70}" \
   build/poseidon-runtime/libhefra_runtime.so "$APPROVED_GPU_UUID" "$APPROVED_SHA256"
 ```
 
@@ -162,7 +210,7 @@ PYTHONPATH="$PWD" HEFRA_PROFILE=aot-cuda uv run --locked hefra --extra-ext apis/
 make -C apis/poseidon boot-checker RUNTIME_BUILD="$PWD/build/poseidon-runtime"
 export LD_LIBRARY_PATH="$PWD/build/poseidon-runtime:$POSEIDON_BUILD:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 # 仅测试。将可信导出端的 Approved test arguments 按顺序放进 Bash 数组 approved。
-python3 apis/poseidon/tests/boot.py --public-test-key | build/poseidon-sm70/boot_check \
+python3 apis/poseidon/tests/boot.py --public-test-key | "${POSEIDON_BRIDGE_BUILD:-build/poseidon-sm70}/boot_check" \
   "$FIXTURE" build/boot/model.hefra "${approved[@]}"
 ```
 
