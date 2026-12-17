@@ -1,4 +1,4 @@
-"""Run an exported, trusted B4.5 diagnostic pack with only Python and the Runtime."""
+"""Run a trusted CKKS benchmark pack with only Python and the Runtime."""
 import argparse
 from array import array
 from hashlib import sha256
@@ -8,11 +8,11 @@ import sys
 from statistics import median
 
 
-def vector(api, root, ref):
+def vector(api, root, ref, code='Q'):
     data = api._pack_path(root, ref['path']).read_bytes()
     if sha256(data).hexdigest() != ref['sha256']:
         raise ValueError(f'corrupt ciphertext: {ref["path"]}')
-    return array('Q', data)
+    return array(code, data)
 
 
 def _matrix(row):
@@ -61,18 +61,35 @@ def _matrix(row):
 
 
 def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
-    assert row['residue_format'] == api.U64
+    wide = row['suite'] == 'b464_refresh'
+    code = {'canonical_u32_le': 'I', 'canonical_u64_le': 'Q'}[row['residue_format']]
+    assert wide or row['residue_format'] == api.U64
+    if pinned and code != 'Q':
+        raise ValueError('the pinned diagnostic requires u64')
     n, level, case = row['N'], row['level'], row['case']
     matrix = row['suite'] == 'b462_ks'
-    assert matrix or row['input_limbs'] == [level+1]
+    assert wide or matrix or row['input_limbs'] == [level+1]
     limbs, = row['input_limbs']
     strategy = row['suite'] == 'b46_strategy'
     if not strategy and not matrix:
         assert n in (32768, 65536)
         assert row['security_profile'] == '128-bit-ternary' and row['qp_bits'] <= {32768: 881, 65536: 1770}[n]
     limits = {'c2s': 1e-11, 's2c': 1e-6, 'refresh': 1e-2, 'twice': 1e-2}
-    assert matrix or 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
-    if matrix:
+    assert wide or matrix or 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
+    if wide:
+        count = 1
+        assert case == 's2c_first' and n == 65536 and row['profile'] == 'q34p9' and row['qp_bits'] == 1356
+        assert (level, row['level_out'], limbs, row['output_limbs']) == (3, 11, 6, [14])
+        assert row['input_scale_bits'] == '4270000000000000' and row['output_scale_bits'] == ['4310000000000000']
+        assert row['numerical_status'] == row['conditional_status'] == 'Unknown' and row['weight'] == 32
+        assert row['context_id'] == 'fc6eb33eaaa09595a1542295053a706414084d97546af615af547d805c61ed48'
+        assert row['keys'] == 12 and row['switches'] == 125
+        unit = array(code).itemsize * 2*n
+        assert row['evk_bytes'] == 1828*unit and row['pt_bytes'] == 3585*unit
+        assert row['input']['sha256'] == row['input_sha256'] and row['expected'][0]['sha256'] == row['cpu_sha256']
+        assert row['k'] == {512: 17, 128: 16}[row['recovery']]
+        assert 0 <= row['rms'] <= row['max_abs_error'] < (1e-5 if row['k'] == 17 else 1e-4)
+    elif matrix:
         count = _matrix(row)
     elif strategy:
         count = 1
@@ -101,8 +118,8 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         count = {'rotate': 1, 'reuse': 1, 'conjugate': 1, 'bank': 2*(n.bit_length()-2)-1, 'grouped': 8}[case]
         assert row['switches'] == (8 if case == 'reuse' else count)
         assert row['keys'] == count and row['output_limbs'] == ([1]*count if count > 1 else [level+1])
-    x = vector(api, root, row['input'])
-    expected = [vector(api, root, ref) for ref in row['expected']]
+    x = vector(api, root, row['input'], code)
+    expected = [vector(api, root, ref, code) for ref in row['expected']]
     assert len(x) == 2*n*limbs and len(expected) == count
     assert [len(y) for y in expected] == [2*n*k for k in row['output_limbs']]
     if __package__:
@@ -111,6 +128,22 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         import placement
     image = api._pack_path(root, row['bundle']).read_bytes()
     entries, records, plan = placement.schedule(api, image, row)
+    if wide:
+        if __package__:
+            from .verify_sse import _directions
+        else:
+            from verify_sse import _directions
+        keys = [e for e in entries if e['scope'] == 'evk']
+        assert len(keys) == row['keys'] and all(e['context_id'] == row['context_id'] and
+                                               e['residue_format'] == row['residue_format'] for e in keys)
+        _directions([e for e in keys if e['evk_direction'] == 'cross'], row, 34, 9, x.itemsize)
+        assert sum(int(e['byte_length']) for e in entries if e['scope'] == 'raw') == row['pt_bytes']
+        for e, (rel, _, _) in zip(entries, row['mounts'], strict=True):
+            h = sha256()
+            with api._pack_path(root, rel).open('rb') as stream:
+                while block := stream.read(4 << 20):
+                    h.update(block)
+            assert h.hexdigest() == Path(rel).stem == e['content_id']
     devices = api._gpus(row['target_sm'], row['ranks'])
     if pinned:
         if phase_timing:
@@ -130,7 +163,7 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
     # Subtract padded inputs and HOST_STAGED copies. Parameter traffic
     # includes any PT/coefficient slabs in addition to EVK.
     b = stats['steady_bytes']
-    input_bytes = api._ShardLayout(limbs, n, row['ranks']).shard_words * 8 * row['ranks']
+    input_bytes = api._ShardLayout(limbs, n, row['ranks']).shard_words * x.itemsize * row['ranks']
     params = b['h2d_bytes'] - b['collective_h2d_bytes'] - input_bytes
     assert params == stats['steady_parameter_bytes'] >= 0, 'invalid H2D accounting'
     if matrix:
@@ -138,6 +171,10 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         histogram = work['digit_histogram']
         owners = [sum(histogram[i::row['ranks']]) for i in range(row['ranks'])]
         stats.update(pt_bytes=row['pt_bytes'], keyswitch=work, owner_digits=owners)
+    elif wide:
+        assert stats['invocations_completed'] == repeats+1 and not stats['validation_bytes_read']
+        assert not (stats['quarantined'] or stats['current_vram_bytes'] or stats['live_allocations'])
+        stats.update({k: row[k] for k in ('pt_bytes', 'level_out', 'recovery', 'k', 'residue_format')})
     elif strategy or case in limits:
         stats.update(pt_bytes=row['pt_bytes'], level_out=row['level_out'])
     elif case == 'evalmod':

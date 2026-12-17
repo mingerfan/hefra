@@ -31,6 +31,8 @@ def attr(value):
         return ir.StringAttr.get(value)
     if isinstance(value, int):
         return ir.IntegerAttr.get(ir.IntegerType.get_signless(64), value)
+    if isinstance(value, float):
+        return ir.FloatAttr.get_f64(value)
     return value
 
 
@@ -210,6 +212,24 @@ class KeySwitchPassTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         sse.witness(c, ctx, 32, x, y, key)
         self.assertEqual(reports[0], reports[1])
+
+    def test_s2c_proposals(self):
+        for option, template in (('', 's2c_q34'), ('{recovery=512}', 's2c_q34'),
+                                 ('{recovery=128}', 's2c_q34_r128'), ('{recovery=32}', None)):
+            module = ir.Module.create()
+            attrs = module.operation.attributes
+            attrs['hefra.bootstrap_phase'] = attr('propose')
+            pm = passmanager.PassManager.parse('builtin.module(bench-ckks-bootstrap-s2c'+option+')')
+            if template is None:
+                with self.assertRaisesRegex(ir.MLIRError, 'recovery'):
+                    pm.run(module.operation)
+                self.assertNotIn('hefra.bootstrap_proposal', attrs)
+                continue
+            pm.run(module.operation)
+            self.assertTrue(module.operation.verify())
+            self.assertEqual(attrs['hefra.bootstrap_proposal'], attr(dict(version=1, template=template,
+                                                                          input_level=3, max_abs_input=1.)))
+            self.assertFalse(list(module.body.operations))
 
     def test_invalid_options_fail_not_abstain(self):
         for bad in ('ranks=0', 'ranks=-2', 'budget-mib=-1'):

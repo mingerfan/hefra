@@ -1,5 +1,11 @@
 # CKKS 刷新：策略示例与大环实验
 
+## B4.6.4：Q34/P9 满槽复数刷新
+
+[数值、真机与复现](q34-results.md) · [16 个配置](q34-results.csv) · [原生编译契约](../../docs/roadmap/boot/B4.6.4-s2c-first.md)
+
+`q34.py` 通过 `fhe.bootstrap` 和 `bench-ckks-bootstrap-s2c` 完整刷新 32768 个复数槽。输入 `Q6@2^40`，输出 `Q14@2^50`，同一 `.s1` 在 CPU 上核对 u32/u64 的所有 PT、EVK、输入和输出。默认 K17/R512 主样本最大槽误差 `8.02e-6`；`--recovery 128` 为 K16 对照。两者均需显式研究授权，状态为 `Unknown`，不提供生产安全或全域精度承诺。
+
 ## B4.6.3：跨密钥切换与稀疏升基
 
 [真机测量与复现](sse-results.md) · [104 个配置](sse-results.csv) · [进位尾部与低阶 EvalMod](sse-analysis.md) · [L0 契约](../../docs/roadmap/boot/B4.6.3-sse.md)

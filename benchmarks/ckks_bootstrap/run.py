@@ -161,13 +161,15 @@ def export(root, cache, name, target, fixture, *, placement=None):
     case = record['case']
     strategy = case in ('dense', 'chain')
     matrix = record['profile'] == 'keyswitch'
-    suite = ('b462_ks' if matrix else 'b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
-             'b45_evalmod' if case == 'evalmod' else 'b45_fft')
+    wide = case == 's2c_first'
+    fmt = record['residue_format'] if wide else FMT
+    suite = ('b464_refresh' if wide else 'b462_ks' if matrix else 'b46_strategy' if strategy else
+             'b45_rotation' if case in ROTATIONS else 'b45_evalmod' if case == 'evalmod' else 'b45_fft')
     placement = placement or dict(parameter_residency='streaming')
     start = perf_counter()
-    bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=FMT,
+    bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=fmt,
                                  evk_content_ids=ids, param_store_dir=store, async_queues=True,
-                                 allow_research=strategy or matrix,
+                                 allow_research=strategy or matrix or wide,
                                  encode_route='coeff' if case == 'evalmod' else 'auto', cache_dir=cache/'cubins',
                                  **placement)
     compile_s = perf_counter()-start
@@ -176,16 +178,16 @@ def export(root, cache, name, target, fixture, *, placement=None):
     assert plan['vm_format'] == 'HVM1' and plan['metadata']['numerical_status'] == status
     scopes = {p['scope'] for p in plan['param_index']['entries']}
     assert scopes == ({'evk'} if case in ROTATIONS or matrix and not record['pt_bytes'] else {'evk', 'raw'})
-    row = publish_wire(root, bundle, store, mounts, FMT)
+    row = publish_wire(root, bundle, store, mounts, fmt)
     row.update(record, suite=suite,
-               name=f'{name}_{target.stem}', residue_format=FMT, placement=placement, cuda_compile_s=compile_s,
+               name=f'{name}_{target.stem}', residue_format=fmt, placement=placement, cuda_compile_s=compile_s,
                stage1_digest=a.root_digest, input_scale_bits=a.manifest['interface']['inputs'][0]['scale_bits'],
                output_scale_bits=[p['scale_bits'] for p in a.manifest['interface']['outputs']],
                collective_groups=plan['collective_groups'], target=target.stem)
 
     def save(label, words):
         path = root/name/(label+'.bin')
-        data = array('Q', words)
+        data = array('I' if fmt == 'canonical_u32_le' else 'Q', words)
         digest = sha256(data).hexdigest()
         if not path.exists():
             path.write_bytes(data)
@@ -198,7 +200,7 @@ def export(root, cache, name, target, fixture, *, placement=None):
 
 def publish(root, rows):
     finish_pack(root, dict(version=1, cases=rows))
-    for filename in ('verify.py', 'placement.py'):
+    for filename in ('verify.py', 'placement.py', 'verify_sse.py'):
         shutil.copyfile(Path(__file__).with_name(filename), root/filename)
 
 
