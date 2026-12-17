@@ -34,6 +34,7 @@ from ._native_wire import parameter_entry, parameter_identity, slot_size
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
 SLAB_MAX_BYTES = 64 << 20
+_CUDA_SPOOL_BYTES = 32 << 20  # Host-side catalogue threshold, independent of device slot capacity.
 
 
 @lru_cache(maxsize=64)
@@ -505,6 +506,16 @@ class ParamPlanner:
                 start = 0
             rank_slices[i] = [(start + off, length) for off, length in spans]
 
+        def mount_size(items):
+            return max(off + length for off, length in rank_slices[items[-1]])
+
+        # Decide before materializing the first mount. Count actual packed
+        # extents (including alignment), not logical aliases or external EVKs.
+        # Many small same-width slabs can also add up to a multi-GiB library.
+        spool = bool(self._narrowed) or sum(
+            mount_size(items) for items in groups if self.parameters[items[0]]['scope'] != 'evk'
+        ) >= _CUDA_SPOOL_BYTES
+
         parameters, sources, indices, index_map = [], {}, {}, {}
         for items in groups:
             first = items[0]
@@ -517,7 +528,7 @@ class ParamPlanner:
             else:
                 # Typed PT metadata describes canonical limb order, so even an
                 # unpacked rank-grouped PT must be mounted as untyped bytes.
-                size = max(off + length for off, length in rank_slices[items[-1]])
+                size = mount_size(items)
                 slab = bytearray(size)
                 for i in items:
                     item = self.parameters[i]
@@ -543,11 +554,10 @@ class ParamPlanner:
             else:
                 ordinal = indices[ident] = len(parameters)
                 parameters.append(rec)
-                if source is not None and self._narrowed:
-                    # Do not retain the full multi-GiB converted catalogue.
-                    # The final typed PT or rank-grouped slab already has its
-                    # target digest. Planning without a store needs no bytes.
-                    if self._directory is not None:
+                # Pure planning still verifies and hashes the payload above,
+                # but needs neither retained bytes nor a temporary store.
+                if source is not None and self._directory is not None:
+                    if spool:
                         if self._slab_tmp is None:
                             # Keep the spool on the destination filesystem so
                             # even a small tmpfs can compile a large library.
@@ -555,8 +565,7 @@ class ParamPlanner:
                             self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
                         tmp = ContentStore(Path(self._slab_tmp.name))
                         tmp.put(BytesIO(source), expected_sha256=rec['key'], expected_size=rec['byte_length'])
-                        sources[ordinal] = tmp.path(rec['key'])
-                elif source is not None:
+                        source = tmp.path(rec['key'])
                     sources[ordinal] = source
             for i in items:
                 index_map[i] = ordinal

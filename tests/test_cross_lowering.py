@@ -107,6 +107,15 @@ class CrossLoweringTest(unittest.TestCase):
             self.run_passes(self.module(src=CT.replace('level=1', 'level=3'),
                                         dst=OUT.replace('level=1', 'level=3')), LOWER)
 
+    def test_gate_a_requires_planned_cross_key_site(self):
+        for make in (self.module, self.reverse):
+            for marker in (None, 'false', '1:i64'):
+                with self.subTest(marker=marker), self.assertRaisesRegex(self.mlir.ir.MLIRError, MARKER):
+                    self.run_passes(make(marker=marker), GATE_A)
+            for plan in (None, 'true', '{}'):
+                with self.subTest(plan=plan), self.assertRaisesRegex(self.mlir.ir.MLIRError, 'hefra.keyswitch'):
+                    self.run_passes(make(plan), GATE_A)
+
     def test_no_legacy_path(self):
         for make in (self.module, self.reverse):
             for marker in (None, 'false', '1:i64'):

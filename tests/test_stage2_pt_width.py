@@ -1,5 +1,6 @@
 """Retarget a portable NTT plaintext without changing its mathematical type."""
 from hashlib import sha256
+import json
 import os
 from types import SimpleNamespace
 
@@ -60,6 +61,7 @@ def test_cuda_layout(tmp_path, monkeypatch, ranks, packed):
     a, _ = _ref(p, _rows().tobytes())
     i = p.external(a)
     order, slices = p.finalize_cuda([i, i], ranks, packed)
+    assert p._slab_tmp is not None  # Narrowed graphs always spool, even below the size threshold.
     p.publish()
     item, = p.parameters
     assert order == {i: 0} and item['scope'] == ('pt' if ranks == 1 and not packed else 'raw')
@@ -86,16 +88,65 @@ def test_reject_bad_sources(tmp_path, monkeypatch, attack):
     assert not (tmp_path/'store/manifest.json').exists()
 
 
-def test_planning_without_store_and_same_width(tmp_path, monkeypatch):
-    src = _rows().tobytes()
-    p = _planner(tmp_path, monkeypatch, store=False)
-    i = p.external(_ref(p, src)[0])
+@pytest.mark.parametrize('count,threshold', [(1, 192), (2, 256)], ids=['large-slab', 'aggregate'])
+def test_cuda_spools_same_width(tmp_path, monkeypatch, count, threshold):
+    from hefra.stage2 import _native_params as params
+    # Each u64 PT occupies its own 192 B slab. In the aggregate case neither
+    # slab reaches the threshold alone, but even the first must be spooled.
+    monkeypatch.setattr(params, 'SLAB_MAX_BYTES', _rows().nbytes)
+    monkeypatch.setattr(params, '_CUDA_SPOOL_BYTES', threshold)
+    p = _planner(tmp_path, monkeypatch, width=8)
+    order, expected = [], []
+    for i in range(count):
+        rows = np.roll(_rows(), i, axis=1)
+        order.append(p.external(_ref(p, rows.tobytes())[0]))
+        expected.append(rows[[0, 2, 1]].tobytes())  # rank 0, then rank 1
+    p.finalize_cuda(order, 2, True)
+    store = tmp_path/'store'
+    spool, = store.glob('.pt-*')
+    assert not p._narrowed and not (store/'manifest.json').exists()
+    for i, data in enumerate(expected):
+        key = sha256(data).hexdigest()
+        assert p.parameters[i] == dict(scope='raw', key=key, byte_length=len(data), descriptor={})
+        assert p._sources[i] == spool/(key+'.bin') and p._sources[i].read_bytes() == data
+
+    p.publish()
+    assert p._slab_tmp is None and not spool.exists()
+    assert json.loads((store/'manifest.json').read_bytes())['parameters'] == p.parameters
+    for i, data in enumerate(expected):
+        assert p._sources[i] == store/'raw'/(p.parameters[i]['key']+'.bin')
+        assert p._sources[i].read_bytes() == data
+
+
+def test_small_cuda_aliases_do_not_trigger_spooling(tmp_path, monkeypatch):
+    from hefra.stage2 import _native_params as params
+    p = _planner(tmp_path, monkeypatch, width=8)
+    data = _rows().tobytes()
+    monkeypatch.setattr(params, '_CUDA_SPOOL_BYTES', len(data) + 1)
+    a, b = (p.external(_ref(p, data, scale)[0]) for scale in (2.**40, 2.**41))
+    order, _ = p.finalize_cuda([a, b], 2, True)
+    assert a != b and order[a] == order[b]
+    assert p._slab_tmp is None and not (tmp_path/'store').exists()
+    p.publish()
+    assert (tmp_path/'store/manifest.json').is_file()
+
+
+@pytest.mark.parametrize('width', [4, 8])
+def test_planning_without_store(tmp_path, monkeypatch, width):
+    from hefra.stage2 import _native_params as params
+    monkeypatch.setattr(params, '_CUDA_SPOOL_BYTES', 1)
+    p = _planner(tmp_path, monkeypatch, width=width, store=False)
+    i = p.external(_ref(p, _rows().tobytes())[0])
     p.finalize_cuda([i], 2, True)
     p.publish()
-    assert not (tmp_path/'store').exists()
-    p = _planner(tmp_path/'same', monkeypatch, width=8)
+    assert p._slab_tmp is None and not p._sources and not (tmp_path/'store').exists()
+
+
+def test_same_width_link(tmp_path, monkeypatch):
+    src = _rows().tobytes()
+    p = _planner(tmp_path, monkeypatch, width=8)
     op, path = _ref(p, src)
     p.external(op)
     p.publish()
-    dest, = (tmp_path/'same/store/pt').iterdir()
+    dest, = (tmp_path/'store/pt').iterdir()
     assert dest.samefile(path) and dest.read_bytes() == src

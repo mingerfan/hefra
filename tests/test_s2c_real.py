@@ -72,7 +72,7 @@ def test_real_ladder_and_unclipped_carries(p, k, degree, switches):
     with create_context(), ir.Location.unknown():
         module, literals = contract.profile.build(ctx, contract.internal_profile(Profile()), port, 20, contract.lift)
         assert module.operation.verify()
-        (_, _, boundary), schedule, keys = _inspect(module, ctx, True)
+        (_, _), schedule, keys, boundary = _inspect(module, ctx, True)
         assert len(keys) == switches and len(literals) == (349 if k == 12 else 357)
         assert [v[0] for v in schedule[boundary-1:boundary+1]] == [0, 39]
         assert [level for kind, _, level in keys if kind == 'conj'] == [36, 22]
@@ -134,5 +134,5 @@ def test_rebound_projection_wiring(tmp_path):
             m['bootstrap'] = _bootstrap_record(fn, plans)
             a.module.operation.attributes[PLAN_BINDING] = ir.StringAttr.get(digest(plans))
             _rebind(a, m)
-        with pytest.raises(Stage1Error, match='projection|recovery'):
+        with pytest.raises(Stage1Error, match='projection|recovery|rescale component provenance'):
             verify_rns_artifact(dest, allow_research=True)

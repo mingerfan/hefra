@@ -114,7 +114,7 @@ def test_two_sided_native_body_and_real_rescales():
     with create_context(), ir.Location.unknown():
         module, literals = contract.profile.build(ctx, contract.internal_profile(Profile()), port, 10, contract.lift)
         assert module.operation.verify()
-        (_, _, split), schedule, keys = _inspect(module, ctx, True)
+        (_, _), schedule, keys, split = _inspect(module, ctx, True)
         assert len(literals) == 359 and len(keys) == 123
         assert [v[0] for v in schedule[split-1:split+1]] == [0, 30]
         assert schedule[-2:] == ((11, scale_bits(2.**50), 2), (10, scale_bits(2.**50), 2))

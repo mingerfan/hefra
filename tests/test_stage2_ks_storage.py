@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 import struct
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from oracle import rns_math as rns
 from oracle.crypto_context import CryptoContext as OracleContext
 from test_m0_golden import BUILTINS, U32, U64, _evk_blob, _flatten
 from test_m2_multigpu_golden import _async_hds, _decode_hcg, _m2_target
-from test_stage2_multigpu import OFFLINE, _verify, cubin_cache
+from test_stage2_multigpu import OFFLINE, _require_sm70, _verify, cubin_cache
 
 pytestmark = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
 N = 8
@@ -231,11 +232,28 @@ def test_mixed_cpu_sources(tmp_path, monkeypatch, fmt):
         run_cpu_bundle(path, source, **policy)
 
 
+@pytest.mark.parametrize('code,output,skip', [(0, 'sm_70\nsm_80', False), (0, 'sm_75\nsm_80', True),
+                                             (1, 'sm_80', False), (0, '', False), (0, 'unknown', False)])
+def test_sm70_capability_probe(monkeypatch, code, output, skip):
+    def probe(argv, **kwargs):
+        assert argv == ['selected-nvcc', '--list-gpu-code']
+        return subprocess.CompletedProcess(argv, code, output)
+    monkeypatch.setenv('HEFRA_NVCC', 'selected-nvcc')
+    monkeypatch.setattr(subprocess, 'run', probe)
+    if skip:
+        with pytest.raises(pytest.skip.Exception, match='sm_70'):
+            _require_sm70()
+    else:
+        _require_sm70()
+
+
 @OFFLINE
 @pytest.mark.parametrize('sm,ranks,transport,fmt,mode', [
     (70, 1, None, U32, 'streaming'), (80, 1, None, U64, 'auto'), (70, 2, 'p2p', U64, 'streaming'),
     (80, 3, 'host_staged', U32, 'resident'), (80, 8, 'p2p', U32, 'auto')])
 def test_mixed_cuda_sources(tmp_path, monkeypatch, cubin_cache, sm, ranks, transport, fmt, mode):
+    if sm == 70:
+        _require_sm70()
     from hefra.stage2 import compile_stage2_cuda, inspect_bundle
     s1, ids, blobs = _mock_artifact(tmp_path, monkeypatch, fmt)
     store = tmp_path/'store'

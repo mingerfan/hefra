@@ -9,7 +9,8 @@ from ..mlir import ir
 from ._native_bootstrap import BootstrapProfile, BootstrapSite
 from ._native_bootstrap_plan import BootstrapTrial
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, SelfAddTemplate, logical_data
-from ._native_data import PlanningUnsat, Profile, Stage1Error, catalog_candidates, feasible, positive, require, scale_bits
+from ._native_data import (PlanningUnsat, Profile, Stage1Error, catalog_candidates, feasible, positive, require,
+                           scale_bits, scale_from_bits)
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_templates import emit_template_call, function_layout
 from .nonlinear import DEFAULT_RECIPES
@@ -450,6 +451,52 @@ class _Plan:
         require(l is not None and s is not None, 'encode needs a fixed or consumer-constrained level and scale')
         return self.encode(raw, l, s, ctx)
 
+    def custom_inputs(self, c, vs):
+        # Select the actual edge before resolving references: a shared product
+        # can have both a raw CT3 and a managed CT2 version in this call.
+        require(len(vs) == len(c.inputs), 'custom call input count mismatch')
+        xs = []
+        for v, kind in zip(vs, c.inputs, strict=True):
+            if kind == 'ct3' and v in self.products:
+                xs.append(self.products[v])
+            else:
+                xs.append(None if v in self.pending else self.get(v))
+        if all(x is not None for x in xs):
+            return xs
+
+        ports, _ = c._input_ports((v if x is None else x).type for v, x in zip(vs, xs, strict=True))
+        levels, scales = {}, {}
+        links = [[] for _ in vs]
+        for i, p in enumerate(ports):
+            l, s = self.pending[vs[i]][2:] if xs[i] is None else (p['level'], p['scale'])
+            if l is not None:
+                levels[i] = l
+            if s is not None:
+                scales[i] = s
+        for i, rule in enumerate(c.input_rules):
+            if rule is None:
+                continue
+            j = rule.same_as
+            if j is None:
+                levels.setdefault(i, rule.level)
+                scales.setdefault(i, scale_from_bits(rule.scale_bits))
+            else:
+                links[i].append(j)
+                links[j].append(i)
+
+        # Equality is symmetric. Propagate each field independently so partial
+        # encodes can anchor a cycle. Never overwrite a fixed value: get rejects
+        # missing anchors and infer checks all edges for conflicting anchors.
+        for known in (levels, scales):
+            work = list(known)
+            while work:
+                i = work.pop()
+                for j in links[i]:
+                    if j not in known:
+                        known[j] = known[i]
+                        work.append(j)
+        return [self.get(vs[i], levels.get(i), scales.get(i)) if x is None else x for i, x in enumerate(xs)]
+
     def solve(self, x, target):
         t = info(x.type)
         return positive(positive(self.ctx.divisor(t['level']) * target) / t['scale'])
@@ -559,26 +606,11 @@ class _Plan:
             require(set(op.attributes) <= _SOURCE_ATTRS[name] and logical_data(_field(op, 'params', {})),
                     'unexpected custom call attributes or parameters')
             c.check_params(_field(op, 'params', {}))
-            # Constrain only deferred encodes. An existing CT/PT must already
-            # match; never silently align two independently planned inputs.
-            xs = []
-            require(len(vs) == len(c.inputs), 'custom call input count mismatch')
-            for i, v in enumerate(vs):
-                if c.inputs[i] == 'ct3' and v in self.products:
-                    xs.append(self.products[v])
-                    continue
-                rule = c.input_rules[i] if c.input_rules else None
-                if v not in self.pending or rule is None:
-                    xs.append(self.get(v))
-                elif rule.same_as is None:
-                    from ._native_data import scale_from_bits
-                    xs.append(self.get(v, rule.level, scale_from_bits(rule.scale_bits)))
-                else:
-                    ref = info(self.get(vs[rule.same_as]).type)
-                    xs.append(self.get(v, ref['level'], ref['scale']))
-            types = c.infer(tuple(x.type for x in xs), self.ctx)
-            require(all(info(a.type)['kind'] == info(b)['kind'] for a, b in zip(op.results, types, strict=True)),
-                    'custom call result kind mismatch')
+            require(len(op.results) == len(c.outputs) and
+                    all((info(a.type) or {}).get('kind') == ('fhe.pt' if rule.ncomp == 1 else 'fhe.ct')
+                        for a, rule in zip(op.results, c.outputs, strict=True)), 'custom call result kind mismatch')
+            xs = self.custom_inputs(c, vs)
+            types = c.infer(tuple(x.type for x in xs), self.ctx, planning=True)
             if call.route == 'A' and isinstance(call.template, SelfAddTemplate):
                 v, = xs
                 for _ in range(call.template.doublings):

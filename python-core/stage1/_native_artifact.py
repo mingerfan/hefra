@@ -258,6 +258,55 @@ def _bootstrap_record(fn, plans):
     return dict(plans=plans, expansion_sha256=_sha(asm.encode()))
 
 
+def _component_sources(parts, readers):
+    """Recover a real two-component CT, not just two polynomials of the right type.
+
+    The native converter unpacks an external CT but reuses the components of
+    an existing pack directly. Multiple packs may alias the same components.
+    Only a definition preceding both reads can witness their provenance.
+    """
+    if len(parts) != 2 or parts[0] == parts[1]:
+        return
+    a, b = (v.owner.operation for v in parts)
+    if (a.name == b.name == 'rns.ct_unpack' and len(a.results) == 2 and a.operands[0] == b.operands[0] and
+            a.results[0] == parts[0] and b.results[1] == parts[1]):
+        yield a.operands[0]
+    for use in parts[0].uses:
+        pack = use.owner
+        if (pack.name == 'rns.ct_pack' and tuple(pack.operands) == parts and
+                all(pack.is_before_in_block(op) for op in readers)):
+            yield pack.result
+
+
+def _rescale_pairs(segment, ports, ctx):
+    """Match INTT -> rescale -> NTT edges by result pack, independent of op order."""
+    drops = {op for op in segment if op.name in ('rns.rescale_last', 'rns.rescale_basis')}
+    matched, pairs = set(), {}
+    for pack in segment:
+        if pack.name != 'rns.ct_pack' or len(pack.operands) != 2:
+            continue
+        forwards = [v.owner.operation for v in pack.operands]
+        if not all(op.name == 'rns.ntt' for op in forwards):
+            continue
+        pair = tuple(op.operands[0].owner.operation for op in forwards)
+        if not all(op in drops for op in pair):
+            continue
+        inv = [op.operands[0].owner.operation for op in pair]
+        require(pair[0] != pair[1] and matched.isdisjoint(pair) and pair[0].name == pair[1].name and
+                all(op.name == 'rns.intt' for op in inv), 'invalid S2C-first paired rescale')
+        parts = tuple(op.operands[0] for op in inv)
+        out = ports[pack.result]
+        level = ctx.basis_at_level.index(tuple(out['basis'])) + 1
+        divisor = ctx.divisor(level)
+        source = next((v for v in _component_sources(parts, inv) if ports[v]['keyset'] == out['keyset'] and
+                       scale_bits(info(v.type)['scale'] / divisor) == out['scale_bits']), None)
+        require(source is not None, 'invalid S2C-first rescale component provenance or scale')
+        pairs[pack] = source
+        matched.update(pair)
+    require(matched == drops, 'unpaired S2C-first rescale')
+    return pairs
+
+
 def _s2c_boundary(ops, ports, end, first, low, prefix, ctx, prefix_gain):
     # The compiler materializes all public PT refs just before the two-sided
     # body. Recover the prefix from the real lift, not a user-supplied offset.
@@ -279,20 +328,16 @@ def _s2c_boundary(ops, ports, end, first, low, prefix, ctx, prefix_gain):
     packs = [op for op in segment if op.name == 'rns.ct_pack']
     require(type(prefix) is int and len(packs) == prefix and not any(op.name == 'rns.drop_limbs' for op in segment),
             'invalid S2C-first prefix schedule')
-    drops = [op for op in segment if op.name in ('rns.rescale_last', 'rns.rescale_basis')]
-    require([len(ports[op.result]['basis']) for op in drops] == [5, 5, 4, 4, 2, 2],
+    pairs = _rescale_pairs(segment, ports, ctx)
+    require([len(ports[op.result]['basis']) for op in pairs] == [5, 4, 2] and segment[-1] in pairs,
             'S2C-first requires three real paired component rescales')
     source = ops[start].operands[0]
     scale = info(source.type)['scale']
     targets = (2.**49, 2.**60, math.prod(ctx.basis_at_level[0])/prefix_gain)
-    for level, target, left, right in zip((3, 2, 1), targets, drops[::2], drops[1::2], strict=True):
+    for level, target, pack in zip((3, 2, 1), targets, pairs, strict=True):
         divisor = ctx.divisor(level)
         scale = scale * (divisor * target / scale) / divisor
-        pair = [left.result, right.result]
-        require(any(ports[op.result]['scale_bits'] == scale_bits(scale) and
-                    all(v.owner.operation.name == 'rns.ntt' for v in op.operands) and
-                    [v.owner.operands[0] for v in op.operands] == pair for op in packs),
-                'S2C-first phase scale mismatch')
+        require(ports[pack.result]['scale_bits'] == scale_bits(scale), 'S2C-first phase scale mismatch')
     return source, segment, refs
 
 
@@ -316,31 +361,54 @@ def _closed_half(segment, src, refs, ctx):
             'S2C-first half is disconnected')
 
 
-def _verify_real_projection(suffix, ports, ctx, profile, keys):
+def _verify_real_projection(suffix, ports, ctx, profile, keys, pairs, recovery):
     """Recover the real split and terminal sine from pre-CSE component SSA."""
     from collections import Counter
     from ._native_s2c_first import REAL_DROPS, _constant
     packs = [op for op in suffix if op.name == 'rns.ct_pack']
-    conjugates = [i for i, op in enumerate(packs) if all(
+    conjugates = [op for op in packs if len(op.operands) == 2 and all(
         v.owner.operation.name == 'rns.automorphism' and
         unpack(v.owner.attributes['galois_elt']) == 2*ctx.N-1 for v in op.operands)]
-    require(len(conjugates) == 2 and 0 < conjugates[0] < conjugates[1] < len(packs)-3,
-            'missing real S2C-first conjugation')
-    for i, q, name in zip(conjugates, (39, 25), ('rns.poly_add', 'rns.poly_sub'), strict=True):
-        src, conj, pair = packs[i-1:i+2]
-        # KeySwitch replay verifies the rest of the conjugation, including c1.
+    require(len(conjugates) == 2, 'missing real S2C-first conjugation')
+
+    def projection(q, name):
+        # Each real projection is fed by a unique rescale at its basis.
+        # Check both component edges; KeySwitch replay independently checks
+        # the high component and residual against its frozen source CT.
+        sources = [op for op in pairs if len(ports[op.result]['basis']) == q]
+        conj = next((op for op in conjugates if len(ports[op.result]['basis']) == q), None)
+        require(len(sources) == 1 and conj is not None, 'missing real S2C-first projection basis')
+        src, = sources
         residual = conj.operands[0].owner.operands[0].owner.operation
         require(residual.name == 'rns.poly_add' and residual.operands[0] == src.operands[0] and
-                len(ports[src.result]['basis']) == q and len(pair.operands) == 2 and
-                all(v.owner.operation.name == name and list(v.owner.operands) == [src.operands[j], conj.operands[j]]
-                    for j, v in enumerate(pair.operands)), 'invalid real S2C-first projection wiring')
-    # No second branch may consume the pre-projection complex ciphertext.
-    split = packs[conjugates[0]+1]
-    live = {split.result, *split.operands}
-    for op in suffix[suffix.index(split)+1:]:
-        require(op.name == 'rns.pt_unpack' or all(v in live for v in op.operands),
-                'bypassed real S2C-first projection')
-        live.update(op.results)
+                ports[src.result] == ports[conj.result], 'invalid real S2C-first projection source')
+        for pair in packs:
+            if ports[pair.result] != ports[src.result]:
+                continue
+            if all(v.owner.operation.name == name and tuple(v.owner.operands) == (src.operands[j], conj.operands[j])
+                   for j, v in enumerate(pair.operands)):
+                return pair
+        raise Stage1Error('invalid real S2C-first projection wiring')
+
+    split = projection(39, 'rns.poly_add')
+    sine = projection(25, 'rns.poly_sub')
+    # Cut the dataflow at the real split. Independent PT/EVK preparation is
+    # legal on either side; no pre-split complex value may bypass the cut.
+    upstream = set(split.operands)
+    for op in reversed(suffix):
+        if any(v in upstream for v in op.results):
+            upstream.update(op.operands)
+    live = set(split.operands)
+    for op in suffix:
+        if op.name == 'rns.pt_unpack' or all(v in live for v in op.operands):
+            live.update(op.results)
+        else:
+            # Unpacking is elided for intermediate ct_pack results, so the
+            # aggregate itself need not be used even when its parts are.
+            require(any(v in upstream for v in op.results) or
+                    op.name == 'rns.ct_pack' and all(v in upstream for v in op.operands),
+                    'bypassed real S2C-first projection')
+    require(sine.result in live, 'disconnected real S2C-first projection')
     # The degree-22 balanced tree prunes four zero high products. Both
     # trees use five polynomial stages and three double angles, not two channels.
     expected = {36: 1, 33: 7, 31: 4, 30: 2, 28: 1, 27: 1, 25: 1, 24: 1}
@@ -348,7 +416,6 @@ def _verify_real_projection(suffix, ports, ctx, profile, keys):
         expected.update({33: 9, 31: 5, 30: 3})
     require(Counter(l for k, _, l in keys if k == 'relin') == expected and
             [l for k, _, l in keys if k == 'conj'] == [36, 22], 'invalid real EvalMod ladder')
-    sine, product, result = packs[conjugates[1]+1:conjugates[1]+4]
     level, delta = 36, info(split.result.type)['scale']
     for count in REAL_DROPS:
         delta *= delta
@@ -358,9 +425,8 @@ def _verify_real_projection(suffix, ports, ctx, profile, keys):
     require(level == 22 and info(sine.result.type)['scale'] == delta, 'invalid real EvalMod scale')
     scale = ctx.divisor(level)*profile.output_scale/delta
     basis = ctx.basis_at_level[22]
-    require(len(product.operands) == len(result.operands) == 2 and
-            len(ports[result.result]['basis']) == 24 and info(result.result.type)['scale'] == profile.output_scale,
-            'invalid real S2C-first output')
+    product = pairs[recovery].owner.operation
+    require(product.name == 'rns.ct_pack', 'missing real recovery product')
     for j, part in enumerate(product.operands):
         mul = part.owner.operation
         require(mul.name == 'rns.poly_mul' and mul.operands[0] == sine.operands[j] and
@@ -372,16 +438,6 @@ def _verify_real_projection(suffix, ports, ctx, profile, keys):
                     unpack(pt.owner.attributes['sha256']) == _sha(_constant(basis, ctx.N, scale, -1j)),
                     'invalid real recovery monomial')
         require(pt == unit, 'mismatched real recovery plaintext')
-        value = result.operands[j]
-        for name in ('rns.ntt', 'rns.rescale_last', 'rns.intt'):
-            require(value.owner.operation.name == name, 'missing real recovery rescale')
-            value = value.owner.operands[0]
-        require(value == part, 'invalid real recovery rescale source')
-    # A lower requested target projects the recovered Q24, never a sibling.
-    if result != packs[-1]:
-        require(result == packs[-2] and len(packs[-1].operands) == 2 and all(
-            v.owner.operation.name == 'rns.drop_limbs' and v.owner.operands[0] == result.operands[j]
-            for j, v in enumerate(packs[-1].operands)), 'invalid real recovery projection')
 
 
 def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
@@ -451,18 +507,13 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         if p.input_level and not contract.pre_transform:
             require(isinstance(src, ir.OpResult) and src.owner.operation.name == 'rns.ct_pack',
                     'missing bootstrap pre-raise projection')
-            origin = None
-            for j, part in enumerate(src.owner.operands):
-                drop = part.owner.operation
-                require(drop.name == 'rns.drop_limbs' and drop.operands[0].owner.operation.name == 'rns.ct_unpack',
-                        'missing bootstrap pre-raise drop')
-                unpacked = drop.operands[0].owner
-                original = unpacked.operands[0]
-                require((origin is None or origin == original) and drop.operands[0] == unpacked.results[j] and
-                        tuple(ports[original]['basis']) == levels[p.input_level] and
-                        ports[original]['keyset'] == plan['keyset'] and ports[original]['ncomp'] == 2 and
-                        ports[original]['scale_bits'] == plan['input_scale_bits'], 'bootstrap pre-raise projection mismatch')
-                origin = original
+            drops = [v.owner.operation for v in src.owner.operands]
+            require(all(drop.name == 'rns.drop_limbs' for drop in drops), 'missing bootstrap pre-raise drop')
+            parts = tuple(drop.operands[0] for drop in drops)
+            require(any(tuple(ports[v]['basis']) == levels[p.input_level] and
+                        ports[v]['keyset'] == plan['keyset'] and ports[v]['ncomp'] == 2 and
+                        ports[v]['scale_bits'] == plan['input_scale_bits']
+                        for v in _component_sources(parts, drops)), 'bootstrap pre-raise projection mismatch')
 
         def state(v):
             port = ports[v]
@@ -494,19 +545,26 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             _closed_half(suffix, pack.result, refs, ctx)
             region = set(suffix)
             require(all(use.owner in region for use in pack.result.uses), 'S2C-first lifted ciphertext escaped')
-            drops = [len(ports[op.result]['basis']) for op in suffix
-                     if op.name in ('rns.rescale_last', 'rns.rescale_basis')]
+            pairs = _rescale_pairs(suffix, ports, ctx)
+            drops = [len(ports[op.result]['basis']) for op in pairs]
             projections = [op for op in suffix if op.name == 'rns.drop_limbs']
             last = len(levels[contract.max_target])
-            inverse = [len(levels[-j]) for j in (2, 3, 4) for _ in range(2)]
-            require(drops[:6] == inverse and drops[-2:] == [last]*2 and
-                    len(projections) == (0 if plan['target_level'] == contract.max_target else 2) and
-                    all(len(ports[op.operands[0]]['basis']) == last for op in projections),
+            inverse = [len(levels[-j]) for j in (2, 3, 4)]
+            require(drops[:3] == inverse and drops.count(last) == 1 and
+                    len(projections) == (0 if plan['target_level'] == contract.max_target else 2),
                     'invalid S2C-first inverse transform or final drop')
-            require(info(ops[end-1].result.type)['scale'] == contract.profile.output_scale,
+            recovery = next(op for op in pairs if len(ports[op.result]['basis']) == last)
+            result = suffix[-1]
+            if projections:
+                require(len(result.operands) == 2 and all(
+                    part.owner.operation in projections and part.owner.operands[0] == recovery.operands[j]
+                    for j, part in enumerate(result.operands)), 'invalid S2C-first recovery projection')
+            else:
+                require(result == recovery, 'invalid S2C-first recovery output')
+            require(info(result.result.type)['scale'] == info(recovery.result.type)['scale'] == contract.profile.output_scale,
                     'S2C-first output scale mismatch')
             if contract.real_projection:
-                _verify_real_projection(suffix, ports, ctx, contract.profile, keys)
+                _verify_real_projection(suffix, ports, ctx, contract.profile, keys, pairs, recovery)
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')
@@ -698,8 +756,10 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         require(allow_research is True, 'experimental KeySwitch strategy requires research opt-in')
         for v in variable_ups:
             uses = list(v.uses)
-            require(len(uses) == 1 and uses[0].owner.name == 'rns.ntt' and
-                    any(u.owner.name == 'rns.key_switch_inner' for u in uses[0].owner.result.uses),
+            require(len(uses) == 1 and uses[0].owner.name == 'rns.ntt', 'unbound variable KeySwitch ModUp')
+            readers = list(uses[0].owner.result.uses)
+            require(readers and all(u.owner.name == 'rns.key_switch_inner' and
+                                    u.operand_number < len(u.owner.operands)-1 for u in readers),
                     'unbound variable KeySwitch ModUp')
         for v in variable_downs:
             require(v.owner.operation.name == 'rns.intt' and
@@ -790,17 +850,18 @@ def verify_rns_artifact(root, *, allow_research=False):
         raise Stage1Error(f'Gate 1B: {exc}') from exc
 
 
-def _collect(directory, m, sources, staged):
+def _collect(directory, m, sources, staged, staged_pt=None):
     for subdir, id_key, refs in _stores(m):
         store = ContentStore(directory / subdir)
+        pool = staged_pt if subdir == 'pt' and staged_pt is not None else staged
         store.directory.mkdir()
         for ref in refs:
             h, size = ref['sha256'], ref['byte_len']
             if store.path(h).exists():
                 store.validate(h, size)
-            elif staged is not None and staged.path(h).exists():
+            elif pool is not None and pool.path(h).exists():
                 # Only a private immutable staged copy may be hard-linked.
-                os.link(staged.validate(h, size), store.path(h))
+                os.link(pool.validate(h, size), store.path(h))
             else:
                 src = sources[ref[id_key]]
                 with (BytesIO(src) if isinstance(src, bytes) else Path(src).open('rb')) as stream:
@@ -810,7 +871,7 @@ def _collect(directory, m, sources, staged):
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
                               input_names, input_records, recipes, custom_contracts, host_pipeline=None,
                               allow_research=False, cache_key=None, bootstrap_plans=(), keyswitches=None,
-                              evk_storage='full'):
+                              evk_storage='full', staged_pt=None):
     """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
     root = Path(root)
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -859,7 +920,7 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
             attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
             with (dest / _PROGRAM).open('wb') as f:
                 module.operation.write_bytecode(f)
-        _collect(dest, m, raw_sources, staged)
+        _collect(dest, m, raw_sources, staged, staged_pt)
         (dest / _INDEX).write_bytes(index)
         (dest / _MANIFEST).write_bytes(canonical_json(dict(m, program_sha256=_sha((dest / _PROGRAM).read_bytes()))))
         artifact = verify_rns_artifact(dest, allow_research=allow_research)

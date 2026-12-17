@@ -176,10 +176,36 @@ def test_unapproved_practical_ring_and_budget(tmp_path):
         SparseLift(32).check(replace(ctx, security_profile='test-only-ternary'))
 
 
+def test_opaque_import_rejects_sse_before_constructing_template(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import CustomCall, CustomContract, CustomRegistry, PlanningUnsat, Profile, compile_stage1
+    from hefra.stage1 import _native_bootstrap_strategy as bs
+    from hefra.stage1._native_bootstrap_plan import BootstrapPlan
+    from hefra.stage1._native_mlir import attr
+    c = CustomContract('test.external@1')
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return fhe.custom_call(c.semantic_id, fhe.bootstrap(x))
+
+    def propose(strategy, module, phase):
+        assert phase == 'propose'
+        module.operation.attributes['hefra.bootstrap_proposal'] = attr(dict(version=1, template='sse_dense',
+                                                                           max_abs_input=1.))
+    monkeypatch.setattr(bs, '_run', propose)
+    monkeypatch.setattr(BootstrapPlan, 'freeze', lambda *args: pytest.fail('SSE template constructed'))
+    with pytest.raises(PlanningUnsat, match='SSE.*opaque imports'):
+        compile_stage1(graph, tmp_path/'bad', context=_toy(), profile=Profile(bottom_scale=2.**49),
+                       bootstrap_passes=['external-sse'], custom_calls=CustomRegistry([CustomCall(c, 'B')]),
+                       allow_research=True)
+    assert not (tmp_path/'bad').exists()
+
+
 def test_sse_template_cache_and_repeat(tmp_path, monkeypatch):
     from benchmarks._ckks_client import CkksClient
     from hefra.dsl import fhe, fhe_func
-    from hefra.stage1 import Profile, Stage1Error, compile_stage1, scale_from_bits
+    from hefra.stage1 import (CustomCall, CustomContract, CustomRegistry, Profile, Stage1Error,
+                              compile_stage1, scale_from_bits)
     from hefra.stage1 import _native_bootstrap_strategy as bs
     from hefra.stage1._native_mlir import attr
 
@@ -193,8 +219,10 @@ def test_sse_template_cache_and_repeat(tmp_path, monkeypatch):
             module.operation.attributes['hefra.bootstrap_proposal'] = attr(dict(version=1, template='sse_dense',
                                                                                max_abs_input=1.))
     monkeypatch.setattr(bs, '_run', propose)
+    # Registration alone does not create an opaque import.
+    unused = CustomRegistry([CustomCall(CustomContract('test.unused@1'), 'B')])
     opts = dict(context=_toy(), profile=Profile(bottom_scale=2.**49), bootstrap_passes=['external-sse'],
-                cache_dir=tmp_path/'cache', allow_research=True)
+                cache_dir=tmp_path/'cache', allow_research=True, custom_calls=unused)
     with pytest.raises(Stage1Error, match='compact'):
         compile_stage1(graph, tmp_path/'denied', evk_storage='full', **opts)
     a = compile_stage1(graph, tmp_path/'graph', **opts)

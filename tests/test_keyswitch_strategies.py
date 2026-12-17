@@ -99,6 +99,45 @@ def test_uniform_variable_p_replay_and_cpu(tmp_path):
     assert size == 3*3*4*128
 
 
+def test_uniform_options_are_unordered_and_canonical_in_cache(tmp_path):
+    from hefra.stage1 import NumericWarning, Stage1Error, compile_stage1
+    options = dict(context=_catalog()[0], cache_dir=tmp_path/'cache', allow_research=True)
+    reversed_order = 'hefra-ks-uniform{digit-width=1  p-count=1}'
+    with pytest.warns(NumericWarning):
+        a = compile_stage1(_model(), tmp_path/'first', keyswitch_passes=[reversed_order], **options)
+    b = compile_stage1(_model(), tmp_path/'second', keyswitch_passes=[ONE], **options)
+    assert a.manifest['keyswitch']['strategy'] == ONE and b.cache_hit and a.root_digest == b.root_digest
+    with pytest.raises(Stage1Error, match='duplicate KeySwitch'):
+        compile_stage1(_model(), tmp_path/'dup', keyswitch_passes=[reversed_order, ONE], **options)
+    for fields in ('p-count=1', 'digit-width=1 p-count=1 p-count=1', 'invalid=1 p-count=1',
+                   'p-count=0 digit-width=1', 'digit-width=-1 p-count=1', 'p-count=1 digit-width=1.0'):
+        with pytest.raises(Stage1Error, match='expected hefra-ks-uniform'):
+            compile_stage1(_model(), tmp_path/'bad', keyswitch_passes=['hefra-ks-uniform{'+fields+'}'], **options)
+
+
+@pytest.mark.parametrize('extra_use', [True, False])
+def test_variable_digit_needs_only_actual_switch_readers(tmp_path, extra_use):
+    from hefra.mlir import ir
+    from hefra.stage1 import NumericWarning, Stage1Error, compile_stage1, verify_rns_artifact
+    with pytest.warns(NumericWarning):
+        a = compile_stage1(_model(), tmp_path/'variable', context=_catalog()[0], keyswitch_passes=[ONE],
+                           allow_research=True)
+    with a.module.context, ir.Location.unknown():
+        sw = _ops(a.module, 'rns.key_switch_inner')[0].operation
+        digit = sw.operands[0]
+        if extra_use:
+            ir.Operation.create('rns.poly_neg', operands=[digit], results=[digit.type], ip=ir.InsertionPoint(sw))
+        else:
+            # A structurally valid but dead second ModUp -> NTT chain.
+            up = digit.owner.operands[0].owner.operation
+            with ir.InsertionPoint(sw):
+                clone = up.clone()
+                ir.Operation.create('rns.ntt', operands=[clone.result], results=[digit.type])
+        _rebind(a, a.manifest)
+    with pytest.raises(Stage1Error, match='unbound variable KeySwitch ModUp'):
+        verify_rns_artifact(a.root, allow_research=True)
+
+
 def test_dense_twice_fixed_compact_and_new_scheme(tmp_path):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import compile_stage1, NumericWarning

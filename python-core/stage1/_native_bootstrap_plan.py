@@ -68,6 +68,7 @@ def _inspect(module, ctx, split=False):
             keys.append((*key, t['level']))
     require(ops and all(list(v.uses) for v in b.arguments) and ret.operands[-1] == ops[-1].result,
             'incomplete bootstrap decomposition')
+    boundary = 0
     ideal = labels[ret.operands[-1]]
     if split:
         low, final = ret.operands
@@ -82,8 +83,8 @@ def _inspect(module, ctx, split=False):
                         'bootstrap crossed the lift boundary')
                 values.add(op.result)
         require(0 < boundary < len(ops), 'missing bootstrap half')
-        ideal = (labels[low], labels[final], boundary)
-    return ideal, tuple(schedule), tuple(keys)
+        ideal = (labels[low], labels[final])
+    return ideal, tuple(schedule), tuple(keys), boundary
 
 
 def _constants(literals):
@@ -115,6 +116,7 @@ class BootstrapPlan:
     ideal: tuple
     schedule: tuple
     keys: tuple
+    pre_steps: int
 
     @classmethod
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
@@ -132,12 +134,12 @@ class BootstrapPlan:
                 len(module.body.operations) == 1 and module.body.operations[0].operation.name == 'func.func' and
                 dict(module.body.operations[0].attributes.items()) == signature and
                 len(module.body.operations[0].regions[0].blocks) == 1, 'bootstrap strategy changed signature or context')
-        actual, schedule, keys = _inspect(module, ctx, contract.pre_transform)
+        actual, schedule, keys, pre_steps = _inspect(module, ctx, contract.pre_transform)
         require(actual == ideal, 'bootstrap strategy changed the ideal template expression')
         snapshot = BytesIO()
         module.operation.write_bytecode(snapshot)
         return cls(symbol, contract, ctx.context_id, port['keyset'], scale_bits(port['scale']), target,
-                   snapshot.getvalue(), tuple(literals), _constants(literals), ideal, schedule, keys)
+                   snapshot.getvalue(), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
 
     def materialize(self, port, ctx, numeric):
         from ._native_analysis import _hard_gate
@@ -146,13 +148,10 @@ class BootstrapPlan:
                 scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
         module = ir.Module.parse(self.body)
         _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
-        require(_inspect(module, ctx, self.contract.pre_transform) == (self.ideal, self.schedule, self.keys) and
+        frozen = self.ideal, self.schedule, self.keys, self.pre_steps
+        require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
         return module, self.literals
-
-    @property
-    def pre_steps(self):
-        return self.ideal[2] if self.contract.pre_transform else 0
 
     def manifest(self):
         p = self.contract.proposal

@@ -90,6 +90,37 @@ def test_catalog_downstream_exhaustion_and_shared_input(tmp_path):
     assert all(k['keyset'] == 'alice' for k in a.manifest['evks'])
 
 
+@pytest.mark.parametrize('source', ['direct', 'negate', 'offset'])
+def test_nonzero_entry_projection_accepts_unpacked_and_forwarded_components(tmp_path, source):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import NumericWarning, Stage1Error, compile_stage1, verify_rns_artifact
+    from hefra.stage1._native_artifact import _bootstrap_record
+    from test_keyswitch_plan import _rebind
+    from test_stage1_native import _ops
+
+    @fhe_func(logN=3, input_bounds={'x': .5},
+              input_types={'x': '!fhe.ct<ctx=@ctx0, keyset=@ks0, level=1, ncomp=2>'})
+    def graph(x):
+        if source == 'offset':  # add_plain replaces c0 but reuses the input c1.
+            x = x + .125
+        elif source == 'negate':
+            x = -x
+        return fhe.bootstrap(x)
+
+    with pytest.warns(NumericWarning):
+        a = compile_stage1(graph, tmp_path/'entry', **_options(DENSE+'{input-level=1}'))
+    assert verify_rns_artifact(a.root).root_digest == a.root_digest
+    with a.module.context:
+        first, second = [v.operation for v in _ops(a.module, 'rns.drop_limbs')[:2]]
+        expected = dict(direct='rns.ct_unpack', negate='rns.poly_neg', offset='rns.poly_add')
+        assert first.operands[0].owner.operation.name == expected[source]
+        second.operands[0] = first.operands[0]
+        a.manifest['bootstrap'] = _bootstrap_record(a.module.body.operations[0].operation, _plans(a))
+        _rebind(a, a.manifest)
+    with pytest.raises(Stage1Error, match='pre-raise projection mismatch'):
+        verify_rns_artifact(a.root)
+
+
 def test_missing_auxiliary_before_first_site_can_retry(tmp_path):
     from dataclasses import replace
     from hefra.dsl import fhe, fhe_func
@@ -121,6 +152,57 @@ def test_cache_binds_options_order_and_real_domain(tmp_path):
     assert len({x.manifest['cache_key'] for x in (a, b, c)}) == 3
     assert _plans(a) == _plans(b) and _plans(c) != _plans(b)
     assert _plans(a)[0]['proposal']['strategy'] == DENSE
+
+
+def test_staged_plaintexts_use_a_separate_immutable_pool(tmp_path, monkeypatch):
+    from io import BytesIO
+    from hefra.stage1 import native, NumericWarning
+    convert = native.convert_fhe_to_rns
+
+    def stage_toy_constants(*args, **kwargs):
+        # Exercise the same streaming handoff as bind_constants with N=8
+        # payloads. No inline fallback remains available to the serializer.
+        result = convert(*args, **kwargs)
+        sources = kwargs['raw_sources']
+        for name in list(sources):
+            if name.startswith('planner_pt_'):
+                h = kwargs['staged'].put(BytesIO(sources.pop(name)))
+                assert name == 'planner_pt_'+h
+        return result
+
+    monkeypatch.setattr(native, 'convert_fhe_to_rns', stage_toy_constants)
+    cache = tmp_path/'cache'
+    with pytest.warns(NumericWarning):
+        a = native.compile_stage1(_model(), tmp_path/'a', cache_dir=cache, **_options(DENSE))
+    assert a.manifest['pt_blobs'] and not list((cache/'raw').glob('*.bin'))
+    for ref in a.manifest['pt_blobs']:
+        name = ref['sha256']+'.bin'
+        assert (cache/'pt'/name).samefile(a.root/'pt'/name)
+
+
+@pytest.mark.parametrize('race', [False, True], ids=['hit', 'concurrent-publisher'])
+def test_cache_rejects_valid_but_different_frozen_plan(tmp_path, monkeypatch, race):
+    from contextlib import nullcontext
+    from hefra.stage1 import native, NumericWarning, Stage1Error
+    # Force a key collision. Both artifacts are internally valid, with
+    # identical storage and switch choices but different bootstrap contracts.
+    cache, key = tmp_path/'cache', 'a'*64
+    monkeypatch.setattr(native, 'stage1_key', lambda **kwargs: key)
+    with pytest.warns(NumericWarning):
+        native.compile_stage1(_model(), tmp_path/'a', cache_dir=cache, **_options(DENSE))
+    if race:
+        dest = cache/'stage1'/key
+        winner = dest.rename(tmp_path/'winner')
+        serialize = native.serialize_stage1_artifact
+
+        def publish_first(*args, **kwargs):
+            winner.rename(dest)
+            return serialize(*args, **kwargs)
+        monkeypatch.setattr(native, 'serialize_stage1_artifact', publish_first)
+    with pytest.warns(NumericWarning) if race else nullcontext():
+        with pytest.raises(Stage1Error, match='cached artifact key mismatch'):
+            native.compile_stage1(_model(), tmp_path/'bad', cache_dir=cache, **_options(DENSE+'{max-abs-input=0.75}'))
+    assert not (tmp_path/'bad').exists()
 
 
 def test_unsafe_or_malformed_strategy_does_not_fall_back(tmp_path):

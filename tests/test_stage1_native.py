@@ -761,6 +761,25 @@ def test_trace_with_precomputed_digest_and_content_validation(tmp_path, monkeypa
         compile_stage1((module, sources), tmp_path/'bad', context=_catalog()[0])
 
 
+@pytest.mark.parametrize('preserve_fhe', [False, True])
+def test_catalog_retries_post_rescale_drift_before_selecting_context(tmp_path, preserve_fhe):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import PlanningUnsat, PrimeCatalog, compile_stage1
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return fhe.square(x)
+
+    valid, _ = _catalog()
+    q = Q32[:3]
+    drift = replace(valid, working_prime_universe=q, basis_at_level=(q[:1], q[:2], q),
+                    digit_partition=(q[:2], q[2:]))
+    with pytest.raises(PlanningUnsat, match='drift band'):
+        compile_stage1(graph, tmp_path/'bad', context=drift, preserve_fhe=preserve_fhe)
+    a = compile_stage1(graph, tmp_path/'good', context=PrimeCatalog((drift, valid)), preserve_fhe=preserve_fhe)
+    assert a.context == valid and a.manifest['version'] == (2 if preserve_fhe else 1)
+
+
 def test_stat_index_cache_and_zero_payload_io(tmp_path, monkeypatch):
     import builtins
     import io

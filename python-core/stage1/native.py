@@ -4,6 +4,7 @@ The raw-source table travels alongside the module through expansion and scale
 planning; neither raw payloads nor their local filenames are IR attributes.
 """
 from dataclasses import asdict, replace
+import errno
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from io import BytesIO
@@ -17,7 +18,7 @@ from ..dsl.native import FheFunction
 from ..mlir import ir, passmanager
 from . import __all__ as __all__
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
-from ._native_analysis import _bounds_for_args, verify_fhe_crypto_contract
+from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
 from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
 from ._native_bootstrap import BootstrapProfile
 from ._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
@@ -25,7 +26,7 @@ from ._native_bootstrap_strategy import proposals
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
                                 InputRule, NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
 from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
-                           _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
+                           _host_manifest, catalog_candidates, feasible, require, scale_bits, scale_from_bits)
 from ._native_island import has_island
 from ._native_keyswitch_plan import plan_keyswitches, source_anchors
 from ._native_keyswitch_strategy import candidates as keyswitch_candidates
@@ -112,8 +113,18 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
+def _check_cached(artifact, key, storage, switches, plans):
+    # Old artifacts can be valid in isolation but are not valid hits for a
+    # compiler that froze a different (or additional) plan, even in a race.
+    m = artifact.manifest
+    require(m['cache_key'] == key and m.get('evk_storage', 'full') == storage and
+            canonical_json(m.get('keyswitch')) == canonical_json(switches) and
+            canonical_json(m.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
+            'cached artifact key mismatch')
+
+
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
-                 ks_passes, implementation, preserve_fhe):
+                 ks_passes, implementation, preserve_fhe, *, has_opaque=False):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if candidates[0] is not None or len(contexts) > 1:
@@ -127,6 +138,8 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
             choices = ()
             try:
                 contract = proposal.contract(ctx) if proposal else None
+                if contract and contract.lift:
+                    feasible(not has_opaque, 'SSE cannot be combined with opaque imports')
                 for _ in range(128):
                     scratch = ir.Module.parse(snapshot) if snapshot is not None else module
                     sources = dict(raw)
@@ -134,6 +147,10 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                     try:
                         fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
                                                  allow_research=allow_research, bootstrap_profile=trial)
+                        if not trial:
+                            # Drift and other port constraints are candidate-specific,
+                            # including when v2 defers all physical switch choices.
+                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes)
                         if preserve_fhe:
                             # V2 freezes the logical FHE graph. Only after target
                             # selection is the set of native KS sites known.
@@ -207,6 +224,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
         work = Path(temp) if cache_dir is None else cache_dir
         index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
         store = ContentStore(work/'raw')
+        pt_store = ContentStore(work/'pt')
         is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')
@@ -270,7 +288,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
                                                                 recipes, custom_calls, allow_research,
-                                                                ks_passes, implementation, preserve_fhe)
+                                                                ks_passes, implementation, preserve_fhe,
+                                                                has_opaque=any(c.route == 'B' for c in calls))
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -296,7 +315,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     require(anchors == source_anchors(block, ctx), 'KeySwitch or private call input SSA changed')
                     switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile,
                                                                   replay=switches, allow_research=allow_research))
-            key, dest = None, root
+            key = None
             if cache_dir is not None:
                 switch_plan = switches.manifest() if switches is not None else None
                 if switches is not None:
@@ -314,11 +333,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 dest = cache_dir/'stage1'/key
                 if dest.exists():
                     cached = verify(dest, allow_research=allow_research)
-                    require(cached.manifest['cache_key'] == key and
-                            cached.manifest.get('evk_storage', 'full') == storage and
-                            canonical_json(cached.manifest.get('keyswitch')) == canonical_json(switch_plan) and
-                            canonical_json(cached.manifest.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
-                            'cached artifact key mismatch')
+                    _check_cached(cached, key, storage, switch_plan, plans)
                     return _publish(cached, root, allow_research, hit=True)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes,
@@ -329,17 +344,27 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             else:
                 convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
                                    bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches,
-                                   staged=store)
+                                   staged=pt_store)
                 serialize = serialize_stage1_artifact
-                options = dict(bootstrap_plans=plans, keyswitches=switches, evk_storage=storage)
+                options = dict(bootstrap_plans=plans, keyswitches=switches, evk_storage=storage, staged_pt=pt_store)
+            # Serialize privately: another compiler can finish at any point
+            # after the cache lookup, even before our serializer starts. Only
+            # a conflicting *publication* can turn an I/O error into a hit.
+            candidate = Path(temp)/'candidate' if cache_dir is not None else root
+            result = serialize(module, candidate, context=ctx, profile=profile, analysis=analysis, raw_sources=raw,
+                               staged=store, input_names=names, input_records=records, recipes=fingerprints,
+                               custom_contracts=contracts, host_pipeline=host, allow_research=allow_research,
+                               cache_key=key, **options)
+            if cache_dir is None:
+                return result
+            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                result = serialize(module, dest, context=ctx, profile=profile, analysis=analysis, raw_sources=raw,
-                                   staged=store, input_names=names, input_records=records, recipes=fingerprints,
-                                   custom_contracts=contracts, host_pipeline=host, allow_research=allow_research,
-                                   cache_key=key, **options)
-            except OSError:
-                if cache_dir is None or not dest.is_dir():
+                candidate.rename(dest)
+            except OSError as exc:
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
                     raise
                 result = verify(dest, allow_research=allow_research)
-                require(result.manifest['cache_key'] == key, 'concurrent publication key mismatch')
-        return result if cache_dir is None else _publish(result, root, allow_research, hit=False)
+                _check_cached(result, key, storage, switch_plan, plans)
+            else:
+                result = replace(result, root=dest)
+        return _publish(result, root, allow_research, hit=False)

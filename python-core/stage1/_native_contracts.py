@@ -161,22 +161,33 @@ class CustomContract:
     def sha256(self):
         return digest(self.manifest())
 
-    def infer(self, operands, context):
-        """Freeze FHE ports, or replay the same contract on converted RNS ports."""
-        from ..mlir import ir
-        from ._native_data import feasible, require, positive, scale_bits, scale_from_bits
-        from ._native_mlir import ct_type, pt_type, info
+    def _input_ports(self, operands):
+        """Check structure even when a deferred FHE encode has no level or scale yet."""
+        from ._native_data import require
+        from ._native_mlir import info
 
-        operands = tuple(operands)
         ports = [info(ty) or {} for ty in operands]
         require(len(ports) == len(self.inputs), 'custom contract input arity mismatch')
         rns = ports[0].get('kind') in ('rns.ct', 'rns.pt')
         prefix = 'rns.' if rns else 'fhe.'
-        ls = context.basis_at_level
-        levels = []
         for p, kind in zip(ports, self.inputs, strict=True):
             require(p.get('kind') == prefix + kind[:2] and (kind == 'pt' or p['ncomp'] == int(kind[-1])),
                     f'{self.semantic_id}: custom contract input kinds mismatch')
+        require(len({p['ctx'] for p in ports}) == 1 and len({p['keyset'] for p in ports if 'keyset' in p}) <= 1,
+                'all ports must share a context and all ciphertexts a keyset')
+        return ports, rns
+
+    def infer(self, operands, context, *, planning=False):
+        """Only trial planning can retry input level/scale mismatches; frozen FHE and RNS replay is strict."""
+        from ..mlir import ir
+        from ._native_data import feasible, require, positive, scale_bits, scale_from_bits
+        from ._native_mlir import ct_type, pt_type
+
+        operands = tuple(operands)
+        ports, rns = self._input_ports(operands)
+        ls = context.basis_at_level
+        levels = []
+        for p in ports:
             positive(p['scale'])
             if rns:
                 basis = tuple(p['basis'])
@@ -185,15 +196,14 @@ class CustomContract:
             else:
                 require(type(p['level']) is int and 0 <= p['level'] < len(ls), 'custom call needs a planned FHE level')
                 levels.append(p['level'])
+        check_rule = feasible if planning else require
         for i, rule in enumerate(self.input_rules):
             if rule is None:
                 continue
             j = rule.same_as
             expected = (levels[j], scale_bits(ports[j]['scale'])) if j is not None else (rule.level, rule.scale_bits)
-            require((levels[i], scale_bits(ports[i]['scale'])) == expected,
-                    f'{self.semantic_id}: input {i} level or scale mismatch')
-        require(len({p['ctx'] for p in ports}) == 1 and len({p['keyset'] for p in ports if 'keyset' in p}) <= 1,
-                'all ports must share a context and all ciphertexts a keyset')
+            check_rule((levels[i], scale_bits(ports[i]['scale'])) == expected,
+                       f'{self.semantic_id}: input {i} level or scale mismatch')
         feasible(not self.required_evks or context.ordered_P, 'key switching requires a nonempty auxiliary basis P')
         results = []
         with operands[0].context:

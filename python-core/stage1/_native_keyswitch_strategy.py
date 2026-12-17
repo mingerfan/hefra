@@ -22,16 +22,24 @@ def check_strategy(text, allow_research):
     else:
         require(allow_research is True, 'experimental KeySwitch strategy requires research opt-in')
         if match[1] == 'hefra-ks-uniform':
-            params = re.fullmatch(r'hefra-ks-uniform\{p-count=([1-9][0-9]{0,8}) digit-width=([1-9][0-9]{0,8})\}', text)
-            require(params, 'expected hefra-ks-uniform{p-count=N digit-width=W}')
-            return tuple(map(int, params.groups()))
+            fields = text.partition('{')[2].removesuffix('}').split()
+            params = dict(field.split('=') for field in fields)
+            require(len(fields) == 2 and params.keys() == {'p-count', 'digit-width'} and
+                    all(re.fullmatch(r'[1-9][0-9]{0,8}', v) for v in params.values()),
+                    'expected hefra-ks-uniform{p-count=N digit-width=W}')
+            return int(params['p-count']), int(params['digit-width'])
 
 
 def candidates(passes, storage, allow_research):
     require(passes is None or type(passes) in (list, tuple) and passes, 'expected an ordered keyswitch_passes list')
-    passes = tuple(passes or ())
-    for text in passes:
-        check_strategy(text, allow_research)
+    normalized = []
+    for text in passes or ():
+        uniform = check_strategy(text, allow_research)
+        if uniform:
+            count, width = uniform
+            text = f'hefra-ks-uniform{{p-count={count} digit-width={width}}}'
+        normalized.append(text)
+    passes = tuple(normalized)
     require(len(set(passes)) == len(passes), 'duplicate KeySwitch strategy')
     if storage is None:
         storage = 'compact' if passes else 'full'
