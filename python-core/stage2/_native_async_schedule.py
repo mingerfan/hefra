@@ -23,14 +23,35 @@ class Task:
     waits: tuple = ()                         # None denotes the input uploads
 
 
+def check_buffer_segments(nreads, nwrites, ranks):
+    require(1 <= ranks <= 64 and all(ranks <= n <= 256*ranks and n % ranks == 0 for n in (nreads, nwrites)),
+            'buffer call port or rank count mismatch')
+
+
 def check_buffer_call(reads, writes, ranks):
-    require(len(reads) == len(writes) == ranks, 'buffer call rank count mismatch')
-    for src, dst in zip(reads, writes, strict=True):
-        for resource, _, off, size in (src, dst):
-            require(resource in (0, 1) and off >= 0 and size >= 0 and off + size < 2**63,
-                    'invalid buffer call span')
-        require(bool(src[3]) == bool(dst[3]), 'inconsistent empty buffer call shards')
-        require(not src[3] or not _overlap(src, dst), 'overlapping buffer call input and output')
+    """Check two independent [port][rank] segments of arena-0 views."""
+    check_buffer_segments(len(reads), len(writes), ranks)
+    intervals = [[] for _ in range(ranks)]
+    for write, spans in enumerate((reads, writes)):
+        for i, (resource, _, off, size) in enumerate(spans):
+            require(resource == 0 and off >= 0 and size >= 0 and off + size < 2**63, 'invalid buffer call span')
+            rank = i % ranks
+            # Each nonempty cyclic basis has a nonempty prefix of ranks.
+            # Different ports need not have the same prefix length.
+            if not size:
+                require(rank > 0, 'empty first buffer call shard')
+                continue
+            require(rank == 0 or spans[i-1][3] > 0, 'inconsistent empty buffer call shards')
+            intervals[rank].append((off, off + size, write))
+    # Sweep each arena once. Repeated or overlapping reads are legal; a
+    # write must avoid every read and every other write, even if unused.
+    for local in intervals:
+        end = write_end = 0
+        for off, stop, write in sorted(local):
+            require(off >= (end if write else write_end), 'overlapping buffer call spans')
+            end = max(end, stop)
+            if write:
+                write_end = stop
 
 
 def _crosses(task, accesses, blocked_slots):
@@ -289,9 +310,9 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
                     check_buffer_call(reads, writes, ranks)
                     calls += 1
                     boundaries.append(Task(op, -1, (index, reads, writes)))
-                for r in range(ranks):
-                    extent(r, reads[r])
-                    extent(r, writes[r])
+                for spans in (reads, writes):
+                    for i, span in enumerate(spans):
+                        extent(i % ranks, span)
                 windows.append([[] for _ in range(ranks)])
                 continue
             task = Task(op, rank, tuple(args))

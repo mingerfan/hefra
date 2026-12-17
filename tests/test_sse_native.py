@@ -31,10 +31,16 @@ def _cpu(a, tmp, fmt, client, x):
     from benchmarks._single_track_driver import CPU_BUILTINS
     from hefra.cache import canonical_json
     from hefra.stage2 import compile_stage2_cpu, inspect_bundle, run_cpu_bundle
-    ids, mounts = client.provision_evks(a.manifest['evks'], tmp/'keys', workers=1)
+    def provision(request):
+        nonlocal ids, mounts
+        assert request['evk_sources'] == a.manifest['evks']
+        ids, mounts = client.provision_evks(request['evk_sources'], tmp/'keys', workers=1)
+        return ids
+
+    ids, mounts = None, None
     store = tmp/'store'
     path = compile_stage2_cpu(a.root, tmp/'cpu.hefra', param_store_dir=store, allow_research=True,
-                              residue_format=fmt, evk_content_ids=ids)
+                              residue_format=fmt, evk_content_ids=provision)
     entries = inspect_bundle(path)['plans']['2']['param_index']['entries']
     cross = {k['key_name']: sha256(canonical_json(['hefra:wire-cross:v1', k['src'], k['dst']])).hexdigest()
              for k in a.manifest['evks'] if k['kind'] == 'cross'}

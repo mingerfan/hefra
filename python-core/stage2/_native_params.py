@@ -290,6 +290,11 @@ class ParamPlanner:
         self._slab_tmp = None
         self._encodes = {}
 
+    def bind_evks(self, content_ids):
+        if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
+            raise ValueError('expected a content ID mapping before parameter linking')
+        self._keyset = dict(content_ids)
+
     def _add(self, scope, key, size, descriptor, source=None, evk=None):
         if self._finalized:
             raise ValueError('parameter planning is already finalized')

@@ -47,6 +47,9 @@ def to_hal(stream):
                 value = _op('hal.fence_create', results=[fence]).result
             elif op.name == 'stream.sync_host_call':
                 value = _op('hal.sync_host_call', args, [fence], binding=a['binding']).result
+            elif op.name == 'stream.sync_buffer_call':
+                value = _op('hal.sync_buffer_call', args, [fence], site_id=a['site_id'],
+                            operandSegmentSizes=a['operandSegmentSizes'], **{'hefra.binding': a['hefra.binding']}).result
             elif op.name == 'stream.param_load':
                 slot, wait = args
                 value = _op('hal.device_queue_param_load', [device, slot, wait], [fence], queue=_integer(0, 32),

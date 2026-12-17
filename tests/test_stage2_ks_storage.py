@@ -176,10 +176,32 @@ def _mock_artifact(tmp_path, monkeypatch, fmt):
             func.ReturnOp(results[:len(USES)])
         assert module.operation.verify()
     artifact = SimpleNamespace(root=tmp_path/'mock.s1', module=module, context=ctx,
-                               manifest=dict(imports=[], host_pipeline=None, numerical_status='Unknown', evks=refs))
-    monkeypatch.setattr(native, 'verify_rns_artifact', lambda *args, **kwargs: artifact)
+                               root_digest='0'*64, manifest=dict(version=1, imports=[], host_pipeline=None,
+                                                               numerical_status='Unknown', evks=refs))
+    monkeypatch.setattr(native, 'verify_stage1_artifact', lambda *args, **kwargs: artifact)
     ids = {name: sha256(data).hexdigest() for name, data in blobs.items()}
     return artifact.root, ids, blobs
+
+
+def test_provision_distinguishes_live_use_from_frozen_file(tmp_path, monkeypatch):
+    from hefra.stage2 import compile_stage2_cpu
+    s1, ids, _ = _mock_artifact(tmp_path, monkeypatch, U32)
+    requests = []
+
+    def provision(request):
+        requests.append(request)
+        live, = [r for r in request['evks'] if r['key_name'] == 'large']
+        frozen = [r for r in request['evk_sources'] if r['key_name'] == 'large']
+        assert tuple(live['basis']) == Q[:4] + P[:2]
+        assert [tuple(r['basis']) for r in frozen] == [Q[:4] + P[:2], Q[:5] + P[:2]]
+        assert live['storage']['storage_Q'] == list(Q[:5])
+        live['storage']['storage_Q'].clear()
+        assert frozen[0]['storage']['storage_Q'] == list(Q[:5])
+        frozen[0]['storage']['storage_Q'].clear()  # must not mutate ParamPlanner's copy
+        return ids
+
+    compile_stage2_cpu(s1, tmp_path/'model', residue_format=U32, evk_content_ids=provision)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize('fmt', [U32, U64])

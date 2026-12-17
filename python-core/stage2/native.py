@@ -11,7 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 from ..mlir import ir, passmanager
-from ..stage1.native import VerifiedNativeArtifact, verify_rns_artifact
+from ..stage1.native import VerifiedNativeArtifact, verify_stage1_artifact
+from ._native_fhe import NATIVE, ckks, lower_planned
 from . import _native_wire as wire
 from ._external_cuda import CudaKernel
 from ._native_emit import emit_bundle, emit_cuda_bundle
@@ -30,7 +31,7 @@ from ._native_vm import _resolve, build_vm, to_vm
 
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
            'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall',
-           'SyncHostFunction']
+           'SyncHostFunction', 'ckks', 'NATIVE']
 _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
@@ -131,14 +132,22 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
             site = buffer_sites[calls]
             # Recheck every physical operand against the cyclic descriptor
             # serialized in PLAN_META, not just the host import name.
-            ncomp, limbs, _ = site.impl.shape
-            row = site.size // (ncomp * limbs)
+            from ._native_kernels import _info
             ranks = len(devices)
-            for r, device in enumerate(devices):
-                local = len(range(r, limbs, ranks))
-                for idx, off, pad in ((r, site.src, site.src_padded), (r+ranks, site.dst, site.dst_padded)):
+            if site.impl.v3:
+                n, m = len(site.inputs), len(site.outputs)
+                ports = [(p.offset, p.size, p.padded, len(_info(p.type)['basis']))
+                         for p in (*site.inputs, *site.outputs)]
+            else:
+                n = m = 1
+                ports = [(off, site.size, pad, len(site.impl.basis))
+                         for off, pad in ((site.src, site.src_padded), (site.dst, site.dst_padded))]
+            require(tuple(a['operandSegmentSizes']) == (n*ranks, m*ranks, 1), 'invalid ranked buffer segments')
+            for i, (off, size, pad, limbs) in enumerate(ports):
+                for r, device in enumerate(devices):
+                    local = len(range(r, limbs, ranks))
                     rows = (limbs + ranks - 1) // ranks if pad and local else local
-                    require(_span(op.operands[idx], device) == (0, 0, off, rows * row * ncomp),
+                    require(_span(op.operands[i*ranks+r], device) == (0, 0, off, rows * (size // limbs)),
                             'physical buffer call disagrees with host site layout')
             calls += 1
         elif op.name == 'hal.device_queue_param_load':
@@ -373,9 +382,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 
-    Supply the immutable EVK file digest(s) by logical name, matching the
-    Stage 1 storage layout (full v0 when absent). CUDA gathers only each
-    rank's live digit rows at the highest required basis (including its P);
+    Supply the immutable EVK digests by name, matching the Stage 1 storage
+    layout (full v0 when absent), or pass a trusted evk_content_ids(requirements)
+    returning that mapping. It receives the post-selection native EVKs and
+    detached ordered external sites once, after simplification and before
+    parameter linking. CUDA gathers only each rank's live digit rows at the
+    highest required basis (including its P);
     slot_bytes limits the projected slot, not the mounted key file. No key payloads,
     GPU driver or mounted device are needed to compile. CUDA uses reusable
     physical slots, an open-time table initializer and, when available, the
@@ -395,7 +407,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
-    artifact = verify_rns_artifact(directory, allow_research=allow_research)
+    artifact = verify_stage1_artifact(directory, allow_research=allow_research)
     widths = {'canonical_u64_le': 8, 'canonical_u32_le': 4}
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
@@ -420,12 +432,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
     with flow.context, ir.Location.unknown():
+        direct = lower_planned(artifact, target, kernel_bindings, allow_research)
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
-        externals = {}
-        if artifact.manifest['imports']:
-            externals = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings,
-                                            allow_research=allow_research, single_workgroup=force_single_workgroup)
+        externals, calls = {}, ()
+        if artifact.manifest['imports'] or direct:
+            externals, calls = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings, direct=direct,
+                                                   allow_research=allow_research, single_workgroup=force_single_workgroup)
             if cuda and any(isinstance(e, LinkedHostEntry) and e.buffers for e in externals.values()):
                 if async_queues is False:
                     raise ValueError('borrowed buffer calls require scheduled CUDA execution')
@@ -438,8 +451,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
-                              evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
+                              evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes)
         simplify_rns(flow, params)
+        if callable(evk_content_ids):
+            from ._native_fhe import requirements
+            request = requirements(artifact, target, calls, externals)
+            params.bind_evks(evk_content_ids(request))
         materialize_passthrough(flow)
         if len(target.devices) > 1:
             from ._native_multigpu import contract_multiply_add
@@ -455,12 +472,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                            force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)
+            (dump_dir / 'logical.flow.mlir').write_text(str(flow) + '\n')
             (dump_dir / 'logical.stream.mlir').write_text(str(stream) + '\n')
         hal = to_hal(stream)
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        status = artifact.manifest['numerical_status']
+        status = 'Unknown' if direct else artifact.manifest['numerical_status']
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,

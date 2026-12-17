@@ -22,7 +22,7 @@ from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
 from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
-from ._native_contracts import CustomContract, logical_data, logical_id
+from ._native_contracts import CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
 from ._native_keyswitch_plan import KS_BINDING
@@ -49,6 +49,9 @@ class VerifiedNativeArtifact:
     manifest: dict
     root_digest: str
     cache_hit: bool = False
+    # Reconstituted Route B registrations for a planned (v2) handoff. V1 has
+    # already consumed its registry in FHE -> RNS conversion.
+    custom_calls: CustomRegistry = DEFAULT_CUSTOM_CALLS
 
 
 def _sha(data):
@@ -112,12 +115,14 @@ def _contracts(records, allow_research):
     return opaque
 
 
-def _check_metadata(m):
-    require(_fields(m, ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
-                        'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
-                        'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status',
-                        'stat_index_sha256'), ('bootstrap', 'keyswitch', 'evk_storage')) and _same(m['version'], 1),
-            'invalid Stage 1 manifest schema')
+def _check_metadata(m, *, version=1):
+    fields = ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
+              'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
+              'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status', 'stat_index_sha256')
+    optional = ('bootstrap', 'keyswitch', 'evk_storage') if version == 1 else ()
+    if version == 2:
+        fields += ('rns_islands',)
+    require(_fields(m, fields, optional) and _same(m['version'], version), 'invalid Stage 1 manifest schema')
     require('evk_storage' not in m or m['evk_storage'] == 'compact', 'invalid EVK storage marker')
     require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
     ctx = CryptoContext.from_dict(m['crypto_context'])
@@ -218,6 +223,7 @@ def _opaque(op, ins, ctx, contracts):
     params = unpack(op.attributes['params']) if 'params' in op.attributes else {}
     require(type(params) is dict and logical_data(params) and
             ('params' not in op.attributes or op.attributes['params'] == attr(params)), 'non-logical opaque parameters')
+    c.check_params(params)
     n = len(c.inputs)
     require(len(ins) == n + len(c.required_evks), 'opaque operand/EVK count mismatch')
     outputs = c.infer(tuple(v.type for v in op.operands[:n]), ctx)
@@ -739,8 +745,8 @@ def _stores(m):
         yield 'pt', 'pt_id', m['pt_blobs']
 
 
-def _check_files(root, m):
-    require({p.name for p in root.iterdir()} == {_MANIFEST, _PROGRAM, _INDEX, *(s for s, _, _ in _stores(m))},
+def _check_files(root, m, *, program=_PROGRAM):
+    require({p.name for p in root.iterdir()} == {_MANIFEST, program, _INDEX, *(s for s, _, _ in _stores(m))},
             'missing or unexpected Stage 1 artifact files')
     for directory, _, refs in _stores(m):
         store = ContentStore(root / directory)

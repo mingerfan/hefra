@@ -1,10 +1,12 @@
 """Collect actual CKKS switches, including private bodies, before conversion."""
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
+from io import BytesIO
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
 from ._native_data import require
+from ._native_island import has_island, recover_neg
 from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element, variant
 from ._native_keyswitch_strategy import FIXED, Selection, check_site, scheme_table, select
 from ._native_mlir import attr, info, unpack
@@ -105,6 +107,14 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
     No SSA handles escape this walk, including those in frozen bytecode.
     """
     from ._native_templates import function_layout
+    if has_island(module):
+        # Recover the proven negation (one CT definition) only for numbering.
+        # Conversion still has to consume and inline the actual checked RNS body.
+        snapshot = BytesIO()
+        module.operation.write_bytecode(snapshot)
+        module = ir.Module.parse(snapshot.getvalue())
+        with ir.Location.unknown():
+            recover_neg(module, ctx)
     fn, declarations = function_layout(module, calls, bootstrap)
     requests, inner = [], []
     count = 0

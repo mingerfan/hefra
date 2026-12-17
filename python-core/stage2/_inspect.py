@@ -103,7 +103,7 @@ def inspect_bundle(path):
                 if 'host_buffer_sites' in plan:
                     sites = plan['host_buffer_sites']
                     if not isinstance(sites, list) or not 1 <= len(sites) <= 8192 or not all(
-                            isinstance(s, dict) and s.get('version') == 2 and isinstance(s.get('import'), str)
+                            isinstance(s, dict) and s.get('version') in (2, 3) and isinstance(s.get('import'), str)
                             for s in sites):
                         raise ValueError('invalid buffer call sites')
                     report['buffer_calls'] = [s['import'] for s in sites]

@@ -4,7 +4,9 @@ Selectors are trusted Python supplied by the compile driver, never recovered fro
 Stage 1. Only byte snapshots and export references survive selection; no path or
 Python callback is needed when the bundle is opened.
 """
+from collections import deque
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import prod
@@ -18,7 +20,7 @@ from ..stage1._native_mlir import unpack
 from ._native_geometry import LaunchGeometry
 from ._native_math import require
 from ._native_wire import canonical_json
-from ._sync_host import SyncHostFunction, resolve_host
+from ._sync_host import SyncHostFunction, _PortBinding, resolve_host
 
 
 @dataclass(frozen=True)
@@ -85,41 +87,75 @@ def _resolve_cpu(name, kernel, fmt, single_workgroup, paths, images, names, ordi
     return key, LinkedCpuEntry(images[digest], kernel.entry, kernel.ordinal, geometry)
 
 
-def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research, single_workgroup):
-    """Lower verified rns.opaque_call sites, keeping each site even on an image hit."""
+NATIVE = object()
+
+
+def select_site(call, target, selectors, *, native):
+    name, digest = call.semantic_id, call.contract_sha256
+    select = selectors.get((name, digest)) if selectors is not None else None
+    require(callable(select), f'missing {target.backend.upper()} kernel binding for {name} ({digest})')
+    kernel = select(deepcopy(call), target)
+    require(kernel is not None, f'{name}: selector returned None')
+    require(native or kernel is not NATIVE, f'{name}: custom imports have no NATIVE implementation')
+    # A trusted author may reuse a scratch dictionary between selector calls.
+    if type(kernel) is _PortBinding:
+        kernel = replace(kernel, params=deepcopy(kernel.params))
+    return kernel
+
+
+def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research, single_workgroup, direct=None):
+    """Link selected FHE sites and verified RNS imports without repeating selection."""
     if selectors is not None and not isinstance(selectors, Mapping):
         raise TypeError('kernel_bindings must map (semantic_id, contract_sha256) to selectors')
     externals, paths, images, names, ordinals, cuda_cache = {}, {}, {}, {}, {}, {}
     host_paths, host_bindings = {}, {}
+    calls = []
+    pending = deque(direct or ())
     affinity = flow.operation.attributes['flow.affinity']
     for view in list(_block(_host(flow)).operations):
         op = view.operation
         if op.name != 'rns.opaque_call':
             continue
-        name = op.attributes['callee'].value
-        contract = op.attributes['contract_sha256'].value
-        require(allow_research is True, f'{name}: external kernels require research opt-in')
         inputs, outputs = tuple(op.operands), tuple(op.results)
-        require(len(inputs) == len(outputs) == 1 and inputs[0].type == outputs[0].type
-                and inspect_type(inputs[0].type)['kind'] == 'rns.ct',
-                f'{name}: expected one ciphertext and one identical result type, no EVKs')
-        select = selectors.get((name, contract)) if selectors is not None else None
-        require(callable(select), f'missing {target.backend.upper()} kernel binding for {name} ({contract}, {fmt})')
-        call = KernelCall(name, contract, unpack(op.attributes['params']) if 'params' in op.attributes else {},
-                          context.N, context.context_id, tuple(inspect_type(v.type) for v in inputs),
-                          tuple(inspect_type(v.type) for v in outputs))
-        kernel = select(call, target)
-        if type(kernel) is SyncHostFunction:
-            # Keep the SSA boundary opaque to device fusion. Never infer a host
-            # call from an incompatible device implementation or failed placement.
-            impl = resolve_host(kernel, inspect_type(inputs[0].type), context, target, fmt, host_paths, inputs[0].type)
-            binding = (impl.buffers, impl.image, impl.entry)
+        require(1 <= len(inputs) <= 256 and 1 <= len(outputs) <= 256, 'expected 1..256 input and output ports')
+        ins, outs = (tuple(inspect_type(v.type) for v in vs) for vs in (inputs, outputs))
+        require(all(t['kind'] in ('rns.ct', 'rns.pt') for t in (*ins, *outs)),
+                'external calls require CT/PT ports, no implicit EVK operands')
+        require(allow_research is True, 'external kernels require research opt-in')
+        name = op.attributes['callee'].value
+        params = unpack(op.attributes['params']) if 'params' in op.attributes else {}
+        if direct is not None:
+            require(pending, 'unexpected FHE call after conversion')
+            slot, call, kernel = pending.popleft()
+            require(name == slot and (ins, outs) == (call.inputs, call.outputs), f'{name}: lowered port signature mismatch')
+            if name == call.semantic_id:
+                require(canonical_json(params) == canonical_json(call.params), f'{name}: changed site parameters')
+            name, contract = call.semantic_id, call.contract_sha256
+        else:
+            contract = op.attributes['contract_sha256'].value
+            call = KernelCall(name, contract, params, context.N, context.context_id, ins, outs)
+            kernel = select_site(call, target, selectors, native=False)
+        if type(kernel) is not _PortBinding:
+            require(len(inputs) == len(outputs) == 1 and inputs[0].type == outputs[0].type and ins[0]['kind'] == 'rns.ct',
+                    f'{name}: expected one ciphertext and one identical result type; use SyncHostFunction.ports for v3')
+        if type(kernel) in (SyncHostFunction, _PortBinding):
+            impl = resolve_host(kernel, inputs, outputs, context, target, fmt, host_paths, call.params)
+            binding = (impl.buffers, impl.v3, impl.image, impl.entry)
             require(host_bindings.setdefault(impl.symbol, binding) == binding,
                     f'{name}: conflicting host binding for {impl.symbol}')
             # One implementation may serve different layouts/levels at distinct v2 sites.
             key = f'host_site_{len(externals)}' if impl.buffers else 'host_' + impl.symbol
             require(externals.setdefault(key, impl) == impl, f'{name}: conflicting host binding for {impl.symbol}')
-            op.attributes['hefra.host_binding'] = ir.StringAttr.get(key)
+            calls.append((call, key))
+            if impl.v3:
+                with op.location, ir.InsertionPoint(op):
+                    site = _op('flow.buffer_call', inputs, impl.output_types, binding=ir.StringAttr.get(key),
+                               semantic_id=ir.StringAttr.get(name), contract_sha256=ir.StringAttr.get(contract))
+                for old, new in zip(outputs, site.results, strict=True):
+                    old.replace_all_uses_with(new)
+                op.erase()
+            else:
+                op.attributes['hefra.host_binding'] = ir.StringAttr.get(key)
             continue
         launch_affinity = affinity
         if target.backend == 'cuda':
@@ -144,6 +180,7 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
             key, entry = _resolve_cpu(name, kernel, fmt, single_workgroup, paths, images, names, ordinals)
         geometry = entry.geometry
         externals[key] = entry
+        calls.append((call, key))
         with op.location, ir.InsertionPoint(op):
             box = ir.RankedTensorType.get([], inputs[0].type)
             arg = _op('builtin.unrealized_conversion_cast', inputs, [box]).result
@@ -155,7 +192,8 @@ def bind_external_calls(flow, context, target, fmt, selectors, *, allow_research
         op.erase()
     require(len({b[0] for b in host_bindings.values()}) <= 1,
             'cannot mix legacy HOST_VIEW and borrowed buffer calls in one plan')
-    return externals
+    require(not pending, 'a selected FHE call was lost during conversion')
+    return externals, tuple(calls)
 
 
 def link_cpu_sites(kernels, sites, generated_image):

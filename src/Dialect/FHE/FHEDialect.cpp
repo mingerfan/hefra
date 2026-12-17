@@ -456,7 +456,7 @@ LogicalResult CustomCallOp::verifyRouteB(Operation *module) {
   if (!hash || !isSha256(hash.getValue()))
     return emitOpError("requires a 64-lowercase-hex contract_sha256");
   if (getOutputs().empty())
-    return emitOpError("Route B requires at least one ciphertext result");
+    return emitOpError("Route B requires at least one encoded result");
   return success();
 }
 

@@ -10,6 +10,8 @@ from ._native_bootstrap_plan import BootstrapBindings, PLAN_BINDING
 from ._native_contracts import RnsTemplate, _basis_attr, logical_data
 from ._native_data import CryptoContext, Stage1Error, require
 from ._native_mlir import attr, info, unpack
+from ._native_island import inline_planned_islands
+from ._native_keyswitch_scheme import galois_element
 from .nonlinear import digest
 
 
@@ -79,6 +81,19 @@ def function_layout(module, custom_calls=None, bootstrap_profile=None):
     return fn, declarations
 
 
+def _logical_evk(t, kind, step, context):
+    """V2 inventory before target selection; it does not freeze native KS sites."""
+    basis = tuple(t['basis'])
+    require(t['kind'] in ('fhe.ct', 'rns.ct') and context.ordered_P and basis in context.basis_at_level,
+            'invalid custom EVK source')
+    g = galois_element(context, kind, step)
+    src, dst = ('s^2', 's') if kind == 'relin' else ('s', 'inv_sigma_s')
+    key = t['keyset'] + '.' + kind + ('' if g is None else '.' + str(g))
+    return dict(ctx=t['ctx'], keyset=t['keyset'], key_name=key, kind=kind, galois_elt=g,
+                basis=basis + context.ordered_P, active_digits=list(context.active_digits(basis)),
+                src=src, dst=dst, dir=src+'->'+dst)
+
+
 def _evk(operand, plan, scheme, cache):
     t = info(operand.type)
     fields = plan.lowering(scheme)
@@ -146,6 +161,7 @@ def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_pr
         attrs = module.operation.attributes
         require('rns.crypto_context' in attrs and CryptoContext.from_dict(unpack(attrs['rns.crypto_context'])) == context,
                 'converted module crypto context mismatch')
+        inline_planned_islands(module, context)
         fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
         evks, expanded = {}, []
         custom_keys = (p for p in keyswitches.sites if p.requirement.contract_id is not None)
