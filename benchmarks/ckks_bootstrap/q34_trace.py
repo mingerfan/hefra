@@ -54,7 +54,7 @@ def _cross_id(src, dst):
     return sha256(json.dumps(['hefra:wire-cross:v1', src, dst], separators=(',', ':')).encode()).hexdigest()
 
 
-def _plan(bundle):
+def _resident_plan(bundle, output_q):
     # Same source-tree HVM1 decoder as the placement audit. It uses assertions.
     from tests.test_m2_multigpu_golden import _m2_calls
     _require(__debug__, 'HVM1 checks require Python without -O')
@@ -87,13 +87,6 @@ def _plan(bundle):
         slots[slot+2] = entries[index]
     _require(len(slots) == len(entries) == len(resources['slot_bytes']) and
              len({e['content_id'] for e in slots.values()}) == len(entries), 'expected dedicated resident slots')
-    keys = [e for e in slots.values() if e['scope'] == 'evk']
-    _require(len(keys) == 12 and all(e['context_id'] == CONTEXT and
-             e['residue_format'] == meta['residue_format'] for e in keys), 'expected Q34/P9 keys')
-    expected = {_cross_id('ks0', 'boot_sparse_h32'): ([0, 1, 34, 35], [0]),
-                _cross_id('boot_sparse_h32', 'ks0'): (list(range(43)), list(range(4)))}
-    _require({e['keyset_id']: (e['ordered_prime_ids'], e['digit_ids']) for e in keys
-              if e['evk_direction'] == 'cross'} == expected, 'expected both H32 cross EVKs')
     # The download-like template is a HOST_VIEW, not another encrypted upload.
     (up, src), *dispatches, (down, dst) = _m2_calls(code, imports)
     _require(up == 'hal.upload_rank' and down == 'hal.download_like_rank' and
@@ -104,12 +97,25 @@ def _plan(bundle):
                  'unexpected inference command or parameter load')
         schedule.extend(range(args[0], args[0]+args[1]))
     _require(schedule == list(sites), 'HVM1 and HDS1 inference schedules disagree')
-    return Plan(plan_id, width, sites, slots, (0, src[2], 12*N*width), (0, dst[2], 28*N*width))
+    return Plan(plan_id, width, sites, slots, (0, src[2], 12*N*width), (0, dst[2], 2*output_q*N*width))
 
 
-def _ssa(plan):
+def _plan(bundle):
+    plan = _resident_plan(bundle, 14)
+    keys = [e for e in plan.slots.values() if e['scope'] == 'evk']
+    _require(len(keys) == 12 and all(e['context_id'] == CONTEXT and
+             e['residue_format'] == f'canonical_u{8*plan.width}_le' for e in keys), 'expected Q34/P9 keys')
+    expected = {_cross_id('ks0', 'boot_sparse_h32'): ([0, 1, 34, 35], [0]),
+                _cross_id('boot_sparse_h32', 'ks0'): (list(range(43)), list(range(4)))}
+    _require({e['keyset_id']: (e['ordered_prime_ids'], e['digit_ids']) for e in keys
+              if e['evk_direction'] == 'cross'} == expected, 'expected both H32 cross EVKs')
+    return plan
+
+
+def _ssa(plan, *, top=34, aux=9):
     """Track exact versions, including scratch, partial clobbers and in-place digit accumulation."""
     row = N*plan.width
+    digit_width = st.DIGITS[top, aux][0]
     live = {plan.source: None}
     edges = {}
     pending = set()
@@ -124,7 +130,7 @@ def _ssa(plan):
         op, q = s.op, s.gy
         nout = 2 if op in (INNER, 'ct_unpack') else 1
         reads, writes = s.ports[:-nout], s.ports[-nout:]
-        _require(len(reads) == arity.get(op) and 1 <= q <= 43, f'unknown op or bindings at {i}')
+        _require(len(reads) == arity.get(op) and 1 <= q <= top+aux, f'unknown op or bindings at {i}')
         if op in (INNER, 'pt_unpack'):
             *reads, key = reads
             e = plan.slots[key[0]]
@@ -147,10 +153,10 @@ def _ssa(plan):
                 _require(prev in pending and parents[1:] == ((prev, 0), (prev, 1)) and prior.gy == q and
                          prior.ports[1] == key and prior.constants[1] == digit-1, f'broken accumulator at {i}')
                 pending.remove(prev)
-            # q here is Q+P. Except for Q2/P2, active Q digits are groups of
-            # nine, not necessarily all the digits stored in this EVK.
-            base = q - (2 if q == 4 else 9)
-            digits = (base+8)//9
+            # Active digits project the fixed Q partition, not the EVK's
+            # stored stride or the P width (these can all differ).
+            base = q - (2 if q == 4 else aux)
+            digits = (base+digit_width-1)//digit_width
             _require(0 <= digit < digits, f'invalid active digit at {i}')
             if digit+1 < digits:
                 pending.add(i)
@@ -175,14 +181,14 @@ def _ssa(plan):
             live[out] = (i, j)
     _require(not pending, 'unfinished switch accumulator')
     _require(plan.output in live and sum(p is None for ps in edges.values() for p in ps) == 1,
-             'expected one encrypted input and a live Q14 download')
+             f'expected one encrypted input and a live Q{plan.output[2]//(2*row)} download')
     return edges, live[plan.output]
 
 
-def classify(plan, *, with_parts=False):
-    """Cut the live DAG at actual component producers; no site ranges or fixed ordinals."""
+def _classify(plan, *, top, aux, finish, components, final_phase):
+    """Shared S2C/H32/C2S cuts; finish walks back from the actual download."""
     sites = plan.sites
-    edges, output = _ssa(plan)
+    edges, output = _ssa(plan, top=top, aux=aux)
     users = defaultdict(list)
     for i, parents in edges.items():
         for v in parents:
@@ -252,10 +258,10 @@ def classify(plan, *, with_parts=False):
         _require(term == parts[0], 'wrong cross residual')
         return (component(residual), component(inverse_input(src, q))), (a, parts[1])
 
-    def claim(phase, pair, previous=()):
+    def claim(phase, pair, previous=(), count=2):
         # A later phase may read a prior result, but never a private intermediate.
         cut = set(pair)
-        _require(len(cut) == {'merge': 1, 'evalmod': 4}.get(phase, 2), f'ambiguous {phase} components')
+        _require(len(cut) == count, f'ambiguous {phase} components')
         packs = {k for v in cut for k in users[v] if sites[k].op == 'ct_pack'}
         if packs:
             k, = packs
@@ -284,16 +290,24 @@ def classify(plan, *, with_parts=False):
     _require(set(entry) == set(low), 'entry must consume Q4->2 rescale')
     cut = claim('s2c', low)
     cut = claim('enter', sparse, cut)
-    lifts = {component(inverse_input(lift_source(v, 34, 2), 2)): forward(v, 34)
-             for v in select('mod_up', 34, (2,))}
-    leave, dense = cross(34, 9, (9, 9, 9, 7))
+    lifts = {component(inverse_input(lift_source(v, top, 2), 2)): forward(v, top)
+             for v in select('mod_up', top, (2,))}
+    leave, dense = cross(top, aux, st.DIGITS[top, aux])
     _require(set(lifts) == set(sparse) and tuple(lifts[x] for x in sparse) == leave,
              'expected two whole-component centered raises between H32 switches')
     cut = claim('mod_raise', leave, cut)
     cut = claim('exit', dense, cut)
-    split = [forward(v, 30) for v in select('rescale_basis', 30, (2,))]
+    split = [forward(v, top-4) for v in select('rescale_basis', top-4, (2,))]
     cut = claim('c2s', split, cut)
+    ends = finish(output, select, take, inverse_input, component)
+    cut = claim('evalmod', ends, cut, components)
+    claim(final_phase, [output], cut, 1)
+    _require(labels.keys() == sites.keys(), 'unassigned or dead HDS1 sites')
+    _check_transforms(sites, labels, top)
+    return labels, edges, split, ends, component
 
+
+def _merge(output, select, take, inverse_input, _component):
     # Walk both downloaded components back through the actual final rescale,
     # encoded unit and (-i)*real + imag, not a guessed last site interval.
     ends, units, rotations = [], set(), set()
@@ -313,17 +327,19 @@ def classify(plan, *, with_parts=False):
              set(ends) == set(select('poly_sub', 15)), 'expected two Q15 periodic branch outputs')
     # The four branch outputs jointly form a cut; PTs shared across branches
     # are visited exactly once, even when the branches interleave.
-    claim('evalmod', ends, cut)
-    claim('merge', [output], set(ends))
-    _require(labels.keys() == sites.keys(), 'unassigned or dead HDS1 sites')
+    return ends
+
+
+def classify(plan, *, with_parts=False):
+    labels, edges, split, ends, component = _classify(plan, top=34, aux=9, finish=_merge, components=4,
+                                                      final_phase='merge')
     parts = _check_markers(plan, edges, labels, split, ends, component)
     return (labels, parts) if with_parts else labels
 
 
-def _check_markers(plan, edges, labels, split, ends, component):
-    """Physical Q counts, not logical catalogue levels or runtime direction codes."""
-    sites = plan.sites
-    for phase, widths, drops in (('s2c', (6, 5, 4), (5, 4, 2)), ('c2s', (32, 33, 34), (33, 32, 30))):
+def _check_transforms(sites, labels, top):
+    for phase, widths, drops in (('s2c', (6, 5, 4), (5, 4, 2)),
+                                 ('c2s', (top-2, top-1, top), (top-1, top-2, top-4))):
         group = [s for i, s in sites.items() if labels[i] == phase]
         autos = Counter((s.gy, s.constants[0]) for s in group if s.op == AUTO)
         expected = Counter()
@@ -332,6 +348,11 @@ def _check_markers(plan, edges, labels, split, ends, component):
                 expected[q, pow(5, step, 2*N)] += 2*count
         _require(autos == expected and Counter(s.gy for s in group if s.op.startswith('rescale_')) ==
                  Counter({q: 2 for q in drops}), f'unexpected {phase} rotations or drops')
+
+
+def _check_markers(plan, edges, labels, split, ends, component):
+    """Physical Q counts, not logical catalogue levels or runtime direction codes."""
+    sites = plan.sites
     counts = Counter((labels[i], plan.slots[s.ports[1][0]]['evk_direction']) for i, s in sites.items()
                      if s.op == INNER and s.constants[1] == 0)
     _require(counts == {('enter', 'cross'): 1, ('exit', 'cross'): 1, ('s2c', 's-to-inv_sigma_s'): 38,
@@ -410,9 +431,9 @@ def _join(data, plan):
     return invoke, kernels, copies
 
 
-def _account(data, plan, labels, launches=False, parts=None):
+def _account(data, plan, labels, launches=False, parts=None, *, phase_names=PHASES, scheme='s2c_first_q34p9_h32'):
     invoke, kernels, copies = _join(data, plan)
-    _require(labels.keys() == kernels.keys() and set(labels.values()) == set(PHASES), 'unassigned GPU kernels')
+    _require(labels.keys() == kernels.keys() and set(labels.values()) == set(phase_names), 'unassigned GPU kernels')
 
     def intervals(events):
         return merge((e['t'], e['t']+e['d']) for e in events)
@@ -424,7 +445,7 @@ def _account(data, plan, labels, launches=False, parts=None):
         return dict(name=e['name'], stream=e['args']['stream'], start_ns=e['t']-invoke['t'], duration_ns=e['d'])
 
     phases, ranges = {}, {}
-    for phase in PHASES:
+    for phase in phase_names:
         group = [e for i, e in kernels.items() if labels[i] == phase]
         phases[phase] = dict(**_timing(group), kernel_counts=Counter(e['name'] for e in group))
         ranges[phase] = intervals(group)
@@ -435,7 +456,7 @@ def _account(data, plan, labels, launches=False, parts=None):
     overlap = merge(span for a, b in combinations(ranges.values(), 2) for span in intersection(a, b))
     io, active = intervals(copies), intervals(kernels.values())
     timing = _timing(kernels.values())
-    result = dict(trace=data['file'], scheme='s2c_first_q34p9_h32', word_bits=8*plan.width, session=invoke['args'],
+    result = dict(trace=data['file'], scheme=scheme, word_bits=8*plan.width, session=invoke['args'],
                   invocation_ns=invoke['d'], **timing, phases=phases, unassigned_kernels=0,
                   kernel_counts=Counter(e['name'] for e in kernels.values()),
                   kernel_excess_ns=timing['kernel_sum_ns']-timing['kernel_ns'], phase_overlap_ns=duration(overlap),

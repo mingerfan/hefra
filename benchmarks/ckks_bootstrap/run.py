@@ -161,10 +161,13 @@ def export(root, cache, name, target, fixture, *, placement=None):
     case = record['case']
     strategy = case in ('dense', 'chain')
     matrix = record['profile'] == 'keyswitch'
-    wide = case == 's2c_first'
+    wide = case in ('s2c_first', 's2c_real')
     fmt = record['residue_format'] if wide else FMT
-    suite = ('b464_refresh' if wide else 'b462_ks' if matrix else 'b46_strategy' if strategy else
-             'b45_rotation' if case in ROTATIONS else 'b45_evalmod' if case == 'evalmod' else 'b45_fft')
+    if wide:
+        suite = 'b465_real' if case == 's2c_real' else 'b464_refresh'
+    else:
+        suite = ('b462_ks' if matrix else 'b46_strategy' if strategy else 'b45_rotation' if case in ROTATIONS else
+                 'b45_evalmod' if case == 'evalmod' else 'b45_fft')
     placement = placement or dict(parameter_residency='streaming')
     start = perf_counter()
     bundle = compile_stage2_cuda(a.root, case_dir/'model.hefra', hw_query=target, residue_format=fmt,

@@ -215,13 +215,15 @@ class KeySwitchPassTests(unittest.TestCase):
 
     def test_s2c_proposals(self):
         for option, template in (('', 's2c_q34'), ('{recovery=512}', 's2c_q34'),
-                                 ('{recovery=128}', 's2c_q34_r128'), ('{recovery=32}', None)):
+                                 ('{recovery=128}', 's2c_q34_r128'), ('{recovery=32}', None),
+                                 ('-real', 's2c_q43_real_k17'), ('-real{k=17}', 's2c_q43_real_k17'),
+                                 ('-real{k=12}', 's2c_q43_real_k12'), ('-real{k=13}', None)):
             module = ir.Module.create()
             attrs = module.operation.attributes
             attrs['hefra.bootstrap_phase'] = attr('propose')
             pm = passmanager.PassManager.parse('builtin.module(bench-ckks-bootstrap-s2c'+option+')')
             if template is None:
-                with self.assertRaisesRegex(ir.MLIRError, 'recovery'):
+                with self.assertRaisesRegex(ir.MLIRError, 'k=12' if '-real' in option else 'recovery'):
                     pm.run(module.operation)
                 self.assertNotIn('hefra.bootstrap_proposal', attrs)
                 continue
@@ -230,6 +232,25 @@ class KeySwitchPassTests(unittest.TestCase):
             self.assertEqual(attrs['hefra.bootstrap_proposal'], attr(dict(version=1, template=template,
                                                                           input_level=3, max_abs_input=1.)))
             self.assertFalse(list(module.body.operations))
+
+    def test_projection_cannot_replace_identity(self):
+        import tempfile
+        from benchmarks.ckks_bootstrap import wide
+        from hefra.dsl import fhe, fhe_func
+        from hefra.stage1 import PlanningUnsat, Stage1Error, compile_stage1
+
+        @fhe_func(logN=16, input_bounds={'x': .5})
+        def identity(x: fhe.Ciphertext):
+            return fhe.bootstrap(x)
+
+        options = dict(context=wide.context('q43p11'), bootstrap_passes=['bench-ckks-bootstrap-s2c-real'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/'wrong.s1'
+            with self.assertRaisesRegex(Stage1Error, 'research'):
+                compile_stage1(identity, root, **options)
+            with self.assertRaisesRegex(PlanningUnsat, 'real_projection'):
+                compile_stage1(identity, root, allow_research=True, **options)
+            self.assertFalse(root.exists())
 
     def test_invalid_options_fail_not_abstain(self):
         for bad in ('ranks=0', 'ranks=-2', 'budget-mib=-1'):

@@ -60,8 +60,24 @@ def _matrix(row):
     return len(row['output_limbs'])
 
 
+def _real(row, unit):
+    p, bits, ctx = {
+        'q43p11': (11, 1709, 'e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7'),
+        'q43p12': (12, 1741, 'faa2db962c57e36912500df5bcef68767aefc8c33678d6a5ee14cd1a03c4b9ca'),
+    }[row['profile']]
+    assert row['case'] == 's2c_real' and row['real_projection'] is True and row['context_id'] == ctx
+    assert row['qp_bits'] == bits and row['level'] == 3 and row['level_out'] == 21
+    assert row['input_limbs'] == [6] and row['output_limbs'] == [24] and row['output_scale_bits'] == ['4270000000000000']
+    assert row['double_angles'] == 3 and row['recovery'] == 32
+    degree, switches, pt_rows = {12: (22, 98, 8619), 17: (30, 102, 8919)}[row['k']]
+    assert row['degree'] == degree and row['switches'] == switches
+    assert row['evk_bytes'] == (2312 if p == 11 else 2356)*unit and row['pt_bytes'] == pt_rows*unit//2
+    assert 0 <= row['max_imag'] <= row['max_abs_error'] < 1e-3
+    return 43, p
+
+
 def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
-    wide = row['suite'] == 'b464_refresh'
+    wide = row['suite'] in ('b464_refresh', 'b465_real')
     code = {'canonical_u32_le': 'I', 'canonical_u64_le': 'Q'}[row['residue_format']]
     assert wide or row['residue_format'] == api.U64
     if pinned and code != 'Q':
@@ -78,17 +94,22 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
     assert wide or matrix or 0 <= row['max_abs_error'] < (1e-5 if strategy else limits.get(case, 1e-7))
     if wide:
         count = 1
-        assert case == 's2c_first' and n == 65536 and row['profile'] == 'q34p9' and row['qp_bits'] == 1356
-        assert (level, row['level_out'], limbs, row['output_limbs']) == (3, 11, 6, [14])
-        assert row['input_scale_bits'] == '4270000000000000' and row['output_scale_bits'] == ['4310000000000000']
+        assert n == 65536 and row['keys'] == 12 and row['input_scale_bits'] == '4270000000000000'
         assert row['numerical_status'] == row['conditional_status'] == 'Unknown' and row['weight'] == 32
-        assert row['context_id'] == 'fc6eb33eaaa09595a1542295053a706414084d97546af615af547d805c61ed48'
-        assert row['keys'] == 12 and row['switches'] == 125
-        unit = array(code).itemsize * 2*n
-        assert row['evk_bytes'] == 1828*unit and row['pt_bytes'] == 3585*unit
         assert row['input']['sha256'] == row['input_sha256'] and row['expected'][0]['sha256'] == row['cpu_sha256']
-        assert row['k'] == {512: 17, 128: 16}[row['recovery']]
-        assert 0 <= row['rms'] <= row['max_abs_error'] < (1e-5 if row['k'] == 17 else 1e-4)
+        assert 0 <= row['rms'] <= row['max_abs_error']
+        unit = array(code).itemsize * 2*n
+        if row['suite'] == 'b465_real':
+            q, p = _real(row, unit)
+        else:
+            q, p = 34, 9
+            assert case == 's2c_first' and row['profile'] == 'q34p9' and row['qp_bits'] == 1356
+            assert (level, row['level_out'], limbs, row['output_limbs']) == (3, 11, 6, [14])
+            assert row['output_scale_bits'] == ['4310000000000000'] and not row.get('real_projection')
+            assert row['context_id'] == 'fc6eb33eaaa09595a1542295053a706414084d97546af615af547d805c61ed48'
+            assert row['switches'] == 125 and row['evk_bytes'] == 1828*unit and row['pt_bytes'] == 3585*unit
+            assert row['k'] == {512: 17, 128: 16}[row['recovery']]
+            assert row['max_abs_error'] < (1e-5 if row['k'] == 17 else 1e-4)
     elif matrix:
         count = _matrix(row)
     elif strategy:
@@ -136,7 +157,7 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         keys = [e for e in entries if e['scope'] == 'evk']
         assert len(keys) == row['keys'] and all(e['context_id'] == row['context_id'] and
                                                e['residue_format'] == row['residue_format'] for e in keys)
-        _directions([e for e in keys if e['evk_direction'] == 'cross'], row, 34, 9, x.itemsize)
+        _directions([e for e in keys if e['evk_direction'] == 'cross'], row, q, p, x.itemsize)
         assert sum(int(e['byte_length']) for e in entries if e['scope'] == 'raw') == row['pt_bytes']
         for e, (rel, _, _) in zip(entries, row['mounts'], strict=True):
             h = sha256()
@@ -175,6 +196,8 @@ def verify(api, root, row, lib, repeats, phase_timing, *, pinned=False):
         assert stats['invocations_completed'] == repeats+1 and not stats['validation_bytes_read']
         assert not (stats['quarantined'] or stats['current_vram_bytes'] or stats['live_allocations'])
         stats.update({k: row[k] for k in ('pt_bytes', 'level_out', 'recovery', 'k', 'residue_format')})
+        if row['suite'] == 'b465_real':
+            stats.update({k: row[k] for k in ('real_projection', 'degree', 'max_imag', 'pattern')})
     elif strategy or case in limits:
         stats.update(pt_bytes=row['pt_bytes'], level_out=row['level_out'])
     elif case == 'evalmod':

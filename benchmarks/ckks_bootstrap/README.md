@@ -1,5 +1,11 @@
 # CKKS 刷新：策略示例与大环实验
 
+## B4.6.5：Q43/P11 单实支刷新，P12 对照
+
+[误差、性能与复现](q43-results.md) · [真机记录](q43-results.csv) · [原生投影契约](../../docs/roadmap/boot/B4.6.5-real.md)
+
+`q43.py` 显式请求 `fhe.bootstrap(x, target_level=21, real_projection=True)`，从 `Q6@2^40` 刷新到 `Q24@2^40`。默认 K17/D30 主样本最大误差 `8.03e-4`；`--k 12` 是可能出现大幅外推错误的 D22 对照。`q43_twice.py` 在一次 CPU 调用内用真实漂移后的 scale 再刷新。**单实支计算 Re(x)，不能替代下面的复数恒等刷新。** 均为 `Unknown` 的研究方案。
+
 ## B4.6.4：Q34/P9 满槽复数刷新
 
 [数值、真机与复现](q34-results.md) · [16 个配置](q34-results.csv) · [原生编译契约](../../docs/roadmap/boot/B4.6.4-s2c-first.md)

@@ -133,6 +133,51 @@ private:
   Pass::Option<int> recovery{*this, "recovery", llvm::cl::init(512),
                              llvm::cl::desc("K17/R512 or historical K16/R128")};
 };
+
+// Explicit Re(x) projection, never a replacement for complex identity.
+class RealS2CFirstPass final
+    : public PassWrapper<RealS2CFirstPass, OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RealS2CFirstPass)
+  RealS2CFirstPass() = default;
+  RealS2CFirstPass(const RealS2CFirstPass &other) : PassWrapper(other) {}
+  llvm::StringRef getArgument() const override {
+    return "bench-ckks-bootstrap-s2c-real";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Propose Q43/P11 or P12 single-real-branch refresh";
+  }
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    auto phase = module->getAttrOfType<StringAttr>("hefra.bootstrap_phase");
+    if (!phase || (k != 12 && k != 17)) {
+      module.emitError("expected a bootstrap phase and k=12 or 17");
+      return signalPassFailure();
+    }
+    if (phase.getValue() == "rewrite")
+      return;
+    if (phase.getValue() != "propose") {
+      module.emitError("invalid bootstrap strategy phase");
+      return signalPassFailure();
+    }
+    Builder b(&getContext());
+    module->setAttr(
+        "hefra.bootstrap_proposal",
+        b.getDictionaryAttr({
+            b.getNamedAttr("version", b.getI64IntegerAttr(1)),
+            b.getNamedAttr("template",
+                           b.getStringAttr(k == 12 ? "s2c_q43_real_k12"
+                                                   : "s2c_q43_real_k17")),
+            b.getNamedAttr("input_level", b.getI64IntegerAttr(3)),
+            b.getNamedAttr("max_abs_input", b.getF64FloatAttr(1.0)),
+        }));
+  }
+
+private:
+  Pass::Option<int> k{
+      *this, "k", llvm::cl::init(17),
+      llvm::cl::desc("K17/D30 or experimental K12/D22 with carry tails")};
+};
 } // namespace
 
 namespace HEFRA_EXT_NAMESPACE {
@@ -142,5 +187,6 @@ void addKeySwitchPasses(hefra::ext::detail::PassRegistrar &registry);
 HEFRA_REGISTER_PASSES(registry) {
   registry.add<BootstrapChainPass>();
   registry.add<S2CFirstPass>();
+  registry.add<RealS2CFirstPass>();
   HEFRA_EXT_NAMESPACE::addKeySwitchPasses(registry);
 }
