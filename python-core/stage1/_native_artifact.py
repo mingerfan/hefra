@@ -19,7 +19,7 @@ import tempfile
 
 from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
-from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPE
+from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
 from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
 from ._native_contracts import CustomContract, logical_data, logical_id
@@ -133,10 +133,10 @@ def _check_metadata(m):
                 'invalid recipe fingerprint')
     status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
     if any(r['recipe_id'] in BOOTSTRAP_RECIPES for r in m['recipes']):
-        wide = any(r['recipe_id'] == S2C_RECIPE for r in m['recipes'])
+        bootstrap_ids = {r['recipe_id'] for r in m['recipes']} & BOOTSTRAP_RECIPES
+        wide = bool(bootstrap_ids & S2C_RECIPES)
         if wide:
-            require('bootstrap' in m and all(r['recipe_id'] == S2C_RECIPE for r in m['recipes']
-                                            if r['recipe_id'] in BOOTSTRAP_RECIPES), 'missing S2C-first plan')
+            require('bootstrap' in m and len(bootstrap_ids) == 1, 'missing S2C-first plan')
         require(ctx.security_profile == ('128-bit-ternary' if wide else 'test-only-ternary') and
                 status == conditional == 'Unknown',
                 'experimental bootstrap cannot certify accuracy or deployment security')
@@ -310,6 +310,74 @@ def _closed_half(segment, src, refs, ctx):
             'S2C-first half is disconnected')
 
 
+def _verify_real_projection(suffix, ports, ctx, profile, keys):
+    """Recover the real split and terminal sine from pre-CSE component SSA."""
+    from collections import Counter
+    from ._native_s2c_first import REAL_DROPS, _constant
+    packs = [op for op in suffix if op.name == 'rns.ct_pack']
+    conjugates = [i for i, op in enumerate(packs) if all(
+        v.owner.operation.name == 'rns.automorphism' and
+        unpack(v.owner.attributes['galois_elt']) == 2*ctx.N-1 for v in op.operands)]
+    require(len(conjugates) == 2 and 0 < conjugates[0] < conjugates[1] < len(packs)-3,
+            'missing real S2C-first conjugation')
+    for i, q, name in zip(conjugates, (39, 25), ('rns.poly_add', 'rns.poly_sub'), strict=True):
+        src, conj, pair = packs[i-1:i+2]
+        # KeySwitch replay verifies the rest of the conjugation, including c1.
+        residual = conj.operands[0].owner.operands[0].owner.operation
+        require(residual.name == 'rns.poly_add' and residual.operands[0] == src.operands[0] and
+                len(ports[src.result]['basis']) == q and len(pair.operands) == 2 and
+                all(v.owner.operation.name == name and list(v.owner.operands) == [src.operands[j], conj.operands[j]]
+                    for j, v in enumerate(pair.operands)), 'invalid real S2C-first projection wiring')
+    # No second branch may consume the pre-projection complex ciphertext.
+    split = packs[conjugates[0]+1]
+    live = {split.result, *split.operands}
+    for op in suffix[suffix.index(split)+1:]:
+        require(op.name == 'rns.pt_unpack' or all(v in live for v in op.operands),
+                'bypassed real S2C-first projection')
+        live.update(op.results)
+    # The degree-22 balanced tree prunes four zero high products. Both
+    # trees use five polynomial stages and three double angles, not two channels.
+    expected = {36: 1, 33: 7, 31: 4, 30: 2, 28: 1, 27: 1, 25: 1, 24: 1}
+    if profile.degree == 30:
+        expected.update({33: 9, 31: 5, 30: 3})
+    require(Counter(l for k, _, l in keys if k == 'relin') == expected and
+            [l for k, _, l in keys if k == 'conj'] == [36, 22], 'invalid real EvalMod ladder')
+    sine, product, result = packs[conjugates[1]+1:conjugates[1]+4]
+    level, delta = 36, info(split.result.type)['scale']
+    for count in REAL_DROPS:
+        delta *= delta
+        for _ in range(count):
+            delta /= ctx.divisor(level)
+            level -= 1
+    require(level == 22 and info(sine.result.type)['scale'] == delta, 'invalid real EvalMod scale')
+    scale = ctx.divisor(level)*profile.output_scale/delta
+    basis = ctx.basis_at_level[22]
+    require(len(product.operands) == len(result.operands) == 2 and
+            len(ports[result.result]['basis']) == 24 and info(result.result.type)['scale'] == profile.output_scale,
+            'invalid real S2C-first output')
+    for j, part in enumerate(product.operands):
+        mul = part.owner.operation
+        require(mul.name == 'rns.poly_mul' and mul.operands[0] == sine.operands[j] and
+                mul.operands[1].owner.operation.name == 'rns.pt_unpack', 'invalid real recovery multiplication')
+        pt = mul.operands[1].owner.operands[0]
+        if not j:
+            unit = pt
+            require(info(pt.type)['scale'] == scale and
+                    unpack(pt.owner.attributes['sha256']) == _sha(_constant(basis, ctx.N, scale, -1j)),
+                    'invalid real recovery monomial')
+        require(pt == unit, 'mismatched real recovery plaintext')
+        value = result.operands[j]
+        for name in ('rns.ntt', 'rns.rescale_last', 'rns.intt'):
+            require(value.owner.operation.name == name, 'missing real recovery rescale')
+            value = value.owner.operands[0]
+        require(value == part, 'invalid real recovery rescale source')
+    # A lower requested target projects the recovered Q24, never a sibling.
+    if result != packs[-1]:
+        require(result == packs[-2] and len(packs[-1].operands) == 2 and all(
+            v.owner.operation.name == 'rns.drop_limbs' and v.owner.operands[0] == result.operands[j]
+            for j, v in enumerate(packs[-1].operands)), 'invalid real recovery projection')
+
+
 def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     lifts = [i for i, op in enumerate(ops) if op.name == 'rns.mod_raise']
     if lifts:
@@ -330,7 +398,8 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     for i, (plan, recipe) in enumerate(zip(plans, recipes, strict=True)):
         require(_fields(plan, ('site_id', 'proposal', 'context_id', 'keyset', 'target_level', 'input_scale_bits',
                                'schedule', 'key_requirements', 'strategy_sha256', 'constants_sha256',
-                               'decomposition_sha256'), ('pre_steps',)) and plan['context_id'] == ctx.context_id and
+                               'decomposition_sha256'), ('pre_steps', 'real_projection')) and
+                plan['context_id'] == ctx.context_id and
                 _digest(plan['constants_sha256']) and _digest(plan['decomposition_sha256']) and
                 logical_id(plan['site_id']) and plan['site_id'] not in seen and
                 _same(plan['proposal'], plans[0]['proposal']), 'invalid bootstrap plan')
@@ -339,6 +408,8 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         check_strategy(p.strategy, allow_research)
         contract = p.contract(ctx)
         require(('pre_steps' in plan) == contract.pre_transform, 'unexpected bootstrap pre-transform')
+        require(('real_projection' in plan) == contract.real_projection and
+                plan.get('real_projection', False) is contract.real_projection, 'bootstrap projection mismatch')
         expected = contract.profile.fingerprint()
         require(plan['strategy_sha256'] == contract.fingerprint(recipe) and
                 all(expected[k] == recipe[k] for k in expected if k != 'coefficients_sha256'),
@@ -420,12 +491,16 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             drops = [len(ports[op.result]['basis']) for op in suffix
                      if op.name in ('rns.rescale_last', 'rns.rescale_basis')]
             projections = [op for op in suffix if op.name == 'rns.drop_limbs']
-            require(drops[:6] == [33, 33, 32, 32, 30, 30] and drops[-2:] == [14, 14] and
-                    len(projections) == (0 if plan['target_level'] == 11 else 2) and
-                    all(len(ports[op.operands[0]]['basis']) == 14 for op in projections),
+            last = len(levels[contract.max_target])
+            inverse = [len(levels[-j]) for j in (2, 3, 4) for _ in range(2)]
+            require(drops[:6] == inverse and drops[-2:] == [last]*2 and
+                    len(projections) == (0 if plan['target_level'] == contract.max_target else 2) and
+                    all(len(ports[op.operands[0]]['basis']) == last for op in projections),
                     'invalid S2C-first inverse transform or final drop')
-            require(info(ops[end-1].result.type)['scale'] == 2.**50,
+            require(info(ops[end-1].result.type)['scale'] == contract.profile.output_scale,
                     'S2C-first output scale mismatch')
+            if contract.real_projection:
+                _verify_real_projection(suffix, ports, ctx, contract.profile, keys)
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')

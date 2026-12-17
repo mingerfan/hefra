@@ -22,7 +22,8 @@ _SOURCE_ATTRS = {
     'region': {'contract'}, 'nonlinear': {'fn', 'profile', 'params', 'domain'},
     'poly_eval': {'coeffs', 'basis', 'domain'}, 'custom_call': {'callee', 'params'},
     'const_raw': {'raw_id', 'shape', 'sha256'}, 'encode': {'level', 'scale'},
-    'rotate': {'step'}, 'mod_drop': {'target_level'}, 'bootstrap': {'target_level'}, 'reinterpret_scale': {'target_scale'},
+    'rotate': {'step'}, 'mod_drop': {'target_level'}, 'bootstrap': {'target_level', 'real_projection'},
+    'reinterpret_scale': {'target_scale'},
 }
 
 
@@ -531,13 +532,16 @@ class _Plan:
                          'forward-recomputed mul_plain scale outside rel_tol')
             ys = [v]
         elif name == 'bootstrap':
-            require(set(op.attributes) <= {'target_level'}, 'unexpected source attributes on fhe.bootstrap')
+            require(set(op.attributes) <= _SOURCE_ATTRS[name], 'unexpected source attributes on fhe.bootstrap')
+            project = _field(op, 'real_projection', False)
+            require(type(project) is bool, 'invalid bootstrap real_projection')
             port = info(op.result.type)
             target = _field(op, 'target_level', port['level'])
             x = self.get(vs[0])
             if type(self.bootstrap) is BootstrapTrial:
-                v = self.bootstrap.emit(self, x, target)
+                v = self.bootstrap.emit(self, x, target, real_projection=project)
             else:
+                require(not project, 'real_projection needs a matching bootstrap strategy')
                 require(type(self.bootstrap) is BootstrapProfile, 'unverified bootstrap: supply a BootstrapProfile')
                 if target is None:
                     target = len(self.ladder)-1-self.bootstrap.depth

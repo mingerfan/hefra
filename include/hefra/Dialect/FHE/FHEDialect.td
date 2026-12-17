@@ -108,7 +108,9 @@ def FHE_RescaleNextOp : FHE_UnaryOp<"rescale_next">;
 def FHE_ModDropOp : FHE_MathOp<"mod_drop", (ins FHE_Ct:$in, I32Attr:$target_level)>;
 def FHE_ReinterpretScaleOp : FHE_MathOp<"reinterpret_scale",
                                         (ins FHE_Ct:$in, F64Attr:$target_scale)>;
-def FHE_BootstrapOp : FHE_MathOp<"bootstrap", (ins FHE_Ct:$in, OptionalAttr<I32Attr>:$target_level)>;
+// Only an explicit real_projection=true permits discarding the imaginary slots.
+def FHE_BootstrapOp : FHE_MathOp<"bootstrap", (ins FHE_Ct:$in, OptionalAttr<I32Attr>:$target_level,
+                                                   OptionalAttr<BoolAttr>:$real_projection)>;
 
 def FHE_RegionOp : FHE_Op<"region", [IsolatedFromAbove, SingleBlock, RecursiveMemoryEffects]> {
   let arguments = (ins Variadic<FHE_Port>:$args, FHE_RegionContract:$contract);

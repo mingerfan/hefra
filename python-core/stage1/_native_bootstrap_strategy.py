@@ -7,7 +7,7 @@ from ._native_bootstrap import BootstrapProfile
 from ._native_data import Stage1Error, feasible, require
 from ._native_mlir import attr, unpack
 from ._native_sse import SparseLift
-from ._native_s2c_first import ENTRY, EXIT, Q34, S2CFirst
+from ._native_s2c_first import ENTRY, EXIT, Q34, Q43, S2CFirst
 from .nonlinear import digest
 
 _PHASE = 'hefra.bootstrap_phase'
@@ -50,7 +50,8 @@ class BootstrapProposal:
         name = check_strategy(self.strategy, True)
         require(type(self.implementation_sha256) is str and re.fullmatch('[0-9a-f]{64}', self.implementation_sha256) and
                 type(self.version) is int and self.version == 1 and type(self.legacy) is bool and
-                self.template in ('dense', 'radix2', 'sse_dense', 'sse_radix2', 's2c_q34', 's2c_q34_r128') and
+                self.template in ('dense', 'radix2', 'sse_dense', 'sse_radix2', 's2c_q34', 's2c_q34_r128',
+                                  's2c_q43_real_k12', 's2c_q43_real_k17') and
                 type(self.max_abs_input) in (int, float) and
                 0 < self.max_abs_input <= 1 and type(self.input_level) is int and 0 <= self.input_level < 2**31 and
                 (name not in _BUILTINS or name == 'hefra-bootstrap-'+self.template) and
@@ -67,6 +68,11 @@ class BootstrapProposal:
         return cls(text, implementation_sha256=implementation, **fields)
 
     def contract(self, ctx):
+        if self.template in ('s2c_q43_real_k12', 's2c_q43_real_k17'):
+            require(self.input_level == ENTRY, 'real S2C-first proposal needs input_level=3 (Q6)')
+            feasible(ctx.context_id in Q43, 'real S2C-first requires the Q43/P11 or Q43/P12 catalogue')
+            recipe = S2CFirst(self.max_abs_input, 32, real_k=12 if self.template.endswith('k12') else 17)
+            return BootstrapContract(self, recipe, recipe.exit_level, SparseLift(32))
         if self.template in ('s2c_q34', 's2c_q34_r128'):
             require(self.input_level == ENTRY, 'S2C-first proposal needs input_level=3 (Q6)')
             feasible(ctx.context_id == Q34, 'S2C-first requires the Q34/P9 full-slot catalogue')
@@ -96,6 +102,10 @@ class BootstrapContract:
     @property
     def pre_transform(self):
         return isinstance(self.profile, S2CFirst)
+
+    @property
+    def real_projection(self):
+        return self.pre_transform and self.profile.real_projection
 
     def internal_profile(self, numeric):
         if self.pre_transform:

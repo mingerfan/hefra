@@ -17,13 +17,14 @@ from ._native_contracts import DEFAULT_CUSTOM_CALLS, _basis_attr
 from ._native_data import feasible, positive, require, scale_from_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_ntt import ntt
-from ._native_s2c_first import RECIPE as S2C_RECIPE, S2CFirst
+from ._native_s2c_first import RECIPE as S2C_RECIPE, REAL_RECIPE, S2CFirst
 from .nonlinear import DEFAULT_RECIPES, digest
 
 
 _DENSE = 'hefra.bootstrap@1:complex_taylor'
 _RADIX2 = 'hefra.bootstrap@1:radix2_taylor'
-BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2, S2C_RECIPE))
+S2C_RECIPES = frozenset((S2C_RECIPE, REAL_RECIPE))
+BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2)) | S2C_RECIPES
 _PROFILE = 'hefra.bootstrap_profile_sha256'
 _TARGET = 'hefra.bootstrap_target'
 _COEFFICIENTS = tuple(1j**k / math.factorial(k) for k in range(11))

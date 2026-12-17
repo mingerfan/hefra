@@ -76,6 +76,7 @@
 8. **[紧凑源与多方案 KeySwitch](../boot/B4.6.2-keyswitch.md)**：上述为默认方案。显式 `evk_storage='compact'` 可按同一把密钥全部工作基的有序并集缩小源，保留原始行号。显式 `keyswitch_passes` 在全图候选内选择并冻结方案，变化方案仅允许有序 P 前缀和受检全局分区，要求独立生成、研究授权和两种 `Unknown`。`keyswitch.version=2` 记录策略、实现指纹和逐站点 Scheme；`rns.mod_up` 的 `hefra.digit_width` 只对变体出现，不能被忽略或跨分区 CSE。
 9. **[跨 keyset 与稀疏升基](../boot/B4.6.3-sse.md)**：研究模板把 `ks0 → temporary @ Q2/P2`、两分量联合居中 `mod_raise`、`temporary → ks0 @ Qtop/full P` 作为不可拆分的受检区域。两端站点与应用一起冻结；入口只有宽 2 的单活动行，出口只有原分区。两端都对 `c₁` 切换，合并 `(c₀+v₀, v₁)`，不执行自同构。Gate 1B 禁止内部密文及裸多项式外泄。执行端只消费普通 RNS 下降结果。
 10. **[S2C-first](../boot/B4.6.4-s2c-first.md)**：Q34/P9 研究提案在主密钥下执行 `Q6→Q2` 三组 S2C 而非提前投影。计划的 `pre_steps` 指向第一内部返回值，第二 CT 入参由闭合 SSE 的出口绑定。两侧独立核验，只有最终主密钥输出可见。`Q34→Q30` C2S 及双支密文 EvalMod、合并和最终真实乘法重缩放得到 `Q14@2^50`，保持双 `Unknown`。
+11. **[实数投影](../boot/B4.6.5-real.md)**：仅显式 `real_projection=true` 允许 `Re(x)`，不匹配的策略不可行。Q43/P11 或 P12 研究计划在相同的 Q6→Q2 前半图及闭合 H32 SSE 后，执行 Q43→Q39 C2S、单实支 EvalMod、乘 −i、真实重缩放至 Q24（逻辑层 21，精确 `2^40`）。Gate 1B 核验计划投影标记、两次共轭连线、无旁路、真实层级、末端常量和恢复路径。仅收窄理想域，保留无界误差和双 `Unknown`。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：

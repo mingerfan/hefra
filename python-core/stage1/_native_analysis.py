@@ -418,9 +418,12 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             y = replace(y, coeffs=None if x.coeffs is None else tuple(round(c/divisor) for c in x.coeffs))
         elif isinstance(calls.get(op), BootstrapSite):
             feasible(x.magnitude <= calls[op].profile.max_abs_input, 'bootstrap input outside reference domain')
-            # Track the ideal identity separately from the unproved HE error.
-            # In particular no provider approval can promote this to Verified.
-            y = replace(x, error=math.inf, coeffs=None)
+            # Project only the ideal domain, never the uncertified HE error.
+            site = calls[op]
+            if site.plan and site.plan.contract.real_projection and x.lo is None:
+                y = Bound(-x.magnitude, x.magnitude, math.inf)
+            else:
+                y = replace(x, error=math.inf, coeffs=None)
             note(out, 'bootstrap accuracy is not certified')
         elif op in calls:
             transfer = calls[op].contract.numerical_transfer

@@ -157,6 +157,8 @@ class BootstrapPlan:
     def manifest(self):
         p = self.contract.proposal
         prefix = dict(pre_steps=self.pre_steps) if self.pre_steps else {}
+        if self.contract.real_projection:
+            prefix['real_projection'] = True
         return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
                     context_id=self.context_id, keyset=self.keyset,
                     input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=self.schedule,
@@ -187,8 +189,9 @@ class BootstrapTrial:
         self.automatic = []
         self.plans = []
 
-    def emit(self, builder, x, requested):
+    def emit(self, builder, x, requested, *, real_projection=False):
         c = self.contract
+        feasible(c.real_projection is real_projection, 'bootstrap real_projection and strategy disagree')
         level = c.proposal.input_level
         feasible(info(x.type)['level'] == level, f'bootstrap requires a two-component level {level} ciphertext')
         if level and not c.pre_transform:

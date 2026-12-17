@@ -1,4 +1,4 @@
-"""Audited shape, uncertified accuracy: full-complex Q6 -> Q2 -> Q34 -> Q14.
+"""Research templates: Q34 full complex or Q43 explicit real projection.
 
 The two outputs of this *private* FHE template are the bottom ciphertext and
 final answer. Only L0 may splice the closed sparse lift between them. The
@@ -19,6 +19,11 @@ from .nonlinear import DEFAULT_RECIPES, digest
 RECIPE = 'hefra.bootstrap@2:s2c_first_complex'
 # Exact N, prime order, level catalogue, security profile and HYBRID partition.
 Q34 = 'fc6eb33eaaa09595a1542295053a706414084d97546af615af547d805c61ed48'
+REAL_RECIPE = 'hefra.bootstrap@2:s2c_first_real'
+Q43 = ('e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7',  # P11
+       'faa2db962c57e36912500df5bcef68767aefc8c33678d6a5ee14cd1a03c4b9ca')  # P12
+REAL_DROPS = (3, 2, 1, 2, 1, 2, 1, 2)  # Q39 -> Q25, then one more for -i
+REAL_EXIT = 21  # Q24, not logical level 24
 SLOTS = 32768
 # Spend an extra limb on the first power and recover it later. This buys
 # precision for the C2S diagonals without consuming another output prime.
@@ -26,9 +31,9 @@ DROPS = (3, 2, 2, 1, 2, 2, 1, 2)  # final Q15 -> Q14 uses a real PT product
 ENTRY, EVAL, EXIT = 3, 27, 11
 
 
-@lru_cache(maxsize=2)
-def _series(k, recovery):
-    """Degree 30 Chebyshev expansion of a scaled complex exponential.
+@lru_cache(maxsize=4)
+def _series(k, recovery, degree=30):
+    """Chebyshev expansion of a scaled complex exponential.
 
     After three squarings and conjugate subtraction the imaginary channel is
     2*sin(2*pi*f). Fold recovery/(4*pi) into the coefficients, not the scale.
@@ -39,7 +44,7 @@ def _series(k, recovery):
         z = pi*k/8
         gain = (recovery/(4*pi)).sqrt().sqrt().sqrt()
         result = []
-        for j in range(31):
+        for j in range(degree+1):
             term = value = z**j / math.factorial(j)
             for i in range(1, 200):
                 term *= -z*z/(i*(j+i))
@@ -49,7 +54,7 @@ def _series(k, recovery):
             else:
                 raise ArithmeticError('Bessel series failed to converge')
             result.append((1j**j)*float(gain*value*(2 if j else 1)))
-    return tuple(result) + (0j,)  # balanced 32-leaf storage, not a 31st degree term
+    return tuple(result) + (0j,)*(31-degree)  # zero-padded 32-leaf storage
 
 
 def _diagonals(stride, inverse):
@@ -74,14 +79,14 @@ def _diagonals(stride, inverse):
     return table  # unnormalized in both directions
 
 
-def _angle_scale(ctx):
-    target, level = 2.**54, EXIT+1
-    for count in reversed(DROPS):
+def _angle_scale(ctx, drops=DROPS, exit_level=EXIT):
+    target, level = (2.**45 if exit_level == REAL_EXIT else 2.**54), exit_level+1
+    for count in reversed(drops):
         for _ in range(count):
             level += 1
             target *= ctx.divisor(level)
         target = math.sqrt(target)
-    require(level == EVAL, 'invalid EvalMod drop schedule')
+    require(level == len(ctx.basis_at_level)-4, 'invalid EvalMod drop schedule')
     return target
 
 
@@ -89,23 +94,51 @@ def _angle_scale(ctx):
 class S2CFirst:
     max_abs_input: float
     recovery: int
+    real_k: int | None = None
+
+    @property
+    def real_projection(self):
+        return self.real_k is not None
 
     @property
     def k(self):
-        return 16 if self.recovery == 128 else 17
+        return self.real_k if self.real_projection else (16 if self.recovery == 128 else 17)
+
+    @property
+    def degree(self):
+        return 22 if self.real_k == 12 else 30
+
+    @property
+    def exit_level(self):
+        return REAL_EXIT if self.real_projection else EXIT
+
+    @property
+    def output_scale(self):
+        return 2.**40 if self.real_projection else 2.**50
 
     def fingerprint(self):
-        c = _series(self.k, self.recovery)
+        c = _series(self.k, self.recovery, self.degree)
+        if self.real_projection:
+            return dict(recipe_id=REAL_RECIPE,
+                        recipe_sha256=digest([REAL_RECIPE, self.max_abs_input, self.k, self.recovery, Q43]),
+                        coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
+                        template_sha256=digest(['pow5-5x3/chain8/sse-h32/real-da3/v1', self.degree, REAL_DROPS]),
+                        evidence_sha256=digest('research only; no tail, security or accuracy certificate'))
         return dict(recipe_id=RECIPE, recipe_sha256=digest([RECIPE, self.max_abs_input, self.k, self.recovery, Q34]),
                     coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
                     template_sha256=digest(['pow5-5x3/chain8/sse-h32/exp30-da3/v1', DROPS]),
                     evidence_sha256=digest('research only; neither security nor accuracy certified'))
 
     def check(self, ctx, port, target, lift):
-        feasible(ctx.context_id == Q34, 'S2C-first requires the Q34/P9 full-slot catalogue')
-        require(lift and lift.weight == 32 and self.recovery in (128, 512), 'invalid S2C-first lift or gain')
+        if self.real_projection:
+            feasible(ctx.context_id in Q43, 'real S2C-first requires the Q43/P11 or Q43/P12 catalogue')
+            require(self.real_k in (12, 17) and self.recovery == 32, 'invalid real S2C-first approximation')
+        else:
+            feasible(ctx.context_id == Q34, 'S2C-first requires the Q34/P9 full-slot catalogue')
+            require(self.recovery in (128, 512), 'invalid S2C-first gain')
+        require(lift and lift.weight == 32, 'invalid S2C-first lift')
         lift.check(ctx)
-        feasible(type(target) is int and 1 <= target <= EXIT, 'S2C-first target exceeds Q14')
+        feasible(type(target) is int and 1 <= target <= self.exit_level, 'S2C-first target exceeds output level')
         feasible(port.get('keyset') == 'ks0' and port.get('ncomp') == 2 and port['ctx'] == 'ctx0' and
                  (port.get('level') == ENTRY if port['kind'] == 'fhe.ct' else
                   port['domain'] == 'ntt' and tuple(port['basis']) == ctx.basis_at_level[ENTRY]),
@@ -123,6 +156,7 @@ class S2CFirst:
         block = fn.regions[0].blocks.append(ct_type(level=ENTRY, scale=port['scale']))
         plan = _Plan(ctx, profile, DEFAULT_CUSTOM_CALLS, {})
         literals = {}
+        drops = REAL_DROPS if self.real_projection else DROPS
 
         def pt(x, z, scale, op='mul_plain'):
             if scale == 1.:
@@ -184,22 +218,26 @@ class S2CFirst:
             # addition before the common real rescales is bit-exact.
             powers = {1: plan.emit('add', [x, x])}
             for j in range(4):
-                powers[2 << j] = add_constant(square(powers[1 << j], DROPS[j]), -2.)
+                powers[2 << j] = add_constant(square(powers[1 << j], drops[j]), -2.)
 
             def tree(a):
                 m = len(a)//2
                 if m == 1:
-                    return add_constant(reduce_product(pt(x, a[1], info(x.type)['scale']), DROPS[0]), a[0])
+                    return add_constant(reduce_product(pt(x, a[1], info(x.type)['scale']), drops[0]), a[0])
                 lo, hi = list(a[:m]), list(a[m:])
                 for i in range(1, m):
                     lo[i] -= hi[-i]
                 hi[0] *= .5
                 left = pt(tree(lo), 1., info(powers[m].type)['scale'])
-                right = plan.emit('relin', [plan.emit('mul', [tree(hi), powers[m]])])
-                return reduce_product(plan.emit('add', [left, right]), DROPS[m.bit_length()-1])
+                # A padded zero branch contributes no product or switch. Keep the
+                # low branch's actual unit multiplication and common rescale.
+                if any(hi):
+                    right = plan.emit('relin', [plan.emit('mul', [tree(hi), powers[m]])])
+                    left = plan.emit('add', [left, right])
+                return reduce_product(left, drops[m.bit_length()-1])
 
-            y = tree(_series(self.k, self.recovery))
-            for count in DROPS[5:]:
+            y = tree(_series(self.k, self.recovery, self.degree))
+            for count in drops[5:]:
                 y = square(y, count)
             return plan.emit('sub', [y, plan.emit('conjugate', [y])])
 
@@ -219,17 +257,20 @@ class S2CFirst:
             gain = low_scale/(bottom*2*self.k*SLOTS)
             x = layer(top, 1024, True, 1., 2.**67)
             x = layer(x, 32, True, 2.**-6, 2.**80)
-            x = layer(x, 1, True, gain*64, _angle_scale(ctx))
+            x = layer(x, 1, True, gain*64, _angle_scale(ctx, drops, self.exit_level))
             conj = plan.emit('conjugate', [x])
             re = periodic(plan.emit('add', [x, conj]))
-            im = periodic(pt(plan.emit('sub', [x, conj]), -1j, 1.))
-            y = plan.emit('add', [pt(re, -1j, 1.), im])
-            # The rounded square-root ladder alone does not land on exactly
-            # 2^50. Reserve Q15 for an actual encoded unit and a final drop.
-            scale = ctx.divisor(EXIT+1)*2.**50/info(y.type)['scale']
-            y = plan.emit('rescale_next', [pt(y, 1., scale)])
+            if self.real_projection:
+                # Re(x) is the requested ideal function. The final -i also
+                # pays for the exact Q25 -> Q24 scale closure.
+                y, unit = re, -1j
+            else:
+                im = periodic(pt(plan.emit('sub', [x, conj]), -1j, 1.))
+                y, unit = plan.emit('add', [pt(re, -1j, 1.), im]), 1.
+            scale = ctx.divisor(self.exit_level+1)*self.output_scale/info(y.type)['scale']
+            y = plan.emit('rescale_next', [pt(y, unit, scale)])
             end = info(y.type)
-            require(end['level'] == EXIT and end['scale'] == 2.**50,
+            require(end['level'] == self.exit_level and end['scale'] == self.output_scale,
                     'unexpected S2C-first output scale or level')
             result = plan.to_level(y, target)
             ir.Operation.create('func.return', operands=[low, result])
