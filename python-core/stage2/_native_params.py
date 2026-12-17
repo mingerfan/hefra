@@ -166,9 +166,38 @@ def _rank_layout(record, ranks, row_bytes):
     return slices, end
 
 
+@dataclass(frozen=True)
+class _NarrowPT:
+    """Replayable u64 source, not a cached array. Never reduce bad residues."""
+    path: Path
+    digest: str
+    basis: tuple
+    n: int
+
+    def read(self):
+        import numpy as np
+        h = sha256()
+        out = np.empty((len(self.basis), self.n), dtype='<u4')
+        with self.path.open('rb') as src:
+            for q, row in zip(self.basis, out, strict=True):
+                data = src.read(8*self.n)
+                if len(data) != 8*self.n:
+                    raise ValueError('pt_ref: truncated u64 source')
+                h.update(data)
+                words = np.frombuffer(data, dtype='<u8')
+                if words.max() >= q:
+                    raise ValueError('pt_ref: noncanonical u64 residue')
+                row[:] = words
+            if src.read(1) or h.hexdigest() != self.digest:
+                raise ValueError('pt_ref: immutable u64 source length or digest mismatch')
+        return out.tobytes()
+
+
 def _verified_bytes(record, source):
     size = record['byte_length']
-    if isinstance(source, Path):
+    if isinstance(source, _NarrowPT):
+        data = source.read()
+    elif isinstance(source, Path):
         with source.open('rb') as f:
             data = f.read(size + 1)
     else:
@@ -257,6 +286,8 @@ class ParamPlanner:
         self.parameters = []
         self._indices = {}
         self._sources = {}
+        self._narrowed = {}
+        self._slab_tmp = None
         self._encodes = {}
 
     def _add(self, scope, key, size, descriptor, source=None, evk=None):
@@ -311,9 +342,18 @@ class ParamPlanner:
         row_bytes = self.ctx.N * self.word_bytes
         if op.name == 'rns.pt_ref':
             key, length, path = self._reference(op, 'pt')
-            if length != len(basis) * row_bytes:
+            size = len(basis) * row_bytes
+            descriptor = self._encoding(ty['scale']) | self._rns(basis)
+            if self.word_bytes == 4 and length == 2*size:
+                if not basis or max(basis) >= 1 << 32:
+                    raise ValueError('pt_ref: basis is not representable in u32')
+                source = _NarrowPT(path, key, tuple(basis), self.ctx.N)
+                if source not in self._narrowed:
+                    self._narrowed[source] = sha256(source.read()).hexdigest()
+                return self._add('pt', self._narrowed[source], size, descriptor, source)
+            if length != size:
                 raise ValueError('pt_ref byte length does not match the selected residue format')
-            return self._add('pt', key, length, self._encoding(ty['scale']) | self._rns(basis), path)
+            return self._add('pt', key, length, descriptor, path)
 
         name = op.attributes['key_name'].value
         require(name in self._evk_storage, f'{name}: missing EVK reference in Stage 1 manifest')
@@ -498,7 +538,20 @@ class ParamPlanner:
             else:
                 ordinal = indices[ident] = len(parameters)
                 parameters.append(rec)
-                if source is not None:
+                if source is not None and self._narrowed:
+                    # Do not retain the full multi-GiB converted catalogue.
+                    # The final typed PT or rank-grouped slab already has its
+                    # target digest. Planning without a store needs no bytes.
+                    if self._directory is not None:
+                        if self._slab_tmp is None:
+                            # Keep the spool on the destination filesystem so
+                            # even a small tmpfs can compile a large library.
+                            self._directory.mkdir(parents=True, exist_ok=True)
+                            self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
+                        tmp = ContentStore(Path(self._slab_tmp.name))
+                        tmp.put(BytesIO(source), expected_sha256=rec['key'], expected_size=rec['byte_length'])
+                        sources[ordinal] = tmp.path(rec['key'])
+                elif source is not None:
                     sources[ordinal] = source
             for i in items:
                 index_map[i] = ordinal
@@ -527,6 +580,10 @@ class ParamPlanner:
             dest = store.path(key)
             if dest.exists() or dest.is_symlink():
                 store.validate(key, nbytes)
+                if isinstance(source, _NarrowPT) or self._slab_tmp is not None:
+                    _verified_bytes(rec, dest)
+            elif isinstance(source, _NarrowPT):
+                store.put(BytesIO(_verified_bytes(rec, source)), expected_sha256=key, expected_size=nbytes)
             elif isinstance(source, Path):
                 store.directory.mkdir(exist_ok=True)
                 try:
@@ -543,7 +600,12 @@ class ParamPlanner:
                 store.validate(key, nbytes)
             else:
                 store.put(BytesIO(source), expected_sha256=key, expected_size=nbytes)
+            if self._slab_tmp is not None:
+                self._sources[i] = dest
 
+        if self._slab_tmp is not None:
+            self._slab_tmp.cleanup()
+            self._slab_tmp = None
         manifest = dict(version=1, context_id=self.ctx.context_id, word_bytes=self.word_bytes,
                         parameters=[{k: v for k, v in p.items() if k != '_layouts'} for p in self.parameters])
         with tempfile.NamedTemporaryFile(dir=self._directory, prefix='.manifest-', delete=False) as f:

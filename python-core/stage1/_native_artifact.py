@@ -19,7 +19,7 @@ import tempfile
 
 from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
-from ._native_bootstrap import BOOTSTRAP_RECIPES
+from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPE
 from ._native_bootstrap_plan import PLAN_BINDING
 from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
 from ._native_contracts import CustomContract, logical_data, logical_id
@@ -133,7 +133,12 @@ def _check_metadata(m):
                 'invalid recipe fingerprint')
     status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
     if any(r['recipe_id'] in BOOTSTRAP_RECIPES for r in m['recipes']):
-        require(ctx.security_profile == 'test-only-ternary' and status == conditional == 'Unknown',
+        wide = any(r['recipe_id'] == S2C_RECIPE for r in m['recipes'])
+        if wide:
+            require('bootstrap' in m and all(r['recipe_id'] == S2C_RECIPE for r in m['recipes']
+                                            if r['recipe_id'] in BOOTSTRAP_RECIPES), 'missing S2C-first plan')
+        require(ctx.security_profile == ('128-bit-ternary' if wide else 'test-only-ternary') and
+                status == conditional == 'Unknown',
                 'experimental bootstrap cannot certify accuracy or deployment security')
     require(status in ('Unknown', 'Verified') and conditional in ('Unknown', 'Verified')
             and (diag is None) == (status == 'Verified') and (diag is None or type(diag) is str and
@@ -247,6 +252,64 @@ def _bootstrap_record(fn, plans):
     return dict(plans=plans, expansion_sha256=_sha(asm.encode()))
 
 
+def _s2c_boundary(ops, ports, end, first, low, prefix, ctx, prefix_gain):
+    # The compiler materializes all public PT refs just before the two-sided
+    # body. Recover the prefix from the real lift, not a user-supplied offset.
+    start = first
+    while start > end and ops[start-1].name != 'rns.pt_ref':
+        start -= 1
+    require(end < start < first and ops[start].name == 'rns.ct_unpack' and
+            ops[first-1].name == 'rns.ct_pack' and ops[first-1].result == low,
+            'missing S2C-first transform')
+    # Only the controlled PT refs actually used by the template belong
+    # to it; an unrelated outer pt_ref may immediately precede these.
+    refs = set()
+    i = start
+    while i > end and ops[i-1].name == 'rns.pt_ref':
+        i -= 1
+        refs.add(ops[i].result)
+    require([use.owner for use in low.uses] == [ops[first]], 'S2C-first bottom ciphertext escaped')
+    segment = ops[start:first]
+    packs = [op for op in segment if op.name == 'rns.ct_pack']
+    require(type(prefix) is int and len(packs) == prefix and not any(op.name == 'rns.drop_limbs' for op in segment),
+            'invalid S2C-first prefix schedule')
+    drops = [op for op in segment if op.name in ('rns.rescale_last', 'rns.rescale_basis')]
+    require([len(ports[op.result]['basis']) for op in drops] == [5, 5, 4, 4, 2, 2],
+            'S2C-first requires three real paired component rescales')
+    source = ops[start].operands[0]
+    scale = info(source.type)['scale']
+    targets = (2.**49, 2.**60, math.prod(ctx.basis_at_level[0])/prefix_gain)
+    for level, target, left, right in zip((3, 2, 1), targets, drops[::2], drops[1::2], strict=True):
+        divisor = ctx.divisor(level)
+        scale = scale * (divisor * target / scale) / divisor
+        pair = [left.result, right.result]
+        require(any(ports[op.result]['scale_bits'] == scale_bits(scale) and
+                    all(v.owner.operation.name == 'rns.ntt' for v in op.operands) and
+                    [v.owner.operands[0] for v in op.operands] == pair for op in packs),
+                'S2C-first phase scale mismatch')
+    return source, segment, refs
+
+
+def _closed_half(segment, src, refs, ctx):
+    live = {src, *refs}
+    region = set(segment)
+    for op in segment:
+        require(op.name not in ('rns.opaque_call', 'rns.pt_ref', 'rns.raw_ref', 'rns.encode_ckks') and
+                all(x in live for x in op.operands), 'S2C-first bypassed lift boundary')
+        if op.name == 'rns.pt_unpack':
+            pt = op.operands[0]
+            require(pt in refs, 'unexpected S2C-first plaintext')
+            attrs = pt.owner.attributes
+            require(unpack(attrs['pt_id']) == 'planner_pt_'+unpack(attrs['sha256']) and
+                    unpack(attrs['byte_len']) == 8*ctx.N*len(info(pt.type)['basis']),
+                    'invalid S2C-first plaintext binding')
+        live.update(op.results)
+        if op != segment[-1]:
+            require(all(use.owner in region for v in op.results for use in v.uses), 'S2C-first intermediate escaped')
+    require(segment[-1].name == 'rns.ct_pack' and any(use.owner in region for use in src.uses),
+            'S2C-first half is disconnected')
+
+
 def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     lifts = [i for i, op in enumerate(ops) if op.name == 'rns.mod_raise']
     if lifts:
@@ -267,7 +330,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     for i, (plan, recipe) in enumerate(zip(plans, recipes, strict=True)):
         require(_fields(plan, ('site_id', 'proposal', 'context_id', 'keyset', 'target_level', 'input_scale_bits',
                                'schedule', 'key_requirements', 'strategy_sha256', 'constants_sha256',
-                               'decomposition_sha256')) and plan['context_id'] == ctx.context_id and
+                               'decomposition_sha256'), ('pre_steps',)) and plan['context_id'] == ctx.context_id and
                 _digest(plan['constants_sha256']) and _digest(plan['decomposition_sha256']) and
                 logical_id(plan['site_id']) and plan['site_id'] not in seen and
                 _same(plan['proposal'], plans[0]['proposal']), 'invalid bootstrap plan')
@@ -275,6 +338,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         p = BootstrapProposal(**plan['proposal'])
         check_strategy(p.strategy, allow_research)
         contract = p.contract(ctx)
+        require(('pre_steps' in plan) == contract.pre_transform, 'unexpected bootstrap pre-transform')
         expected = contract.profile.fingerprint()
         require(plan['strategy_sha256'] == contract.fingerprint(recipe) and
                 all(expected[k] == recipe[k] for k in expected if k != 'coefficients_sha256'),
@@ -296,11 +360,18 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             require(first >= end and lift == contract.lift, 'bootstrap SSE contract mismatch')
             scopes[enter] = scopes[leave] = plan['site_id']
             src, pack = ops[first].operands[0], ops[finish-1]
+        prefix = []
+        lifted_bits = ports[src]['scale_bits']
+        if contract.pre_transform:
+            src, prefix, refs = _s2c_boundary(ops, ports, end, first, src, plan['pre_steps'], ctx,
+                                              contract.profile.recovery)
+            _closed_half(prefix, src, refs, ctx)
+            require(_same(expected, recipe), 'S2C-first coefficient fingerprint mismatch')
         t = info(src.type)
         contract.profile.check(ctx, t, plan['target_level'], contract.lift)
         require(t['keyset'] == plan['keyset'] and scale_bits(t['scale']) == plan['input_scale_bits'],
                 'bootstrap plan input mismatch')
-        if p.input_level:
+        if p.input_level and not contract.pre_transform:
             require(isinstance(src, ir.OpResult) and src.owner.operation.name == 'rns.ct_pack',
                     'missing bootstrap pre-raise projection')
             origin = None
@@ -320,12 +391,11 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             port = ports[v]
             require(port['keyset'] == plan['keyset'], 'bootstrap changed keyset')
             return levels.index(tuple(port['basis'])), port['scale_bits'], port['ncomp']
-        require(state(pack.result) == (len(levels)-1, plan['input_scale_bits'], 2), 'bootstrap raised type mismatch')
+        require(state(pack.result) == (len(levels)-1, lifted_bits, 2), 'bootstrap raised type mismatch')
         end = finish
         schedule, keys = [], []
-        while end < len(ops) and len(schedule) < len(plan['schedule']):
-            op = ops[end]
-            end += 1
+
+        def collect(op):
             if op.name == 'rns.ct_pack':
                 schedule.append(state(op.result))
             elif op.name == 'rns.key_switch_inner':
@@ -335,6 +405,27 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
                 require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
                 work, _ = _split(key['basis'], ctx)
                 keys.append((key['evk_kind'], key['galois_elt'], levels.index(work)))
+
+        for op in prefix:
+            collect(op)
+        while end < len(ops) and len(schedule) < len(plan['schedule']):
+            collect(ops[end])
+            end += 1
+        if contract.pre_transform:
+            require(end > finish and ops[end-1].name == 'rns.ct_pack', 'missing S2C-first suffix')
+            suffix = ops[finish:end]
+            _closed_half(suffix, pack.result, refs, ctx)
+            region = set(suffix)
+            require(all(use.owner in region for use in pack.result.uses), 'S2C-first lifted ciphertext escaped')
+            drops = [len(ports[op.result]['basis']) for op in suffix
+                     if op.name in ('rns.rescale_last', 'rns.rescale_basis')]
+            projections = [op for op in suffix if op.name == 'rns.drop_limbs']
+            require(drops[:6] == [33, 33, 32, 32, 30, 30] and drops[-2:] == [14, 14] and
+                    len(projections) == (0 if plan['target_level'] == 11 else 2) and
+                    all(len(ports[op.operands[0]]['basis']) == 14 for op in projections),
+                    'invalid S2C-first inverse transform or final drop')
+            require(info(ops[end-1].result.type)['scale'] == 2.**50,
+                    'S2C-first output scale mismatch')
         require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')

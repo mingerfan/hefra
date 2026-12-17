@@ -138,7 +138,8 @@ def _expand(template, inputs, results, keys):
     return outputs
 
 
-def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_profile=None, profile=None, raw_sources=None):
+def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_profile=None, profile=None,
+                     raw_sources=None, staged=None):
     """Inline private calls, append Route B EVKs, and replay Gate 1B."""
     with module.context, ir.Location.unknown():
         module.operation.verify()
@@ -161,7 +162,7 @@ def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_pr
                 symbol = ir.FlatSymbolRefAttr(op.attributes['callee']).value
                 _, call = declarations[symbol]
                 if isinstance(call, BootstrapSite):
-                    call.inline(op, context, profile, raw_sources, keyswitches)
+                    call.inline(op, context, profile, raw_sources, keyswitches, staged)
                     expanded.append(call.profile.fingerprint())
                     continue
             else:

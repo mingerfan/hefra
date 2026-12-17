@@ -42,7 +42,7 @@ def _run(module, pipeline):
 
 
 def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
-                       bootstrap_profile=None, profile=Profile(), raw_sources=None, keyswitches=None):
+                       bootstrap_profile=None, profile=Profile(), raw_sources=None, keyswitches=None, staged=None):
     """Convert frozen native FHE ports, then instantiate any checked RNS templates."""
     with module.context:
         attrs = module.operation.attributes
@@ -67,7 +67,7 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
         _run(module, 'hefra-convert-fhe-to-rns')
         keyswitches.converted(module)
         return finish_templates(module, context, custom_calls, keyswitches=keyswitches, bootstrap_profile=bootstrap_profile,
-                                profile=profile, raw_sources=raw_sources)
+                                profile=profile, raw_sources=raw_sources, staged=staged)
 
 
 def _publish(artifact, root, allow_research, hit):
@@ -297,7 +297,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes,
                                                   bootstrap_profile=bindings, keyswitches=switches)
             convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
-                               bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches)
+                               bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches,
+                               staged=store)
             try:
                 result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
                                                    raw_sources=raw, staged=store, input_names=names, input_records=records,

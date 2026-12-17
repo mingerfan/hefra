@@ -35,7 +35,7 @@ def input_origins(block):
     return calls
 
 
-def _inspect(module, ctx):
+def _inspect(module, ctx, split=False):
     """Separate ideal semantics from the exact (rounding-sensitive) schedule.
 
     Label each value by (expression, pending cyclic shift). Sharing and
@@ -45,7 +45,7 @@ def _inspect(module, ctx):
     labels = {v: (digest(['arg', i, str(v.type)]), 0) for i, v in enumerate(b.arguments)}
     schedule, keys = [], []
     *ops, ret = [v.operation for v in b.operations]
-    require(ret.name == 'func.return' and not ret.attributes and len(ret.operands) == 1,
+    require(ret.name == 'func.return' and not ret.attributes and len(ret.operands) == (2 if split else 1),
             'invalid bootstrap terminator')
     allowed = {'add', 'sub', 'square', 'mul', 'mul_plain', 'add_plain', 'rescale_next', 'mod_drop',
                'relin', 'rotate', 'conjugate'}
@@ -66,14 +66,35 @@ def _inspect(module, ctx):
             labels[op.result] = digest([k, args, str(op.result.type)]), 0
         if key := primitive(op, ctx):
             keys.append((*key, t['level']))
-    require(ops and all(list(v.uses) for v in b.arguments) and ret.operands[0] == ops[-1].result,
+    require(ops and all(list(v.uses) for v in b.arguments) and ret.operands[-1] == ops[-1].result,
             'incomplete bootstrap decomposition')
-    return labels[ret.operands[0]], tuple(schedule), tuple(keys)
+    ideal = labels[ret.operands[-1]]
+    if split:
+        low, final = ret.operands
+        args = [v for v in b.arguments if info(v.type)['kind'] == 'fhe.ct']
+        require(len(args) == 2 and isinstance(low, ir.OpResult), 'invalid pre-raise signature')
+        boundary = ops.index(low.owner.operation)+1
+        # Neither half may read the other CT argument or bypass the lift.
+        for segment, source in ((ops[:boundary], args[0]), (ops[boundary:], args[1])):
+            values = {source}
+            for op in segment:
+                require(all(v in values or info(v.type)['kind'] == 'fhe.pt' for v in op.operands),
+                        'bootstrap crossed the lift boundary')
+                values.add(op.result)
+        require(0 < boundary < len(ops), 'missing bootstrap half')
+        ideal = (labels[low], labels[final], boundary)
+    return ideal, tuple(schedule), tuple(keys)
 
 
 def _constants(literals):
     h = sha256()
     for row in literals:
+        if isinstance(row, bytes):  # immutable little-endian complex128 diagonal
+            h.update(struct.pack('<Q', len(row)//16))
+            h.update(row)
+            continue
+        if isinstance(row, (float, complex)):
+            row = (row,)
         h.update(struct.pack('<Q', len(row)))
         for v in row:
             h.update(struct.pack('<dd', v.real, v.imag))
@@ -99,16 +120,19 @@ class BootstrapPlan:
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
         port = info(x.type)
         internal = contract.internal_profile(numeric)
-        module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
+        if contract.pre_transform:
+            module, literals = contract.profile.build(ctx, internal, port, target, contract.lift)
+        else:
+            module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
         signature = dict(module.body.operations[0].attributes.items())
-        ideal = _inspect(module, ctx)[0]
+        ideal = _inspect(module, ctx, contract.pre_transform)[0]
         contract.rewrite(module)
         require(set(module.operation.attributes) == {'fhe.crypto_context'} and
                 module.operation.attributes['fhe.crypto_context'] == crypto_attr(ctx) and
                 len(module.body.operations) == 1 and module.body.operations[0].operation.name == 'func.func' and
                 dict(module.body.operations[0].attributes.items()) == signature and
                 len(module.body.operations[0].regions[0].blocks) == 1, 'bootstrap strategy changed signature or context')
-        actual, schedule, keys = _inspect(module, ctx)
+        actual, schedule, keys = _inspect(module, ctx, contract.pre_transform)
         require(actual == ideal, 'bootstrap strategy changed the ideal template expression')
         snapshot = BytesIO()
         module.operation.write_bytecode(snapshot)
@@ -122,13 +146,18 @@ class BootstrapPlan:
                 scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
         module = ir.Module.parse(self.body)
         _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
-        require(_inspect(module, ctx) == (self.ideal, self.schedule, self.keys) and
+        require(_inspect(module, ctx, self.contract.pre_transform) == (self.ideal, self.schedule, self.keys) and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
         return module, self.literals
 
+    @property
+    def pre_steps(self):
+        return self.ideal[2] if self.contract.pre_transform else 0
+
     def manifest(self):
         p = self.contract.proposal
-        return dict(site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
+        prefix = dict(pre_steps=self.pre_steps) if self.pre_steps else {}
+        return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
                     context_id=self.context_id, keyset=self.keyset,
                     input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=self.schedule,
                     key_requirements=self.keys, constants_sha256=self.constants_sha256,
@@ -162,7 +191,7 @@ class BootstrapTrial:
         c = self.contract
         level = c.proposal.input_level
         feasible(info(x.type)['level'] == level, f'bootstrap requires a two-component level {level} ciphertext')
-        if level:
+        if level and not c.pre_transform:
             feasible(builder.subset(level, 0), 'bootstrap pre-raise projection is not a subset')
             x = builder.emit('mod_drop', [x], target_level=0)
         if requested is None:

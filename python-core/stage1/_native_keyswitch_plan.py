@@ -114,8 +114,15 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
         count += 1
         return count-1
 
-    def walk(block, scope=None):
+    def walk(block, scope=None, *, pre=None, incoming=None):
         values = {}
+
+        def sparse(lift, symbol, source):
+            fresh()  # switched Q2 CT
+            raised = fresh()
+            first = len(requests)
+            requests.extend(lift.requests(ctx, symbol, first, source, raised))
+            inner.extend((first, first+1))
 
         def define(v):
             if (info(v.type) or {}).get('kind') == 'fhe.ct':
@@ -128,9 +135,17 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                                                  ctx.basis_at_level[t['level']], scope, contract, port))
             return site
 
-        for v in block.arguments:
-            define(v)
-        for view in block.operations:
+        if pre:
+            x, top = (v for v in block.arguments if info(v.type)['kind'] == 'fhe.ct')
+            values[x] = incoming
+        else:
+            for v in block.arguments:
+                define(v)
+        for index, view in enumerate(block.operations):
+            if pre and index == pre.pre_steps:
+                low = block.operations[-1].operands[0]
+                sparse(pre.contract.lift, scope, values[low])
+                define(top)  # exit CT, after both cross-key sites
             op = view.operation
             key = primitive(op, ctx)
             if key:
@@ -143,15 +158,14 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                         lift = call.plan.contract.lift
                         if lift:
                             require(info(op.operands[0].type)['keyset'] == 'ks0', 'SSE requires main keyset ks0')
-                            fresh()  # switched Q2 CT; the body argument will number the exit CT
-                            raised = fresh()
-                            first = len(requests)
-                            requests.extend(lift.requests(ctx, symbol, first, values[op.operands[0]], raised))
-                            inner.extend((first, first+1))
+                            if not call.plan.pre_steps:
+                                sparse(lift, symbol, values[op.operands[0]])
                         body = ir.Module.parse(call.plan.body)
                     else:  # Low-level profile API without a frozen strategy.
                         body, _ = call.body(ctx, profile, info(op.operands[0].type))
-                    values[op.result] = walk(body.body.operations[0].regions[0].blocks[0], symbol)
+                    prefix = call.plan if call.plan and call.plan.pre_steps else None
+                    values[op.result] = walk(body.body.operations[0].regions[0].blocks[0], symbol,
+                                             pre=prefix, incoming=values[op.operands[0]])
                     continue
                 c = call.contract
                 keys = [request(op.operands[e.input_index], e.kind, galois_element(ctx, e.kind, e.step),
@@ -169,7 +183,7 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                         values[v] = ids[i]
                     continue
             elif op.name == 'func.return':
-                return values.get(op.operands[0])
+                return values.get(op.operands[-1] if pre else op.operands[0])
             for v in op.results:
                 define(v)
 

@@ -17,12 +17,13 @@ from ._native_contracts import DEFAULT_CUSTOM_CALLS, _basis_attr
 from ._native_data import feasible, positive, require, scale_from_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_ntt import ntt
+from ._native_s2c_first import RECIPE as S2C_RECIPE, S2CFirst
 from .nonlinear import DEFAULT_RECIPES, digest
 
 
 _DENSE = 'hefra.bootstrap@1:complex_taylor'
 _RADIX2 = 'hefra.bootstrap@1:radix2_taylor'
-BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2))
+BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2, S2C_RECIPE))
 _PROFILE = 'hefra.bootstrap_profile_sha256'
 _TARGET = 'hefra.bootstrap_target'
 _COEFFICIENTS = tuple(1j**k / math.factorial(k) for k in range(11))
@@ -119,7 +120,7 @@ class BootstrapProfile:
 
 @dataclass(frozen=True)
 class BootstrapSite:
-    profile: BootstrapProfile
+    profile: BootstrapProfile | S2CFirst
     target: int
     plan: object = None
 
@@ -166,9 +167,9 @@ class BootstrapSite:
         # not a guessed steady scale or an independent depth/scale simulator.
         module, _ = self.body(ctx, numeric, info(ty) or {})
         block = module.body.operations[0].regions[0].blocks[0]
-        return block.operations[-1].operands[0].type
+        return block.operations[-1].operands[-1].type
 
-    def inline(self, op, ctx, numeric, sources, keyswitches):
+    def inline(self, op, ctx, numeric, sources, keyswitches, staged=None):
         require(sources is not None and len(op.operands) == len(op.results) == 1,
                 'bootstrap lowering requires one ciphertext and a plaintext source table')
         x = op.operands[0]
@@ -178,16 +179,30 @@ class BootstrapSite:
         keyswitches.converted(module)
         block = module.body.operations[0].regions[0].blocks[0]
         *body, ret = [v.operation for v in block.operations]
-        y, = ret.operands
+        y = ret.operands[-1]
         require(y.type == op.result.type, 'bootstrap converted output type mismatch')
         with ir.InsertionPoint(op):
-            top, *pts = block.arguments
+            if self.plan and self.plan.pre_steps:
+                from ._native_s2c_first import bind_constants
+                source, top = (v for v in block.arguments if info(v.type)['kind'] == 'rns.ct')
+                require(source.type == x.type, 'bootstrap pre-transform input mismatch')
+                source.replace_all_uses_with(x)
+                pts = [v for v in block.arguments if info(v.type)['kind'] == 'rns.pt']
+                bind_constants(pts, literals, ctx, staged)
+                x = ret.operands[0]
+                cut = body.index(x.owner.operation)+1
+                for inst in body[:cut]:
+                    inst.move_before(op)
+                body = body[cut:]
+            else:
+                top, *pts = block.arguments
             lift = self.plan and self.plan.contract.lift
             raised = (lift.inline(ctx, keyswitches, self.plan.symbol, x, op) if lift else _lift(x, top.type))
             require(raised.type == top.type, 'bootstrap lift type mismatch')
             top.replace_all_uses_with(raised)
-            for arg, slots in zip(pts, literals, strict=True):
-                arg.replace_all_uses_with(_plaintext(arg.type, slots, ctx, sources))
+            if not (self.plan and self.plan.pre_steps):
+                for arg, slots in zip(pts, literals, strict=True):
+                    arg.replace_all_uses_with(_plaintext(arg.type, slots, ctx, sources))
         ret.erase()
         for inst in body:
             inst.move_before(op)
