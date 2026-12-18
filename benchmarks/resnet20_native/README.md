@@ -1,5 +1,67 @@
 # Q43/32-bit ResNet-20
 
+## B4.7.3 — 单次 Invoke 整网
+
+[整网实测](b473-full-results.md) · [机器可读记录](b473-full-results.json)。`full.py` 把同一套 BSGS map 串成一个 Q25→Q2 函数；独立 CHW 参考不用槽布局。固定权重 seed 20，图像 seed 0/1/2，主秘密 seed 17/23。下列各步在仓库根运行，`HEFRA_NVCC`、`HEFRA_PTXAS` 与下文相同。建议预留 48 GiB 临时盘；若空间紧张，每套密钥验收后可先删除部署包、EVK 和 CPU/CUDA 参数目录，保留小型 JSON、模型 bundle 及输出密文供汇总。部署端不需要秘密，返回的仅是最终密文和性能记录。
+
+```bash
+export HEFRA_JOBS=4 OPENBLAS_NUM_THREADS=1
+uv run --locked --offline hefra --extra-ext benchmarks/resnet20_native --build-only
+w=$(mktemp -d "$PWD/benchmarks/resnet20_native/.b473.XXXXXXXX")
+export TMPDIR="$w"
+full() { uv run --locked --offline python -m benchmarks.resnet20_native.run_full "$1" "$w" "${@:2}"; }
+full stage1
+full audit
+seed=17     # 这一组验收结束后，重复以下步骤改为 23；不必重编 Stage 1
+full prepare --seed "$seed" --workers 3
+if [ "$seed" = 17 ]; then full cpu --seed "$seed"; fi
+for sm in 80 70; do
+  full cuda --seed "$seed" --sm "$sm" --parameter-budget-bytes 12884901888
+done
+full export --seed "$seed" --pack "$w/pack$seed"
+```
+
+`stage1` 保存 `model.s1` 并独立重载；`audit` 在同一策略下重放应用 Gate 1A 和私有模板，核对重载后的每个 CT pack、应用 PT 及实际系数去重。`cpu` 只对该密钥的第一张图产生 Golden。两个 CUDA 目标共用一份已核实的参数库；第二次编译不重复发布权重。`--pack` 也可以指定已有的 `"$w/seed$seed"` 作原地发布；此时严格按 `deploy.txt` 打包（`tar -C "$w/seed$seed" -cf - -T "$w/seed$seed/deploy.txt"`），不发送本地参考或种子准备记录。
+
+将包解在单卡临时目录，按下节的环境、Slurm 分配（本轮 `--time=00:20:00`）或健康 V100 完整 UUID 绑定运行。`sm` 为 80 或 70。另起进程采样，不能用 trace 计时替换常规中位数。加载对应 CUDA 12.2 模块后设置 `CUDA_HOME`（V100 可用 `/usr/local/cuda-12.2`）；若只拿到 host trace，检查 `libcupti.so.12` 的搜索路径并重采。
+
+```bash
+python3 -ISu verify_gpu.py --runtime-lib "$RT" --sm "$sm" --repeat 3 --result normal
+if [ "$seed:$sm" = 17:70 ] || [ "$seed:$sm" = 23:80 ]; then
+  export LD_LIBRARY_PATH="$CUDA_HOME/extras/CUPTI/lib64:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+  HEFRA_TRACE_GPU=1 HEFRA_TRACE_INVOKE=2 HEFRA_TRACE_EVENTS=4194304 HEFRA_TRACE_FILE="$PWD/net.pftrace" \
+    python3 -ISu verify_gpu.py --runtime-lib "$RT" --sm "$sm" --repeat 1 --primary-only --result profile
+fi
+if [ "$seed" = 23 ]; then
+  # 可选：独立进程探测含上下文的显存。只返回本进程的 UUID 和 MiB。
+  nvidia-smi --query-compute-apps=pid,gpu_uuid,used_gpu_memory --format=csv,noheader,nounits --loop-ms=200 > mem.csv &
+  mon=$!
+  python3 -ISu verify_gpu.py --runtime-lib "$RT" --sm "$sm" --repeat 1 --primary-only --result memory &
+  obs=$!
+  wait "$obs"
+  kill "$mon"; wait "$mon" || true
+  awk -F', ' -v pid="$obs" '$1==pid {print $2,$3}' mem.csv > memory/samples.txt
+fi
+```
+
+取回结果后立即清理远端临时目录（实际部署用 `EXIT` 清理钩子）。`normal` 和按需采集的 `profile`、`net.pftrace` 或 `memory` 放入本地对应的 `result` 目录，按同一 SM/秘密执行：
+
+```bash
+result="$w/result$seed-$sm"
+full check --seed "$seed" --result "$result/normal"
+if [ -f "$result/net.pftrace" ]; then
+  uv run --locked --offline python -m benchmarks.resnet20_native.full_trace \
+    "$result/net.pftrace" "$w/seed$seed/sm$sm.hefra" > "$result/phases.json"
+fi
+
+# 两卡 × 两主秘密全部完成后运行一次，重验跨卡、CPU、独立探针的完整末端密文
+uv run --locked --offline python -m benchmarks.resnet20_native.summarize_full "$w" "$w/results.json"
+HEFRA_B473_WORK="$w" HEFRA_TEST_NATIVE=1 uv run --locked --offline --with pytest python -m pytest -q \
+  tests/test_b471_q43_scale_sim.py tests/test_b472_resnet20_segments.py tests/test_b473_resnet20_full.py
+```
+
+`normal/checked.json` 包含复误差、虚部、尾部及两个独立参考；若有 CPU Golden 则还会逐余数核对主图。归档小报告后删除 `$w` 和临时 trace。`HEFRA_B473_WORK="$w"` 可启用测试中的整网工件重验。不设该变量时仍测试完整 DSL 拓扑、全图逐层明文及真实 Q2 头的 Stage 1 编译重载。
+
 ## B4.7.2 — 原生分段与单块
 
 [测量与容量账](b472-segment-results.md) · [逐次记录](b472-segment-results.json)。`packing.py` 生成共用的 BSGS 掩码；`segments.py` 负责原生 DSL、RN64 端口和独立 CHW 对照；`RealRefresh.cpp` 只向 L0 提议固定的实支刷新。没有其他 benchmark 的扩展依赖。`run.py` 不传参数时执行 A 段 CPU 双宽回归。独立测试密钥和合成权重仅用于实验。
