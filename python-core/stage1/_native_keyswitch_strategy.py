@@ -97,7 +97,7 @@ def check_site(strategy, req, pair, fixed):
     default = (len(fixed.ordered_P), 0)
     if req.kind == 'cross':
         require(pair == ((2, 2) if req.source_keyset == 'ks0' else default), 'invalid pinned SSE scheme')
-    elif strategy == FIXED:
+    elif strategy == FIXED or (req.scope or '').endswith('.c2s0'):
         require(pair == default, 'KeySwitch strategy and selected scheme disagree')
 
 
@@ -107,7 +107,8 @@ def _problem(n, fixed, requests, fixed_only):
     rows, choices, cache = [], [], {}
     for r in requests:
         enter = r.kind == 'cross' and r.source_keyset == 'ks0'
-        key = r.working_basis, fixed_only or r.contract_id is not None or r.kind == 'cross', enter
+        region = (r.scope or '').endswith('.c2s0')
+        key = r.working_basis, fixed_only or region or r.contract_id is not None or r.kind == 'cross', enter
         if key not in cache:
             if enter:
                 opts = _options(variant(fixed, 2, 2), r.working_basis, True)
@@ -120,7 +121,8 @@ def _problem(n, fixed, requests, fixed_only):
         name = f'{r.source_keyset}.cross.{r.destination_keyset}' if r.kind == 'cross' else fixed.bind(r).evk_id
         rows.append(ir.DictAttr.get(dict(site_id=attr(r.site_id), source_value_id=attr(r.source_value_id),
                                          kind=attr(r.kind), key=attr(name),
-                                         q_count=attr(len(r.working_basis)), options=options)))
+                                         q_count=attr(len(r.working_basis)), options=options,
+                                         **({'scope': attr(r.scope)} if region else {}))))
     return ir.DictAttr.get(dict(version=attr(1), N=attr(n), sites=ir.ArrayAttr.get(rows))), choices
 
 

@@ -94,8 +94,8 @@ def _logical_evk(t, kind, step, context):
                 src=src, dst=dst, dir=src+'->'+dst)
 
 
-def _evk(operand, plan, scheme, cache):
-    t = info(operand.type)
+def _evk_fields(port_type, plan, scheme):
+    t = info(port_type)
     fields = plan.lowering(scheme)
     require(t['kind'] == 'rns.ct' and tuple(t['basis']) == fields['active_Q'] and t['keyset'] == fields['keyset'],
             'invalid custom EVK source')
@@ -107,12 +107,18 @@ def _evk(operand, plan, scheme, cache):
     g_field = '' if g is None else f'galois_elt={g}, '
     ty = ir.Type.parse(f'!rns.evk<ctx={ctx}, keyset={ks}, kind={kind}, {g_field}src="{src}", dst="{dst}", '
                        f'basis={bp}, active_digits={active}>')
+    attrs = {'key_name': attr(key), 'kind': attr(kind), 'dir': attr(src+'->'+dst),
+             'basis': bp, 'active_digits': ir.DenseI32ArrayAttr.get(active)}
+    if g is not None:
+        attrs['galois_elt'] = attr(g)
+    return ty, attrs
+
+
+def _evk(operand, plan, scheme, cache):
+    ty, attrs = _evk_fields(operand.type, plan, scheme)
+    key = plan.evk_id
     # Equal EVK types can still denote different digit partitions.
     if (ty, key) not in cache:
-        attrs = {'key_name': attr(key), 'kind': attr(kind), 'dir': attr(src+'->'+dst),
-                 'basis': bp, 'active_digits': ir.DenseI32ArrayAttr.get(active)}
-        if g is not None:
-            attrs['galois_elt'] = attr(g)
         cache[ty, key] = ir.Operation.create('rns.evk_ref', results=[ty], attributes=attrs).result
     return cache[ty, key]
 
