@@ -1,4 +1,37 @@
-# B4.7.1 — Q43/32-bit ResNet-20 离线见证
+# Q43/32-bit ResNet-20
+
+## B4.7.2 — 原生分段与单块
+
+[测量与容量账](b472-segment-results.md) · [逐次记录](b472-segment-results.json)。`packing.py` 生成共用的 BSGS 掩码；`segments.py` 负责原生 DSL、RN64 端口和独立 CHW 对照；`RealRefresh.cpp` 只向 L0 提议固定的实支刷新。没有其他 benchmark 的扩展依赖。`run.py` 不传参数时执行 A 段 CPU 双宽回归。独立测试密钥和合成权重仅用于实验。
+
+在仓库根目录，指定可用的 `HEFRA_NVCC`、`HEFRA_PTXAS`，预留足够临时空间（建议至少 24 GiB，分段传输后及时清理）。不导出 CUDA 可省略 `--export-dir`、`--cache-dir` 和 CUDA 工具链。不要将部署包或缓存纳入版本控制。
+
+```bash
+export HEFRA_JOBS=4
+uv run --locked --offline hefra --build-only
+work=$(mktemp -d "$PWD/benchmarks/resnet20_native/.b472.XXXXXXXX")
+export TMPDIR="$work"
+for case in relu conv down block; do
+  uv run --locked --offline python benchmarks/resnet20_native/run.py "$case" \
+    --save-stage1 "$work/$case.s1" --report-json "$work/$case.json" \
+    --export-dir "$work/$case.pack" --cache-dir "$work/cubins" || break
+done
+uv run --locked --offline python -m benchmarks.resnet20_native.capacity \
+  "$work/block.s1" "$work/capacity.json" --workers 4
+HEFRA_TEST_NATIVE=1 uv run --locked --offline --with pytest python -m pytest -q \
+  tests/test_b471_q43_scale_sim.py tests/test_b472_resnet20_segments.py
+```
+
+`--artifact` 代替 `--save-stage1` 可重载同一实验的可信 `.s1`，仍跑 Gate 1B 并重放应用 Gate 1A。每个 `.pack` 自含两种 SM 的 u32 包、同一组参数、CPU Golden 与标准库验证器。将它送到单卡临时目录，在包内执行下列**对应**命令；`RT` 指向已有 CUDA Runtime DSO。V100 先用 `nvidia-smi` 确认空闲且 volatile/aggregate 未纠正 ECC 均为 0，`UUID` 填完整 `GPU-…`；验证器还会先创建并销毁 CUDA 上下文。A800 先加载 `anaconda3/2023.09 compiler/gcc/12.2.0 nvidia/cuda/12.2`。若共享目录容量不足，可在同一份 Slurm 分配内先解包到节点本地临时目录再执行 Python。每个实验用退出清理钩子删除远端临时目录，保留标准输出 JSON；归档小报告后删除本地 `$work`。
+
+```bash
+srun -p dzagexclu12 -w gpu9 --gres=gpu:1 --time=00:15:00 \
+  env LD_PRELOAD=/public/software/compiler/gcc-12.2.0/lib64/libstdc++.so.6 \
+  python3 -ISu verify_gpu.py --runtime-lib "$RT" --sm 80 --repeat 5
+CUDA_VISIBLE_DEVICES="$UUID" python3 -ISu verify_gpu.py --runtime-lib "$RT" --sm 70 --repeat 5
+```
+
+## B4.7.1 — 离线见证
 
 这是**独立数值与规划实验**，不是编译器、加密推理或性能测试。只用 Python 标准库和 NumPy，运行不加载 Hefra/MLIR、密钥或其他 benchmark。权重生成与 degree-7 预算的 ReLU 系数源自 `benchmarks/resnet20_staged/`；这里改为一次完整槽仿真、两层下采样和 18 次带扰动的实投影。详见[逐边规格、全部素数与 L0 门禁](../../docs/roadmap/boot/B4.7.1-q43-scale-plan.md)。
 
