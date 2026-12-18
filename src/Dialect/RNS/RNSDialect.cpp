@@ -13,8 +13,7 @@ using namespace mlir;
 
 namespace hefra::rns {
 namespace {
-template <typename T>
-FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
+template <typename T> FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   SmallVector<T> ids;
   if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Square, [&] {
         return parser.parseInteger(ids.emplace_back());
@@ -23,8 +22,7 @@ FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   return ids;
 }
 
-template <typename T>
-void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
+template <typename T> void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
   printer << '[';
   llvm::interleaveComma(ids, printer);
   printer << ']';
@@ -160,8 +158,13 @@ LogicalResult EvkType::verify(EmitError err, FlatSymbolRefAttr ctx,
     if (kind == "conj" && *g != -1 &&
         (*g <= 0 || !llvm::isPowerOf2_64(static_cast<uint64_t>(*g) + 1)))
       return err() << "conjugation galois_elt must be -1 or 2N-1";
+  } else if (kind == "cross") {
+    if (g || src.getValue() != keyset.getValue() || dst.getValue().empty() ||
+        src.getValue() == dst.getValue())
+      return err() << "cross requires src equal to keyset, a distinct nonempty "
+                      "dst and no galois_elt";
   } else {
-    return err() << "expected EVK kind relin, rot or conj";
+    return err() << "expected EVK kind relin, rot, conj or cross";
   }
   return success();
 }
@@ -248,6 +251,15 @@ LogicalResult ModUpOp::verify() {
     return failure();
   if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
     return emitOpError("must extend B to B || P in order");
+  return success();
+}
+LogicalResult ModRaiseOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  if (failed(verifyCoeffMap(*this, in, out)))
+    return failure();
+  // Gate 1B also binds the two bases to the artifact's working catalogue.
+  if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
+    return emitOpError("must strictly extend the ordered working basis");
   return success();
 }
 LogicalResult ModDownOp::verify() {
@@ -379,14 +391,21 @@ LogicalResult OpaqueCallOp::verify() {
     return emitOpError(
         "requires a callee and a 64-character lowercase hex contract_sha256");
   if (getOutputs().empty())
-    return emitOpError("expected at least one ciphertext result");
-  auto ct = cast<CtType>(getOutputs().front().getType());
+    return emitOpError("expected at least one encoded result");
+  FlatSymbolRefAttr ctx, keyset;
+  auto commonContext = [&](auto port) {
+    if (!ctx)
+      ctx = port.getCtx();
+    return port.getCtx() == ctx;
+  };
   auto matchesIdentity = [&](Type t) {
     return llvm::TypeSwitch<Type, bool>(t)
         .Case<CtType, EvkType>([&](auto p) {
-          return p.getCtx() == ct.getCtx() && p.getKeyset() == ct.getKeyset();
+          if (!keyset)
+            keyset = p.getKeyset();
+          return commonContext(p) && p.getKeyset() == keyset;
         })
-        .Case<PtType>([&](auto p) { return p.getCtx() == ct.getCtx(); })
+        .Case<PtType>(commonContext)
         .Default(false);
   };
   if (!llvm::all_of(getOperandTypes(), matchesIdentity) ||

@@ -27,18 +27,38 @@ def uint(n, bits):
     return n
 
 
+def slot_size(p, rank=None):
+    """Bytes actually loaded on a rank, or the shared slot capacity required."""
+    layouts = p.get('_layouts')
+    if layouts is None:
+        return p['byte_length']
+    return max(x.size for x in layouts) if rank is None else layouts[rank].size
+
+
+def load_spans(p, rank):
+    return p['_layouts'][rank].spans if '_layouts' in p else ((0, p['byte_length'], 0),)
+
+
 def parameter_entry(p, capacity):
-    """Full-blob descriptor; logical EVK projection metadata stays off-wire."""
+    """Describe the complete source independently of its device projection."""
     size = uint(p['byte_length'], 64)
-    if not 0 < size <= uint(capacity, 64):
+    if not 0 < slot_size(p) <= uint(capacity, 64) or not size:
         raise ValueError('parameter byte_length exceeds slot capacity or is empty')
     desc = dict(p.get('descriptor', {}))
-    if {'byte_length', 'content_id', 'slot_bytes', 'scope', 'spans'}.intersection(desc):
+    if {'byte_length', 'content_id', 'slot_bytes', 'scope', 'spans', 'rank_spans'}.intersection(desc):
         raise ValueError('typed descriptor cannot override parameter identity or load span')
     if 'shape' in desc:
         desc['shape'] = [str(uint(n, 64)) for n in desc['shape']]
-    return dict(desc, scope=p['scope'], content_id=p['key'], byte_length=str(size), slot_bytes=str(capacity),
-                spans=[dict(src_byte_offset='0', dst_byte_offset='0', byte_length=str(size))])
+    def spans(rank):
+        return [dict(src_byte_offset=str(src), dst_byte_offset=str(dst), byte_length=str(n))
+                for src, n, dst in load_spans(p, rank)]
+
+    ranks = len(p.get('_layouts', ()))
+    if ranks > 1:
+        desc['rank_spans'] = [spans(r) for r in range(ranks)]
+    else:
+        desc['spans'] = spans(0)
+    return dict(desc, scope=p['scope'], content_id=p['key'], byte_length=str(size), slot_bytes=str(capacity))
 
 
 def parameter_identity(entry):
@@ -47,7 +67,7 @@ def parameter_identity(entry):
     Use the canonical wire representation (including exact scale bits). The
     ordered catalog supplies compact ordinals; no second digest on the wire.
     """
-    return canonical_json({k: v for k, v in entry.items() if k not in ('slot_bytes', 'spans')})
+    return canonical_json({k: v for k, v in entry.items() if k not in ('slot_bytes', 'spans', 'rank_spans')})
 
 
 def binding_format(entry, residue_format):

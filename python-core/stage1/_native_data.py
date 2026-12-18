@@ -18,6 +18,15 @@ class Stage1Error(ValueError):
     pass
 
 
+class PlanningUnsat(Stage1Error):
+    """A well-formed candidate cannot realize the requested arithmetic."""
+
+
+def feasible(condition, message):
+    if not condition:
+        raise PlanningUnsat('UNSAT: ' + message)
+
+
 class NumericWarning(UserWarning):
     pass
 
@@ -126,7 +135,7 @@ class CryptoContext:
                 if (active := tuple(m for m in digit if m in basis))}
 
     def divisor(self, level):
-        require(type(level) is int and 0 < level < len(self.basis_at_level), 'UNSAT: rescale requires level > 0')
+        feasible(type(level) is int and 0 < level < len(self.basis_at_level), 'rescale requires level > 0')
         src, dst = map(set, (self.basis_at_level[level], self.basis_at_level[level-1]))
         return positive(rn64_div_ints(math.prod(src - dst), math.prod(dst - src)))
 

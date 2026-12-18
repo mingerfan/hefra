@@ -1,9 +1,10 @@
 """Plan physical launches for already-resolved, single-queue HAL dispatches.
 
-plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None) -> CudaPlan
+plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, evks=None, ...) -> CudaPlan
 
 ``kernels`` and ``sites`` are exactly the logical kernel and site lists from
-_native_vm._resolve (before HVM emission). ``fused_names`` optionally maps
+_native_vm._resolve with EVK bindings projected by ``parameter_uses``.
+``evks`` maps KeySwitch site (not kernel) ordinals to compact layouts. ``fused_names`` optionally maps
 logical kernel ordinal -> compiled NVPTX entry name; omit entries that were
 not compiled. ``external_images`` maps each linked external kernel ordinal
 onto its physical CUBIN index. Neither the sites nor their bindings are mutated. CPU
@@ -30,10 +31,11 @@ import re
 
 from . import _hds
 from ._external_cuda import LinkedCudaEntry
-from ._native_geometry import CRT
-from ._native_kernels import _catalog, _crt_indices, _get, _info, _unbox, _unwrap
+from ._native_geometry import CRT, CRT_LIFTS
+from ._native_kernels import _catalog, _crt_indices, _evk_coordinates, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
 from ._native_schedule import pack
+from ._native_wire import slot_size
 
 
 _PERSISTENT = 0xffffffff
@@ -147,8 +149,6 @@ class _Planner:
 
     def length(self, ty):
         info = _info(ty)
-        if info['kind'] == 'rns.evk':
-            return self.row * 2 * len(self.catalog) * len(_get(self.ctx, 'digit_partition'))
         require(info['kind'] in ('rns.ct', 'rns.pt', 'rns.poly'), 'unsupported RNS binding type')
         return self.row * len(self.basis(ty)) * info.get('ncomp', 1)
 
@@ -297,7 +297,7 @@ class _Planner:
         src_qs = self.basis(op.operands[0].type)
         selection = _crt_indices(op, self.ctx)
         radices = tuple(src_qs[i] for i in selection)
-        keep = None if op.name == 'rns.mod_up' else tuple(map(src_qs.index, qs))
+        keep = None if op.name in CRT_LIFTS else tuple(map(src_qs.index, qs))
         self.crt_rows(op.name, src, selection, radices, qs, out, src, keep)
 
     def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None):
@@ -311,7 +311,7 @@ class _Planner:
         self.static('garner', (digit_src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
                     aligns=(w, 4, w, w, w))
         reads = (work, self.mods(qs), self.pairs(qs, radices))
-        if name == 'rns.mod_up':
+        if name in CRT_LIFTS:
             self.static('mod_up', reads, (out,), constants, gy=len(qs))
         else:
             require(len(keep) == len(qs) and all(0 <= i < keep_src[3]//self.row for i in keep),
@@ -320,16 +320,17 @@ class _Planner:
             self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
-    def key_switch(self, op, reads, writes, qs):
-        info = _info(op.operands[-1].type)
-        active = tuple(info['active_digits'])
-        full = tuple(self.catalog.values())
-        require(info['kind'] == 'rns.evk' and len(active) == len(set(active)) == len(reads)-1 and
-                all(0 <= i < len(_get(self.ctx, 'digit_partition')) for i in active), 'invalid projected EVK digits')
-        indices, m, w = self.indices(map(full.index, qs)), self.mods(qs), self.width
-        for pos, (digit, original) in enumerate(zip(reads[:-1], active, strict=True)):
-            self.static('key_switch_inner', (digit, reads[-1], indices, m), writes,
-                        (self.n, len(full), original, int(pos != 0)), aligns=(w, w, 4, w, w, w), gy=len(qs))
+    def key_switch(self, digits, evk, layout, writes, qs):
+        # A key can be shared by many levels. Use the uploaded stride and
+        # local digit positions even for a lower-level invocation.
+        require(layout is not None and digits and len(writes) == 2 and
+                evk[3] == layout.size == 2*self.row*len(layout.basis)*len(layout.digits),
+                'incorrect projected EVK extent')
+        indices, m, w = self.indices(map(layout.basis.index, qs)), self.mods(qs), self.width
+        for pos, (digit, original) in enumerate(digits):
+            self.static('key_switch_inner', (digit, evk, indices, m), writes,
+                        (self.n, len(layout.basis), layout.digits.index(original), int(pos != 0)),
+                        aligns=(w, w, 4, w, w, w), gy=len(qs))
 
     def raw(self, op, raw):
         n, bits = self.n, _info(op.result.type)['scale_bits']
@@ -367,8 +368,6 @@ class _Planner:
             self.ntt(reads[0], out, qs, name == 'rns.intt')
         elif name in CRT:
             self.crt(op, reads[0], out, qs)
-        elif name == 'rns.key_switch_inner':
-            self.key_switch(op, reads, writes, qs)
         elif name == 'rns.encode_ckks':
             mark = self.scratch.end
             coeff = self.raw(op, reads[0]) if route == 'raw' else reads[0]
@@ -469,8 +468,8 @@ class _Planner:
         self.group.extend(rest)
         groups[-1] = groups[-1][:-1]
 
-    def logical_ports(self, entry, bindings):
-        """Validate original whole-SSA bindings, before any physical projection."""
+    def logical_ports(self, entry, bindings, evk=None):
+        """Validate whole SSA bindings, including any single-rank EVK projection."""
         impl, inputs, outputs, logical_workspace, _ = entry
         op, route = _unwrap(impl)
         count = len(inputs) + len(outputs)
@@ -482,6 +481,14 @@ class _Planner:
         for i, (span, ty) in enumerate(zip(ports, (*inputs, *outputs), strict=True)):
             if i == 0 and op.name == 'rns.encode_ckks':
                 fmt, size = (_I64, 8*self.n) if route == 'coeff' else (_F64, 8*ty.shape[0])
+            elif i == len(inputs)-1 and op.name == 'rns.key_switch_inner':
+                # Ranked analysis still sees the logical file extent. After
+                # projection, each physical launch checks its own rank view.
+                if evk is None:
+                    basis, digits = _evk_coordinates(op, self.ctx, self.catalog)
+                    fmt, size = self.fmt, 2 * self.row * len(basis) * len(digits)
+                else:
+                    fmt, size = self.fmt, evk.size
             elif i == 0 and op.name == 'rns.mod_reduce':
                 fmt, size = _RAW, prod(ty.shape)*(ty.element_type.width//8)
             else:
@@ -515,15 +522,21 @@ class _Planner:
         self._append_launch(image, entry.entry, grid, block, shared, ports[:1], ports[1:], entry.constants,
                             entry.contract['binding_min_align'], False)
 
-    def site(self, entry, bindings, fused):
-        op, route, reads, writes = self.logical_ports(entry, bindings)
+    def site(self, entry, bindings, fused, evk):
+        op, route, reads, writes = self.logical_ports(entry, bindings, evk)
         self.group = []
         self.scratch.end = 0  # single queue: previous site and its scratch are dead
         if op.name == 'flow.executable':
             self.flow(op, entry[1], entry[2], reads, writes, fused)
         else:
             require(fused is None, 'NVPTX selection must reference a flow.executable')
-            self.primitive(op, route, reads, writes)
+            if op.name == 'rns.key_switch_inner':
+                active = _info(op.operands[-1].type)['active_digits']
+                require(len(set(active)) == len(active), 'invalid projected EVK digits')
+                self.key_switch(list(zip(reads[:-1], active, strict=True)), reads[-1], evk, writes,
+                                self.basis(op.results[0].type))
+            else:
+                self.primitive(op, route, reads, writes)
         require(self.group, 'empty CUDA site expansion')
 
 
@@ -547,7 +560,7 @@ def slot_schedule(readers, parameters, limit):
                     victim = min((v for v in resident if v not in needed), key=touched.__getitem__)
                     slot = resident.pop(victim)
                 resident[p] = slot
-                caps[slot] = max(caps[slot], parameters[p]['byte_length'])
+                caps[slot] = max(caps[slot], slot_size(parameters[p]))
                 schedule.append(('load', p, slot))
             touched[p] = i
         mappings.append({p: resident[p] for p in needed})
@@ -556,7 +569,7 @@ def slot_schedule(readers, parameters, limit):
 
 
 def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3=False, external_images=None,
-                    host_boundaries=False):
+                    host_boundaries=False, evks=None):
     """See the module docstring for the logical input and physical launch ABI."""
     planner = _Planner(context, word_bytes, v3=v3)
     fused = {} if fused_names is None else dict(fused_names)
@@ -573,7 +586,7 @@ def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3
         if i in external:
             planner.external_site(kernels[i], bindings, external[i], grid, block, shared)
         else:
-            planner.site(kernels[i], bindings, fused.get(i))
+            planner.site(kernels[i], bindings, fused.get(i), (evks or {}).get(len(groups)))
             # Logical device sites need not be adjacent in a mixed host/device program.
             if not host_boundaries:
                 planner.fuse_down_add(groups)

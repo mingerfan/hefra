@@ -13,7 +13,7 @@
 | 字段 | 规范定义 |
 | :--- | :--- |
 | `scheme` / `ring` | `CKKS`，环 $\mathbb{Z}[X]/(X^N+1)$，$N = 2^k$，物理满槽数 $S = N/2$ |
-| `working_prime_universe` / `ordered_P` | 互异奇素数有序列表（带稳定 prime ID），均满足 $m \equiv 1 \pmod{2N}$。v0 支持 **64-bit 单素数目录（$m < 2^{60}$）** 与 **GPU 32-bit 路线 B 双素数目录**（素数实值逐个审定，不凭“约 30-bit”口头放行）；物理存储格式（`canonical_u32_le / canonical_u64_le`）由 Stage 2 表示与 Plan 决定，不混入数学上下文 |
+| `working_prime_universe` / `ordered_P` | 互异奇素数有序列表（带稳定 prime ID），均满足 $m \equiv 1 \pmod{2N}$。v0 支持 **64-bit 单素数目录（$m < 2^{60}$）** 与 **GPU 32-bit 路线 B 双素数目录**（$m < 2^{32}$，含辅助基；约 30 位是常用参数而非硬上限）；物理存储格式（`canonical_u32_le / canonical_u64_le`）由 Stage 2 表示与 Plan 决定，不混入数学上下文 |
 | `basis_at_level` | 有限有序表 $[B_0, B_1, \dots, B_L]$（每项 $B_\ell \subseteq B_*$），定义每个逻辑层对应的有序素数基与相邻层重缩放跃迁（记丢弃基 $D_\ell = B_\ell \setminus B_{\ell-1}$、新增基 $A_\ell = B_{\ell-1} \setminus B_\ell$，有效除数 $F_\ell = |D_\ell|/|A_\ell|$）；v0 执行支持 $A_\ell = \varnothing$ 的单素数与双素数尾删，预留 $A_\ell \ne \varnothing$ 以兼容 Cheddar 25–30 有理数重缩放；`B_0` 按输出幅值与噪声需求自由配置素数个数（如路线 B 可留 2~3 个 30-bit 素数） |
 | `digit_partition` | 在全部受支持层级的**工作素数并集 $B_*$** 上划分为有序 digit 块 $[D_0^*, \dots, D_{d-1}^*]$（尾部块可不满）；任意层基 $B \subseteq B_*$ 仅取非空活动块 $D_j^* \cap B$ 并**保持原始 `digit_id`** |
 | `ntt_convention` | 对每个素数 $m$ 固定 $2N$ 次本原单位根 $\psi_m$（满足 $\psi_m^N \equiv -1 \pmod m$）或确定性选根算法；正变换 $A_j = \sum_i a_i \psi_m^{(2j+1)i}$，逆变换含 $N^{-1}$；统一固定 bit-reversed 物理序 |
@@ -59,10 +59,11 @@
 | `fhe.poly_eval` | `(%x: !fhe.ct) {coeffs: dense<...> : tensor<Dxf64>, basis: "chebyshev"\|"monomial", domain: [f64, f64]} -> !fhe.ct` | 按次数升序给出非空有限 `f64` 系数，直接求 $\sum_i c_i T_i(x)$ 或 $\sum_i c_i x^i$。`domain` 为有限严格递增的区间标注，不隐式换元或裁剪输入 |
 | `fhe.nonlinear` | `(%x: !fhe.ct) {fn: StringAttr, profile: StringAttr, params: DictionaryAttr?, domain: [f64, f64]?} -> !fhe.ct` | **唯一规范非线性原语**（统一取代硬编码 `relu/gelu/exp/inv_sqrt`，Python DSL 仍保留 `fhe.relu(x)` 等语法糖；`fn` 标识数学目标，`profile` 绑定不可变注册配方，Pass 1.1 可展开为多段 `poly_eval` + 受检基础 `fhe` 算术子图并保留区间/误差分析记录，未知配方或未展开即拒编） |
 | `fhe.relin` | `(%in: !fhe.ct) -> !fhe.ct` | 重线性化（`ncomp: 3 -> 2`，`s² → s`） |
+| `fhe.key_switch` | `(%in: !fhe.ct) {destination: FlatSymbolRefAttr} -> !fhe.ct` | [B4.6.3](../boot/B4.6.3-sse.md) 内部受检的跨 keyset 切换，源与目标必须不同，保持 ctx、两分量、具体层及 scale bits。仅允许封闭的 SSE 路径，不是公开 DSL |
 | `fhe.rescale_next` | `(%in: !fhe.ct) -> !fhe.ct` | 按 `basis_at_level` 声明的相邻跃迁做精确中心舍入重缩放（`level: ℓ -> ℓ-1`，`scale` 按一步逻辑 `RN64` 除有效除数 $F_\ell = |D_\ell|/|A_\ell|$） |
 | `fhe.mod_drop` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | 零计算基投影（`level` 下降，`scale` 不变；**仅当 $B_{\text{target}} \subset B_\ell$ 为真子集时合法**，非嵌套基禁止直接 drop） |
 | `fhe.reinterpret_scale` | `(%in: !fhe.ct) {target_scale: f64} -> !fhe.ct` | **规划器专用零开销 SSA 元数据视图**：同 `ctx/keyset/level/ncomp` 下仅把该次使用的 `scale` 重解释为正有限 `target_scale`（不改底层 RNS 余数、零设备指令、零层数消耗、不影响原值与其他消费者）；仅允许由受检 Stage 1 规划 Pass 在微小相对差距内按 `rel_tol` 生成，并在误差分析中显式记账 |
-| `fhe.bootstrap` | `(%in: !fhe.ct) {target_level: i32} -> !fhe.ct` | v0 预留 Op；无已验证分解时 Gate 1A 直接拒编 |
+| `fhe.bootstrap` | `(%in: !fhe.ct) {target_level?: i32, real_projection?: bool} -> !fhe.ct` | 缺省/false 为复数恒等；仅显式 true 请求逐槽 `Re(x)`，须选用匹配的 [Q43/P11 或 P12 单实支](../boot/B4.6.5-real.md) 研究策略，不得据输入界推断。复数恒等遵循 [B4.6.0](../boot/B4.6.0-strategy.md)，须显式启用策略，仅受检的全槽实验模板（dense：8/16；radix2：另支持 1024/4096；[S2C-first](../boot/B4.6.4-s2c-first.md)：65536 的指定 Q34/P9 目录，需研究授权）。省略目标时由 Stage 1 联合规划，显式逻辑层和已有结果端口是硬约束。入口按契约投影或真实执行 S2C 至 level 0 后升基，同 ctx/keyset、两分量，scale 按真实展开图计算；Gate 1A 拒绝未分解 Op |
 | `fhe.region` / `fhe.yield` | `(%args...) {contract} { ... } -> (...)` | 必须同时满足 `IsolatedFromAbove` 且 body 递归无副作用、仅含受检 `fhe` 原语；Stage 1 内联并经 Gate 1A 验证后消失（**v0 禁止在未定链 `fhe` 中直接手写任意 `bridge_to_rns`**） |
 | `fhe.custom_call` | `(%args: variadic<!fhe.ct\|!fhe.pt>) {callee: SymbolRefAttr, params: DictionaryAttr?} -> (!fhe.ct...)` | **FHE 层受契约黑盒调用**（供 Agent 隔离迭代自定义算法；FHE 源码不绑任何后端实现或设备；规划前须解析出完整 `#fhe.custom_contract`，规划后在 Pass 1.3 支持**路线 A：展开为标准 `rns.*`**，或**研究态 opt-in 路线 B：保留为逻辑占位 `rns.opaque_call`**） |
 
@@ -85,7 +86,7 @@
 | `!rns.poly` | **`!rns.poly<ctx=@ctx0, basis=#rns.basis<B(11)>, domain=ntt\|coeff>`** | **极简 3 字段**：NTT 序与 canonical `[0, m)` 由 `ctx` 固定，物理存储位宽（`u32/u64`）归 Stage 2 表示层，不塞进 `!rns.poly` 避免组合爆炸 |
 | `!rns.ct` | `!rns.ct<ctx=@ctx0, keyset=@ks, basis=#rns.basis<Q[0..11]>, ncomp=2, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 密文（带正有限 `f64` `scale`，比特级精确匹配） |
 | `!rns.pt` | `!rns.pt<ctx=@ctx0, basis=#rns.basis<Q[0..11]>, domain=ntt, scale=1099511627776.0 : f64>` | 具体 RNS 明文（带正有限 `f64` `scale`） |
-| `!rns.evk` | `!rns.evk<ctx=@ctx0, keyset=@ks, kind=relin\|rot\|conj, galois_elt=5?, src="s", dst="inv_sigma_s", basis=#rns.basis<QP[0..11]>, active_digits=[0,1,2,3]>` | 评估密钥显式句柄：明确源/目标密钥表达式、方向、存活基与活动 digit 列表 |
+| `!rns.evk` | `!rns.evk<ctx=@ctx0, keyset=@ks, kind=relin\|rot\|conj\|cross, galois_elt=5?, src="s", dst="inv_sigma_s", basis=#rns.basis<QP[0..11]>, active_digits=[0,1,2,3]>` | 评估密钥显式句柄：明确源/目标密钥表达式、方向、存活基与活动 digit 列表。`cross` 时 `src` 等于源 `keyset` 名、`dst` 为不同目标名，无 Galois 元 |
 
 ### 3.2 核心 Ops（按精确整数语义定义）
 
@@ -97,6 +98,7 @@
 | `rns.drop_limbs` | `(%in: !rns.poly<src_basis>) {target_basis} -> !rns.poly<target_basis>` | 零计算子集投影（仅当 `target_basis` 所有素数均属于 `src_basis` 时合法，按目标有序 ID 取出） |
 | `rns.rescale_basis` | `(%in: !rns.poly<src_basis, coeff>) -> !rns.poly<dst_basis, coeff>` | **统一系数域重缩放原语**：令两两不相交的保留基 $K=\text{src}\cap\text{dst}$、丢弃基 $D=\text{src}\setminus\text{dst}$、新增基 $A=\text{dst}\setminus\text{src}$，$d=|D|, a=|A|$；取 $t=\operatorname{center}_d(a c \bmod d)$，$c'=(a c - t)/d$（在 $m\in K$ 上为 $(a c_m - t)d^{-1}\bmod m$，在新素数 $\tau\in A$ 上为 $-t d^{-1}\bmod \tau$）。v0 实现 $A=\varnothing$ 的单素数与双素数尾删；对 $A\ne\varnothing$（Cheddar 25–30）合法解析校验并在未启特性时明确拒绝，绝不静默降级为 drop |
 | `rns.rescale_last` | `(%in: !rns.poly<src_basis, coeff>) -> !rns.poly<dst_basis, coeff>` | `rns.rescale_basis` 在 $|D|=1, A=\varnothing$ 时的单素数特例：$t = \operatorname{center}_{q_{\text{top}}}(a_{\text{top}})$，$b_i = (a_i - t) q_{\text{top}}^{-1} \bmod q_i$（路线 B 双素数尾删在无插入算术时数学上逐余数等价于连续两次精确 `rescale_last`） |
+| `rns.mod_raise`（[B4 扩展](../boot/README.md)） | `(%in: !rns.poly<B₀, coeff>) -> !rns.poly<B_L, coeff>` | 同一上下文，底层工作基为顶层工作基的严格有序前缀。按系数从**全部**底层 limb 恢复唯一居中整数，再投影到全部目标素数。不含 P、digit、除法或 scale 变换；单独使用不等于刷新。 |
 | `rns.mod_up` | `(%in: !rns.poly<B, coeff>) {digit_idx: i32} -> !rns.poly<B‖P, coeff>` | 对活动块 $D_j = D_j^* \cap B$ 做精确居中 CRT $d_j = \operatorname{center}_{D_j}(a|_{D_j})$，投影到 $B \| P$ 全部素数（源 limb 保持不变；空块跳过且保留原 `digit_id`） |
 | `rns.key_switch_inner` | `(%digits: variadic<!rns.poly<B‖P, ntt>>, %evk: !rns.evk) {active_digit_ids: dense<...>} -> (!rns.poly<B‖P, ntt>, !rns.poly<B‖P, ntt>)` | 显式接收全部活动 digit（无遗漏无重复，保留原始 `digit_id`），计算 $u_0 = \sum_j d_j b_j,\; u_1 = \sum_j d_j a_j$；`%evk` 必须同基同方向 |
 | `rns.mod_down` | `(%in: !rns.poly<B‖P, coeff>) -> !rns.poly<B, coeff>` | 取 $t = \operatorname{center}_P(\operatorname{CRT}(a|_P))$，输出 $b_i = (a_i - t)|P|^{-1} \bmod q_i$（单次除 $|P|$ 舍入，不改消息 scale） |

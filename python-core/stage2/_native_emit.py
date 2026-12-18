@@ -511,7 +511,7 @@ def emit_cuda_bundle(vm, images, sites, *, sm, residue_format, arena_bytes, pers
         sections = _cuda_tables(sm, images, sites, v3=target is not None)
     bits = wire.features(residue_format, research=research)
     common = dict(version=1, feature_bits=str(bits), residue_format=residue_format)
-    entries = [wire.parameter_entry(p, p['byte_length']) for p in parameters]
+    entries = [wire.parameter_entry(p, wire.slot_size(p)) for p in parameters]
     rank_count = len(target.devices) if target is not None else 1
     _require(1 <= rank_count <= 64 and (target is None or target.sm == sm), 'invalid scheduled CUDA target')
     chunks = (4 if target is not None else 1) if entries else 0

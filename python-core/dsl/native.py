@@ -440,7 +440,16 @@ class _Fhe:
         return _math('reinterpret_scale', x, attrs={'target_scale': ir.FloatAttr.get_f64(float(target_scale))})
 
     @staticmethod
-    def bootstrap(x, target_level): return _math('bootstrap', _ct2(x), attrs={'target_level': _i32(target_level)})
+    def bootstrap(x, target_level=None, *, real_projection=False):
+        """Refresh x, or explicitly refresh Re(x). Stage 1 chooses an omitted level."""
+        if isinstance(target_level, bool):
+            raise TypeError('bootstrap target_level must be an integer')
+        if type(real_projection) is not bool:
+            raise TypeError('bootstrap real_projection must be a bool')
+        attrs = {} if target_level is None else {'target_level': _i32(target_level)}
+        if real_projection:
+            attrs['real_projection'] = ir.BoolAttr.get(True)
+        return _math('bootstrap', _ct2(x), attrs=attrs)
 
     @staticmethod
     def region(fn, *operands, depth_cost=0):
@@ -541,11 +550,15 @@ class _Fhe:
             info = _ct_info(ct) if ct is not None else {'ctx': 'ctx0', 'keyset': 'ks0'}
             types = [_encoded('ct', info['ctx'], keyset=info['keyset'])]
         else:
-            types = [_port(t, trace.slots) for t in result_types]
-        if not types or any((inspect_type(t) or {}).get('kind') != 'fhe.ct' for t in types):
-            raise TypeError('custom_call results must be ciphertexts')
+            # At a call boundary Plaintext is already encoded. The raw slot
+            # tensor spelling is reserved for function arguments/const_raw.
+            types = [_encoded('pt') if t is Plaintext else _port(t, trace.slots) for t in result_types]
+        kinds = [(inspect_type(t) or {}).get('kind') for t in types]
+        if not kinds or not set(kinds) <= {'fhe.ct', 'fhe.pt'}:
+            raise TypeError('custom_call results must be ciphertexts or encoded plaintexts')
         attrs = dict(callee=ir.FlatSymbolRefAttr.get(callee), **_params(params))
-        return _pack(map(Ciphertext, _op('custom_call', operands, types, attrs).results))
+        results = _op('custom_call', operands, types, attrs).results
+        return _pack(Ciphertext(v) if k == 'fhe.ct' else Plaintext(v) for v, k in zip(results, kinds, strict=True))
 
 
 fhe = _Fhe()

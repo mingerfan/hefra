@@ -70,6 +70,7 @@ def _raw_values(path, digest):
 
 def _evaluate(artifact, inputs, evks=None):
     """Evaluate just the RNS ops used by these fixtures; unknown ops fail closed."""
+    from hefra.cache import ContentStore
     from hefra.mlir import inspect_type, ir
     block = _block(artifact.module)
     env = dict(zip(block.arguments, inputs, strict=True))
@@ -96,12 +97,22 @@ def _evaluate(artifact, inputs, evks=None):
             outputs = (pointwise[name](*args),)
         elif name == 'rns.raw_ref':
             outputs = (_raw_values(artifact.root, attrs['sha256'].value),)
+        elif name == 'rns.pt_ref':
+            digest, length = attrs['sha256'].value, attrs['byte_len'].value
+            assert length == 8 * ctx.N * len(ty['basis'])  # U64, already in bit-reversed NTT order
+            data = ContentStore(artifact.root / 'pt').validate(digest, length).read_bytes()
+            assert sha256(data).hexdigest() == digest
+            limbs = tuple(struct.iter_unpack(f'<{ctx.N}Q', data))
+            outputs = (rns.Poly(ty['basis'], limbs, 'ntt', ctx),)
         elif name == 'rns.encode_ckks':
             outputs = (ckks.encode_pt(args[0], ty['basis'], ty['scale'], ctx=ctx),)
         elif name == 'rns.evk_ref':
             key = evks[attrs['key_name'].value]
             assert (key.src, key.dst, key.galois_elt) == (ty['src'], ty['dst'], ty['galois_elt'])
             outputs = (key,)
+        elif name == 'rns.mod_raise':
+            p, = args
+            outputs = (rns.Poly.from_coeffs(rns.centered_crt(p, p.basis), ty['basis'], ctx),)
         elif name == 'rns.mod_up':
             outputs = (rns.mod_up(args[0], args[0].basis, int(attrs['digit_idx']), ctx),)
         elif name == 'rns.key_switch_inner':
@@ -748,6 +759,25 @@ def test_trace_with_precomputed_digest_and_content_validation(tmp_path, monkeypa
     path.write_bytes(bytes(32))
     with pytest.raises(ValueError, match='raw source changed'):
         compile_stage1((module, sources), tmp_path/'bad', context=_catalog()[0])
+
+
+@pytest.mark.parametrize('preserve_fhe', [False, True])
+def test_catalog_retries_post_rescale_drift_before_selecting_context(tmp_path, preserve_fhe):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import PlanningUnsat, PrimeCatalog, compile_stage1
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return fhe.square(x)
+
+    valid, _ = _catalog()
+    q = Q32[:3]
+    drift = replace(valid, working_prime_universe=q, basis_at_level=(q[:1], q[:2], q),
+                    digit_partition=(q[:2], q[2:]))
+    with pytest.raises(PlanningUnsat, match='drift band'):
+        compile_stage1(graph, tmp_path/'bad', context=drift, preserve_fhe=preserve_fhe)
+    a = compile_stage1(graph, tmp_path/'good', context=PrimeCatalog((drift, valid)), preserve_fhe=preserve_fhe)
+    assert a.context == valid and a.manifest['version'] == (2 if preserve_fhe else 1)
 
 
 def test_stat_index_cache_and_zero_payload_io(tmp_path, monkeypatch):

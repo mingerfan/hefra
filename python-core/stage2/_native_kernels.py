@@ -1,8 +1,8 @@
 """Tiled CPU workgroup entries, specialized directly from native MLIR SSA.
 
 One PIC image per Plan. Each k<i> takes its RO ports, its RW results, then its
-optional RAW_BYTES scratch span. Each EVK is ONE full canonical binding
-[original digit][ordered Q||P limb][b,a][coefficient].
+optional RAW_BYTES scratch span. Each EVK is ONE canonical file binding
+[stored digit][stored Q||P limb][b,a][coefficient].
 """
 import math
 import os
@@ -11,7 +11,7 @@ import platform
 import subprocess
 import tempfile
 
-from ._native_geometry import CRT, geometry_for_tile
+from ._native_geometry import CRT, CRT_LIFTS, geometry_for_tile
 from ._native_math import degree, encode_constant, encoder_source, ntt_tables, require, validate_basis
 
 
@@ -61,13 +61,33 @@ def _unwrap(op):
     return op.operation, route
 
 
+def _evk_coordinates(op, context, catalog):
+    """The source layout captured when the logical EVK operand was still available."""
+    if 'hefra.evk_source' in op.attributes:
+        source = op.attributes['hefra.evk_source']
+        return tuple(source['basis']), tuple(source['digits'])
+    return tuple(catalog.values()), tuple(range(len(_get(context, 'digit_partition'))))
+
+
 def _crt_indices(op, context):
     src, dst = (tuple(_info(v.type)['basis']) for v in (op.operands[0], op.results[0]))
+    if op.name == 'rns.mod_raise':
+        # Center the joint CRT representative, not each limb or digit.
+        return tuple(range(len(src)))
     if op.name == 'rns.mod_up':
-        digits = _get(context, 'digit_partition')
         i = int(op.attributes['digit_idx'])
-        require(0 <= i < len(digits), 'invalid original digit ID')
-        ids = [int(x) for x in digits[i] if int(x) in src]
+        if 'hefra.digit_width' in op.attributes:
+            # Partition the GLOBAL working catalog, then intersect the active
+            # basis. Chunking `src` could silently renumber a surviving row.
+            width = int(op.attributes['hefra.digit_width'])
+            nwork = len(_get(context, 'working_prime_universe'))
+            require(width > 0 and 0 <= i * width < nwork, 'invalid digit width or original digit ID')
+            row = tuple(_catalog(context))[i * width:min((i + 1) * width, nwork)]
+        else:
+            digits = _get(context, 'digit_partition')
+            require(0 <= i < len(digits), 'invalid original digit ID')
+            row = digits[i]
+        ids = [int(x) for x in row if int(x) in src]
         require(ids, 'mod_up cannot select an empty digit')
     else:
         require(set(dst) <= set(src), 'rescale with inserted primes is not supported')
@@ -90,7 +110,10 @@ def workspace_size(op, context):
 _CORE = r'''
 // Not every specialized image needs every arithmetic primitive.
 #define HELPER static inline __attribute__((unused))
-HELPER word addm(word a, word b, word q) { return a+b >= q ? a+b-q : a+b; }
+HELPER word addm(word a, word b, word q) {
+  word s=a+b;
+  return (FULL_U32 && s<a) || s>=q ? s-q : s;
+}
 HELPER word subm(word a, word b, word q) { return a>=b ? a-b : a+q-b; }
 HELPER word mulm(word a, word b, word q) { return ((dword)a*b)%q; }
 HELPER size_t reverse_bits(size_t x) {
@@ -240,7 +263,7 @@ class _Image:
         ids = self.array('uint32_t', indices)
         inv = self.array('word', (pow(math.prod(rad[:k]), -1, q) for k, q in enumerate(rad)))
         qs = self.array('word', dst)
-        lift = op.name == 'rns.mod_up'
+        lift = op.name in CRT_LIFTS
         count = len(indices)
         if lift:
             store = 'out0[l*N+j]=t;'
@@ -311,14 +334,14 @@ class _Image:
             digits = len(inputs)-1
             active = _info(inputs[-1])['active_digits']
             require(digits == len(active), 'projected EVK arity mismatch')
-            full = tuple(self.catalog.values())
-            rows = self.array('uint32_t', active)
-            limbs = self.array('uint32_t', map(full.index, dst))
+            stored, original = _evk_coordinates(op, self.context, self.catalog)
+            rows = self.array('uint32_t', map(original.index, active))
+            limbs = self.array('uint32_t', map(stored.index, dst))
             return f'''const word *parts[]={{{','.join(f'in{i}' for i in range(digits))}}};
               for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) {{
                 size_t k=l*N+j; word q={qs}[l], b=0, a=0;
                 for (size_t d=0;d<{digits};++d) {{
-                  size_t row=(size_t){rows}[d]*{len(full)}+{limbs}[l];
+                  size_t row=(size_t){rows}[d]*{len(stored)}+{limbs}[l];
                   const word *key=in{digits}+2*row*N+j;
                   word v=parts[d][k];
                   if (v>=q || key[0]>=q || key[N]>=q) return HEFRA_STATUS_VERIFICATION_FAILED;
@@ -378,9 +401,9 @@ class _Image:
                 basis = self.basis(t)
                 parts = info.get('ncomp', 1)
                 if info['kind'] == 'rns.evk':
-                    # Full on-disk extent; only the projected rows are consumed.
-                    basis = self.catalog.values()
-                    parts = 2 * len(_get(self.context, 'digit_partition'))
+                    # The checked binding length is the whole stored file.
+                    basis, original = _evk_coordinates(op, self.context, self.catalog)
+                    parts = 2 * len(original)
                 count, width, form, ctype = self.n*len(basis)*parts, self.width, (_U32 if self.width==4 else _U64), 'word'
             elif ro and op.name == 'rns.encode_ckks':
                 require(isinstance(t, ir.RankedTensorType) and t.has_static_shape and t.rank==1 and
@@ -441,6 +464,7 @@ class _Image:
         encoder = encoder_source(self.n).replace('neg != (bits>>63)', 'neg != (int)(bits>>63)') if self.raw else ''
         return '\n'.join(['#include <hefra/DispatchABI.h>', '#include <hefra/ExtFunc.h>', '#include <string.h>',
                           f'typedef uint{bits}_t word; typedef {"uint64_t" if bits==32 else "__uint128_t"} dword;',
+                          f'#define FULL_U32 {int(bits == 32 and max(self.catalog.values()) >= 1 << 31)}',
                           f'#define N ((size_t){self.n})', f'#define LOGN {self.n.bit_length()-1}',
                           _CORE, encoder, *decl, *self.entries,
                           'static const HefraCpuKernelMeta kernels[] = {' + ',\n'.join(self.meta) + '};',

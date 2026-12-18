@@ -5,7 +5,10 @@ or a file. Compile Stage 1 with a `CustomCall(contract, 'B')` registration and
 `allow_research=True`. To compile the resulting `.s1` for a device, supply a
 trusted Python selector for **that semantic ID and contract digest**. No CMake
 extension declaration, global provider manifest or kernel build hook is involved.
-The author builds the final images separately.
+The author builds the final images separately. For multiple logical ports,
+start with the [self-contained butterfly benchmark](../benchmarks/buffer_butterfly/README.md)
+and the [v3 author contract](black-box-author.md). The single-device dispatch
+example below uses the original unary interface.
 
 ```python
 from pathlib import Path
@@ -36,7 +39,125 @@ compile_stage2_cuda('model.s1', 'model.cuda.hefra', hw_query='targets/1x_a800_pc
                     kernel_bindings=bindings, allow_research=True)
 ```
 
-## Dispatch contract in this version
+## Static multi-port functions
+
+```python
+from hefra.dsl import fhe, fhe_func
+from hefra.stage1 import CustomCall, CustomContract, CustomRegistry, InputRule, OutputRule, compile_stage1
+from hefra.stage2 import SyncHostFunction, compile_stage2_cpu
+
+pair = CustomContract('bench.butterfly@1', inputs=('ct2', 'ct2'),
+                      input_rules=(None, InputRule(same_as=0)),
+                      outputs=(OutputRule(), OutputRule()))
+
+@fhe_func(logN=3)
+def transform(x: fhe.Ciphertext, y: fhe.Ciphertext):
+    a, b = fhe.custom_call(pair.semantic_id, x, y, params={'site': 0},
+                           result_types=(fhe.Ciphertext, fhe.Ciphertext))
+    return a, b, a - b
+
+def select_pair(call, target):
+    if not supports(call, target):  # author check of all ports, params and target
+        raise ValueError('unsupported butterfly')
+    return SyncHostFunction.ports(symbol='bench_buffer_butterfly_run', image=image, entry='run')
+
+# Supply your own catalogue, compiled image and supports predicate.
+compile_stage1(transform, 'pair.s1', context=context, allow_research=True,
+               custom_calls=CustomRegistry([CustomCall(pair, 'B')]))
+compile_stage2_cpu('pair.s1', 'pair.hefra', allow_research=True,
+                   kernel_bindings={(pair.semantic_id, pair.sha256): select_pair})
+```
+
+A `ct3` input fed directly by `x * y` or `fhe.square(x)` gets the raw
+three-component product. On that edge the planner does not insert a native
+relinearization or rescale. Ordinary uses of the same product retain their
+usual automatic management; an exclusively CT3 consumer needs no native
+relinearization key. A fused implementation must check the exact remaining
+prime order and scale: dividing once by a rounded product is not in general
+bit-equivalent to dividing twice.
+
+`InputRule.same_as` compares level and exact scale, not CT component count.
+`InputRule.exact(level, scale)` can also constrain a deferred `fhe.encode`.
+`OutputRule.exact(level, scale, ncomp=2)` selects an ordered catalogue row;
+it does not perform a rescale, prove a level increase or authorize a native
+bootstrap. `ncomp=1` denotes an encoded PT, spelled `fhe.Plaintext` in
+`result_types`; use an explicit CT reference input when deriving a CT.
+`contract.specialize(steps=[1, -2])` returns a new contract binding **exactly**
+that parameter dictionary (including array order) to the chosen static
+signature. Build the output rules and `result_types` before tracing, not
+inside the selector. Uncertified calls remain `Unknown`.
+
+`ports` derives shapes from SSA, not the first input. Each side has 1–256
+ports in declaration order. Registered implementations omit `image` and
+`entry`. A v3 callback receives one canonical JSON parameter object per site
+(default `call.params`, or an explicit `ports(..., params=...)` replacement)
+and two immutable lists in port-major, rank-minor order. Repeated reads are
+legal; outputs never alias anything live at entry or each other. Empty shards
+are per port. Slot-backed PTs get an ordinary scheduled `pt_unpack` copy to
+the transient arena, not a raw pointer into a reusable parameter slot. There
+is one completion event even for unused results. This does not relax the VM's
+public uniform input lengths, CT output, register or 64 MiB result limits.
+
+## Planned FHE selection
+
+```python
+from hefra.stage2 import ckks, NATIVE, SyncHostFunction, compile_stage2_cuda
+
+def choose(call, target):
+    if call.params['step'] != 1:
+        return NATIVE
+    # The service registers a v3 callback before opening the model.
+    return SyncHostFunction.ports(symbol='bench_rotation_step')
+
+compile_stage1(model, 'model.s1', context=context, preserve_fhe=True)
+compile_stage2_cuda('model.s1', 'model.hefra', hw_query=target_file,
+                    kernel_bindings={ckks.rotate.key: choose}, allow_research=True,
+                    evk_content_ids=provision, param_store_dir=store)
+```
+
+The default v1 `program.rns.mlirbc` remains readable and cannot recover
+FHE operations. Opt-in v2 `program.mlirbc` rechecks the frozen FHE graph,
+raw digests and Gate 1A in a fresh context. `verify_stage1_artifact` reads
+both. In v2, Route A and nonlinear recipes are not supported; the optional
+`prelower_neg=True` mixed handoff proves and inlines one private componentwise
+negation body, **not** arbitrary RNS functions. The v2 handoff rejects native
+bootstrap, `keyswitch_passes` and compact EVKs. Use v1 RNS for those features.
+A v2 logical EVK inventory is not a preselected native plan: after selection
+the compiler freezes the remaining fixed switches (including explicit contract
+keys) and checks their actual RNS sources and projections before simplification.
+
+A matching selector runs once, in planned SSA order, after target selection
+and before RNS decomposition. The selector gets detached RNS port projections.
+Unbound builtins and explicit `NATIVE` retain normal decomposition; missing
+custom implementations, `None`, exceptions and bad layouts are errors.
+`ckks` exposes `add`, `sub`, `neg`, `mul`, `square`, `add_plain`, `sub_plain`,
+`mul_plain`, `mod_drop`, `rescale_next`, `relin`, `rotate`, `conjugate`.
+The compiler freezes selected signatures into temporary Route B boundaries,
+checks Gate 1B and lowers v3 imports to `flow.buffer_call`. No physical binding
+is written to `.s1`. Group operations are explicit custom calls, not automatic
+fusion. Selection does not certify a third-party implementation.
+
+`evk_content_ids` still accepts a mapping. Alternatively `provision(request)`
+receives a detached, JSON-serializable request once per compilation, including
+on Stage 1 cache hits, and returns the same mapping. `request['evks']` is the
+live native list after simplification. To generate immutable source files use
+`request.get('evk_sources', request['evks'])`: with compact keys the additional
+list includes **all** frozen references for each still-live key, including dead
+uses that determined the file layout. Do not size a file from a device view.
+`request['external_calls']` gives ordered
+logical sites, selected entry/image digest (null for registration), host symbol,
+ABI and v3 `params_hex`. Use this to provision separately, without reselecting.
+Author-managed assets must be pinned by their own trusted digest and actual
+key identity, not by a keyset name or common seed. The native `required_evks`
+operand mechanism is **not** a v3 buffer port. Do not ship a secret key to a
+service. Kernel-image caches do not cache selector side effects or bundle plans.
+
+For optional CUDA library adapters, see the [Poseidon example](../apis/poseidon/README.md).
+Its source-only `apis/poseidon` layer is selected explicitly with `--extra-ext`;
+it is not a backend mode, a prerequisite for benchmark-local bindings or a
+runtime dependency of the wheel.
+
+## Single-device `CpuKernel` / `CudaKernel` dispatch contract
 
 - One ciphertext input and one result of **identical** RNS type, in two
   distinct buffers: input RO, output RW, no aliases. Each is contiguous
@@ -111,7 +232,7 @@ compile_stage2_cuda('model.s1', 'model.host.hefra', hw_query='targets/1x_a800_pc
                     kernel_bindings={key: on_host}, allow_research=True)
 ```
 
-### Borrowed buffers (new implementations)
+### Unary borrowed buffers (ABI v2)
 
 Read the [black-box author contract](black-box-author.md) and the
 [standalone C example](../tests/fixtures/sync_host_buffers.c). The Python

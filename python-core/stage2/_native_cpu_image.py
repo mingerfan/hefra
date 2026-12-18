@@ -24,13 +24,13 @@ def audit_cpu_image(image: bytes, machine: str) -> None:
     _audit_image(image, machine, 'hefra_cpu_executable_query_v1')
 
 
-def audit_host_image(image: bytes, machine: str, *, cuda=False) -> bool:
-    """Identify the single advertised host ABI without executing author code."""
+def audit_host_image(image: bytes, machine: str, *, cuda=False) -> int:
+    """Return the unique advertised host ABI version, without executing code."""
     return _audit_image(image, machine, 'hefra_host_executable_query_v1',
-                        alternate='hefra_host_executable_query_v2', cuda=cuda)
+                        'hefra_host_executable_query_v2', 'hefra_host_executable_query_v3', cuda=cuda)
 
 
-def _audit_image(image: bytes, machine: str, query: str, *, alternate=None, cuda=False) -> bool:
+def _audit_image(image: bytes, machine: str, *queries: str, cuda=False) -> int:
     if machine not in _MACHINE or type(image) is not bytes or len(image) < _HEADER.size:
         raise ValueError('unsupported CPU target or truncated ELF header')
     ident, kind, arch, version, _, phoff, _, _, ehsize, entsize, count, *_ = _HEADER.unpack_from(image)
@@ -71,16 +71,16 @@ def _audit_image(image: bytes, machine: str, query: str, *, alternate=None, cuda
                     name == 'FLAGS_1' and 'PIE' in value.split()):
                 raise ValueError(f'unsupported CPU ELF dynamic tag: {name}')
         cols = line.split()
-        if len(cols) == 8 and cols[0].endswith(':') and cols[-1] in (query, alternate):
+        if len(cols) == 8 and cols[0].endswith(':') and cols[-1] in queries:
             if cols[3:6] == ['FUNC', 'GLOBAL', 'DEFAULT'] and cols[6].isdigit():
                 address = int(cols[1], 16)
                 if any(lo <= address < hi for lo, hi in text):
                     found.append(cols[-1])
     if len(found) != 1:
-        raise ValueError(f'ELF image must export one defined function {query}' + (f' or {alternate}' if alternate else ''))
-    buffers = found[0] == alternate
-    allowed = _SYSTEM_LIBS | ({'libcuda.so.1'} if cuda and buffers else set())
+        raise ValueError('ELF image must export one defined function ' + ' or '.join(queries))
+    abi = queries.index(found[0]) + 1
+    allowed = _SYSTEM_LIBS | ({'libcuda.so.1'} if cuda and abi >= 2 else set())
     unexpected = needed - {f'Shared library: [{lib}]' for lib in allowed}
     if unexpected:
         raise ValueError(f'private CPU ELF dependency not supported: {min(unexpected)}')
-    return buffers
+    return abi

@@ -41,6 +41,8 @@ _FAKE_LICENSES = {
     "LLVM-BLAKE3-LICENSE.txt": b"BLAKE3 license\n",
     "NANOBIND-LICENSE": b"BSD-3-Clause\n",
     "ROBIN-MAP-LICENSE.txt": b"MIT License (tsl::robin_map)\n",
+    "GOOGLE-SANS-FLEX-OFL.txt": b"SIL Open Font License 1.1\n",
+    "MATERIAL-SYMBOLS-LICENSE.txt": b"Apache-2.0 (Material Symbols)\n",
     "THIRD_PARTY_NOTICES.txt": b"Third-party notices\n",
 }
 

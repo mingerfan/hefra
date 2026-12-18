@@ -1,10 +1,12 @@
 """Hardware-independent CKKS compilation on registered native MLIR."""
 
-__all__ = ['CryptoContext', 'NumericWarning', 'PrimeCatalog', 'Profile', 'Stage1Error', 'scale_bits', 'scale_from_bits',
+__all__ = ['BootstrapProfile', 'CryptoContext', 'NumericWarning', 'PlanningUnsat', 'PrimeCatalog', 'Profile', 'Stage1Error',
+           'scale_bits', 'scale_from_bits',
            'DEFAULT_RECIPES', 'Recipe', 'RecipeRegistry', 'RecipeStep', 'CustomCall', 'CustomContract', 'CustomRegistry',
-           'DEFAULT_CUSTOM_CALLS', 'EVKRequirement', 'NumericalTransfer', 'OutputRule', 'RnsTemplate', 'SelfAddTemplate',
+           'DEFAULT_CUSTOM_CALLS', 'EVKRequirement', 'NumericalTransfer', 'InputRule', 'OutputRule', 'RnsTemplate', 'SelfAddTemplate',
            'TemplateStep', 'TemplateType', 'fhe_expand_and_inline', 'fhe_level_and_scale_plan', 'verify_fhe_crypto_contract',
-           'convert_fhe_to_rns', 'VerifiedNativeArtifact', 'serialize_stage1_artifact', 'verify_rns_artifact', 'compile_stage1']
+           'convert_fhe_to_rns', 'VerifiedNativeArtifact', 'serialize_stage1_artifact', 'verify_rns_artifact',
+           'verify_stage1_artifact', 'compile_stage1']
 
 
 def __getattr__(name):

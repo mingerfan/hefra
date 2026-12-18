@@ -70,7 +70,13 @@
        - 不同深（$\ell_s > \ell_d$，如 $x^4 + x$）：**绝不先 drop 到底层**，而是将浅支投影（或沿合法跃迁链步进）到 **$\ell_d + 1$**，乘以按 $U = \operatorname{RN64}(\operatorname{RN64}(f_{\ell_d+1} \cdot s_d) / s_s)$ 编码的**数值 1 明文 `encode(1, U)`**，再 `rescale_next`；前向重算 $s_{\text{actual}}$，相等则直连，差 1 ULP 且 $\le \text{rel\_tol}$ 补插 `fhe.reinterpret_scale`，否则重规划；
        - 同层（$\ell_L == \ell_R$）：若其中一支有未 drop 的 $\ell+1$ 上层前驱，退回该前驱做上述“乘编码 1 + rescale”；或若当前 $\ell > 0$ 且全图后继重算深度仍有余量，允许双方共消耗一层对齐；若已到底层 `ℓ = 0`、$U$ 跌穿精度底线或无合法修复路径，**立即报 `UNSAT` 拒编**（严禁静默改 metadata 或做低精度小乘数 `upscale`）。
 4. **`fhe.custom_call` 契约式规划**：Pass 1.2 直接解释 L0 声明式 `#fhe.custom_contract`（输入要求、逻辑层/基跃迁规则——`preserve`/耗 $k$ 层/真子集投影、确定性 `RN64` 输出 Scale 规则、分量 `ncomp` 与必需 EVK 列表），按外图实际输入前向推导并冻结端口类型、`scale_bits` 及所需 EVK；外侧对齐与 `fhe.reinterpret_scale` 仅由规划器合法插入（v0 不引入未受检的任意规划回调，不将未验证 `bootstrap` 伪装为普通黑盒）。
-5. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
+5. **`fhe.bootstrap` 实验分解**：显式传入 [B4.6.0 `bootstrap_passes`](../boot/B4.6.0-strategy.md) 或兼容入口 `bootstrap_profile`，两者互斥。按目录、策略顺序在隔离模块上试规划全图；只有 `PlanningUnsat` 允许回退。可先按契约执行实际 `mod_drop`，升基入口仍须为 level 0 两分量密文。规划器以原生 FHE 子图前向计算可行目标层与 `scale_bits`，临时私有签名绑定冻结的策略计划；Gate 1A 独立复验内部边、外部签名、输入 SSA 与参考域。转换时绑定两个分量的 `INTT → mod_raise → NTT` 及离线复数 `rns.pt_ref`，在 Gate 1B 前完全内联。`dense` 与 `radix2` 使用独立配方指纹，进入 Stage 1 缓存键与工件。后者以 pow5 蝶形的循环对角线分解两次线性变换，每层累加后仅重缩放一次；精度切换必须由实际明文乘法和重缩放完成。无可用数值证书时保留理想参考域并将输出误差置为无界，禁止将刷新当成新鲜密文；本实验配方一律 `Unknown`。任意残余 `fhe.bootstrap` 仍由原生 Gate 1A 拒绝。
+6. **重算与收敛**：按最终插入的对齐操作重算最大深度并复验参数链与 `basis_at_level` 目录。
+7. **[固定 KeySwitch 规划](../boot/B4.6.1-keyswitch.md)**：在每次完整候选中，从应用、冻结的 Bootstrap FHE 子图及自定义契约收集真实需求。用 Context 的完整存储 Q、P、原始 digit 分区和 gadget 冻结方案及逐站点活动投影，不将密钥去重数当作切换次数。Gate 1A 重放 SSA；受检的原生转换使用临时 `hefra.keyswitch`，不改变外部 level 或 scale。Stage 1 缓存绑定实际计划；含密钥的新 `compile_stage1` 工件以可选 `keyswitch` 与模块 `hefra.keyswitch_plan_sha256` 双向绑定，Gate 1B 独立检查来源、切换方向、两路 ModDown 和输出。旧 v1 工件沿用原有校验。
+8. **[紧凑源与多方案 KeySwitch](../boot/B4.6.2-keyswitch.md)**：上述为默认方案。显式 `evk_storage='compact'` 可按同一把密钥全部工作基的有序并集缩小源，保留原始行号。显式 `keyswitch_passes` 在全图候选内选择并冻结方案，变化方案仅允许有序 P 前缀和受检全局分区，要求独立生成、研究授权和两种 `Unknown`。`keyswitch.version=2` 记录策略、实现指纹和逐站点 Scheme；`rns.mod_up` 的 `hefra.digit_width` 只对变体出现，不能被忽略或跨分区 CSE。
+9. **[跨 keyset 与稀疏升基](../boot/B4.6.3-sse.md)**：研究模板把 `ks0 → temporary @ Q2/P2`、两分量联合居中 `mod_raise`、`temporary → ks0 @ Qtop/full P` 作为不可拆分的受检区域。两端站点与应用一起冻结；入口只有宽 2 的单活动行，出口只有原分区。两端都对 `c₁` 切换，合并 `(c₀+v₀, v₁)`，不执行自同构。Gate 1B 禁止内部密文及裸多项式外泄。执行端只消费普通 RNS 下降结果。
+10. **[S2C-first](../boot/B4.6.4-s2c-first.md)**：Q34/P9 研究提案在主密钥下执行 `Q6→Q2` 三组 S2C 而非提前投影。计划的 `pre_steps` 指向第一内部返回值，第二 CT 入参由闭合 SSE 的出口绑定。两侧独立核验，只有最终主密钥输出可见。`Q34→Q30` C2S 及双支密文 EvalMod、合并和最终真实乘法重缩放得到 `Q14@2^50`，保持双 `Unknown`。
+11. **[实数投影](../boot/B4.6.5-real.md)**：仅显式 `real_projection=true` 允许 `Re(x)`，不匹配的策略不可行。Q43/P11 或 P12 研究计划在相同的 Q6→Q2 前半图及闭合 H32 SSE 后，执行 Q43→Q39 C2S、单实支 EvalMod、乘 −i、真实重缩放至 Q24（逻辑层 21，精确 `2^40`）。Gate 1B 核验计划投影标记、两次共轭连线、无旁路、真实层级、末端常量和恢复路径。仅收窄理想域，保留无界误差和双 `Unknown`。
 
 ### 2.4 Gate 1A：`verify-fhe-crypto-contract`（在 Pass 1.2 后、擦除 `fhe` 前执行）
 Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为警告）** 和 **（B）单遍三态轻量数值分析**：
@@ -107,6 +113,7 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
   - `interface.json`（含 `CryptoContext`、`context_id`、`basis_at_level`、`encoder_convention`、I/O 契约——所有 scale 均序列化为 16 字符小写十六进制 `scale_bits`、实槽区间/`max_abs_bound`、Stage 1 `rel_tol` 策略、必需 EVK 列表及方向、可选 `rns.opaque_call` 导入清单含待 Stage 2 核验的数值一致条件与依赖输出列表及研究态标记——仍零二进制摘要与设备字段、外部同步宿主编排声明）；
   - `raw_blobs/<sha256>.bin`（仅当确有外部预编码明文输入时另附 `pt_blobs/`）。
 - **Gate 1B (`verify-rns-artifact`)**：在 Stage 2 入口（从磁盘重载后）独立扫描全模块，核验方言白名单、有序 `#rns.basis`、`rns.drop_limbs` 子集投影、`poly_mul` 必在 `ntt` 域、`rescale_basis/rescale_last/mod_up/mod_down` 必在 `coeff` 域、`active_digit_ids` 无漏无重（保留原 `digit_id`）、EVK 方向、全部 `rns.raw_ref`（及可选 `rns.pt_ref`）在清单中的内容 ID/存在性/字节长度/类型匹配（**不重读 GB 级 payload 算 SHA-256**），以及全部 **`rns.opaque_call`** 的规范契约摘要、端口/EVK 匹配与研究态授权策略（拒绝未知导入、可执行属性载荷或非研究态混入）。
+- **既有 PT 的 Stage 2 字宽选择**：同宽沿用原协议。若目标为 u32，允许将小端 u64 `pt_ref` 逐行无损缩宽，严格要求所用素数小于 `2³²`，实际长度、源摘要及每个规范余数均通过检查。目标内容重新寻址，保持 scale、槽序和基顺序；分片和 slab 用目标行宽与目标摘要。不得覆盖 `.s1`、截断高位或静默取模。
 
 ---
 
@@ -115,7 +122,8 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 ### 3.1 Pass 2.1 & 2.2：外部 TOML 配置注入 + 单机多卡切分（`rns → flow`）
 - **验证后的 RNS 化简**：仅在 Gate 1A 和重载 Gate 1B 之后、Flow 融合之前处理纯 SSA；不能提前删除配方的数值分析锚点。CPU 和 CUDA 共用已选的 `canonicalize` / `cse` 和死代码清理，保留外部调用。`x-x` 以及实际所选 `pt` / `coeff` 表示全零的编码可传播精确零；`raw` 路线只识别紧凑载荷全零的摘要，不读载荷猜测量化结果。不得按浮点幅度阈值剪枝，同一常量须按各自 Scale 判定。
 - **零值及挂载**：在相同多项式类型上化简加、减、乘、旋转及零输入的 KeySwitch；需要返回的零仍物化所有密文分量。精确零的 `INTT → rescale → NTT` 可改为目标基投影，保留 `ct_pack` 的输出类型和 Scale。仅为仍活跃的参数分配挂载；不同描述符共享物理内容的正确性不得依赖本化简。
-- **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；核对 `u32` 后端支持范围时必须逐个校验素数实值，严禁凭“约 30-bit”口头放行。
+- **配置注入与物理位宽选定**：Python 入口用标准库 `tomllib` 解析 `target.toml`（含设备与拓扑）、`profile.toml` 和可选 `placement.toml`。按[配置规范](./05-compiler-system-spec.md#22-配置格式toml-用于编辑json-用于工件与清单)校验后注入。Stage 2 按目标设备与**全部素数实值（含 $P$ 基）**确定物理存储格式 `residue_format`（`canonical_u32_le`，`elem_bytes = 4`；或 `canonical_u64_le`，`elem_bytes = 8`）：同一小素数 `CryptoContext` 可在 CPU 侧跑 `u64` 参考核、在 GPU 侧跑 `u32` 高速核并按素数 ID 100% 对拍；所有工作和辅助素数须分别满足所选格式的 $q<2^{32}$ 或 $q<2^{60}$，在窄化前按原值校验。`dual` 目录的配对规则及整个 $Q\|P$ 的安全预算不变。
+- **`u32` 算术选择**：静态 CUDA 镜像按 $Q\|P$ 最宽素数编译一次，位宽档和核源码、头文件一起进入缓存键。最多 30 位时 NTT 正向蝶形可在 tile 内保留 $[0,4q)$、逆向保留 $[0,2q)$；31 位时逐步规范化；32 位时模加和 Montgomery 约减分别保留第 33、65 位进位。所有算子边界和两次 tile 启动之间仍为 $[0,q)$。NVPTX 融合逐输出基选择是否处理进位；独立 CUDA Runtime 的通用 RNS 接口始终支持完整 `u32`。不新增物理格式，不改变字节布局。见[算术边界与验收](../../handoffs/u32-primes.md)。
 - **函数返回边界**：复用 Stage 1 `interface.outputs` 与 `rns.ct`。函数可按声明顺序返回一个或多个完整密文，各项独立保留分量数、有序基、Scale 和 Keyset。Stream/HAL 对每个返回位置传递逻辑长度，将对应底层 SSA（含别名及透传输入）保活到末尾；重复位置不能因 CSE 或相同跨度而被删去。显式 host pipeline 只调用一次 FHE 入口，按原顺序返回全部密文，最后可附一个独立宿主扩展结果。
 - **当前 native CUDA 边界**：一个有序 TOML 域确定 rank 编号和显式 transport，不必给每个子集建域。不支持逐值 `placement.toml` 覆盖、NCCL 或隐式回退。按实际算法生成 HCG，随后校验有向 `peer_access`：目标流从源读，所需边是 `dst → src`（不是数据流向）。广播只需非根到根，`gather_limbs` 只需根到非空发送者，完整 AllGather / AllReduce 仍需全部有向边。每卡与 CPU 的双向链路仍必需。
 - **当前 native CUDA 算法**：Rescale 仅给仍有工作行的 rank 发送每个被删素数，全部消费时保留广播。ModUp 直接读取本 rank 的行，跨卡只给活动 digit owner 送所选行；双卡 P2P 下同一 SSA 源若双向都有需求，可共享一次 AllGather，索引永不消费 padding。KeySwitch 的贡献者按 `active_digit_id % G` 去重，不能看本地 Q 是否为空。P2P 双分量、多个贡献者、`0 < |Q| < |Q∥P| ≤ 128` 时使用 HCG1 v2 `reduce_scatter_mod`：Q 按循环归属归约，P 给每个非空 Q 消费者完整归约；逐项精确模加，不做定宽整数回绕求和。其他情形保留广播或精确 `all_reduce_mod`。下列 NCCL、模式 B 和任意放置为前瞻设计，不是已启用路线。
@@ -183,6 +191,9 @@ Gate 1A 明确拆分为 **（A）硬性结构与安全校验（永不降级为�
 
 1. **队列划分**：每卡分配 `0=compute`、`1=copy`、`2=comm`（可映射到独立流或串行流）。
 2. **显式静态 N 槽预取环（覆盖 `@evk` 与 `@raw/@coeff/@pt`）**：
+   - CUDA 在简化后按真实 KeySwitch 读操作，按完整密钥身份和 `digit_id % G` 的 owner 汇总所需 digit 及有序目标基。嵌套 Q 链取该卡该 key 实际使用的最高层，保留完整 P；不按输出 Q 的分片位置截断目标基。以原始 digit、素数的目录顺序紧凑加载，对每个调用点重映射 digit、limb 下标及 stride。无活动 digit 的卡不加载该 key。`slot_bytes` 约束投影后的最大单卡字节数，不约束 EVK 源文件。此处完整 P 指选中方案的全部 P。CPU 按源文件的实际布局、原始 digit 与素数坐标取数；CUDA 从同一源进一步按真实用途投影。
+   - `compile_stage2_cuda(..., parameter_residency="streaming")` 保留默认流式预取策略。`"resident"` 在投影和打包后为每个参数保留专用只读槽，仅在实际读取该参数的 rank 上于 Session 初始化时加载一次，不在推理图中加载或覆写。适用于单队列 HDS1 v2 和异步 v3/v4。槽数受 `num_slots` 和 4096 格式上限约束，单槽受 `slot_bytes` 约束，所有槽的每卡容量之和受可选的 `parameter_budget_bytes` 及目标显存剩余预算约束（不包括主机 staging）。显式常驻超限拒编，不静默改变策略。
+   - `parameter_residency="auto"` 按每卡 `min(parameter_budget_bytes, memory_bytes - arena - workspace - persistent)` 离线决策（未给显式上限则仅用后者），同时遵守槽数上限。能全驻留则与 `resident` 相同；否则按打包后的使用频次、大小和序号决定优先级，为剩余参数预留可容纳同时读集合的流式槽。每个站点至多读取一个参数时，按流式槽内的连续使用段计次，不把同一明文 slab 的多次子视图读取算作多次上传；预算允许时分开 EVK 和明文槽，或对共享槽使用双缓冲。最低容量也不足时拒编。常驻槽和流式槽不重叠。它不查询部署机空闲显存，不保证最优命中率；需为驱动、其他进程等预留空间时请显式下调预算。CLI 对应 `hefra compile ... --parameter-residency auto --parameter-budget-bytes 402653184`（每卡 384 MiB 参数预算）。
    - 编译器根据每卡显存预算分配固定 $K$ 个 `!stream.resource<slot>`；
    - 每个 `stream.param.load(%dst_slot, %await_tp)` 显式绑定目标槽，其 `%await_tp` 必须 `join` 上一轮读取该槽的**全部**读者完成点（例如在线编码输入槽必须等最后一个读它的 encode dispatch 完才能覆写；PT 输出缓冲必须等所有密文消费者完才能复用）；
    - 在合法前提下将 `stream.param.load` 提前 1~2 步发射到 copy 队列 `[1]`，与 compute 队列 `[0]` 重叠。

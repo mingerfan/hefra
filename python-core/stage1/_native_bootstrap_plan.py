@@ -1,0 +1,217 @@
+"""Freeze one native decomposition per site; never re-run an extension at a gate."""
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from io import BytesIO
+import struct
+
+from ..mlir import ir
+from ._native_bootstrap import BootstrapSite, _body
+from ._native_bootstrap_strategy import BootstrapContract
+from ._native_contracts import DEFAULT_CUSTOM_CALLS
+from ._native_data import feasible, require, scale_bits
+from ._native_keyswitch_plan import primitive
+from ._native_mlir import crypto_attr, info, unpack
+from .nonlinear import DEFAULT_RECIPES, digest
+
+PLAN_BINDING = 'hefra.bootstrap_plan_sha256'
+
+
+def _state(t):
+    return t['level'], scale_bits(t['scale']), t['ncomp']
+
+
+def input_origins(block):
+    """Bind a private refresh to its actual incoming DAG, not only a port type."""
+    values = {v: digest(['input', i, str(v.type)]) for i, v in enumerate(block.arguments)}
+    calls = []
+    for view in block.operations:
+        op = view.operation
+        inputs = [values[v] for v in op.operands]
+        if op.name == 'func.call':
+            calls.append((unpack(op.attributes['callee']), inputs))
+        attrs = sorted((k, str(v)) for k, v in op.attributes.items())
+        for i, result in enumerate(op.results):
+            values[result] = digest([op.name, attrs, inputs, i, str(result.type)])
+    return calls
+
+
+def _inspect(module, ctx, split=False):
+    """Separate ideal semantics from the exact (rounding-sensitive) schedule.
+
+    Label each value by (expression, pending cyclic shift). Sharing and
+    rotation composition preserve the first proof, but not the second hash.
+    """
+    b = module.body.operations[0].regions[0].blocks[0]
+    labels = {v: (digest(['arg', i, str(v.type)]), 0) for i, v in enumerate(b.arguments)}
+    schedule, keys = [], []
+    *ops, ret = [v.operation for v in b.operations]
+    require(ret.name == 'func.return' and not ret.attributes and len(ret.operands) == (2 if split else 1),
+            'invalid bootstrap terminator')
+    allowed = {'add', 'sub', 'square', 'mul', 'mul_plain', 'add_plain', 'rescale_next', 'mod_drop',
+               'relin', 'rotate', 'conjugate'}
+    for op in ops:
+        k = op.name.removeprefix('fhe.')
+        fields = {'rotate': {'step'}, 'mod_drop': {'target_level'}}.get(k, set())
+        require(op.name.startswith('fhe.') and k in allowed and set(op.attributes) == fields and
+                not op.regions and len(op.results) == 1 and list(op.result.uses),
+                'unexpected or dead bootstrap operation')
+        t = info(op.result.type)
+        schedule.append(_state(t))
+        args = [labels[v] for v in op.operands]
+        if k == 'rotate':
+            step = unpack(op.attributes['step']) % (ctx.N//2)
+            expression, shift = args[0]
+            labels[op.result] = expression, (shift+step) % (ctx.N//2)
+        else:
+            labels[op.result] = digest([k, args, str(op.result.type)]), 0
+        if key := primitive(op, ctx):
+            keys.append((*key, t['level']))
+    require(ops and all(list(v.uses) for v in b.arguments) and ret.operands[-1] == ops[-1].result,
+            'incomplete bootstrap decomposition')
+    boundary = 0
+    ideal = labels[ret.operands[-1]]
+    if split:
+        low, final = ret.operands
+        args = [v for v in b.arguments if info(v.type)['kind'] == 'fhe.ct']
+        require(len(args) == 2 and isinstance(low, ir.OpResult), 'invalid pre-raise signature')
+        boundary = ops.index(low.owner.operation)+1
+        # Neither half may read the other CT argument or bypass the lift.
+        for segment, source in ((ops[:boundary], args[0]), (ops[boundary:], args[1])):
+            values = {source}
+            for op in segment:
+                require(all(v in values or info(v.type)['kind'] == 'fhe.pt' for v in op.operands),
+                        'bootstrap crossed the lift boundary')
+                values.add(op.result)
+        require(0 < boundary < len(ops), 'missing bootstrap half')
+        ideal = (labels[low], labels[final])
+    return ideal, tuple(schedule), tuple(keys), boundary
+
+
+def _constants(literals):
+    h = sha256()
+    for row in literals:
+        if isinstance(row, bytes):  # immutable little-endian complex128 diagonal
+            h.update(struct.pack('<Q', len(row)//16))
+            h.update(row)
+            continue
+        if isinstance(row, (float, complex)):
+            row = (row,)
+        h.update(struct.pack('<Q', len(row)))
+        for v in row:
+            h.update(struct.pack('<dd', v.real, v.imag))
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class BootstrapPlan:
+    symbol: str
+    contract: BootstrapContract
+    context_id: str
+    keyset: str
+    input_scale_bits: str
+    target: int
+    body: bytes
+    literals: tuple
+    constants_sha256: str
+    ideal: tuple
+    schedule: tuple
+    keys: tuple
+    pre_steps: int
+
+    @classmethod
+    def freeze(cls, symbol, contract, ctx, numeric, x, target):
+        port = info(x.type)
+        internal = contract.internal_profile(numeric)
+        if contract.pre_transform:
+            module, literals = contract.profile.build(ctx, internal, port, target, contract.lift)
+        else:
+            module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
+        signature = dict(module.body.operations[0].attributes.items())
+        ideal = _inspect(module, ctx, contract.pre_transform)[0]
+        contract.rewrite(module)
+        require(set(module.operation.attributes) == {'fhe.crypto_context'} and
+                module.operation.attributes['fhe.crypto_context'] == crypto_attr(ctx) and
+                len(module.body.operations) == 1 and module.body.operations[0].operation.name == 'func.func' and
+                dict(module.body.operations[0].attributes.items()) == signature and
+                len(module.body.operations[0].regions[0].blocks) == 1, 'bootstrap strategy changed signature or context')
+        actual, schedule, keys, pre_steps = _inspect(module, ctx, contract.pre_transform)
+        require(actual == ideal, 'bootstrap strategy changed the ideal template expression')
+        snapshot = BytesIO()
+        module.operation.write_bytecode(snapshot)
+        return cls(symbol, contract, ctx.context_id, port['keyset'], scale_bits(port['scale']), target,
+                   snapshot.getvalue(), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
+
+    def materialize(self, port, ctx, numeric):
+        from ._native_analysis import _hard_gate
+        self.contract.profile.check(ctx, port, self.target, self.contract.lift)
+        require(ctx.context_id == self.context_id and port['keyset'] == self.keyset and
+                scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
+        module = ir.Module.parse(self.body)
+        _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
+        frozen = self.ideal, self.schedule, self.keys, self.pre_steps
+        require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
+                _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
+        return module, self.literals
+
+    def manifest(self):
+        p = self.contract.proposal
+        prefix = dict(pre_steps=self.pre_steps) if self.pre_steps else {}
+        if self.contract.real_projection:
+            prefix['real_projection'] = True
+        return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
+                    context_id=self.context_id, keyset=self.keyset,
+                    input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=self.schedule,
+                    key_requirements=self.keys, constants_sha256=self.constants_sha256,
+                    decomposition_sha256=sha256(self.body).hexdigest())
+
+
+@dataclass(frozen=True)
+class BootstrapBindings:
+    plans: tuple[BootstrapPlan, ...]
+    input_digest: str | None = None
+
+    def origins(self, block):
+        symbols = {p.symbol for p in self.plans}
+        return digest([(k, args) for k, args in input_origins(block) if k in symbols])
+
+    def resolve(self, symbol):
+        plan = next((p for p in self.plans if p.symbol == symbol), None)
+        require(plan is not None, 'unverified bootstrap declaration: no frozen site')
+        return BootstrapSite(plan.contract.profile, plan.target, plan)
+
+
+class BootstrapTrial:
+    """Mutable only while solving one isolated (context, strategy, targets) tuple."""
+    def __init__(self, contract, choices):
+        self.contract = contract
+        self.choices = choices
+        self.automatic = []
+        self.plans = []
+
+    def emit(self, builder, x, requested, *, real_projection=False):
+        c = self.contract
+        feasible(c.real_projection is real_projection, 'bootstrap real_projection and strategy disagree')
+        level = c.proposal.input_level
+        feasible(info(x.type)['level'] == level, f'bootstrap requires a two-component level {level} ciphertext')
+        if level and not c.pre_transform:
+            feasible(builder.subset(level, 0), 'bootstrap pre-raise projection is not a subset')
+            x = builder.emit('mod_drop', [x], target_level=0)
+        if requested is None:
+            # A mismatch in the input scale or prime family cannot be fixed
+            # by changing this site's output projection.
+            c.profile.check(builder.ctx, info(x.type), c.max_target, c.lift)
+            i = len(self.automatic)
+            requested = self.choices[i] if i < len(self.choices) else c.max_target
+            self.automatic.append(requested)
+        symbol = builder.private_symbol()
+        plan = BootstrapPlan.freeze(symbol, c, builder.ctx, builder.p, x, requested)
+        self.plans.append(plan)
+        return BootstrapSite(c.profile, requested, plan).emit(builder.fn, symbol, x, builder.ctx, builder.p)
+
+    def next_choices(self):
+        # Depth-first, largest first; only sites reached before failure can
+        # affect it. Do not enumerate cross-products of per-site strategies.
+        for i in reversed(range(len(self.automatic))):
+            if self.automatic[i] > 1:
+                return (*self.automatic[:i], self.automatic[i]-1)
+        return None

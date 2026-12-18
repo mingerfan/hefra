@@ -147,6 +147,35 @@ typedef struct HefraBufferCallContext {
 const char *hefra_register_buffer_fn(const char *name, HefraHostFn fn, uint32_t dtype,
                                      void *user_data) HEFRA_RT_NOEXCEPT;
 #endif
+#ifndef HEFRA_BUFFER_CALL_ABI_VERSION_V3
+/* V3 has the same table and two-list signature as v2, with version 3. */
+#define HEFRA_BUFFER_CALL_ABI_VERSION_V3 3u
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL_V3 "hefra_host_executable_query_v3"
+const HefraHostExportTable *hefra_host_executable_query_v3(void);
+/* Ordered NTT-domain ports. ncomp=1 is PT, 2 or 3 is CT. scale_bits is the
+ * positive finite binary64 pattern. limb_indices index this port's arrays. */
+typedef struct HefraBufferPort {
+ uint32_t ncomp, basis_count;
+ uint64_t scale_bits;
+ const uint64_t *basis, *moduli;
+} HefraBufferPort;
+/* Same access, lifetime and synchronization rules as v2. Check version 3
+ * and sizeof(HefraBufferCallContextV3) before casting. Input and output
+ * lists are port-major [port][rank] with 1..256 ports each. Empty ranks
+ * are independent per port. params_size excludes the NUL terminator of
+ * the borrowed canonical UTF-8 JSON string. */
+typedef struct HefraBufferCallContextV3 {
+ HefraHostCallContext base;
+ uint32_t ring_degree, dtype, rank_count, input_count, output_count, params_size;
+ const HefraBufferPort *inputs, *outputs;
+ const char *params;
+ int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef *list,
+                      uint32_t port_index, uint32_t rank_index, HefraBufferShard *out);
+} HefraBufferCallContextV3;
+/* Same namespace as v2, but the registration must match the site's version. */
+const char *hefra_register_buffer_fn_v3(const char *name, HefraHostFn fn, uint32_t dtype,
+                                        void *user_data) HEFRA_RT_NOEXCEPT;
+#endif
 #undef HEFRA_RT_NOEXCEPT
 #define HEFRA_LAYOUT(T,N,F,O) HEFRA_STATIC_ASSERT(sizeof(T)==(N) && offsetof(T,F)==(O),#T " layout")
 HEFRA_STATIC_ASSERT(sizeof(void*)==8,"64-bit pointers required");
@@ -167,6 +196,17 @@ HEFRA_LAYOUT(HefraBufferShard,80,limb_indices,48);
 HEFRA_LAYOUT(HefraBufferShard,80,limb_stride_bytes,72);
 HEFRA_LAYOUT(HefraBufferCallContext,104,base,0);
 HEFRA_LAYOUT(HefraBufferCallContext,104,get_shard,96);
+HEFRA_STATIC_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION_V3==3u,"multiport buffer call ABI version");
+HEFRA_LAYOUT(HefraBufferPort,32,scale_bits,8);
+HEFRA_LAYOUT(HefraBufferPort,32,basis,16);
+HEFRA_LAYOUT(HefraBufferPort,32,moduli,24);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,base,0);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,ring_degree,56);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,params_size,76);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,inputs,80);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,outputs,88);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,params,96);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,get_shard,104);
 /* Standalone session API, version 1 (distinct from both extension ABIs).
  * Inputs, including bundle bytes, must be immutable during open. Native code
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.
@@ -200,6 +240,32 @@ typedef struct HefraSessionMount {
   const char *immutable_path; /* same immutable inode contract as ParamStore */
   uint32_t manifest_entry, binding_format;
 } HefraSessionMount;
+/* Optional trusted memory sidecar. mount_index is the plan's PARAM_INDEX
+ * ordinal, NOT manifest_entry or a physical GPU slot. For this mount set
+ * immutable_path=NULL; the trusted catalog and format are still required.
+ * data identifies the complete, immutable source, not the projected spans.
+ * On CUDA it must be a portable cuMemHostAlloc range accessible on all ranks.
+ * The caller attests the whole range and payload; open does not hash it.
+ * Keep an independent reference throughout open. Each retain(owner) acquires
+ * one extra lease, paired with release(owner) after the last use (including
+ * failed candidates and outstanding DMA). Unconfirmed DMA can quarantine a
+ * lease indefinitely. Both callbacks must be thread-safe, nonblocking,
+ * nonthrowing and never reenter Hefra. Keep their code alive until release. */
+typedef struct HefraPinnedMount {
+  uint32_t plan_id, mount_index;
+  const void *data;
+  uint64_t byte_length;
+  void *owner;
+  void (*retain)(void *);
+  void (*release)(void *);
+} HefraPinnedMount;
+/* All zero: force the original shared Plan ring. Otherwise an explicit
+ * CUDA host-memory override, partitioned by domain ordinal. read_threads
+ * is shared by all ranks; zero keeps synchronous VM reads. */
+typedef struct HefraStagingOptions {
+  uint64_t chunk_bytes;
+  uint32_t chunks_per_rank, read_threads;
+} HefraStagingOptions;
 typedef struct HefraPlanDeployment {
   uint32_t plan_id, exec_count;
   const HefraSessionExecutable *executables;
@@ -265,7 +331,7 @@ typedef struct HefraSessionOptions {
 } HefraSessionOptions;
 /* Snapshot taken under the admission lock. Counts include initializer work.
  * Arena/workspace/slot bytes and live allocations sum all ranks. staging_bytes
- * covers only the shared parameter ring, not private channel/provider memory.
+ * covers all parameter rings, not private channel/provider memory.
  * Submissions are accepted dispatches, not necessarily successful kernels. */
 typedef struct HefraSessionStats {
   uint32_t plan_id, candidates_tried, device_kind, quarantined;
@@ -295,6 +361,8 @@ HEFRA_LAYOUT(HefraSessionBinding, 48, constant_index, 40);
 HEFRA_LAYOUT(HefraSessionKernel, 48, bindings, 40);
 HEFRA_LAYOUT(HefraSessionExecutable, 32, cuda_meta, 24);
 HEFRA_LAYOUT(HefraSessionMount, 16, manifest_entry, 8);
+HEFRA_LAYOUT(HefraPinnedMount, 48, release, 40);
+HEFRA_LAYOUT(HefraStagingOptions, 16, read_threads, 12);
 HEFRA_LAYOUT(HefraPlanDeployment, 72, mounts, 64);
 HEFRA_LAYOUT(HefraSessionRank, 20, uuid, 4);
 HEFRA_LAYOUT(HefraCollectiveOperand, 24, recv_offset, 16);
@@ -307,6 +375,17 @@ HEFRA_LAYOUT(HefraSessionStats, 96, parameter_loads, 88);
 uint32_t hefra_runtime_abi_version(void);
 HefraStatus hefra_session_open(const uint8_t *bytes, size_t size, const HefraSessionOptions *options,
                                HefraSession **out);
+/* Same policy as hefra_session_open. Entries not listed in pinned use files.
+ * The shared staging ring is omitted when all parameters are pinned. */
+HefraStatus hefra_session_open_with_pinned(const uint8_t *bytes, size_t size, const HefraSessionOptions *options,
+                                          const HefraPinnedMount *pinned, uint32_t pinned_count, HefraSession **out);
+/* NULL staging (also the two opens above): adapt to the projected file
+ * traffic of a static multi-GPU export. Other plans keep the shared ring.
+ * Automatic pools may fall back on resource pressure. Explicit settings
+ * are strict. Background reads require multi-rank CUDA submission workers. */
+HefraStatus hefra_session_open_with_staging(const uint8_t *bytes, size_t size, const HefraSessionOptions *options,
+                                           const HefraPinnedMount *pinned, uint32_t pinned_count,
+                                           const HefraStagingOptions *staging, HefraSession **out);
 /* Synchronous single-flight execution. Results commit only after hardware
  * drain. Errors quarantine the session. See vm.h for ref ownership. Builtins:
  * hal.dispatch.<exec_meta_id>.<kernel ordinal>(i64 constants...) dispatches
@@ -347,6 +426,10 @@ HefraStatus hefra_session_invoke(HefraSession *, uint32_t export_ordinal, const 
  * reservation sizes are retained, live_allocations is sampled after teardown. */
 HefraStatus hefra_session_inspect(HefraSession *, HefraSessionStats *out);
 HefraStatus hefra_session_inspect_full(HefraSession *, HefraSessionInspection *out);
+/* Effective inference configuration chosen at open, retained after close.
+ * All zero denotes the shared Plan ring or no staging (stats.staging_bytes=0).
+ * stats.staging_bytes always reports the actual host reservation. */
+HefraStatus hefra_session_inspect_staging(HefraSession *, HefraStagingOptions *out);
 /* Cumulative nanoseconds. End-to-end is invocation_wall_ns. Execution excludes
  * terminal host downloads only, after readiness (including gathers) is observed.
  * Separate API preserves the v1 inspection layout. Also valid after close. */

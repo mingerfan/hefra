@@ -6,8 +6,11 @@ import math
 import struct
 
 from ..mlir import ir
+from ._native_bootstrap import BootstrapProfile, BootstrapSite
+from ._native_bootstrap_plan import BootstrapTrial
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, SelfAddTemplate, logical_data
-from ._native_data import Profile, Stage1Error, catalog_candidates, positive, require, scale_bits
+from ._native_data import (PlanningUnsat, Profile, Stage1Error, catalog_candidates, feasible, positive, require,
+                           scale_bits, scale_from_bits)
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_templates import emit_template_call, function_layout
 from .nonlinear import DEFAULT_RECIPES
@@ -20,12 +23,13 @@ _SOURCE_ATTRS = {
     'region': {'contract'}, 'nonlinear': {'fn', 'profile', 'params', 'domain'},
     'poly_eval': {'coeffs', 'basis', 'domain'}, 'custom_call': {'callee', 'params'},
     'const_raw': {'raw_id', 'shape', 'sha256'}, 'encode': {'level', 'scale'},
-    'rotate': {'step'}, 'mod_drop': {'target_level'}, 'bootstrap': {'target_level'}, 'reinterpret_scale': {'target_scale'},
+    'rotate': {'step'}, 'mod_drop': {'target_level'}, 'bootstrap': {'target_level', 'real_projection'},
+    'reinterpret_scale': {'target_scale'},
 }
 
 
-def _function(module, custom_calls=None):
-    return function_layout(module, custom_calls)[0]
+def _function(module, custom_calls=None, bootstrap_profile=None):
+    return function_layout(module, custom_calls, bootstrap_profile)[0]
 
 
 def _ops(block):
@@ -56,11 +60,14 @@ def _ct(x, **updates):
 
 def _contract_attr(c):
     # Use the registered structural attribute, not an opaque string payload.
-    # Each output refers to an input; rescale is the only rule changing scale.
+    # Relative operations recompute scale. An exact rule only declares it.
     level = [{'input': r.input_index, 'rule': r.level_rule, 'levels': r.levels,
               'ncomp': r.ncomp} for r in c.outputs]
     scale = [{'input': r.input_index, 'rule': 'divide_rn64' if r.level_rule == 'rescale' else 'preserve',
               'steps': r.levels if r.level_rule == 'rescale' else 0} for r in c.outputs]
+    for i, rule in enumerate(c.outputs):
+        if rule.level_rule == 'exact':
+            scale[i] = {'rule': 'exact', 'scale_bits': rule.scale_bits}
     evks = [{k: v for k, v in e.items() if v is not None} for e in c.manifest()['required_evks']]
     fields = {'level_rule': {'outputs': level}, 'scale_rule': {'outputs': scale}, 'required_evks': evks}
     if c.numerical_transfer is not None:
@@ -305,13 +312,13 @@ class Anchor:
     recipe: object
 
 
-def resolve_recipe_anchors(module, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS):
+def resolve_recipe_anchors(module, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS, bootstrap_profile=None):
     """Resolve *current* SSA edges after L2; never reuse pre-rewrite handles."""
     selectors = _field(module.operation, 'hefra.recipe_selectors', [])
     fingerprints = _field(module.operation, 'hefra.recipes', [])
     require(len(selectors) == len(fingerprints), 'nonlinear recipe metadata mismatch')
     ins, outs = {}, {}
-    for op in _ops(_function(module, custom_calls).regions[0].blocks[0]):
+    for op in _ops(_function(module, custom_calls, bootstrap_profile).regions[0].blocks[0]):
         for mark, table in ((_ENTRY, ins), (_EXIT, outs)):
             if mark not in op.attributes:
                 continue
@@ -340,18 +347,19 @@ def _close(a, b, tol):
 
 class _Plan:
     """Topological SSA rewrite. All scale arithmetic below is node-local RN64."""
-    def __init__(self, ctx, profile, calls, sources):
+    def __init__(self, ctx, profile, calls, sources, bootstrap_profile=None):
         self.ctx, self.p, self.calls = ctx, profile, calls
+        self.bootstrap = bootstrap_profile
         self.ladder = ctx.ladder(profile.bottom_scale)
         self.literals = _Literals(ctx, sources)
         self.values, self.pending, self.encodes, self.origins = {}, {}, {}, {}
         self.has_opaque = False
 
     def level(self, l):
-        require(type(l) is int and 0 <= l < len(self.ladder), 'UNSAT: FHE level outside catalogue')
+        feasible(type(l) is int and 0 <= l < len(self.ladder), 'FHE level outside catalogue')
         return l
 
-    def input(self, ty):
+    def input(self, ty, *, default_level=None):
         if isinstance(ty, ir.RankedTensorType):
             t = ir.RankedTensorType(ty)
             require(len(t.shape) == 1 and 0 < t.shape[0] <= self.ctx.N//2 and isinstance(t.element_type, ir.F64Type),
@@ -364,7 +372,8 @@ class _Plan:
             self.level(t['level'])
             positive(t['scale'])
             return ty
-        l = len(self.ladder)-1 if t['level'] is None else self.level(t['level'])
+        default = len(self.ladder)-1 if default_level is None else self.level(default_level)
+        l = default if t['level'] is None else self.level(t['level'])
         return ct_type(ctx=t['ctx'], keyset=t['keyset'], ncomp=t['ncomp'], level=l,
                        scale=self.ladder[l] if t['scale'] is None else positive(t['scale']))
 
@@ -391,8 +400,8 @@ class _Plan:
             require(n == 2, 'square expects 2 components')
             s, n = positive(s*s), 3
         elif name in ('relin', 'rotate', 'conjugate'):
-            require(n == (3 if name == 'relin' else 2) and self.ctx.ordered_P,
-                    f'{name}: invalid component count or missing auxiliary basis P')
+            require(n == (3 if name == 'relin' else 2), f'{name}: invalid component count')
+            feasible(self.ctx.ordered_P, f'{name}: missing auxiliary basis P')
             n = 2
         elif name == 'rescale_next':
             s, l = positive(s / self.ctx.divisor(l)), l - 1
@@ -406,8 +415,6 @@ class _Plan:
             require(s < target and _close(s, target, self.p.rel_tol),
                     'reinterpret_scale must raise the smaller scale within rel_tol')
             s = target
-        elif name == 'bootstrap':
-            l = self.level(fields['target_level'])  # reserved; C++ Gate 1A rejects it
         else:
             require(name == 'neg', f'unsupported FHE primitive {name}')
         attrs = {k: _f64(v) if k == 'target_scale' else _i32(v) for k, v in fields.items()}
@@ -418,7 +425,7 @@ class _Plan:
 
     def encode(self, raw, l, s, ctx='ctx0'):
         self.level(l)
-        require(math.log2(positive(s)) >= self.p.b_min, 'UNSAT: encode scale below b_min')
+        feasible(math.log2(positive(s)) >= self.p.b_min, 'encode scale below b_min')
         owner = raw.owner
         source = ((_field(owner, 'sha256'), raw.type) if isinstance(raw, ir.OpResult)
                   and owner.operation.name == 'fhe.const_raw' else raw)
@@ -444,6 +451,52 @@ class _Plan:
         require(l is not None and s is not None, 'encode needs a fixed or consumer-constrained level and scale')
         return self.encode(raw, l, s, ctx)
 
+    def custom_inputs(self, c, vs):
+        # Select the actual edge before resolving references: a shared product
+        # can have both a raw CT3 and a managed CT2 version in this call.
+        require(len(vs) == len(c.inputs), 'custom call input count mismatch')
+        xs = []
+        for v, kind in zip(vs, c.inputs, strict=True):
+            if kind == 'ct3' and v in self.products:
+                xs.append(self.products[v])
+            else:
+                xs.append(None if v in self.pending else self.get(v))
+        if all(x is not None for x in xs):
+            return xs
+
+        ports, _ = c._input_ports((v if x is None else x).type for v, x in zip(vs, xs, strict=True))
+        levels, scales = {}, {}
+        links = [[] for _ in vs]
+        for i, p in enumerate(ports):
+            l, s = self.pending[vs[i]][2:] if xs[i] is None else (p['level'], p['scale'])
+            if l is not None:
+                levels[i] = l
+            if s is not None:
+                scales[i] = s
+        for i, rule in enumerate(c.input_rules):
+            if rule is None:
+                continue
+            j = rule.same_as
+            if j is None:
+                levels.setdefault(i, rule.level)
+                scales.setdefault(i, scale_from_bits(rule.scale_bits))
+            else:
+                links[i].append(j)
+                links[j].append(i)
+
+        # Equality is symmetric. Propagate each field independently so partial
+        # encodes can anchor a cycle. Never overwrite a fixed value: get rejects
+        # missing anchors and infer checks all edges for conflicting anchors.
+        for known in (levels, scales):
+            work = list(known)
+            while work:
+                i = work.pop()
+                for j in links[i]:
+                    if j not in known:
+                        known[j] = known[i]
+                        work.append(j)
+        return [self.get(vs[i], levels.get(i), scales.get(i)) if x is None else x for i, x in enumerate(xs)]
+
     def solve(self, x, target):
         t = info(x.type)
         return positive(positive(self.ctx.divisor(t['level']) * target) / t['scale'])
@@ -465,9 +518,9 @@ class _Plan:
 
     def tiny(self, x, y, *, repaired=False):
         s, t = info(x.type)['scale'], info(y.type)['scale']
-        require(_close(s, t, self.p.rel_tol) and
-                (not repaired or s == t or math.nextafter(min(s,t), math.inf) == max(s,t)),
-                'UNSAT: forward-recomputed scales cannot be aligned')
+        feasible(_close(s, t, self.p.rel_tol) and
+                 (not repaired or s == t or math.nextafter(min(s,t), math.inf) == max(s,t)),
+                 'forward-recomputed scales cannot be aligned')
         if s < t:
             x = self.emit('reinterpret_scale', [x], target_scale=t)
         elif t < s:
@@ -489,8 +542,13 @@ class _Plan:
                 restored = self.to_level(self.origins[v], k+1)
                 pair = self.tiny(self.repair(restored, info(other.type)['scale']), other, repaired=True)
                 return pair[::-1] if reverse else pair
-        require(l > 0, 'UNSAT: cannot align different scales at level 0')
+        feasible(l > 0, 'cannot align different scales at level 0')
         return self.tiny(self.repair(x, self.ladder[l-1]), self.repair(y, self.ladder[l-1]), repaired=True)
+
+    def private_symbol(self):
+        symbol = f'__hefra_template_{self.site}'
+        self.site += 1
+        return symbol + '_' if symbol == _field(self.fn, 'sym_name') else symbol
 
     def visit(self, op, explicit, rescales):
         name = op.name.removeprefix('fhe.')
@@ -520,16 +578,39 @@ class _Plan:
             v = self.emit(name, [x, self.get(vs[1], l, s)])
             if auto:
                 v = self.emit('rescale_next', [v])
-                require(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
-                        'UNSAT: forward-recomputed mul_plain scale outside rel_tol')
+                feasible(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
+                         'forward-recomputed mul_plain scale outside rel_tol')
+            ys = [v]
+        elif name == 'bootstrap':
+            require(set(op.attributes) <= _SOURCE_ATTRS[name], 'unexpected source attributes on fhe.bootstrap')
+            project = _field(op, 'real_projection', False)
+            require(type(project) is bool, 'invalid bootstrap real_projection')
+            port = info(op.result.type)
+            target = _field(op, 'target_level', port['level'])
+            x = self.get(vs[0])
+            if type(self.bootstrap) is BootstrapTrial:
+                v = self.bootstrap.emit(self, x, target, real_projection=project)
+            else:
+                require(not project, 'real_projection needs a matching bootstrap strategy')
+                require(type(self.bootstrap) is BootstrapProfile, 'unverified bootstrap: supply a BootstrapProfile')
+                if target is None:
+                    target = len(self.ladder)-1-self.bootstrap.depth
+                site = BootstrapSite(self.bootstrap, target)
+                v = site.emit(self.fn, self.private_symbol(), x, self.ctx, self.p)
+            feasible(port['scale'] is None or port['scale'] == info(v.type)['scale'],
+                     'conflicting fixed bootstrap result scale')
             ys = [v]
         elif name == 'custom_call':
-            xs = [self.get(v) for v in vs]
             call = self.calls.resolve(_callee(op))
             c = call.contract
             require(set(op.attributes) <= _SOURCE_ATTRS[name] and logical_data(_field(op, 'params', {})),
                     'unexpected custom call attributes or parameters')
-            types = c.infer(tuple(x.type for x in xs), self.ctx)
+            c.check_params(_field(op, 'params', {}))
+            require(len(op.results) == len(c.outputs) and
+                    all((info(a.type) or {}).get('kind') == ('fhe.pt' if rule.ncomp == 1 else 'fhe.ct')
+                        for a, rule in zip(op.results, c.outputs, strict=True)), 'custom call result kind mismatch')
+            xs = self.custom_inputs(c, vs)
+            types = c.infer(tuple(x.type for x in xs), self.ctx, planning=True)
             if call.route == 'A' and isinstance(call.template, SelfAddTemplate):
                 v, = xs
                 for _ in range(call.template.doublings):
@@ -537,18 +618,14 @@ class _Plan:
                 require((v.type,) == tuple(types), 'Route A template violates frozen contract')
                 ys = [v]
             elif call.route == 'A':
-                symbol = f'__hefra_template_{self.site}'
-                self.site += 1
-                if symbol == _field(self.fn, 'sym_name'):
-                    symbol += '_'
-                ys = emit_template_call(self.fn, symbol, call, xs, types, op.attributes.get('params'))
+                ys = emit_template_call(self.fn, self.private_symbol(), call, xs, types, op.attributes.get('params'))
             else:
                 self.has_opaque = True
                 attrs = _attrs(op) | {'contract': _contract_attr(c), 'contract_sha256': attr(c.sha256),
                                       'hefra.custom_route': attr(call.route)}
                 ys = list(_op(op.name, xs, types, attrs).results)
         else:
-            require(name in _BASIC or name == 'bootstrap', f'unsupported or unexpanded source op {op.name}')
+            require(name in _BASIC, f'unsupported or unexpanded source op {op.name}')
             xs = [self.get(v) for v in vs]
             if name in ('add', 'sub'):
                 xs = self.align(*xs)
@@ -557,8 +634,10 @@ class _Plan:
                 xs = [self.to_level(x, l) for x in xs]
             fields = {k: _field(op, k) for k in ('step', 'target_level', 'target_scale') if k in op.attributes}
             v = self.emit(name, xs, **fields)
-            if name in ('square', 'mul') and op.result not in explicit:
-                v = self.emit('rescale_next', [self.emit('relin', [v])])
+            if name in ('square', 'mul'):
+                self.products[op.result] = v
+                if op.result not in explicit:
+                    v = self.emit('rescale_next', [self.emit('relin', [v])])
             ys = [v]
         for k in (_ENTRY, _EXIT):
             if k in op.attributes:
@@ -567,7 +646,13 @@ class _Plan:
 
     def function(self, fn):
         b = fn.regions[0].blocks[0]
-        types = [self.input(v.type) for v in b.arguments]
+        def entry_level(v):
+            # One global contract: every direct refresh requests the same
+            # level. Other consumers retain the ordinary top-level default.
+            if self.bootstrap is None or {u.owner.name for u in v.uses} != {'fhe.bootstrap'}:
+                return None
+            return self.bootstrap.contract.proposal.input_level if type(self.bootstrap) is BootstrapTrial else 0
+        types = [self.input(v.type, default_level=entry_level(v)) for v in b.arguments]
         new = ir.Operation.create('func.func', regions=1, attributes=_attrs(fn))
         self.fn, self.site = new, 0
         entry = new.regions[0].blocks.append(*types)
@@ -595,6 +680,16 @@ class _Plan:
                            for v in op.operands for u in uses[v]):
                         rescales.update(op.operands)
         explicit = rescales | {o.operands[0] for o in ops if o.name == 'fhe.relin'}
+        # A CT3 input explicitly requests the raw product on that edge. Keep
+        # ordinary consumers' automatic C2 path, but never create a dead
+        # relin/rescale (and require its EVK) for an exclusively CT3 product.
+        self.products = {}
+        raw, other = set(), set()
+        for op in (*ops, ret):
+            kinds = self.calls.resolve(_callee(op)).contract.inputs if op.name == 'fhe.custom_call' else ()
+            for i, v in enumerate(op.operands):
+                (raw if i < len(kinds) and kinds[i] == 'ct3' else other).add(v)
+        explicit.update(raw - other)
         with ir.InsertionPoint(entry):
             for op in ops:
                 with op.location:
@@ -606,7 +701,7 @@ class _Plan:
 
 
 def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls=DEFAULT_CUSTOM_CALLS,
-                             raw_sources=None, allow_research=False):
+                             raw_sources=None, allow_research=False, bootstrap_profile=None):
     """Plan to a fresh native function, publishing only a fully verified candidate."""
     contexts = catalog_candidates(context)
     with module.context, ir.Location.unknown():
@@ -615,20 +710,22 @@ def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls
         for i, ctx in enumerate(contexts):
             ctx.security_check()
             scratch = ir.Module.create()
-            crypto = crypto_attr(ctx)
-            scratch.operation.attributes['fhe.crypto_context'] = crypto
             sources = {} if raw_sources is None else dict(raw_sources)
             with ir.InsertionPoint(scratch.body):
                 try:
-                    plan = _Plan(ctx, profile, custom_calls, sources)
+                    plan = _Plan(ctx, profile, custom_calls, sources, bootstrap_profile)
                     plan.function(fn)
+                    # Let the planner reject incompatible candidates (including
+                    # a missing P for key switching) before parsing the context.
+                    crypto = crypto_attr(ctx)
+                    scratch.operation.attributes['fhe.crypto_context'] = crypto
                     scratch.operation.verify()
-                except Stage1Error as e:
-                    if i+1 < len(contexts) and str(e).startswith('UNSAT:'):
+                except PlanningUnsat:
+                    if i+1 < len(contexts):
                         continue
                     raise
             # Publish the whole verified symbol table, including temporary
-            # Route A declarations referenced by the planned definition.
+            # Route A and bootstrap declarations referenced by the definition.
             for view in list(scratch.body.operations):
                 view.operation.move_before(fn)
             fn.erase()

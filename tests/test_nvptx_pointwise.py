@@ -14,15 +14,17 @@ import subprocess
 
 import pytest
 
-# Distinct 29/60-bit primes congruent to 1 mod 8192. Use stable prime IDs,
-# not positions or moduli, and a reordered, non-prefix projection.
-PRIMES = {4: (536813569, 536690689, 536641537, 536616961),
+# Distinct primes congruent to 1 mod 8192. Use stable prime IDs, not
+# positions or moduli, and a reordered, non-prefix projection.
+PRIMES = {4: (2147377153, 536690689, 536641537, 536616961),
           8: (1152921504606830593, 1152921504606748673, 1152921504606683137, 1152921504606601217)}
+# Only the middle limb crosses 2**31 here; map_* drop it.
+MIXED_U32 = (PRIMES[4][0], 2147565569, *PRIMES[4][2:])
+FULL_U32 = (4267442177, 4266393601, 4265476097, 4294828033)
 
 
-def _module(n=256, width=8):
+def _module(n=256, qs=PRIMES[8]):
     from hefra import mlir
-    qs = PRIMES[width]
     maps = []
     for domain in ('ntt', 'coeff'):
         maps.append(f'''flow.executable @map_{domain} {{
@@ -90,7 +92,7 @@ def test_ptx(n, width, sm):
     assert mlir.has_nvptx_codegen()
 
     with mlir.create_context():
-        module = _module(n, width)
+        module = _module(n, PRIMES[width])
         ptx, kernels = mlir.compile_flow_pointwise_ptx(module, sm, width)
         names = _entries(module)
         assert [k['entry_name'] for k in kernels] == names
@@ -105,6 +107,32 @@ def test_ptx(n, width, sm):
         assert kernels == [dict(entry_name=name, binding_count=3, constant_count=0, binding_access=[0, 0, 1],
                                 binding_format=[fmt]*3, binding_min_align=[width]*3, fixed_block_dim=[256, 1, 1],
                                 max_dynamic_shared_bytes=0, in_place_pairs=[]) for name in names]
+
+
+@cuda_codegen
+def test_ptx_u32_output_basis_specialization():
+    from hefra import mlir
+
+    def bodies(qs):
+        ptx, _ = mlir.compile_flow_pointwise_ptx(_module(qs=qs), 80, 4)
+        # Compare code without the .const tables or assuming specific opcodes.
+        return dict(re.findall(r'(?ms)\.entry\s+(\w+)[^{]*\{(.*?)^\s*\}', ptx))
+
+    with mlir.create_context():
+        fast, mixed, full = map(bodies, (PRIMES[4], MIXED_U32, FULL_U32))
+        assert fast['pointwise'] != mixed['pointwise']
+        assert fast['map_ntt'] == mixed['map_ntt'] != full['map_ntt']
+
+
+@cuda_codegen
+@pytest.mark.parametrize(('width', 'too_large'), [(4, 4294991873), (8, 1152921504606904321)])
+def test_ptx_prime_width_limit(width, too_large):
+    from hefra import mlir
+    with mlir.create_context():
+        # An otherwise valid NTT prime in ordered_P must still fit the word.
+        m = _module(qs=(*PRIMES[width][:3], too_large))
+        with pytest.raises(RuntimeError, match='prime'):
+            mlir.compile_flow_pointwise_ptx(m, 80, width)
 
 
 @cuda_codegen
@@ -156,7 +184,7 @@ def test_cubin(tmp_path, ptxas, ptxas_arches, n, width, sm):
     from hefra._native.cuda_image import audit_cuda_cubin
 
     with mlir.create_context():
-        module = _module(n, width)
+        module = _module(n, PRIMES[width])
         _, kernels = mlir.compile_flow_pointwise_ptx(module, sm, width)
         image, selected = mlir.compile_flow_pointwise_cubin(
             module, sm, width, entry_names=_entries(module)[::-1], ptxas=ptxas)
@@ -313,21 +341,28 @@ def _oracle(name, xs, ys, qs, n):
 
 
 @cuda_codegen
-@pytest.mark.parametrize('width', [4, 8])
+@pytest.mark.parametrize(('width', 'primes'), [
+    pytest.param(4, PRIMES[4], id='u32-fast'),
+    pytest.param(4, MIXED_U32, id='u32-mixed'),
+    pytest.param(4, FULL_U32, id='u32-full'),
+    pytest.param(8, PRIMES[8], id='u64'),
+])
 @pytest.mark.parametrize('n', [256, 4096])
-def test_session_bit_exact(gpu_runtime, ptxas, width, n):
+def test_session_bit_exact(gpu_runtime, ptxas, width, primes, n):
     from hefra import mlir
     from hefra._native import ffi as rt
     from test_cuda_extension import PlanDeployment
 
     lib, sm, uuid = gpu_runtime
-    qs = PRIMES[width][:3]
+    qs = primes[:3]
     rng = random.Random(0xA800)
     dtype, code = (7, 'I') if width == 4 else (2, 'Q')
-    xs, ys = ([v for q in qs for v in [*corners(q), *(rng.randrange(q) for _ in range(n-3))]]
-              for corners in (lambda q: (0, 1, q-1), lambda q: (q-1, 1, q-1)))
+    # At q=4267442177, (q-1, q-1) carries in add, madd and the first
+    # Montgomery step; (1, q//2) carries in the second Montgomery step.
+    xs, ys = ([v for q in qs for v in [*corners(q), *(rng.randrange(q) for _ in range(n-4))]]
+              for corners in (lambda q: (0, 1, q-1, 1), lambda q: (q-1, 1, q-1, q//2)))
     with mlir.create_context():
-        m = _module(n, width)
+        m = _module(n, primes)
         image, kernels = mlir.compile_flow_pointwise_cubin(m, sm, width, ptxas=ptxas)
     for k in kernels:
         expected = _oracle(k['entry_name'], xs, ys, qs, n)

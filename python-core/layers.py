@@ -134,6 +134,12 @@ LAYERS: tuple[LayerSpec, ...] = (
         pass_prefix_template="bench-{hyphen}-",
     ),
     LayerSpec(
+        directory="apis",
+        package="api",
+        ext_func_prefix_template="ext_api_{name}_",
+        pass_prefix_template="api-{hyphen}-",
+    ),
+    LayerSpec(
         directory="examples",
         package="example",
         ext_func_prefix_template="example_{name}_",

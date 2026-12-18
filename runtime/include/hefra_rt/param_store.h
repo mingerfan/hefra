@@ -36,6 +36,9 @@ struct HefraParamRequirement {
   HefraParamDescriptor descriptor;
   uint64_t slot_bytes = 0;
   std::vector<HefraParamSpan> spans;
+  // Alternative to spans for digit-sharded CUDA EVKs. Indexed by domain
+  // ordinal, not CUDA ordinal. An empty row forbids loading on that rank.
+  std::vector<std::vector<HefraParamSpan>> rank_spans;
 };
 
 // Also used by the wire codec. No payload is accessed by these checks.
@@ -69,13 +72,23 @@ public:
   uint64_t validation_bytes_read() const noexcept; // payload reads issued by mount/validate
   uint64_t h2d_bytes_submitted() const noexcept; // CUDA bytes, incremented at successful driver enqueue
 
-  // Step 4: reserve once, before any loads, not a grow-on-demand pool. A CUDA
+  // Step 4: reserve once before file or pageable loads. Pinned sources
+  // transfer directly and need no staging reservation. A CUDA
   // allocation_device reserves portable page-locked memory suitable for all
   // local devices. CPU-only sessions need no page locking. runtime owns the
   // target devices and must outlive calls on this store. In-flight records
   // retain the allocation independently; they never borrow the store.
   HefraStatus reserve_staging(HalRuntime &runtime, Device allocation_device, size_t chunks,
                               size_t chunk_bytes);
+  // Split one slab into independent rank-local rings. Optional initial
+  // dimensions use its prefix as a shared ring until start_readers succeeds
+  // after the initializer drain. No new pinned allocation at the transition.
+  HefraStatus reserve_rank_staging(HalRuntime &, Device, size_t ranks, size_t chunks_per_rank,
+                                   size_t chunk_bytes, size_t initial_chunks = 0, size_t initial_bytes = 0);
+  HefraStatus start_readers(size_t threads);
+  // After a failed HAL drain a cancelled DMA job may never have consumed
+  // its read. Join before finalizing the failed invocation's trace.
+  void stop_readers();
 
   // Copies to the compiler-provided typed transfer slot; never encodes or
   // allocates a device buffer. All spans are validated before the first read
@@ -84,7 +97,7 @@ public:
   // drain/quarantine the session: earlier chunks may already be in flight.
   // Caller serializes destruction with member calls (not with DMA).
   HefraStatus async_load_spans(Device device, uint32_t copy_queue_idx, const HefraParamRequirement &,
-                               const HefraFence &wait, Buffer dst_slot, HefraFence &signal);
+                               const HefraFence &wait, Buffer dst_slot, HefraFence &signal, size_t rank = 0);
 
 private:
   struct Impl;

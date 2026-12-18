@@ -46,6 +46,9 @@ WHERE substr(t.name, 1, 3) IN (
 GROUP BY s.id ORDER BY s.ts, s.id
 """
 GPU = re.compile(r"30 GPU (\d+) / S(\d+)")
+COPY_DIRECTION = re.compile(r'(H2D|D2H|P2P|D2D|H2H)\b')
+DIRECTIONS = {'H2D': 'CPU → GPU', 'D2H': 'GPU → CPU', 'P2P': '跨卡 GPU → GPU',
+              'D2D': 'GPU 卡内', 'H2H': 'CPU → CPU', 'Other': '其他拷贝'}
 
 
 def read_trace(trace: Path, processor: str) -> dict:
@@ -91,11 +94,14 @@ def read_trace(trace: Path, processor: str) -> dict:
     if end >= 2**53:
         raise ValueError("trace exceeds the browser's exact nanosecond range")
 
-    def lane_order(key):
-        parts = re.split(r"(\d+)", lanes[key]["name"])
-        return [int(p) if p.isdecimal() else p for p in parts], key
+    def natural_order(name):
+        return [int(p) if p.isdecimal() else p for p in re.split(r"(\d+)", name)]
 
-    return {"file": trace.name, "span": end, "incomplete": incomplete, "waterlines": waterlines,
+    def lane_order(key):
+        return natural_order(lanes[key]["name"]), key
+
+    return {"file": trace.name, "span": end, "incomplete": incomplete,
+            "waterlines": sorted(waterlines, key=lambda item: natural_order(item[0])),
             "lanes": [lanes[k] for k in sorted(lanes, key=lane_order)]}
 
 
@@ -147,12 +153,186 @@ def subtract(intervals, covered):
     return out
 
 
+def _phases(data, invoke):
+    """Return time masks, not a partition by import name or direction of DMA."""
+    if not invoke or not invoke['d']:
+        return {}
+    args = invoke['args']
+    begin, end = invoke['t'], invoke['t'] + invoke['d']
+    full = [[begin, end]]
+    result = {}
+
+    def put(name, ranges, source):
+        result[name] = dict(ranges=ranges, ns=sum(b - a for a, b in ranges), source=source)
+
+    put('invoke', full, 'runtime')
+    uploads, downloads = [], []
+    input_calls, input_source = 0, 'copy'
+    for lane in data['lanes']:
+        if lane['name'] != '05 Phases':
+            continue
+        for e in lane['events']:
+            a, b = e['t'], e['t'] + e['d']
+            if e['name'] == 'Input upload':
+                uploads.append([a, b])
+                if e['args'].get('source') not in ('copy', 'completion') or not e['args'].get('calls', '').isdecimal():
+                    raise ValueError('invalid Runtime input phase')
+                input_calls += int(e['args']['calls'])
+                if e['args']['source'] == 'completion':
+                    input_source = 'completion'
+            elif e['name'] == 'Download':
+                downloads.append([a, b])
+            elif e['name'] in ('Session open', 'VM initialization') and b <= begin:
+                put('initialization' if e['name'] == 'Session open' else 'vm_initialization', [[a, b]], 'runtime')
+    if _incomplete(data, args):
+        return result
+
+    if args.get('phase_version') == '1':
+        # Use the same boundaries as hefra_session_inspect_timing, including
+        # post-download cleanup and any gaps between separate result calls.
+        source = 'runtime'
+        download = intersection(full, merge(downloads))
+        if str(sum(b - a for a, b in download)) != args.get('download_ns'):
+            raise ValueError('inconsistent Runtime download phase intervals')
+        inputs_known = str(input_calls) == args.get('input_calls')
+        upload = intersection(full, merge(uploads)) if inputs_known else []
+    elif 'phase_version' not in args:
+        source = input_source = 'legacy_copy'
+        upload, download = _observed_io(data, full)
+        inputs_known = bool(upload)
+    else:
+        return result
+    if upload:
+        put('upload', upload, input_source)
+        result['upload']['kernel_overlap_ns'] = sum(b - a for a, b in intersection(data['kernel'], upload))
+    if download or source == 'runtime':
+        put('download', download, source)
+        if source == 'runtime':
+            result['download']['result_ready_ns'] = sorted(a for a, _ in downloads)
+        execution = subtract(full, download)
+        put('execution', execution, source)
+        if inputs_known:
+            put('compute', subtract(execution, upload), input_source if upload else source)
+    return result
+
+
+def _observed_io(data, full):
+    """Legacy: exclude only measured copies, never the waiting VM import."""
+    calls = {e['args'].get('call'): e['name'] for lane in data['lanes'] if lane['name'] == '01 VM'
+             for e in lane['events'] if 'call' in e['args']}
+    inputs, outputs = [], []
+    for lane in data['lanes']:
+        code = lane['name'][:2]
+        if code not in ('30', '40'):
+            continue
+        for e in lane['events']:
+            a = e['args']
+            if code == '30' and a.get('kind') != 'copy':
+                continue
+            if code == '40' and a.get('transport') != 'CPU copy':
+                continue
+            name = calls.get(a.get('call'), '')
+            interval = [e['t'], e['t'] + e['d']]
+            if a.get('purpose') == 'Input' and re.fullmatch(r'hal\.upload(?:_rank|\.rank\.\d+)?', name):
+                inputs.append(interval)
+            if a.get('purpose') == 'Output' and re.fullmatch(r'hal\.download_(?:results|like(?:_rank|\.rank\.\d+)?)', name):
+                outputs.append(interval)
+    return intersection(full, merge(inputs)), intersection(full, merge(outputs))
+
+
+def _incomplete(data, args):
+    return (data.get('incomplete') or data['unknown'] or args.get('gpu_error')
+            or any(args.get(k, '0') != '0' for k in ('status', 'runtime_dropped', 'gpu_dropped', 'gpu_unattributed')))
+
+
+def _parallelism(data, devices, kernels, ready, invoke):
+    """Count distinct devices, raw kernels and ready FIFO heads in half-open intervals."""
+    data['parallelism'], data['levels'] = None, []
+    args = invoke['args'] if invoke else {}
+    if not devices or _incomplete(data, args):
+        return  # Missing activities would manufacture bubbles and misleading bottlenecks.
+    start = invoke['t'] if invoke else 0
+    end = start + invoke['d'] if invoke else data.get('span', 0)
+    if end <= start:
+        return
+    # Include completely quiet ranks only if the device numbering agrees.
+    ordinals = {int(v) for k, v in args.items() if re.fullmatch(r'rank_\d+_ordinal', k) and v.isdecimal()}
+    ids = ordinals if ordinals.issuperset(devices) else set(devices)
+    changes = []
+
+    def add(column, ranges):
+        for a, b in ranges:
+            changes.append((a, column, 1))
+            changes.append((b, column, -1))
+
+    def clip(ranges):
+        return [[max(start, a), min(end, b)] for a, b in ranges if max(start, a) < min(end, b)]
+
+    per_gpu = {}
+    for gpu in sorted(ids):
+        device = devices.get(gpu, {'kernel': [], 'copy': []})
+        compute = merge(clip(device['kernel']))
+        busy = merge(compute + clip(device['copy']))
+        add(0, compute)
+        add(2, busy)
+        gaps = [right[0] - left[1] for left, right in zip(busy, busy[1:])]
+        per_gpu[gpu] = dict(kernel_ns=sum(b-a for a, b in compute),
+                            idle_ns=end-start-sum(b-a for a, b in busy),
+                            bubbles=len(gaps), longest_bubble_ns=max(gaps, default=0))
+    add(1, clip(kernels))
+    add(3, clip(ready))
+    changes.append((end, 0, 0))
+    # Do not sample at boundaries: simultaneous starts/ends cannot create a peak.
+    levels, current, last = data['levels'], [0, 0, 0, 0], start
+    for t, column, change in sorted(changes):
+        if last < t:
+            if levels and levels[-1][2:] == current:
+                levels[-1][1] = t
+            else:
+                levels.append([last, t, *current])
+            last = t
+        current[column] += change
+    work = [g['kernel_ns'] for g in per_gpu.values()]
+    data['parallelism'] = dict(
+        start_ns=start, end_ns=end, per_gpu=per_gpu, average_compute_gpus=sum(work)/(end-start),
+        compute_balance=sum(work)/(len(work)*max(work)) if max(work) else None,
+        peak_compute_gpus=max(r[2] for r in levels), peak_kernels=max(r[3] for r in levels),
+        concurrent_kernel_ns=sum(b-a for a, b, _, n, _, _ in levels if n >= 2),
+        all_idle_ns=sum(b-a for a, b, _, _, n, _ in levels if not n),
+        peak_ready_heads=max(r[5] for r in levels) if ready else None)
+
+
+def bandwidth_by_size(samples):
+    """Pool samples or segments by exact size. Bytes/ns = decimal GB/s.
+
+    Sum individual device durations even for concurrent copies. A union
+    would measure aggregate throughput instead of per-copy bandwidth.
+    """
+    groups = {}
+    for direction, size, count, duration in samples:
+        group = groups.setdefault((direction, size), [0, 0])
+        group[0] += count
+        group[1] += duration
+    order = {key: i for i, key in enumerate(DIRECTIONS)}
+    rows = []
+    for direction, size in sorted(groups, key=lambda key: (order[key[0]], key[1])):
+        count, duration = groups[direction, size]
+        rows.append(dict(direction=direction, size_bytes=size, count=count, total_bytes=size * count,
+                         duration_ns=duration, avg_gb_s=size * count / duration))
+    return rows
+
+
 def summarize(data: dict) -> None:
     intervals = {"kernel": [], "copy": []}
-    devices, reads = {}, []
+    devices, reads, ready, samples = {}, [], [], []
+    invoke = next((e for lane in data['lanes'] if lane['name'] == '00 Session'
+                   for e in lane['events'] if e['name'] == 'Invoke'), None)
     byte_count = missing_bytes = unknown = 0
     p2p_submitted = peer_operands = 0
     for lane in data["lanes"]:
+        if lane['name'].startswith('21 Take '):
+            ready.extend((e['t'] - int(e['args']['ready_to_take_ns']), e['t']) for e in lane['events']
+                         if e['name'] == 'Take' and 'ready_to_take_ns' in e['args'])
         # Match the Runtime communication budget at submission. API and GPU
         # records repeat the origin's annotations; never add those copies here.
         if lane["name"].startswith("25 Launch "):
@@ -176,11 +356,22 @@ def summarize(data: dict) -> None:
             intervals[kind].append(interval)
             device[kind].append(interval)
             if kind == "copy":
-                value = e["args"].get("bytes")
-                if value is not None and value.isdecimal():
-                    byte_count += int(value)
-                else:
+                # Trust CUPTI's physical direction, not the logical request:
+                # host staging has two distinct legs, neither of which is P2P.
+                route = COPY_DIRECTION.match(e.get('name', ''))
+                e['direction'] = route[1] if route else 'Other'
+                value = e['args'].get('bytes', '')
+                size = int(value) if value and value.isascii() and value.isdecimal() else None
+                if size is None:
                     missing_bytes += 1
+                else:
+                    byte_count += size
+                e['bandwidth_gb_s'] = size / e['d'] if size and e['d'] > 0 else None
+                if e['bandwidth_gb_s'] is not None and (not invoke or (
+                        invoke['t'] <= interval[0] and interval[1] <= invoke['t'] + invoke['d'])):
+                    samples.append((e['direction'], size, 1, e['d']))
+    data['directions'] = DIRECTIONS
+    data['bandwidth_by_size'] = bandwidth_by_size(samples)
     data["counts"] = {key: len(rows) for key, rows in intervals.items()}
     data["bytes"] = str(byte_count)
     data["p2pSubmitted"] = str(p2p_submitted)
@@ -193,8 +384,10 @@ def summarize(data: dict) -> None:
     # A moment shared by two devices belongs to the same-device category
     # if *any* device does both. Summing per-GPU durations would double count.
     data["perGpu"] = {}
+    data['copyByGpu'] = {}
     for gpu, device in devices.items():
         kernels, copies = merge(device["kernel"]), merge(device["copy"])
+        data['copyByGpu'][gpu] = copies
         data["perGpu"][gpu] = {
             "overlap": intersection(kernels, copies),
             "kernelNs": sum(b - a for a, b in kernels),
@@ -204,855 +397,32 @@ def summarize(data: dict) -> None:
     data["sameDevice"] = same
     data["crossOnly"] = subtract(data["overlap"], same)
     reads = merge(reads)
+    data['reads'] = reads
     data["readNs"] = sum(b - a for a, b in reads)
     data["readCompute"] = intersection(reads, data["kernel"])
+    data['phases'] = _phases(data, invoke)
+    if not devices:
+        # Host-only captures have no device statistics. Merge nested waits
+        # and concurrent CPU lanes before clipping them to a selected phase.
+        data['host'] = {label: merge((e['t'], e['t'] + e['d']) for lane in data['lanes']
+                                    if lane['name'].startswith(code) for e in lane['events'])
+                        for code, label in [('01 ', 'VM'), ('02 ', 'Host waits'), ('12 ', 'CPU')]}
+    _parallelism(data, devices, intervals['kernel'], ready, invoke)
 
 
-HTML = r'''<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
-<title>Hefra · Timeline</title>
-<style>
-:root{--ink:#17243c;--muted:#61718a;--line:#dce4ef;--accent:#3854c8;--pink:#bd336f;
-  --font:Inter,"Segoe UI",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
-*{box-sizing:border-box}
-body{margin:0;background:#f0f4f9;color:var(--ink);font:14px/1.5 var(--font);font-variant-numeric:tabular-nums}
-main{max-width:2200px;min-width:810px;margin:auto;padding:18px 26px 14px}
-header,.bar,.tools,.key,.badge,#selection,footer{display:flex;align-items:center;gap:12px}
-header{margin-bottom:16px}
-svg{display:block;flex-shrink:0}
-h1{margin:0;letter-spacing:-.6px;font-size:25px;line-height:1.28}
-small,#source,footer{font-size:12px;color:var(--muted)}
-#source,h1,#selection span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.grow{flex:1;min-width:0}
-.badge{gap:7px;padding:5px 11px;border-radius:6px;font-size:12px;font-weight:600;color:#41526d;background:#e2eaf4}
-.card{background:white;border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 2px 4px #1c375308}
-#stats{display:grid;grid-template-columns:repeat(5,1fr);margin-bottom:12px}
-#diagnosis{margin-bottom:12px;font-size:13px}
-summary{padding:11px 18px;color:#3655b1;font-weight:600;cursor:pointer}
-#signals{margin-left:22px;color:#3c506c;font-weight:500}
-.panels{display:grid;grid-template-columns:1.24fr 1fr 1fr;gap:28px;padding:15px 18px;border-top:1px solid var(--line)}
-.panels strong,.panels small{display:block;margin-bottom:6px}
-.gauge{position:relative;display:flex;justify-content:space-between;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid #edf1f7}
-.gauge span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gauge b{white-space:nowrap;font-weight:600}
-.gauge i{position:absolute;bottom:0;height:2px;left:0}
-.gauge[data-focus]{cursor:pointer}
-.gauge[data-focus]:hover{background:#eef3fc;color:#3454bf}
-.stat{padding:13px 20px;border-left:1px solid #e5ebf3}
-.stat:first-child{border:0}
-.stat b{display:block;font-size:25px;letter-spacing:-.6px;line-height:1.36}
-.stat em{font:600 15px var(--font);letter-spacing:0}
-.stat:last-child{background:#fff5f9;color:#a22760}
-.stat:last-child small{color:#8e4166}
-#scope{height:22px;max-width:100%;padding:0 3px;color:inherit;background:transparent;border:1px solid #eabdd1}
-#breakdown{background:#f6f9ff;color:#384d73;padding:6px 17px;font-size:12px;border-bottom:1px solid #dce5fb;line-height:1.75}
-#breakdown strong{color:#9d5700}
-#range{float:right;color:#40547c;font-weight:600}
-#tracks:focus-visible{outline:2px solid #7894d2;outline-offset:-2px}
-#jump{display:flex;position:relative;gap:4px}
-#target{width:155px;padding:4px 9px;font:13px var(--font);border:1px solid #c9d4e4;border-radius:6px;color:var(--ink)}
-#notice{position:absolute;top:35px;right:0;white-space:nowrap;background:#fff0d9;color:#894919;padding:5px 10px;border-radius:5px;font-size:12px;z-index:1}
-.key{gap:7px;font-size:13px;font-weight:600}
-i{display:inline-block;width:10px;height:10px;border-radius:3px;flex-shrink:0}
-.bar{min-height:56px;padding:10px 17px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-.bar strong{font-size:16px;padding-right:5px}
-#keys{display:flex;gap:16px;flex-wrap:wrap;color:#4b5c74}
-#keys .key{font-size:12px;font-weight:500}
-.tools{gap:6px}
-button,select{height:30px;border:1px solid #d7dfec;cursor:pointer;border-radius:6px;color:#334762;
-  background:white;padding:0 11px;font:600 12px var(--font);white-space:nowrap}
-button:enabled:hover,select:hover,button[aria-pressed=true]{border-color:#9aaeed;color:var(--accent);background:#f0f4ff}
-button:disabled{opacity:.45;cursor:default}
-#peak{color:var(--pink);background:#fff5f9;border-color:#f0cadd}
-#plus,#minus{font-size:17px;width:31px;padding:0}
-#zoom{min-width:49px;text-align:center;color:var(--muted);font-size:12px;font-weight:600}
-#selection{padding:7px 17px;background:#eff4ff;border-bottom:1px solid #dce5fb;font-size:13px}
-#selection span{font-weight:600}
-#links{max-width:46%}
-#warning{margin:-3px 0 12px;padding:8px 14px;border-radius:8px;color:#894919;background:#fff0d9;font-size:13px;overflow-wrap:anywhere}
-[hidden]{display:none!important}
-canvas{display:block;width:100%;touch-action:none;cursor:crosshair}
-#axis{height:82px}
-#ticket i{border-radius:1px;transform:rotate(45deg);width:8px;height:8px}
-#scroller{overflow-y:auto;position:relative;scrollbar-width:thin;overscroll-behavior:contain}
-#tracks{position:sticky;top:0}
-#hint{padding:9px 17px;font-size:12px;color:var(--muted);background:#fcfdff;border-top:1px solid var(--line)}
-footer{justify-content:space-between;align-items:flex-start;padding:11px 2px 0;gap:20px}
-#tip{position:fixed;pointer-events:none;background:#15233cf5;color:white;z-index:1;max-width:min(490px,70vw);
-  border:1px solid #ffffff20;box-shadow:0 6px 23px #16253d36;border-radius:9px;padding:12px 15px;
-  font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:90vh;overflow:hidden}
-#tip b{font-size:14px;display:block;margin-bottom:4px}
-#tip div{color:#c9d6e9;line-height:1.65}
-@media(max-width:1150px){main{padding:12px}.stat{padding:10px}.stat b{font-size:21px}.badge{display:none}#keys{gap:10px}}
-</style>
-<main>
-<header>
-  <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
-    <rect width="46" height="46" rx="12" fill="#202f50"/>
-    <path d="M10 14h12m-7 9h20M10 32h8" stroke="#85abff" stroke-width="5" stroke-linecap="round"/>
-    <path d="M30 14h5M25 32h10" stroke="#5ee6c2" stroke-width="5" stroke-linecap="round"/>
-  </svg>
-  <div class="grow"><h1 id="title"></h1><div id="source"></div></div>
-  <span class="badge" id="devices"></span><span class="badge">Perfetto · 本地离线</span>
-  <form id="jump" role="search" autocomplete="off">
-    <input id="target" placeholder="Job / Call 编号　 /" aria-label="按 Job 或 Call 编号定位" title="按 / 搜索。输入 Job 123 或 Call 123，纯数字优先查 Job。">
-    <button>定位</button><span id="notice" role="status" hidden></span>
-  </form>
-</header>
-<div class="card" id="stats"></div>
-<div id="warning" hidden></div>
-<details id="diagnosis" class="card">
-  <summary>传输与调度分析<span id="signals"></span></summary>
-  <div class="panels">
-    <div><strong id="routeTitle"></strong><small>同方向按用途汇总，点击定位最长的一次。</small><div id="routes"></div></div>
-    <div><strong>宿主调用 · 累计时长</strong><small>仅取最外层；可能与设备工作重叠。</small><div id="waits"></div><br>
-      <strong>P2P 拷贝 · 按逻辑 Rank</strong><small>方向由提交请求给出，不代表链路计数器。</small><div id="peers"></div>
-      <div id="remotePanel" hidden><br><strong>ReduceScatterMod · 远端读取</strong>
-        <small>按 Kernel 请求的操作数字节统计，不是 Memcpy 或链路实测值。</small><div id="remoteReads"></div></div></div>
-    <div><strong>队列与事件池 · 采样范围</strong><small>FIFO 不含已取任务；Pending 为已发布未完成。</small><div id="levels"></div></div>
-  </div>
-  <div class="panels" id="vmPanel" hidden>
-    <div><strong>VM 调用 · 按累计时长排序</strong><small>占所有 VM import 调用时长的比例，包含调用内的读取与等待。</small><div id="vmCosts"></div></div>
-    <div><strong>参数加载 · 宿主侧拆分</strong><small>分块准备在 VM 线程进行；不把 GPU 传输时间加进来。</small><div id="loadCosts"></div></div>
-    <div><strong>如何阅读依赖</strong><p>Issue 入队 → Take 出队 → Submit 提交 → Publish 发布票据。下游此时可以提交，不必等 GPU 完成。</p><p>选中任务查看排队分解。橙色标出决定队首就绪时间的发布，灰色虚线是更早满足的依赖。等待不等于 GPU 空闲或端到端损失。</p></div>
-  </div>
-</details>
-<section class="card">
-  <div class="bar">
-    <strong>执行时间线</strong><div id="keys" class="grow"></div>
-    <div class="tools">
-      <button id="details" aria-pressed="false" title="显示或隐藏队列、发布、CUDA API 和传输提交轨道">调度细节</button>
-      <button id="peak" title="按右上角所选口径放大最长连续重叠区间">定位最长重叠</button>
-      <button id="minus" aria-label="缩小">−</button><span id="zoom"></span>
-      <button id="plus" aria-label="放大">+</button><button id="reset">全览</button>
-    </div>
-  </div>
-  <div id="selection" hidden><span class="grow" id="selected"></span><select id="links" aria-label="关联事件"></select>
-    <button id="focus">聚焦</button><button id="jobFocus">完整 Job</button><button id="clear">取消选择 ×</button></div>
-  <div id="breakdown" hidden></div>
-  <canvas id="axis" aria-label="全程活动概览与时间刻度"></canvas>
-  <div id="scroller"><canvas id="tracks" tabindex="0" aria-describedby="hint" aria-label="主机、调度与 GPU 流时间线"></canvas><div id="spacer"></div></div>
-  <div id="hint"><span id="range"></span>框选或 Ctrl / ⌘ + 滚轮缩放 · 放大后 Shift + 滚轮、触控板横滑或 ← → 平移 · 双击全览 · Esc 取消选择</div>
-</section>
-<footer><span id="definition"></span>
-  <span>时间相对首条记录 · 窄事件最小显示 1 px</span></footer>
-</main>
-<aside id="tip" hidden><b></b><div></div></aside>
-<script type="application/json" id="data">__TRACE__</script>
-<script>
-'use strict';
-const $ = id => document.getElementById(id);
-const data = JSON.parse($('data').textContent);
-const color = {vm:'#4774cc', wait:'#c77a13', submit:'#7a61c9', kernel:'#02877c', copy:'#dd603c',
-               overlap:'#c83577', other:'#758299', ticket:'#5372a4', error:'#ad213f'};
-const count = n => n.toLocaleString('en-US');
-const total = intervals => intervals.reduce((sum,[a,b]) => sum + b-a, 0);
-const unit = t => t >= 1e9 ? [1e9,'s'] : t >= 1e6 ? [1e6,'ms'] : t >= 1e3 ? [1e3,'µs'] : [1,'ns'];
-function time(t) {
-  const [div,label] = unit(t);
-  return `${+(t/div).toFixed(3)} ${label}`;
-}
-function bytes(n) {
-  let value = Number(n), u = 0;
-  while (value >= 1024 && u < 5) {value /= 1024; u++}
-  return `${+value.toFixed(2)} ${['B','KiB','MiB','GiB','TiB','PiB'][u]}`;
-}
-function el(parent,tag,text,cls) {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  node.textContent = text;
-  parent.append(node);
-  return node;
-}
-function key(parent,kind,text) {
-  const label = el(parent,'div','','key');
-  if (kind) el(label,'i','').style.background = color[kind];
-  label.append(text);
-  return label;
-}
-function metric(kind,title,value,detail,exact) {
-  const node = el($('stats'),'div','','stat');
-  key(node,kind,title);
-  const [number,suffix] = value.split(' ');
-  const v = el(node,'b',number);
-  if (suffix) el(v,'em',' '+suffix);
-  el(node,'small',detail);
-  if (exact !== undefined) node.title = exact;
-  return node;
-}
-const phases = new Map([
-  ['Issue','入队：VM 分配逻辑票据，不代表已提交给 CUDA'],
-  ['Take','出队：Worker 取走已满足发布依赖的队首任务'],
-  ['Publish','发布：下游现在可以提交，不代表 GPU 已完成'],
-  ['Complete','观察到完成：不是 GPU 的精确结束时刻'],
-  ['Release','释放命令：仍被引用的事件不能立即复用'],
-  ['WaitPublish','等待发布：队首等待前驱发布，不表示 Worker 或 GPU 空闲'],
-]);
-const jobs = new Map(), calls = new Map(), loads = new Map();
-const events = new Map(), devices = new Set(), streams = new Set(), primary = new Set(['01','02','03','04','10','11','12','30']);
-const session = [], warnings = [], gpuCounts = new Map();
-for (const lane of data.lanes) {
-  lane.code = lane.name.slice(0,2);
-  lane.label = lane.name.slice(3).replace(/^Transfers /,'Transfer Submit ');
-  if (lane.code==='02' && lane.depth) lane.label = 'Nested waits';
-  lane.device = lane.gpu !== undefined;
-  lane.group = lane.device ? `GPU ${lane.gpu}` : ['20','21','22','23'].includes(lane.code) ? 'QUEUE' : 'HOST';
-  if (lane.device) {
-    devices.add(lane.gpu);
-    streams.add(lane.gpu+'/'+lane.stream);
-    lane.label = 'S'+lane.stream;
-    if (!gpuCounts.has(lane.group)) gpuCounts.set(lane.group,new Map());
-  }
-  for (const e of lane.events) {
-    e.lane = lane;
-    e.to = [];
-    events.set(e.id,e);
-    const {job,call}=e.args;
-    if (job && job!=='0') {
-      if (!jobs.has(job)) jobs.set(job,[]);
-      jobs.get(job).push(e);
-    }
-    if (lane.code==='01' && call) {
-      calls.set(call,e);
-      if (e.name.startsWith('param.load_slot'))
-        loads.set(call,{event:e,reads:[],staging:0,issues:0,transfers:[]});
-    }
-    if (lane.code==='00' && e.name==='Invoke') session.push(e);
-    e.kind = lane.device ? (['kernel','copy'].includes(e.args.kind) ? e.args.kind : 'other') :
-             lane.code==='04' ? 'error' : ['02','22','23'].includes(lane.code) ? 'wait' :
-             ['10','11','24','25','26','40'].includes(lane.code) ? 'submit' :
-             ['20','21'].includes(lane.code) ? 'ticket' : 'vm';
-    e.label = phases.has(e.name) ? `${e.name} · ${phases.get(e.name).split('：')[0]}` : e.name;
-    if (lane.device) {
-      // Direction is reported by CUPTI, not inferred from the logical purpose.
-      const route=e.name.match(/^(H2D|D2H|P2P|D2D|H2H)\b/)?.[1];
-      const tag=e.kind==='kernel' ? 'Kernel' : e.kind==='copy' ? route || '其他传输' : '未分类';
-      const counts=gpuCounts.get(lane.group);
-      counts.set(tag,(counts.get(tag)||0)+1);
-    }
-    if (e.kind==='copy') e.label += [e.args.purpose,e.args.evk,e.args.bytes && bytes(e.args.bytes)].filter(Boolean).map(x=>' · '+x).join('');
-    if (e.kind==='kernel') e.label = e.name.replace(/^hefra_/, '');
-    if (e.kind==='kernel' && e.args.remote_bytes) e.label = `ReduceScatterMod · ${e.args.dst} · 远端读取 ${bytes(e.args.remote_bytes)}`;
-    if (lane.code==='03') e.label = `${e.args.purpose || 'Read'} · ${bytes(e.args.bytes)}`;
-  }
-  if (lane.device) {
-    const kinds = new Set(lane.events.map(e=>e.kind));
-    lane.label += '    '+[kinds.has('kernel')?'Kernel':'',kinds.has('copy')?'Transfer':'',kinds.has('other')?'其他':''].filter(Boolean).join(' / ');
-  }
-}
-for (const e of events.values()) {
-  const load=loads.get(e.args.call);
-  if (load) {
-    if (e.lane.code==='03' && e.name==='pread') load.reads.push(e);
-    if (e.lane.code==='02' && e.name==='Staging reuse') load.staging+=e.d;
-    if (e.lane.code==='20' && e.name==='Issue') load.issues++;
-    if (e.kind==='copy' || e.lane.code==='40') load.transfers.push(e);
-  }
-  e.from = e.sources.map(id=>events.get(id)).filter(Boolean);
-  for (const other of e.from) other.to.push(e);
-}
-const gpu = devices.size>0, copies = data.counts.copy, kernels=data.counts.kernel;
-const span = Math.max(1,data.span), transferNs = total(data.copy);
-$('title').textContent = document.title = data.title;
-$('source').textContent = `${data.file}   ·   ${count(events.size)} 条记录   ·   ${time(data.span)} 时间范围`;
-$('devices').textContent = gpu ? `${devices.size} GPU  /  ${streams.size} Streams` : 'Host';
-const single = session.length===1;
-const elapsed = single ? session[0].d : data.span;
-metric(null,single?'Invoke · 调用时长':'记录跨度',time(elapsed),single?'主机墙钟时间':`${session.length} 次 Invoke`,`${count(elapsed)} ns`);
-for (const [kind,name,n] of [['kernel','Kernel',kernels],['copy','Transfer',copies]]) {
-  const busy = total(data[kind]);
-  metric(kind,`${name} · 各卡并集`,gpu?time(busy):'—',`${count(n)} 条设备记录`,`${count(busy)} ns`);
-}
-const known = copies-data.missingBytes;
-metric(null,'Transfer · 拷贝量',known ? bytes(data.bytes) : '—', data.missingBytes ? `${count(known)} / ${count(copies)} 条含字节数` : '仅 GPU 拷贝记录',`${count(BigInt(data.bytes))} B`);
-const overlapCard=metric('overlap','','—','未采集设备活动');
-const scope=el(overlapCard.firstElementChild,'select','');
-scope.id='scope';scope.setAttribute('aria-label','选择重叠统计口径');scope.disabled=!gpu;
-const modes=[];
-function mode(label,ranges,definition,base=transferNs,unit='全卡传输') {
-  el(scope,'option',label).value=modes.length;
-  modes.push({label,ranges,definition,base,unit});
-}
-mode('全局重叠',data.overlap,'任意卡上有 Kernel，同时任意卡上有 Transfer，允许跨卡。');
-mode('同卡重叠',data.sameDevice,'至少一张卡同时有 Kernel 和 Transfer。多卡同时满足只计一次。');
-if (devices.size>1) mode('仅跨卡重叠',data.crossOnly,'计算和传输同时发生，但没有任何单卡同时执行两者。');
-for (const [id,d] of Object.entries(data.perGpu))
-  mode(`GPU ${id} 重叠`,d.overlap,`只看 GPU ${id} 上 Kernel 和 Transfer 同时活跃的时间。`,d.copyNs,`GPU ${id} 传输`);
-if (data.readNs && gpu) mode('读取 ∩ 计算',data.readCompute,'VM 执行 pread 期间，至少一张卡上有 Kernel 在执行。',data.readNs,'参数读取');
-let activeMode, ranges, longest;
-function updateOverlap() {
-  activeMode=modes[scope.selectedIndex];ranges=activeMode.ranges;
-  const ns=total(ranges);
-  longest=ranges.reduce((best,r)=>!best || r[1]-r[0]>best[1]-best[0]?r:best,null);
-  $('peak').disabled=!longest;
-  $('definition').textContent=gpu?'全程统计 · '+activeMode.definition+' 重叠不代表节省的时间。':'仅有宿主记录，无法推断 GPU 执行时间。';
-  if (!gpu) return;
-  overlapCard.title=activeMode.definition+` 共 ${count(ns)} ns`;
-  const [value,suffix]=time(ns).split(' '), metricValue=overlapCard.querySelector('b');
-  metricValue.textContent=value;el(metricValue,'em',' '+suffix);
-  overlapCard.querySelector('small').textContent=activeMode.base ? `占${activeMode.unit}时间的 ${(ns*100/activeMode.base).toFixed(2)}%` : '无可计算的传输时间';
-}
-for (const [k,name] of [['vm','VM / CPU'],['wait','等待'],['submit','主机提交'],['kernel','Kernel'],['copy','Transfer'],['overlap','重叠']]) key($('keys'),k,name);
-const ticketKey=key($('keys'),'ticket','队列事件');ticketKey.id='ticket';
-if (data.lanes.some(l=>l.code==='04')) key($('keys'),'error','失败');
-if (data.unknown) {key($('keys'),'other','未分类');warnings.push(`${data.unknown} 条 GPU 记录未分类，不计入统计`)}
-if (!gpu) warnings.push('未采集到 GPU 活动；下图仅显示主机记录');
-if (data.incomplete) warnings.push(`${data.incomplete} 条未结束的记录已略过`);
-for (const e of session) {
-  const a = e.args;
-  for (const [k,name] of [['status','Invoke 状态'],['runtime_dropped','运行时丢失'],['gpu_dropped','GPU 丢失'],['gpu_unattributed','GPU 未归因'],['gpu_error','GPU 采集错误']]) {
-    if (a[k] && a[k]!=='0') warnings.push(`${name}：${a[k]}`);
-  }
-}
-$('warning').hidden = !warnings.length;
-$('warning').textContent = warnings.join('　·　');
-updateOverlap();
-scope.onchange=()=>{updateOverlap();drawAxis();};
+if __package__:
+    from . import _profile_m3e
+else:
+    import importlib.util as _importlib_util
 
-// Choose one accounting layer for the entire report. Never fill holes in a
-// partial hardware capture with host submissions or add the same bytes twice.
-function diagnosis() {
-  const transfers = new Map(), waits = new Map(), peers = new Map(), vm = new Map(), signals = [];
-  const remoteReads = new Map();
-  let evk=0, p2p=0;
-  function add(map,label,value,e) {
-    if (!map.has(label)) map.set(label,{label,n:0,value:0,peak:e});
-    const row=map.get(label);
-    row.n++; row.value+=value;
-    if (e.d>row.peak.d) row.peak=e;
-  }
-  for (const e of events.values()) {
-    if (e.lane.code==='01') add(vm,e.name,e.d,e);
-    if ((e.lane.code==='02' || e.lane.code==='03') && !e.lane.depth) add(waits,e.name,e.d,e);
-    if (e.lane.code==='25' && e.args.remote_sources) {
-      const sources=e.args.remote_sources.split(',');
-      for (const src of sources) add(remoteReads,`${src} → ${e.args.dst}`,Number(e.args.remote_bytes)/sources.length,e);
-    }
-    if (gpu ? e.kind!=='copy' : e.lane.code!=='40') continue;
-    const a=e.args, n=Number(a.bytes);
-    if (!Number.isFinite(n)) continue;
-    const route=a.transport || e.name, purpose=a.purpose || '其他';
-    add(transfers,[route,purpose,a.evk].filter(Boolean).join(' · '),n,e);
-    if (purpose==='EVK' && route==='H2D') evk+=n;
-    if (route==='P2P') {p2p+=n;add(peers,`${a.src} → ${a.dst}`,n,e)}
-  }
-  function gauge(parent,label,value,fraction,fill) {
-    const row=el($(parent),'div','','gauge');
-    el(row,'span',label);el(row,'b',value);
-    const bar=el(row,'i','');bar.style.width=(fraction*100)+'%';bar.style.background=fill;
-    return row;
-  }
-  function drawTable(parent,map,format,fill) {
-    const rows=[...map.values()].sort((a,b)=>b.value-a.value);
-    if (!rows.length) el($(parent),'small','无记录');
-    for (const r of rows) {
-      const node=gauge(parent,r.label,`${count(r.n)} 次　${format(r.value)}`,r.value/(rows[0].value||1),fill);
-      node.dataset.focus=r.peak.id;node.title=`定位 ${describe(r.peak)} · ${time(r.peak.d)}`;
-      node.onclick=()=>{ $('diagnosis').open=false;select(r.peak);focus(r.peak.t,r.peak.t+r.peak.d); };
-    }
-  }
-  $('routeTitle').textContent=gpu?'GPU 拷贝 · 实测字节':'主机传输 · 记录字节（非 GPU 实测）';
-  drawTable('routes',transfers,bytes,color.copy);drawTable('waits',waits,time,color.wait);drawTable('peers',peers,bytes,color.copy);
-  if (remoteReads.size) {
-    $('remotePanel').hidden=false;
-    drawTable('remoteReads',remoteReads,bytes,color.kernel);
-  }
-  const vmNs=[...vm.values()].reduce((s,r)=>s+r.value,0);
-  if (vmNs) {
-    $('vmPanel').hidden=false;
-    drawTable('vmCosts',vm,n=>`${time(n)} · ${(100*n/vmNs).toFixed(1)}%`,color.vm);
-    let loadNs=0, readNs=0, staging=0;
-    for (const l of loads.values()) {
-      loadNs+=l.event.d; staging+=l.staging;
-      for (const r of l.reads) readNs+=r.d;
-    }
-    if (!loadNs) el($('loadCosts'),'small','无参数加载记录');
-    else if (data.incomplete || session.some(e=>+e.args.runtime_dropped>0))
-      el($('loadCosts'),'small','主机记录不完整，未推导时间拆分');
-    else {
-      gauge('loadCosts','VM 加载合计',time(loadNs),1,color.vm);
-      for (const [label,n] of [['pread',readNs],['Staging 复用检查',staging],['其余调用时间',loadNs-readNs-staging]])
-        if (n>=0) gauge('loadCosts',label,`${time(n)} · ${(n*100/loadNs).toFixed(1)}%`,n/loadNs,color.wait);
-    }
-  }
-  if (evk) signals.push('EVK 上传 '+bytes(evk));
-  if (p2p) signals.push('P2P 拷贝 '+bytes(p2p));
-  if (remoteReads.size) signals.push('远端读取请求 '+bytes(data.peerOperands));
-  if (!gpu && signals.length) signals.unshift('仅主机提交');
-  if (waits.has('pread')) signals.push('参数读取 '+time(waits.get('pread').value));
-  if (waits.has('FIFO full')) signals.push('FIFO 满 '+time(waits.get('FIFO full').value));
-  const maxima={};
-  for (const [name,,hi] of data.waterlines) {
-    const k=name.slice(0,2);maxima[k]=Math.max(maxima[k]||1,hi);
-  }
-  for (const [name,lo,hi] of data.waterlines) {
-    const pool=name==='52 Free events';
-    if (pool) signals.push(`最少空闲事件 ${lo}`);
-    gauge('levels',name.slice(3),`${lo} – ${hi}`,hi/maxima[name.slice(0,2)],pool?color.kernel:color.submit);
-  }
-  if (!data.waterlines.length) el($('levels'),'small','无记录');
-  $('signals').textContent=signals.join('　　 · 　　');
-  $('diagnosis').ontoggle=layout;
-}
+    _m3e_spec = _importlib_util.spec_from_file_location(
+        "_profile_m3e", Path(__file__).resolve().with_name("_profile_m3e.py")
+    )
+    assert _m3e_spec and _m3e_spec.loader
+    _profile_m3e = _importlib_util.module_from_spec(_m3e_spec)
+    _m3e_spec.loader.exec_module(_profile_m3e)
 
-// One scrollable, viewport-sized canvas: thousands of slices do not create
-// thousands of DOM nodes. Tracks at different Perfetto depths stay separate.
-const axis = $('axis'), tracks = $('tracks'), scroller = $('scroller'), tip=$('tip');
-const font = getComputedStyle(document.body).fontFamily;
-const overviewImage=document.createElement('canvas');
-const margin=15, rulerY=49, groupH=29, axisH=gpu ? 108 : 82;
-const hasPrimary=data.lanes.some(l=>primary.has(l.code));
-let left, width, height, rowH, rows=[], ticks=[], start=0, windowNs=span;
-let details=false, selected=null, related=new Set(), edges=[], drag=null, cursor=null;
-const x = t => left+(t-start)*width/windowNs;
-const mini = t => left+t*width/span;
-const timeAt = px => start+(px-left)*windowNs/width;
-const clamp = (n,a,b) => Math.max(a,Math.min(b,n));
-function setup(canvas,w,h) {
-  const ratio = Math.min(devicePixelRatio || 1, 2);
-  canvas.width = Math.round(w*ratio); canvas.height = Math.round(h*ratio);
-  canvas.style.width=w+'px'; canvas.style.height=h+'px';
-  const ctx=canvas.getContext('2d');
-  ctx.scale(ratio,ratio);ctx.textBaseline='middle';
-}
-function layout() {
-  const groups = new Map();
-  for (const lane of data.lanes) {
-    lane.row=null;
-    if (lane.code==='00' && data.lanes.length>1) continue;
-    if (hasPrimary && !details && (!primary.has(lane.code) || (lane.code==='02' && lane.depth)) && !lane.events.some(e=>related.has(e))) continue;
-    if (!groups.has(lane.group)) groups.set(lane.group,[]);
-    groups.get(lane.group).push(lane);
-  }
-  ticketKey.hidden=!groups.has('QUEUE');
-  axis.style.height=axisH+'px';
-  const available=Math.max(280,Math.floor(innerHeight-scroller.getBoundingClientRect().top-92));
-  const n=[...groups.values()].reduce((a,g)=>a+g.length,0);
-  rowH=clamp(Math.floor((available-groups.size*groupH)/(n || 1)),26,46);
-  let top=0; rows=[];
-  for (const [group,lanes] of groups) {
-    const label = group==='HOST' ? '主机调用与提交' : group==='QUEUE' ? '队列与票据' : '设备实测';
-    let caption='';
-    if (gpuCounts.has(group)) {
-      const counts=gpuCounts.get(group);
-      const d=data.perGpu[lanes[0].gpu];
-      caption=`计算 ${time(d.kernelNs)}   ·   传输 ${time(d.copyNs)}   ·   同卡重叠 ${time(total(d.overlap))}      |      `+
-        ['Kernel','H2D','D2H','P2P','D2D','H2H','其他传输','未分类'].filter(k=>counts.has(k))
-        .map(k=>`${k}  ${count(counts.get(k))}`).join('     ·     ');
-    }
-    rows.push({group,label,caption,top,h:groupH}); top+=groupH;
-    for (const lane of lanes) {
-      lane.row={lane,top,h:rowH}; rows.push(lane.row);top+=rowH;
-    }
-  }
-  height=Math.min(available,top);
-  scroller.style.height=height+'px';$('spacer').style.height=(top-height)+'px';
-  const w=scroller.clientWidth;
-  left=w<1000 ? 175 : 212; width=w-left-margin;
-  setup(axis,w,axisH);setup(tracks,w,height);
-  // The full-trace overview never changes while panning or zooming.
-  setup(overviewImage,w,rulerY);paintOverview(overviewImage.getContext('2d'));
-  draw();
-}
-function text(c,str,px,y,fill,size=12,weight=500,align='left') {
-  c.font=`${weight} ${size}px ${font}`; c.fillStyle=fill; c.textAlign=align;c.fillText(str,px,y);
-}
-function fit(c,str,max) {
-  if (c.measureText(str).width<=max) return str;
-  let lo=0,hi=str.length;
-  while (hi-lo>1) {
-    const mid=(lo+hi)>>1;
-    if (c.measureText(str.slice(0,mid)+'…').width <= max) lo=mid; else hi=mid;
-  }
-  return lo > 1 ? str.slice(0,lo)+'…' : '';
-}
-function rect(c,fill,x,y,w,h) {c.fillStyle=fill;c.fillRect(x,y,w,h)}
-function paintOverview(c) {
-  text(c,'全程概览',17,16,'#2c405e',13,600);
-  text(c,gpu?'Kernel / Transfer':'主机活动',17,34,'#667791',12);
-  rect(c,'#eef3fa',left,9,width,31);
-  const summary=gpu ? [data.kernel,data.copy] : [];
-  summary.forEach((ranges,i)=>{
-    for (const [a,b] of ranges) rect(c,i?color.copy:color.kernel,mini(a),12+i*14,Math.max(1,mini(b)-mini(a)),11);
-  });
-  if (!gpu) for (const lane of data.lanes) if (lane.code!=='00') for (const e of lane.events)
-    rect(c,color[e.kind],mini(e.t),14,Math.max(1,e.d*width/span),20);
-}
-function drawAxis() {
-  const c=axis.getContext('2d');
-  rect(c,'#fff',0,0,axis.clientWidth,axisH);
-  c.drawImage(overviewImage,0,0,axis.clientWidth,rulerY);
-  const l=mini(start),r=mini(start+windowNs);
-  rect(c,'#edf2f8cc',left,8,l-left,33);rect(c,'#edf2f8cc',r,8,left+width-r,33);
-  c.strokeStyle='#4960b4';c.lineWidth=1;c.strokeRect(l+.5,7.5,Math.max(1,r-l-1),34);
-  for (const px of [l,r]) {rect(c,'#4960b4',px-3,14,6,21);rect(c,'white',px-.5,20,1,9)}
-  rect(c,'#f5f8fc',0,rulerY,axis.clientWidth,33);
-  text(c,'轨道',17,65,'#5b6b84',12,600);text(c,'记录数',left-14,65,'#64758d',12,500,'right');
-  const raw=windowNs*106/width,base=10**Math.floor(Math.log10(raw));
-  const step=Math.max(1,[1,2,5,10].find(v=>v*base>=raw)*base);
-  const [div,suffix]=unit(Math.max(step,start+windowNs));
-  const precision=Math.max(0,Math.ceil(Math.log10(div/step)));
-  ticks=[];
-  for (let t=Math.ceil(start/step)*step;t<=start+windowNs;t+=step) {
-    const px=Math.round(x(t));ticks.push(px);
-    const label=`${+(t/div).toFixed(precision)} ${suffix}`;
-    if (px+label.length*7<left+width+margin) text(c,label,px+4,64,'#536580',12);
-    rect(c,'#aabad1',px,74,1,8);
-  }
-  if (gpu) {
-    rect(c,'#fff5f9',0,82,axis.clientWidth,26);
-    text(c,activeMode.label,17,95,color.overlap,12,600);
-    text(c,`${count(ranges.length)} 段`,left-14,95,color.overlap,12,500,'right');
-    for (let i=firstAfter(ranges,start,v=>v[1]);i<ranges.length && ranges[i][0]<start+windowNs;i++) {
-      const [a,b]=ranges[i],p=Math.max(left,x(a));
-      rect(c,color.overlap,p,89,Math.max(1,Math.min(left+width,x(b))-p),12);
-    }
-  }
-  rect(c,'#dbe4f0',0,axisH-1,axis.clientWidth,1);
-}
-function firstAfter(items,t,end) {
-  let lo=0,hi=items.length;
-  while (lo<hi) {const i=(lo+hi)>>1;if (end(items[i])<t) lo=i+1;else hi=i}
-  return lo;
-}
-function drawEvent(c,e,cy,h,next) {
-  const x0=Math.max(left,x(e.t)),x1=Math.min(left+width,x(e.t+e.d)),w=x1-x0;
-  if (e.d && w<=0) return;
-  const active=related.has(e);
-  c.globalAlpha=selected && !active ? .28 : 1;
-  const fill=color[e.kind];
-  if (!e.d) {
-    const r=active?6:4;
-    c.fillStyle=fill;c.beginPath();c.moveTo(x0,cy-r);c.lineTo(x0+r,cy);c.lineTo(x0,cy+r);c.lineTo(x0-r,cy);c.closePath();c.fill();
-    const gap=Math.min(left+width,next?x(next.t):Infinity)-x0;
-    if (gap>42) {
-      c.font=`600 12px ${font}`;
-      text(c,fit(c,e.label,gap-16),x0+9,cy,fill,12,600);
-    }
-  } else {
-    const gap=w>=5?1:0;
-    if (w>=8) {
-      c.fillStyle=fill;c.beginPath();c.roundRect(x0,cy-h/2,w-gap,h,3);c.fill();
-    } else rect(c,fill,x0,cy-h/2,Math.max(1,w-gap),h);
-    if (w>35) {
-      c.font=`600 12px ${font}`;
-      const compact=e.kind==='copy' && c.measureText(e.label).width>w-12;
-      const label=compact ? e.name.split(' ')[0] : e.label;
-      text(c,fit(c,label,w-12),x0+6,cy,'white',12,600);
-    }
-  }
-  if (active) {
-    c.strokeStyle=e===selected?'#16233c':'#3259aa';c.lineWidth=e===selected?2.5:1;
-    c.strokeRect(x0-1,cy-h/2-2,Math.max(3,w+1),h+4);
-  }
-  c.globalAlpha=1;
-}
-function drawRows() {
-  const c=tracks.getContext('2d'), top=scroller.scrollTop;
-  rect(c,'white',0,0,tracks.clientWidth,height);
-  for (const row of rows) {
-    const y=row.top-top,cy=y+row.h/2;
-    if (y+row.h<=0 || y>=height) continue;
-    if (row.group) {
-      rect(c,'#eaf0f8',0,y,tracks.clientWidth,row.h);
-      text(c,row.group,17,cy,'#293c5d',13,700);
-      text(c,row.label,85,cy,'#5b6f8d',12);
-      if (row.caption) text(c,row.caption,left+4,cy,'#526682',12,600);
-      continue;
-    }
-    const lane=row.lane;
-    rect(c,'#f8fafd',0,y,left,row.h);rect(c,'#e7edf5',0,y+row.h-1,tracks.clientWidth,1);
-    rect(c,'#dce4f0',left-1,y,1,row.h);
-    for (const px of ticks) rect(c,'#e1e8f2',px,y,1,row.h-1);
-    c.font=`600 12px ${font}`;
-    text(c,fit(c,lane.label,left-82),20,cy,'#364963',12,600);
-    text(c,count(lane.events.length),left-14,cy,'#75859c',12,500,'right');
-    const first=firstAfter(lane.events,start,e=>e.t+e.d);
-    for (let i=first;i<lane.events.length && lane.events[i].t<=start+windowNs;i++)
-      drawEvent(c,lane.events[i],cy,Math.min(29,row.h-10),lane.events[i+1]);
-  }
-  c.save();c.beginPath();c.rect(left,0,width,height);c.clip();
-  for (const [a,b,role] of edges) {
-    if (!a.lane.row || !b.lane.row) continue;
-    const x0=x(a.t),x1=x(b.t),y0=a.lane.row.top+rowH/2-top,y1=b.lane.row.top+rowH/2-top;
-    const dir=Math.sign(y1-y0);
-    c.beginPath();c.moveTo(x0,y0);c.bezierCurveTo(x0,(y0+y1)/2,x1,(y0+y1)/2,x1,y1);
-    const ink=role==='last'?'#d16b00':role==='earlier'?'#738196':'#17243c';
-    c.save();if (role==='earlier') c.setLineDash([4,4]);
-    c.strokeStyle='white';c.lineWidth=4;c.stroke();c.strokeStyle=ink;c.lineWidth=role==='last'?2.6:1.7;c.stroke();
-    c.translate(x1,y1);c.rotate(dir*Math.PI/2);
-    c.beginPath();c.moveTo(0,0);c.lineTo(-8,-5);c.lineTo(-8,5);c.closePath();c.fillStyle=ink;c.fill();c.restore();
-  }
-  c.restore();
-  if (drag && drag.mode==='select') {
-    const a=Math.min(drag.x,drag.last),w=Math.abs(drag.last-drag.x);
-    rect(c,'#3b62d329',a,0,w,height);rect(c,'#4262bb',a,0,1,height);rect(c,'#4262bb',a+w,0,1,height);
-  } else if (cursor!==null) rect(c,'#17243c70',cursor,0,1,height);
-}
-function draw() {
-  $('zoom').textContent=`${+(span/windowNs).toFixed(1)}×`;
-  $('range').textContent=`${time(start)} – ${time(start+windowNs)} · 窗口 ${time(windowNs)}`;
-  $('minus').disabled=$('reset').disabled=windowNs===span;
-  $('plus').disabled=windowNs<=1;
-  drawAxis(); drawRows();
-}
-function view(a,range) {
-  windowNs=clamp(Math.round(range),1,span);start=clamp(Math.round(a),0,span-windowNs);
-  tip.hidden=true;cursor=null;draw();
-}
-function zoom(factor,at=.5) {const w=clamp(Math.round(windowNs*factor),1,span);view(start+(windowNs-w)*at,w)}
-function panBy(fraction) {
-  if (windowNs===span || !fraction) return;
-  const shift=Math.sign(fraction)*Math.max(1,Math.round(Math.abs(fraction)*windowNs));
-  view(start+shift,windowNs);
-}
-function focus(a,b) {const w=Math.min(span,Math.max(100,(b-a)*3));view((a+b-w)/2,w)}
-function hit(px,py) {
-  const row=rows.find(r=>r.top<=py+scroller.scrollTop && r.top+r.h>py+scroller.scrollTop);
-  if (!row?.lane || px<left || px>left+width) return null;
-  const es=row.lane.events,t=timeAt(px),p=4*windowNs/width;
-  let best=null,distance=Infinity;
-  for (let i=firstAfter(es,t-p,e=>e.t+e.d);i<es.length && es[i].t<=t+p;i++) {
-    const e=es[i],d=Math.max(0,e.t-t,t-e.t-e.d);
-    if (d<distance && d <= (e.d?p/2:p)) {best=e;distance=d}
-  }
-  return best;
-}
-function overlapAt(px,py) {
-  if (py<82 || px<left || px>left+width) return;
-  const t=timeAt(px),item=ranges[firstAfter(ranges,t,r=>r[1])];
-  if (item && item[0]<=t && t<item[1]) return item;
-}
-function describe(e) {
-  const where=e.lane.code==='40'?e.lane.label:e.lane.name.slice(3);
-  const id=e.args.job?`Job ${e.args.job}`:e.args.call?`Call ${e.args.call}`:'';
-  return `${where} · ${e.name}`+(id?' / '+id:'');
-}
-function dependency(a,b) {
-  if (a.name!=='Publish' || b.name!=='Take' || b.args.wait_publish_ns===undefined) return '';
-  // Only the last publication that moves readiness past the FIFO head counts.
-  return +b.args.wait_publish_ns>0 && a.t===b.t-Number(b.args.ready_to_take_ns) ? 'last':'earlier';
-}
-function loadSummary(l) {
-  const parts=[];
-  if (l.reads.length) {
-    const readNs=l.reads.reduce((n,r)=>n+r.d,0);
-    const size=l.reads.reduce((n,r)=>n+Number(r.args.bytes),0);
-    parts.push(`pread ${l.reads.length} 块 · ${bytes(size)} · ${time(readNs)}`);
-    if (l.reads.length<=8) parts.push(l.reads.map(r=>bytes(r.args.bytes)).join(' + '));
-    parts.push(`Staging 检查 ${time(l.staging)}`);
-  }
-  if (l.issues) parts.push(`${l.issues} 次 Issue 入队`);
-  return parts.join('　|　');
-}
-function tooltip(ev,e) {
-  if (!e) {tip.hidden=true;return}
-  const lines=[e.lane.code==='40'?e.lane.label:e.lane.name.slice(3),`开始   ${time(e.t)}   ·   ${count(e.t)} ns`,
-    e.d ? `时长   ${time(e.d)}   ·   ${count(e.d)} ns` : '瞬时事件'];
-  if (phases.has(e.name)) lines.push(phases.get(e.name));
-  const load=loads.get(e.args.call);
-  if (load && load.event===e) lines.push(loadSummary(load));
-  const info=[];
-  for (const [k,v] of Object.entries(e.args)) {
-    if (['device','stream','kind'].includes(k)) continue;
-    const value=k==='bytes'?`${bytes(v)} (${count(Number(v))} B)`:k.endsWith('_ns')?time(+v):v;
-    info.push(`${k.replace(/_ns$/,'')}  ${value}`);
-  }
-  for (let j=0;j<info.length;j+=2) lines.push(info.slice(j,j+2).join('    ·    '));
-  if (e.from.length || e.to.length) lines.push(`Flow   ${e.from.length} 条入边 / ${e.to.length} 条出边`);
-  showTip(ev,e.name,lines);
-}
-function showTip(ev,name,lines) {
-  tip.hidden=false;
-  tip.firstElementChild.textContent=name;
-  tip.lastElementChild.textContent=lines.join('\n');
-  tip.style.left=clamp(ev.clientX+16,6,innerWidth-tip.offsetWidth-8)+'px';
-  tip.style.top=(ev.clientY+18+tip.offsetHeight>innerHeight?Math.max(5,ev.clientY-tip.offsetHeight-12):ev.clientY+18)+'px';
-}
-function explain(e,jobEvents) {
-  const box=$('breakdown');box.replaceChildren();
-  const load=loads.get(e.args.call);
-  if (load && load.event===e) {
-    box.textContent=loadSummary(load);
-    // Highlight the same call without inventing a flow from a read to a copy.
-    for (const v of load.reads) related.add(v);
-    for (const v of load.transfers) if (gpu ? v.kind==='copy' : v.lane.code==='40') related.add(v);
-  }
-  else if (phases.has(e.name)) box.textContent=phases.get(e.name);
-  const take=jobEvents.find(v=>v.name==='Take' && v.lane.code==='21');
-  if (take && take.args.fifo_ns!==undefined) {
-    const a=take.args;
-    if (box.textContent) box.append('　|　');
-    box.append(`FIFO 排队 ${time(+a.fifo_ns)}　等前驱发布 ${time(+a.wait_publish_ns)}　就绪到出队 ${time(+a.ready_to_take_ns)}`);
-    const last=take.from.filter(v=>dependency(v,take)==='last');
-    if (last.length) el(box,'strong','　最后发布：'+last.map(v=>`Q${v.args.queue} #${v.args.epoch} · Job ${v.args.job}`).join('、'));
-    else if (+a.wait_publish_ns===0 && take.from.some(v=>v.name==='Publish')) box.append('　到达队首时前驱已发布');
-  }
-  box.hidden=!box.textContent;
-}
-function select(e) {
-  tip.hidden=true;cursor=null;selected=e;related=new Set();edges=[];
-  $('breakdown').hidden=true;
-  $('selection').hidden=!e;
-  if (e) {
-    const job=e.args.job && e.args.job!=='0' ? e.args.job : null;
-    related.add(e);
-    const jobEvents=jobs.get(job)||[];
-    for (const v of jobEvents) related.add(v);
-    $('jobFocus').hidden=!jobEvents.length;
-    explain(e,jobEvents);
-    // Follow actual flows upstream through launch/API and scheduling records,
-    // stopping at the job boundary. A shared job alone never creates an edge.
-    const links=$('links');links.replaceChildren();
-    el(links,'option','转到 Flow 端点…').value='';
-    function connect(a,b,target) {
-      const role=dependency(a,b);
-      related.add(a);related.add(b);edges.push([a,b,role]);
-      const tag=role==='last'?'最后发布 · ':role==='earlier'?'较早发布 · ':'';
-      el(links,'option',`${tag}${describe(a)} → ${describe(b)}`).value=target.id;
-    }
-    const upstream=new Set([e]);
-    for (const v of related) if (['10','11','21'].includes(v.lane.code)) upstream.add(v);
-    for (const v of upstream) {
-      for (const a of v.from) {
-        connect(a,v,a===e?v:a);
-        if (job && a.args.job===job) upstream.add(a);
-      }
-    }
-    for (const b of e.to) if (!upstream.has(b)) connect(e,b,b);
-    // Draw the readiness edge last so that short arrows aren't obscured.
-    edges.sort((a,b)=>Number(a[2]==='last')-Number(b[2]==='last'));
-    links.hidden=edges.length===0;
-    $('selected').textContent=describe(e)+'   ·   '+(e.d?time(e.d):'瞬时 @ '+time(e.t));
-  }
-  layout();
-  if (e?.lane.row) {
-    const y=e.lane.row.top;
-    if (y<scroller.scrollTop || y+rowH>scroller.scrollTop+height) scroller.scrollTop=y-height/2;
-  }
-}
-$('links').onchange=()=>{const id=$('links').value;if (id!=='') {const e=events.get(+id);select(e);if (e.t<start || e.t>start+windowNs) view(e.t-windowNs/2,windowNs)}};
-$('details').onclick=()=>{details=!details;$('details').setAttribute('aria-pressed',details);layout()};
-$('peak').onclick=()=>{select(null);focus(...longest)};
-$('minus').onclick=()=>zoom(2);$('plus').onclick=()=>zoom(.5);$('reset').onclick=()=>view(0,span);
-$('clear').onclick=()=>select(null);$('focus').onclick=()=>focus(selected.t,selected.t+selected.d);
-function fitEvents(items) {
-  let begin=span,end=0;
-  for (const e of items) {begin=Math.min(begin,e.t);end=Math.max(end,e.t+e.d)}
-  const w=Math.min(span,Math.max(100,(end-begin)*1.15));view((begin+end-w)/2,w);
-}
-$('jobFocus').onclick=()=>fitEvents(jobs.get(selected.args.job));
-const target=$('target'),notice=$('notice');
-target.oninput=target.onblur=()=>{notice.hidden=true};
-target.onkeydown=ev=>{
-  if (ev.key==='Escape') {target.value='';tracks.focus({preventScroll:true})}
-};
-$('jump').onsubmit=ev=>{
-  ev.preventDefault();
-  const match=/^(?:(job|call)\s*)?#?(\d+)$/i.exec(target.value.trim());
-  const kind=match?.[1]?.toLowerCase(),id=match?.[2];
-  const items=kind!=='call' && jobs.get(id);
-  const e=items ? items.find(v=>v.name==='Take') || items[0] : kind!=='job' && calls.get(id);
-  if (!e) {
-    notice.textContent=match?'没有对应的 Job 或 Call':'请输入 Job 123 或 Call 123';
-    notice.hidden=false;target.focus();target.select();return;
-  }
-  notice.hidden=true;$('diagnosis').open=false;
-  select(e);
-  if (items) fitEvents(items);
-  else if (loads.has(id)) fitEvents([e,...loads.get(id).transfers]);
-  else focus(e.t,e.t+e.d);
-  tracks.focus({preventScroll:true});$('selection').scrollIntoView({block:'nearest'});
-};
-for (const canvas of [tracks,axis]) {
-  canvas.onpointerdown=ev=>{
-    if (ev.button!==0 || ev.offsetX<left || ev.offsetX>left+width) return;
-    tracks.focus({preventScroll:true});
-    tip.hidden=true;cursor=null;canvas.setPointerCapture(ev.pointerId);
-    const px=ev.offsetX,overview=canvas===axis && ev.offsetY<rulerY;
-    const pan=overview && windowNs<span && px>=mini(start) && px<=mini(start+windowNs);
-    drag={x:px,last:px,origin:start,mode:pan?'pan':overview?'overview':ev.shiftKey?'move':'select'};
-  };
-  canvas.onpointermove=ev=>{
-    const px=clamp(ev.offsetX,left,left+width);
-    if (drag) {
-      drag.last=px;
-      if (drag.mode==='move') view(drag.origin-(px-drag.x)*windowNs/width,windowNs);
-      else if (drag.mode==='pan') view(drag.origin+(px-drag.x)*span/width,windowNs);
-      else if (drag.mode==='overview') {
-        drawAxis();rect(axis.getContext('2d'),'#3b62d345',Math.min(px,drag.x),7,Math.abs(px-drag.x),35);
-      } else drawRows();
-      return;
-    }
-    if (canvas===tracks) {
-      cursor=ev.offsetX>=left && ev.offsetX<=left+width ? px : null;
-      tooltip(ev,hit(ev.offsetX,ev.offsetY));drawRows();
-    } else {
-      const r=overlapAt(ev.offsetX,ev.offsetY);
-      if (!r) tip.hidden=true;
-      else showTip(ev,activeMode.label,[activeMode.definition,
-        `${time(r[0])} → ${time(r[1])}`,`时长   ${time(r[1]-r[0])}   ·   ${count(r[1]-r[0])} ns`,'点击放大此区间']);
-    }
-  };
-  canvas.onpointerup=ev=>{
-    if (!drag) return;
-    const {mode,x:a,last:b}=drag;drag=null;
-    if (mode==='pan' || mode==='move') return;
-    if (Math.abs(a-b)>4) {
-      const scale=mode==='overview'?span:windowNs;
-      view((mode==='overview'?0:start)+(Math.min(a,b)-left)*scale/width,Math.abs(a-b)*scale/width);
-    } else if (mode==='overview') view((a-left)*span/width-windowNs/2,windowNs);
-    else if (canvas===tracks) select(hit(ev.offsetX,ev.offsetY));
-    else {
-      const r=overlapAt(ev.offsetX,ev.offsetY);
-      if (r) focus(...r); else draw();
-    }
-  };
-  canvas.onpointercancel=()=>{drag=null;draw()};
-  canvas.onpointerleave=()=>{tip.hidden=true;cursor=null;if(!drag)drawRows()};
-  canvas.ondblclick=()=>{select(null);view(0,span)};
-  canvas.addEventListener('wheel',ev=>{
-    // Shift+wheel is reported as deltaY or remapped to deltaX, depending
-    // on browser and OS. Leave predominantly vertical trackpad motion alone.
-    if (drag) return;
-    const scale=ev.deltaMode===1 ? 16 : ev.deltaMode===2 ? width : 1;
-    const dx=ev.deltaX, dy=ev.deltaY;
-    if ((ev.ctrlKey || ev.metaKey) && dy) {
-      ev.preventDefault();
-      zoom(Math.exp(clamp(dy*scale/350,-1,1)),clamp((ev.offsetX-left)/width,0,1));
-    } else if (ev.shiftKey || Math.abs(dx)>Math.abs(dy)) {
-      ev.preventDefault();
-      panBy((Math.abs(dx)>Math.abs(dy) ? dx : dy)*scale/width);
-    }
-  },{passive:false});
-}
-scroller.onscroll=()=>{tip.hidden=true;cursor=null;drawRows()};
-window.onkeydown=ev=>{
-  if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || drag ||
-      ev.target.isContentEditable || ev.target.matches?.('select,input,textarea')) return;
-  const step=ev.shiftKey ? .5 : .12;
-  switch (ev.key.toLowerCase()) {
-    case '/': target.focus();target.select();break;
-    case 'escape': select(null);break;
-    case 'arrowleft': case 'a': panBy(-step);break;
-    case 'arrowright': case 'd': panBy(step);break;
-    case 'home': view(0,windowNs);break;
-    case 'end': view(span-windowNs,windowNs);break;
-    case 'w': zoom(.75);break;
-    case 's': zoom(4/3);break;
-    default:return;
-  }
-  ev.preventDefault();
-};
-window.onresize=layout;
-diagnosis();
-layout();
-</script>
-</html>
-'''
+HTML = _profile_m3e.VIEWER_TEMPLATE
 
 
 def write_output(output: Path, text: str) -> None:
@@ -1070,10 +440,13 @@ def write_output(output: Path, text: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def write_html(data: dict, output: Path, title: str) -> None:
+def write_html(data: dict, output: Path, title: str, *, segment_nav: dict | None = None) -> None:
     # All untrusted text is data, not HTML, even if a name contains </script>.
-    data["title"] = title
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+    view_data = dict(data, title=title)
+    if segment_nav is not None:
+        view_data["segment_nav"] = segment_nav
+    packed = _profile_m3e.pack_trace_payload(view_data)
+    payload = json.dumps(packed, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     write_output(output, HTML.replace("__TRACE__", payload))
 
 

@@ -117,6 +117,17 @@ def Flow_EncodePlainOp : Flow_Op<"encode_plain", [Pure]> {
   let assemblyFormat = "$raw attr-dict `:` functional-type(operands, results)";
   let hasVerifier = 1;
 }
+// One synchronous invocation borrows all logical inputs and outputs. Unlike
+// a dispatch this has neither a workgroup grid nor a per-rank invocation.
+// No Pure trait: an invocation with unused results must still execute.
+def Flow_BufferCallOp : Flow_Op<"buffer_call"> {
+  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$binding,
+                       StrAttr:$semantic_id, StrAttr:$contract_sha256);
+  let results = (outs Variadic<AnyType>:$outputs);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def Flow_ExtCallOp : Flow_Op<"ext_call"> {
   let arguments = (ins FlatSymbolRefAttr:$callee, Variadic<Flow_Value>:$args,
                        StrAttr:$side_effect);

@@ -202,10 +202,12 @@ def read_trace(trace: Path) -> dict:
         for event in lane["events"]:
             event["t"] -= origin
 
+    def natural_order(text):
+        return [int(p) if p.isdecimal() else p for p in re.split(r"(\d+)", text)]
+
     def lane_order(key):
-        parts = re.split(r"(\d+)", lanes[key]["name"])
-        return [int(p) if p.isdecimal() else p for p in parts], key
+        return natural_order(lanes[key]["name"]), key
 
     return {"file": trace.name, "span": span, "incomplete": 0,
-            "waterlines": [[k, *levels[k]] for k in sorted(levels)],
+            "waterlines": [[k, *levels[k]] for k in sorted(levels, key=natural_order)],
             "lanes": [lanes[k] for k in sorted(lanes, key=lane_order)]}

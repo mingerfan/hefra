@@ -3,9 +3,11 @@
 The data and fingerprints match the reference contracts. No reference IR (or
 provider implementation) is imported; infer replays rules on actual MLIR types.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+import json
 from types import MappingProxyType
 
+from ..cache import canonical_json
 from ..dsl.native import logical_data, logical_id
 from .nonlinear import digest
 
@@ -24,18 +26,52 @@ class EVKRequirement:
 
 
 @dataclass(frozen=True)
+class InputRule:
+    """Strict catalogue level and scale for a port, or equality to another port."""
+    same_as: int | None = None
+    level: int | None = None
+    scale_bits: str | None = None
+
+    @classmethod
+    def exact(cls, level, scale):
+        from ._native_data import scale_bits
+        return cls(level=level, scale_bits=scale_bits(scale))
+
+    def __post_init__(self):
+        from ._native_data import scale_from_bits
+        if self.same_as is not None:
+            if type(self.same_as) is not int or self.same_as < 0 or self.level is not None or self.scale_bits is not None:
+                raise ValueError('invalid input reference')
+        else:
+            if type(self.level) is not int or self.level < 0:
+                raise ValueError('invalid exact input level')
+            scale_from_bits(self.scale_bits)
+
+
+@dataclass(frozen=True)
 class OutputRule:
     input_index: int = 0
     levels: int = 0
     level_rule: str = 'preserve'
     ncomp: int = 2
+    scale_bits: str | None = None
+
+    @classmethod
+    def exact(cls, level, scale, *, ncomp=2, input_index=0):
+        """A fixed catalogue level and exact binary64 scale (no implied arithmetic)."""
+        from ._native_data import scale_bits
+        return cls(input_index, level, 'exact', ncomp, scale_bits(scale))
 
     def __post_init__(self):
         if (type(self.input_index) is not int or self.input_index < 0 or type(self.levels) is not int
-                or self.levels < 0 or self.level_rule not in ('preserve', 'rescale', 'project')
-                or (self.level_rule == 'preserve') != (self.levels == 0)
-                or type(self.ncomp) is not int or self.ncomp not in (2, 3)):
+                or self.levels < 0 or self.level_rule not in ('preserve', 'rescale', 'project', 'exact')
+                or (self.level_rule == 'exact') != (self.scale_bits is not None)
+                or self.level_rule != 'exact' and (self.level_rule == 'preserve') != (self.levels == 0)
+                or type(self.ncomp) is not int or self.ncomp not in (1, 2, 3)):
             raise ValueError('invalid custom call output rule')
+        if self.scale_bits is not None:
+            from ._native_data import scale_from_bits
+            scale_from_bits(self.scale_bits)
 
 
 @dataclass(frozen=True)
@@ -61,53 +97,97 @@ class CustomContract:
     outputs: tuple[OutputRule, ...] = (OutputRule(),)
     required_evks: tuple[EVKRequirement, ...] = ()
     numerical_transfer: NumericalTransfer | None = None
+    input_rules: tuple[InputRule | None, ...] = ()
+    params_json: str | None = None
+
+    def specialize(self, **params):
+        """Bind ordered logical parameters (e.g. steps) to this static signature."""
+        return replace(self, params_json=canonical_json(params).decode())
+
+    def check_params(self, params):
+        if self.params_json is not None and canonical_json(params).decode() != self.params_json:
+            raise ValueError(f'{self.semantic_id}: static parameters do not match specialized contract')
 
     def __post_init__(self):
         if (not logical_id(self.semantic_id) or type(self.inputs) is not tuple or not self.inputs
                 or any(i not in ('ct2', 'ct3', 'pt') for i in self.inputs) or type(self.outputs) is not tuple
                 or not self.outputs or any(type(r) is not OutputRule or r.input_index >= len(self.inputs)
-                                          or self.inputs[r.input_index] == 'pt' for r in self.outputs)
+                                          or (r.ncomp != 1 and self.inputs[r.input_index] == 'pt') for r in self.outputs)
                 or type(self.required_evks) is not tuple
                 or any(type(e) is not EVKRequirement or e.input_index >= len(self.inputs)
                        or self.inputs[e.input_index] == 'pt' for e in self.required_evks)
                 or len(set(self.required_evks)) != len(self.required_evks)):
             raise ValueError('invalid #fhe.custom_contract')
+        if type(self.input_rules) is not tuple or (self.input_rules and len(self.input_rules) != len(self.inputs)):
+            raise ValueError('input rules must match the port list')
+        for i, rule in enumerate(self.input_rules):
+            if rule is not None and (type(rule) is not InputRule or rule.same_as is not None
+                                     and (rule.same_as == i or rule.same_as >= len(self.inputs))):
+                raise ValueError('invalid input rule')
+        if self.params_json is not None:
+            params = json.loads(self.params_json)
+            if type(params) is not dict or not logical_data(params):
+                raise ValueError('expected logical static parameters')
+            self.check_params(params)
         if self.numerical_transfer is not None and (type(self.numerical_transfer) is not NumericalTransfer
                 or self.inputs not in (('ct2',), ('ct3',)) or self.required_evks
                 or self.outputs != (OutputRule(ncomp=int(self.inputs[0][-1])),)):
             raise ValueError('numerical transfer does not match custom contract')
 
     def manifest(self):
-        return asdict(self)
+        record = asdict(self)
+        if not self.input_rules:
+            del record['input_rules']
+        if self.params_json is None:
+            del record['params_json']
+        # Keep the canonical byte representation (and all historic digests)
+        # of relative rules unchanged, including inside old Route A templates.
+        for rule in record['outputs']:
+            if rule['scale_bits'] is None:
+                del rule['scale_bits']
+        return record
 
     @classmethod
     def from_manifest(cls, data):
-        if type(data) is not dict or set(data) != {'semantic_id', 'inputs', 'outputs', 'required_evks', 'numerical_transfer'}:
+        if type(data) is not dict or set(data) - {'input_rules', 'params_json'} != {
+                'semantic_id', 'inputs', 'outputs', 'required_evks', 'numerical_transfer'}:
             raise ValueError('invalid #fhe.custom_contract manifest')
         t = data['numerical_transfer']
         return cls(data['semantic_id'], tuple(data['inputs']), tuple(OutputRule(**r) for r in data['outputs']),
-                   tuple(EVKRequirement(**e) for e in data['required_evks']), None if t is None else NumericalTransfer(**t))
+                   tuple(EVKRequirement(**e) for e in data['required_evks']), None if t is None else NumericalTransfer(**t),
+                   tuple(None if r is None else InputRule(**r) for r in data.get('input_rules', ())), data.get('params_json'))
 
     @property
     def sha256(self):
         return digest(self.manifest())
 
-    def infer(self, operands, context):
-        """Freeze FHE ports, or replay the same contract on converted RNS ports."""
-        from ..mlir import ir
-        from ._native_data import require, positive
-        from ._native_mlir import ct_type, info
+    def _input_ports(self, operands):
+        """Check structure even when a deferred FHE encode has no level or scale yet."""
+        from ._native_data import require
+        from ._native_mlir import info
 
-        operands = tuple(operands)
         ports = [info(ty) or {} for ty in operands]
         require(len(ports) == len(self.inputs), 'custom contract input arity mismatch')
         rns = ports[0].get('kind') in ('rns.ct', 'rns.pt')
         prefix = 'rns.' if rns else 'fhe.'
-        ls = context.basis_at_level
-        levels = []
         for p, kind in zip(ports, self.inputs, strict=True):
             require(p.get('kind') == prefix + kind[:2] and (kind == 'pt' or p['ncomp'] == int(kind[-1])),
                     f'{self.semantic_id}: custom contract input kinds mismatch')
+        require(len({p['ctx'] for p in ports}) == 1 and len({p['keyset'] for p in ports if 'keyset' in p}) <= 1,
+                'all ports must share a context and all ciphertexts a keyset')
+        return ports, rns
+
+    def infer(self, operands, context, *, planning=False):
+        """Only trial planning can retry input level/scale mismatches; frozen FHE and RNS replay is strict."""
+        from ..mlir import ir
+        from ._native_data import feasible, require, positive, scale_bits, scale_from_bits
+        from ._native_mlir import ct_type, pt_type
+
+        operands = tuple(operands)
+        ports, rns = self._input_ports(operands)
+        ls = context.basis_at_level
+        levels = []
+        for p in ports:
             positive(p['scale'])
             if rns:
                 basis = tuple(p['basis'])
@@ -116,21 +196,36 @@ class CustomContract:
             else:
                 require(type(p['level']) is int and 0 <= p['level'] < len(ls), 'custom call needs a planned FHE level')
                 levels.append(p['level'])
-        require(len({p['ctx'] for p in ports}) == 1 and len({p['keyset'] for p in ports if 'keyset' in p}) == 1,
-                'all ports must share a context and all ciphertexts a keyset')
-        require(not self.required_evks or context.ordered_P, 'key switching requires a nonempty auxiliary basis P')
+        check_rule = feasible if planning else require
+        for i, rule in enumerate(self.input_rules):
+            if rule is None:
+                continue
+            j = rule.same_as
+            expected = (levels[j], scale_bits(ports[j]['scale'])) if j is not None else (rule.level, rule.scale_bits)
+            check_rule((levels[i], scale_bits(ports[i]['scale'])) == expected,
+                       f'{self.semantic_id}: input {i} level or scale mismatch')
+        feasible(not self.required_evks or context.ordered_P, 'key switching requires a nonempty auxiliary basis P')
         results = []
         with operands[0].context:
             for rule in self.outputs:
                 p, src = ports[rule.input_index], levels[rule.input_index]
                 dst, scale = src - rule.levels, p['scale']
-                require(dst >= 0, 'UNSAT: custom contract exhausts the level chain')
+                if rule.level_rule == 'exact':
+                    dst, scale = rule.levels, scale_from_bits(rule.scale_bits)
+                feasible(0 <= dst < len(ls), 'custom contract exhausts the level chain')
                 if rule.level_rule == 'project':
                     require(set(ls[dst]) < set(ls[src]), 'custom contract projection needs a strict subset')
                 elif rule.level_rule == 'rescale':
                     for l in range(src, dst, -1):
                         scale = positive(scale / context.divisor(l))
-                if rns:
+                if rule.ncomp == 1:
+                    if rns:
+                        ctx = ir.FlatSymbolRefAttr.get(p['ctx'])
+                        ty = ir.Type.parse(f'!rns.pt<ctx={ctx}, basis={_basis_attr(ls[dst])}, '
+                                           f'domain=ntt, scale={ir.FloatAttr.get_f64(scale)}>')
+                    else:
+                        ty = pt_type(ctx=p['ctx'], level=dst, scale=scale)
+                elif rns:
                     ctx, ks = (ir.FlatSymbolRefAttr.get(p[k]) for k in ('ctx', 'keyset'))
                     ty = ir.Type.parse(f'!rns.ct<ctx={ctx}, keyset={ks}, ncomp={rule.ncomp}, basis={_basis_attr(ls[dst])}, '
                                        f'domain=ntt, scale={ir.FloatAttr.get_f64(scale)}>')

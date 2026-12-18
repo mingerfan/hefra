@@ -50,4 +50,4 @@
 ## 4. 已知边界与后续待补（诚实列明）
 1. **NCCL 后端**：`188Server` 未安装 `libnccl`，本次多卡真机验收覆盖了 P01 的 `p2p` 与 `host_staged` 两条后端；`nccl` 后端待具备 NCCL 的多卡机补测。
 2. **`manylinux` `auditwheel` 认证**：本次已在 `qdai` 通过本地 `scripts/build_wheel.py --verify`（含 `$ORIGIN` RPATH 与隔离安装调用）；正式 PyPI 发包前需在 `manylinux_2_28` 容器中过 `auditwheel repair`。
-3. **B3 性质**：按 P02，B3 的段间刷新在测试驱动中完成（非交互式 FHE 完整 ResNet-20 见 `boot` 分支）。
+3. **B3 性质**：按 P02，B3 的段间刷新在测试驱动中完成（非交互式 FHE 完整 ResNet-20 属于后续 [B4](../../boot/README.md)，不在本报告验收范围内）。

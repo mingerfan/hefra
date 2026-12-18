@@ -20,6 +20,17 @@ WalkResult checkContract(Operation *op, ModuleOp module) {
     return op->emitOpError("unverified bootstrap at Gate 1A: no validated "
                            "decomposition is available");
 
+  if (isa<fhe::KeySwitchOp>(op)) {
+    // Only a planned, internal cross-key site can reach this gate. Lowering
+    // checks the full dictionary against the actual basis and direction.
+    auto marker = module->getAttrOfType<BoolAttr>("hefra.keyswitch_planned");
+    if (!marker || !marker.getValue())
+      return op->emitOpError("expected module hefra.keyswitch_planned = true");
+    auto plan = op->getAttrOfType<DictionaryAttr>("hefra.keyswitch");
+    if (!plan || plan.empty())
+      return op->emitOpError("expected hefra.keyswitch plan at Gate 1A");
+  }
+
   if (auto call = dyn_cast<fhe::CustomCallOp>(op);
       call && failed(call.verifyRouteB(module)))
     return WalkResult::interrupt();

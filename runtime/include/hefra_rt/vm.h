@@ -123,6 +123,7 @@ typedef enum HefraVmOpcode {
 
 #ifdef __cplusplus
 } // extern "C"
+#include <functional>
 namespace hefra::rt {
 /* Session-local bindings. Never stored in the global registry. Builtins are
  * reserved to hal. and param.; rns_dtype marks a REQUIRED non-builtin import
@@ -143,18 +144,28 @@ struct VmBuiltin {
   const uint64_t *view_output_bytes = nullptr;
   uint32_t view_output_dtype = 0;
 };
-// Typed v2 lookup only; NOT_FOUND means absent, not an ABI or dtype conflict.
+// The four-argument form selects v2. NOT_FOUND means absent, not an ABI or dtype conflict.
 HefraStatus lookup_buffer_fn(const char *name, uint32_t dtype, HefraHostFn &fn, void *&data);
+HefraStatus lookup_buffer_fn(const char *name, uint32_t dtype, HefraHostFn &fn, void *&data, uint32_t version);
 // The Session validates the HAL spans/metadata and synchronizes before this
 // call. src and dst each contain rank_count borrowed descriptors in plan
 // order. The VM supplies layout.base and get_shard for the callback only.
 HefraStatus invoke_buffer_fn(HefraHostFn fn, void *data, const HefraBufferCallContext &layout,
+                             const HefraBufferShard *src, const HefraBufferShard *dst);
+// V3 has input_count * rank_count and output_count * rank_count descriptors,
+// respectively, in port-major order. Empty shards retain their rank slots.
+HefraStatus invoke_buffer_fn(HefraHostFn fn, void *data, const HefraBufferCallContextV3 &layout,
                              const HefraBufferShard *src, const HefraBufferShard *dst);
 HefraStatus vm_prepare(const uint8_t *code, size_t code_size, const uint8_t *imports, size_t imports_size,
                        const uint8_t *rodata, size_t rodata_size, const char *const *allowlist,
                        size_t allow_count, const VmBuiltin *locals, size_t local_count, HefraVmModule **out);
 // Query the linked imports, not the allowlist (which may grant unused names).
 bool vm_uses_builtin(const HefraVmModule &, decltype(VmBuiltin::fn));
+// Advisory open-time analysis only. Visit the linked builtins of one straight-line
+// export, in order, with their constant integer operands. Never run VM code or
+// inspect the initializer. On false the caller must discard any partial result.
+using VmBuiltinVisitor = std::function<bool(HefraHostFn, void *, const uint64_t *)>;
+bool vm_visit_static_builtins(const HefraVmModule &, const VmBuiltinVisitor &);
 HefraStatus vm_initialize(HefraVmModule *module); // one-shot, including failure
 } // namespace hefra::rt
 #endif

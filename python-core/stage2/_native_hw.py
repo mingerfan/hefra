@@ -122,7 +122,7 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     if backend not in (None, 'cpu', 'cuda'):
         raise ValueError(f'unknown Stage 2 backend: {backend!r}')
     # Check the complete Q and P catalog, not only the active working level.
-    # q < 2^30 for u32 and q < 2^60 for u64, irrespective of catalog label.
+    # q < 2^32 for u32 and q < 2^60 for u64, irrespective of catalog label.
     primes = (*context.working_prime_universe, *context.ordered_P)
     n = degree(context)
     validate_basis(n, primes, word_bytes)

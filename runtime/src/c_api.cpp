@@ -4,9 +4,10 @@
 #include "../profiler/trace.h"
 #define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
-#include "hefra_rt/param_store.h"
+#include "staging.h"
 #include "hefra_rt/rns_kernels.h"
 #include "hefra_rt/vm.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -136,17 +137,24 @@ struct HostExecutable {
   ~HostExecutable() { if (handle) dlclose(handle); }
 #endif
   std::map<std::string_view, const HefraHostExport*> exports;
-  void load(HefraBundleSection image, bool buffers) {
+  void load(HefraBundleSection image, uint32_t abi) {
 #ifdef __linux__
     auto path = file.materialize(image);
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     require(handle, "cannot load bundled host DSO");
-    auto *query = dlsym(handle, buffers ? HEFRA_BUFFER_DSO_QUERY_SYMBOL : HEFRA_HOST_DSO_QUERY_SYMBOL);
-    Dl_info origin{};
-    require(query && dladdr(query, &origin) && origin.dli_fname && path == origin.dli_fname,
-            "missing host query in bundled host DSO");
+    const bool buffers = abi != HEFRA_HOST_CALL_ABI_VERSION;
+    constexpr const char *queries[] = {HEFRA_HOST_DSO_QUERY_SYMBOL, HEFRA_BUFFER_DSO_QUERY_SYMBOL,
+                                       HEFRA_BUFFER_DSO_QUERY_SYMBOL_V3};
+    void *query = nullptr;
+    for (uint32_t i = 0; i < std::size(queries); ++i) {
+      auto *candidate = dlsym(handle, queries[i]);
+      Dl_info origin{};
+      if (!candidate || !dladdr(candidate, &origin) || !origin.dli_fname || path != origin.dli_fname) continue;
+      require(i + 1 == abi, "unexpected host query ABI in bundled host DSO");
+      query = candidate;
+    }
+    require(query, "missing host query in bundled host DSO");
     const auto *t = reinterpret_cast<HefraHostQueryLibraryFn>(query)();
-    const auto abi = buffers ? HEFRA_BUFFER_CALL_ABI_VERSION : HEFRA_HOST_CALL_ABI_VERSION;
     require(t && t->abi_version == abi && t->struct_size == sizeof(*t) &&
                 !t->reserved && t->exports && t->export_count && t->export_count <= 64,
             "invalid host export table");
@@ -160,15 +168,16 @@ struct HostExecutable {
       const auto &s = e.signature;
       const bool valid_refs = buffers
           ? s.num_ref_args == 2 && !s.num_ref_rets && s.ref_arg_types &&
+                (abi != HEFRA_BUFFER_CALL_ABI_VERSION_V3 || !s.ref_ret_types) &&
                 s.ref_arg_types[0] == HEFRA_REF_LIST && s.ref_arg_types[1] == HEFRA_REF_LIST
           : s.num_ref_args == 1 && s.num_ref_rets == 1 && s.ref_arg_types && s.ref_ret_types &&
                 *s.ref_arg_types == HEFRA_REF_HOST_VIEW && *s.ref_ret_types == HEFRA_REF_HOST_VIEW;
       require(!s.num_i64_args && !s.num_i64_rets && valid_refs &&
-                  (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64), "wrong unary RNS host export signature");
+                  (e.dtype == HEFRA_DTYPE_U32 || e.dtype == HEFRA_DTYPE_U64), "wrong RNS host export signature");
     }
 #else
     (void)image;
-    (void)buffers;
+    (void)abi;
     throw status(HEFRA_STATUS_UNSUPPORTED, "host ELF needs Linux");
 #endif
   }
@@ -206,6 +215,7 @@ struct Rank {
   struct Transfers { uint64_t h2d = 0, d2h = 0; };
   std::shared_ptr<Transfers> transfers = std::make_shared<Transfers>();
   State *session = nullptr;
+  uint32_t ordinal = 0; // domain position, independent of CUDA device numbering
   Device device;
   std::string suffix;
   std::vector<Buffer> roots; // arena, workspace, physical parameter slots
@@ -256,19 +266,38 @@ struct Domain {
 };
 struct BufferImport {
   State *session;
+  uint32_t version;
   HefraHostFn fn = nullptr;
   void *user_data = nullptr;
 };
 struct BoundBufferCall {
+  struct Ports {
+    std::vector<HefraBufferPort> descriptors;
+    std::vector<HefraBufferShard> shards; // [port][rank]
+  } inputs, outputs;
   BufferImport *binding = nullptr;
-  HefraBufferCallContext layout{};
+  uint32_t degree, dtype, ranks;
+  std::string params;
   std::vector<uint64_t> basis;
   std::vector<uint32_t> indices;
   std::vector<Buffer> pins;
-  std::vector<HefraBufferShard> inputs, outputs;
+
+  HefraStatus invoke() const {
+    if (binding->version == HEFRA_BUFFER_CALL_ABI_VERSION) {
+      const auto &p = inputs.descriptors.front();
+      const HefraBufferCallContext layout{{}, p.ncomp, degree, p.basis_count, dtype, ranks,
+                                          p.basis, p.moduli, nullptr};
+      return invoke_buffer_fn(binding->fn, binding->user_data, layout, inputs.shards.data(), outputs.shards.data());
+    }
+    const HefraBufferCallContextV3 layout{{}, degree, dtype, ranks, uint32_t(inputs.descriptors.size()),
+                                          uint32_t(outputs.descriptors.size()), uint32_t(params.size()),
+                                          inputs.descriptors.data(), outputs.descriptors.data(), params.c_str(), nullptr};
+    return invoke_buffer_fn(binding->fn, binding->user_data, layout, inputs.shards.data(), outputs.shards.data());
+  }
 };
 struct State {
-  HEFRA_TRACE(std::vector<int32_t> trace_ordinals;)
+  HEFRA_TRACE(std::vector<int32_t> trace_ordinals;
+              profile::Startup startup;)
   std::unique_ptr<HalRuntime> hal;
   std::map<std::string, BufferImport> buffer_imports;
   std::vector<BoundBufferCall> buffer_calls;
@@ -517,8 +546,15 @@ void read_i64(const HefraHostCallContext *, const HefraHostCallArgs *a, void *da
   });
 }
 using Clock = std::chrono::steady_clock;
-uint64_t elapsed_ns(Clock::time_point start) {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+void account_download(State &s, Clock::time_point start) {
+  const auto end = Clock::now();
+  s.download_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+  // Reuse the inspection API's boundaries. The VM import includes the wait
+  // for preceding work; that wait must stay in Execution, not Download.
+  HEFRA_TRACE(if (auto *event = profile::record(profile::Kind::Download, "Download")) {
+    event->start = profile::timestamp(start);
+    event->end = profile::timestamp(end);
+  })
 }
 // All result spans are already complete in their owners' arenas. Wait for
 // computation (especially remote gathers) BEFORE starting transfer accounting.
@@ -545,7 +581,7 @@ void download_results(const HefraHostCallContext *ctx, const HefraHostCallArgs *
                             span.byte_length, false, s.copy_queue(), {});
       must(s.hal->await(next));
     }
-    s.download_ns += elapsed_ns(start);
+    account_download(s, start);
   });
 }
 template <bool upload, bool ranked = false, bool rns = false>
@@ -579,7 +615,7 @@ void view_io(const HefraHostCallContext *ctx, const HefraHostCallArgs *a, void *
     auto next = host_copy(rank, root, offset, std::shared_ptr<void>(lease, view.data), view.byte_length,
                           upload, ranked ? s.copy_queue() : 0, edge.wait);
     if ((!ranked || !upload) && rank.device->is_cuda()) must(s.hal->await(next));
-    if (!upload && !s.initializing) s.download_ns += elapsed_ns(start);
+    if (!upload && !s.initializing) account_download(s, start);
     edge.publish(std::move(next));
 #ifdef HEFRA_TEST_PHASE_TIMING
     if constexpr (upload && ranked) {
@@ -657,10 +693,7 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
     })
     auto dst = rank.root(2 + slot);
     require(param.slot_bytes <= dst->byte_length, "parameter exceeds slot capacity");
-    for (const auto &span : param.spans)
-      require(span.dst_byte_offset <= dst->byte_length && span.byte_length <= dst->byte_length - span.dst_byte_offset,
-              "parameter span exceeds slot capacity");
-    // ParamStore validates the destination format too. Type only the required
+    // ParamStore bounds every span by slot_bytes and checks the format. Type only the required
     // prefix: a reusable raw slot can be larger than a whole number of elements.
     if (rank.reusable_slots && dst->format != s.param_formats[i]) {
       Buffer typed;
@@ -668,7 +701,7 @@ void load_param_slot(const HefraHostCallContext *, const HefraHostCallArgs *a, v
       dst = std::move(typed);
     }
     HefraFence next;
-    must(s.store.async_load_spans(rank.device, queue, param, edge.wait, dst, next));
+    must(s.store.async_load_spans(rank.device, queue, param, edge.wait, dst, next, rank.ordinal));
     edge.publish(std::move(next));
     ++s.stats.parameter_loads;
   });
@@ -803,7 +836,7 @@ void call_buffers(const HefraHostCallContext *, const HefraHostCallArgs *args, v
     CUcontext saved{};
     if (cuda) require(cuCtxGetCurrent(&saved) == CUDA_SUCCESS, "cannot save CUDA context", HEFRA_STATUS_DEVICE_ERROR);
 #endif
-    auto result = invoke_buffer_fn(binding->fn, binding->user_data, call.layout, call.inputs.data(), call.outputs.data());
+    auto result = call.invoke();
 #if HEFRA_ENABLE_CUDA
     if (cuda) require(cuCtxSetCurrent(saved) == CUDA_SUCCESS, "cannot restore CUDA context", HEFRA_STATUS_DEVICE_ERROR);
 #endif
@@ -889,7 +922,7 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
     require(o.bundle_sha256, "synchronous host plan requires a trusted bundle SHA-256");
     if (!buffers.empty()) {
       for (const auto &site : buffers)
-        s.buffer_imports.try_emplace(std::string(site.symbol), BufferImport{&s});
+        s.buffer_imports.try_emplace(std::string(site.symbol), BufferImport{&s, site.version});
       for (auto &[symbol, binding] : s.buffer_imports)
         local.push_back({symbol.c_str(), 3, 0, call_buffers, &binding, 0, 0, 0, true});
     } else {
@@ -907,7 +940,7 @@ void prepare_vm(State &s, const Verified &v, const HefraBundleMetadata &p, const
   require(s.outputs.empty() || vm_uses_builtin(*m, download_results), "plan lacks complete result download");
 }
 // Bind resources after UUID resolution and arena reservation. The compact
-// layout is tied to the cyclic CT planner, not to the arena's capacity.
+// layout is tied to the cyclic port planner, not to the arena's capacity.
 void bind_buffer_calls(State &s, const Verified &v, const HefraPlanDomain &domain,
                        const std::vector<int32_t> &ordinals, HefraBindingFormat format) {
   const auto &sites = buffer_call_sites(*v, s.stats.plan_id);
@@ -918,46 +951,57 @@ void bind_buffer_calls(State &s, const Verified &v, const HefraPlanDomain &domai
     const auto &spec = sites[j];
     auto &call = s.buffer_calls[j];
     call.binding = &s.buffer_imports.at(std::string(spec.symbol));
-    call.basis = spec.basis;
-    auto &layout = call.layout;
-    layout.ncomp = spec.ncomp;
-    layout.ring_degree = spec.degree;
-    layout.basis_count = uint32_t(call.basis.size());
-    layout.dtype = format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
-    layout.rank_count = count;
-    layout.basis = call.basis.data();
-    layout.moduli = call.basis.data();
-    const uint64_t row = uint64_t(spec.degree) * (layout.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
-    const auto padded = (layout.basis_count + count - 1) / count;
-    call.indices.reserve(layout.basis_count);
-    for (uint32_t r = 0; r < count; ++r) {
-      auto &rank = s.ranks[r];
-      const size_t start = call.indices.size();
-      for (auto pos = r; pos < layout.basis_count; pos += count) call.indices.push_back(pos);
-      const auto limbs = uint32_t(call.indices.size() - start);
-      auto shard = [&](bool write, uint64_t offset, bool pad) {
-        HefraBufferShard view{};
+    call.degree = spec.degree;
+    call.dtype = format == HEFRA_FORMAT_CANONICAL_U32_LE ? HEFRA_DTYPE_U32 : HEFRA_DTYPE_U64;
+    call.ranks = count;
+    call.params = spec.params;
+    const uint64_t row = uint64_t(spec.degree) * (call.dtype == HEFRA_DTYPE_U32 ? 4 : 8);
+    // Own the metadata after bundle destruction. Reserve before taking any
+    // pointers: at most 512 ports of 4096 limbs, visited exactly once.
+    size_t total = 2 * spec.basis.size();
+    for (auto *ports : {&spec.inputs, &spec.outputs})
+      for (const auto &p : *ports) total += p.basis.size();
+    call.basis.reserve(total);
+    call.indices.reserve(total);
+    auto bind = [&](BoundBufferCall::Ports &ports, const std::vector<uint64_t> &basis, uint32_t ncomp,
+                    uint64_t scale, uint64_t offset, bool pad) {
+      const uint32_t n = uint32_t(basis.size());
+      const auto start = call.basis.size();
+      call.basis.insert(call.basis.end(), basis.begin(), basis.end());
+      const auto *ids = call.basis.data() + start;
+      ports.descriptors.push_back({ncomp, n, scale, ids, ids});
+      const auto padded = (n + count - 1) / count;
+      for (uint32_t r = 0; r < count; ++r) {
+        auto &rank = s.ranks[r];
+        const size_t first = call.indices.size();
+        for (auto pos = r; pos < n; pos += count) call.indices.push_back(pos);
+        const auto limbs = uint32_t(call.indices.size() - first);
+        auto &view = ports.shards.emplace_back();
         view.logical_rank = domain.logical_ranks ? domain.logical_ranks[r] : 0;
         view.device_kind = cuda ? HEFRA_BUFFER_CUDA : HEFRA_BUFFER_CPU;
         view.device_ordinal = cuda ? ordinals[r] : -1;
         view.context = rank.device->backend()->cuda_context();
         require(!cuda || view.context, "missing CUDA buffer context");
-        view.is_writable = write;
-        if (!limbs) return view;
-        view.limb_indices = call.indices.data() + start;
+        view.is_writable = &ports == &call.outputs;
+        if (!limbs) continue;
+        view.limb_indices = call.indices.data() + first;
         view.limb_count = limbs;
         view.component_stride_bytes = row * (pad ? padded : limbs);
         view.limb_stride_bytes = row;
-        view.span_bytes = (spec.ncomp - 1) * view.component_stride_bytes + limbs * row;
+        view.span_bytes = (ncomp - 1) * view.component_stride_bytes + limbs * row;
         Buffer sub;
         must(rank.root(0)->subspan(offset, view.span_bytes, format, sub));
         view.buffer = sub.get();
         view.data = sub->device_ptr; // already offset, no address ever serialized
         call.pins.push_back(std::move(sub));
-        return view;
-      };
-      call.inputs.push_back(shard(false, spec.src, spec.src_padded));
-      call.outputs.push_back(shard(true, spec.dst, spec.dst_padded));
+      }
+    };
+    if (spec.version == HEFRA_BUFFER_CALL_ABI_VERSION) {
+      bind(call.inputs, spec.basis, spec.ncomp, 0, spec.src, spec.src_padded);
+      bind(call.outputs, spec.basis, spec.ncomp, 0, spec.dst, spec.dst_padded);
+    } else {
+      for (const auto &p : spec.inputs) bind(call.inputs, p.basis, p.ncomp, p.scale_bits, p.offset, p.padded);
+      for (const auto &p : spec.outputs) bind(call.outputs, p.basis, p.ncomp, p.scale_bits, p.offset, p.padded);
     }
   }
 }
@@ -971,7 +1015,7 @@ void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   const bool buffers = !s.buffer_imports.empty();
   for (auto &[name, binding] : s.buffer_imports) {
     const bool embedded = std::any_of(hosts->begin(), hosts->end(), [&](const auto &h) { return h.symbol == name; });
-    auto result = lookup_buffer_fn(name.c_str(), dtype, binding.fn, binding.user_data);
+    auto result = lookup_buffer_fn(name.c_str(), dtype, binding.fn, binding.user_data, binding.version);
     if (embedded)
       require(result.code == HEFRA_STATUS_NOT_FOUND, "ambiguous registered and embedded buffer import");
     else
@@ -979,22 +1023,97 @@ void load_host_code(State &s, const Verified &v, uint32_t residue_format) {
   }
   for (size_t i = 0; i < hosts->size(); ++i) {
     const auto &h = (*hosts)[i];
+    auto *binding = buffers ? &s.buffer_imports.at(std::string(h.symbol)) : nullptr;
     auto &exe = s.host_executables[h.image_id];
     if (!exe) {
       exe = std::make_unique<HostExecutable>();
-      exe->load(section(v, h.image_id), buffers);
+      exe->load(section(v, h.image_id), binding ? binding->version : HEFRA_HOST_CALL_ABI_VERSION);
     }
     auto it = exe->exports.find(h.entry);
     require(it != exe->exports.end(), "missing bundled host export entry");
     require(it->second->dtype == dtype, "host export residue dtype mismatch");
-    if (buffers)
-      s.buffer_imports.at(std::string(h.symbol)).fn = it->second->fn;
+    if (binding)
+      binding->fn = it->second->fn;
     else
       s.host_functions[i] = it->second->fn;
   }
 }
+using staging::PinnedMounts;
+
+// Advisory only: do not execute imports, reject a valid dynamic program, or
+// charge a declared-but-unused import (including initializer-only uploads).
+uint64_t inference_file_bytes(const State &s, const PinnedMounts &pinned) {
+  try {
+    staging::FileTraffic traffic(s.params, pinned, s.ranks.size());
+    bool known = vm_visit_static_builtins(*s.vm, [&](HefraHostFn fn, void *data, const uint64_t *args) {
+      if (fn == load_param_slot<ParamLoad::Async> || fn == load_param_slot<ParamLoad::AsyncOn>)
+        return traffic.load(args[0], args[1]);
+      if (fn == load_param_slot<ParamLoad::Slot> || fn == load_param_slot<ParamLoad::ImplicitSlot>)
+        return traffic.load(static_cast<Rank *>(data)->ordinal, args[0]);
+      return true;
+    });
+    return known ? traffic.bytes() : 0;
+  } catch (const std::bad_alloc &) {
+    return 0; // even the optional estimate must not displace the Plan
+  }
+}
+
+HefraStagingOptions reserve_staging(State &s, const HefraPlanResources &r, const PinnedMounts &pinned,
+                                     bool workers, const HefraStagingOptions *requested) {
+  if (!r.staging_chunks || (!pinned.empty() && pinned.size() == s.params.size())) return {};
+  const uint32_t ranks = s.info.rank_count;
+  const auto &dev = s.ranks.front().device;
+  const uint64_t plan_bytes = r.staging_chunk_bytes * r.staging_chunks;
+  HefraStagingOptions selected{};
+  if (requested && requested->chunks_per_rank) {
+    require(dev->is_cuda(), "rank staging requires CUDA", HEFRA_STATUS_UNSUPPORTED);
+    require(!requested->read_threads || workers, "parallel staging requires CUDA submission workers",
+            HEFRA_STATUS_UNSUPPORTED);
+    require(requested->read_threads <= uint64_t(requested->chunks_per_rank) * ranks,
+            "more staging readers than chunks", HEFRA_STATUS_INVALID_ARGUMENT);
+    must(s.store.reserve_rank_staging(*s.hal, dev, ranks, requested->chunks_per_rank, requested->chunk_bytes));
+    selected = *requested;
+  } else if (!requested && workers && !s.params.empty()) {
+    auto reserve = [&](const HefraStagingOptions &x) {
+      return s.store.reserve_rank_staging(*s.hal, dev, ranks, x.chunks_per_rank, x.chunk_bytes,
+                                          r.staging_chunks, r.staging_chunk_bytes);
+    };
+    must(staging::try_parallel(inference_file_bytes(s, pinned), ranks, plan_bytes, reserve, selected));
+  }
+  if (selected.chunks_per_rank) {
+    s.stats.staging_bytes = selected.chunk_bytes * selected.chunks_per_rank * ranks;
+  } else {
+    must(s.store.reserve_staging(*s.hal, dev, r.staging_chunks, r.staging_chunk_bytes));
+    s.stats.staging_bytes = plan_bytes;
+  }
+  return selected;
+}
+void mount_pinned(State &s, const HefraParamDescriptor &trusted, const HefraPinnedMount &m) {
+  require(m.byte_length == trusted.byte_length, "pinned source length differs from manifest");
+#if HEFRA_ENABLE_CUDA
+  // Probe in the selected primary context, not a deployment thread's
+  // unrelated current context. Extent and immutability are caller contracts.
+  auto &device = s.ranks.front().device;
+  if (device->is_cuda()) {
+    auto ctx = static_cast<CUcontext>(device->backend()->cuda_context());
+    require(cuCtxPushCurrent(ctx) == CUDA_SUCCESS, "cannot enter CUDA context for pinned mount",
+            HEFRA_STATUS_DEVICE_ERROR);
+    unsigned flags = 0;
+    auto result = cuMemHostGetFlags(&flags, const_cast<void *>(m.data));
+    CUcontext popped{};
+    require(cuCtxPopCurrent(&popped) == CUDA_SUCCESS && popped == ctx, "cannot restore CUDA context",
+            HEFRA_STATUS_DEVICE_ERROR);
+    require(result == CUDA_SUCCESS && (flags & CU_MEMHOSTALLOC_PORTABLE),
+            "expected portable CUDA pinned host memory", HEFRA_STATUS_INVALID_ARGUMENT);
+  }
+#endif
+  m.retain(m.owner);
+  auto st = s.store.mount_memory_entry(trusted, m.data, m.byte_length, true, m.release, m.owner);
+  if (st.code) m.release(m.owner); // ParamStore adopts only on successful insertion
+  must(st);
+}
 void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, const HefraPlanDeployment &d,
-                  uint64_t features) {
+                  uint64_t features, const PinnedMounts &pinned) {
   if (p.param_index_id) must(decode_param_index(v.get(), p.param_index_id, s.params));
   require(d.mount_count == s.params.size(), "missing or surplus parameter mounts");
   if (s.params.empty()) {
@@ -1013,7 +1132,13 @@ void mount_params(State &s, const Verified &v, const HefraBundleMetadata &p, con
     // not just the set of descriptors already present in the store.
     const auto &trusted = catalog[m.manifest_entry].descriptor;
     require(trusted == s.params[i].descriptor, "parameter manifest disagrees with plan descriptor");
-    must(s.store.mount_file(trusted, m.immutable_path));
+    auto pin = pinned.find(uint32_t(i));
+    if (pin != pinned.end()) {
+      require(!m.immutable_path, "conflicting file and pinned parameter mounts", HEFRA_STATUS_INVALID_ARGUMENT);
+      mount_pinned(s, trusted, *pin->second);
+    } else {
+      must(s.store.mount_file(trusted, m.immutable_path));
+    }
     auto format = HefraBindingFormat(m.binding_format);
     must(s.store.validate(s.params[i], format));
     s.param_formats.push_back(format);
@@ -1213,10 +1338,9 @@ void link_group(State &s, Group &g, const HefraSessionCollective &c, HefraBindin
                        send_bytes, recv_bytes, fmt, fmt, nullptr});
   }
   if (c.moduli) {
-    const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
     for (uint32_t l = 0; l < c.limbs; ++l) {
       auto q = c.moduli[l];
-      require(q > 2 && (q & 1) && q < limit, "invalid collective modulus");
+      require(fits_rns_profile(q, fmt), "invalid collective modulus");
       g.moduli.push_back(q);
     }
   }
@@ -1267,7 +1391,9 @@ void link_cpu_launches(const Verified &v, const HefraBundleMetadata &p, const He
   d.executables = executables.data();
 }
 std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeployment d,
-                                 const HefraDomainDeployment *mapping, const HefraSessionOptions &o) {
+                                 const HefraDomainDeployment *mapping, const HefraSessionOptions &o,
+                                 const PinnedMounts &pinned, const HefraStagingOptions *staging,
+                                 HefraStagingOptions &selected) {
   auto p = metadata(v, id);
   std::vector<HefraSessionExecutable> embedded;
   const auto *schedule = dispatch_table(*v, id);
@@ -1312,6 +1438,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   }
   for (uint32_t i = 0; i < topology.rank_count; ++i) {
     s->ranks[i].session = s.get();
+    s->ranks[i].ordinal = i;
     if (!mapping) continue;
     const auto &rank = mapping->ranks[i];
     require(rank.logical_rank == topology.logical_ranks[i], "logical rank order mismatch");
@@ -1355,13 +1482,10 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     must(channel::create(backend, topology.rank_count, ordinals.empty() ? nullptr : ordinals.data(),
                          p.residue_format, peers, &s->domain->channel));
   }
-  mount_params(*s, v, p, d, o.enabled_features);
+  mount_params(*s, v, p, d, o.enabled_features, pinned);
   require(s->store.validation_bytes_read() == 0, "parameter validation accessed payload");
-  if (r.staging_chunks) {
-    must(s->store.reserve_staging(*s->hal, s->ranks.front().device, r.staging_chunks,
-                                  r.staging_chunk_bytes));
-    s->stats.staging_bytes = r.staging_chunks * r.staging_chunk_bytes;
-  }
+  const bool workers = ordinals.size() > 1 && (schedule || async_p2p);
+  selected = reserve_staging(*s, r, pinned, workers, staging);
   for (auto &rank : s->ranks) {
     reserve(rank, r, persistent_bytes(*v, id), physical_slot_bytes(*v, id));
     if (!schedule) load_code(rank, v, p, d);
@@ -1383,6 +1507,7 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
   bind_buffer_calls(*s, v, topology, ordinals, HefraBindingFormat(p.residue_format));
   must(s->hal->drain()); // no initializer side effects before every reservation/zero-fill succeeds
   load_host_code(*s, v, p.residue_format);
+  HEFRA_TRACE(s->startup.initializer = profile::timestamp();)
   {
     struct InitializeScope {
       State &s;
@@ -1392,13 +1517,24 @@ std::unique_ptr<State> candidate(const Verified &v, uint32_t id, HefraPlanDeploy
     must(vm_initialize(s->vm.get()));
   }
   must(s->hal->drain());
+  HEFRA_TRACE(s->startup.initialized = profile::timestamp();)
   s->reset_fences();
   // Only the CUDA multi-rank inference path needs parallel submission. The
   // initializer, single-device plans and legacy synchronous HAL stay direct.
-  if (ordinals.size() > 1 && (schedule || async_p2p)) {
+  if (workers) {
     std::vector<Device> devices;
     for (auto &rank : s->ranks) devices.push_back(rank.device);
     must(s->hal->start_cuda_workers(devices, async_p2p));
+    // Required workers have priority over optional readers. Never retry the
+    // initializer. On reader exhaustion keep the shared prefix of the slab;
+    // staging_bytes still describes the full physical reservation.
+    if (selected.read_threads) {
+      auto result = s->store.start_readers(selected.read_threads);
+      if (!staging && (result.code == HEFRA_STATUS_OUT_OF_MEMORY || result.code == HEFRA_STATUS_UNSUPPORTED))
+        selected = {};
+      else
+        must(result);
+    }
   }
   return s;
 }
@@ -1409,11 +1545,23 @@ struct HefraSession {
   std::mutex gate;
   std::unique_ptr<State> state;
   HefraSessionInspection closed_info{};
+  HefraStagingOptions staging{}; // immutable after candidate selection
   uint64_t closed_download_ns = 0;
 };
 extern "C" uint32_t hefra_runtime_abi_version() { return HEFRA_RUNTIME_ABI_VERSION; }
 extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
                                           HefraSession **out) {
+  return hefra_session_open_with_pinned(bytes, n, opts, nullptr, 0, out);
+}
+extern "C" HefraStatus hefra_session_open_with_pinned(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
+                                                      const HefraPinnedMount *pinned, uint32_t pinned_count,
+                                                      HefraSession **out) {
+  return hefra_session_open_with_staging(bytes, n, opts, pinned, pinned_count, nullptr, out);
+}
+extern "C" HefraStatus hefra_session_open_with_staging(const uint8_t *bytes, size_t n, const HefraSessionOptions *opts,
+                                                       const HefraPinnedMount *pinned, uint32_t pinned_count,
+                                                       const HefraStagingOptions *staging, HefraSession **out) {
+  HEFRA_TRACE(const auto open_start = profile::timestamp();)
   if (out) *out = nullptr;
   return guard([&] {
     require(out, "missing session output", HEFRA_STATUS_INVALID_ARGUMENT);
@@ -1446,10 +1594,29 @@ extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const 
     for (size_t i = 0; i < index.length; i += 4) ids.insert(word(index.data + i));
     require(o.deployment_count <= ids.size(), "surplus deployments");
     std::map<uint32_t, const HefraPlanDeployment *> deployments;
+    uint64_t total_mounts = 0;
     for (uint32_t i = 0; i < o.deployment_count; ++i) {
       auto &d = o.deployments[i];
+      total_mounts += d.mount_count;
       require(ids.count(d.plan_id) && deployments.emplace(d.plan_id, &d).second,
               "unknown or duplicate plan deployment");
+    }
+    if (staging && (staging->chunk_bytes || staging->chunks_per_rank || staging->read_threads))
+      require(staging->chunks_per_rank && staging->chunks_per_rank <= 65536 && staging->chunk_bytes &&
+                  staging->chunk_bytes <= PTRDIFF_MAX / staging->chunks_per_rank && staging->read_threads <= 64,
+              "invalid staging options", HEFRA_STATUS_INVALID_ARGUMENT);
+    // Sparse sidecars allow mixing file and memory sources without changing
+    // the stride of existing ABI v1 mount/deployment arrays.
+    std::map<uint32_t, PinnedMounts> by_plan;
+    require(pinned_count <= total_mounts && (!pinned_count || pinned),
+            "missing or surplus pinned mount array", HEFRA_STATUS_INVALID_ARGUMENT);
+    for (uint32_t i = 0; i < pinned_count; ++i) {
+      const auto &m = pinned[i];
+      auto it = deployments.find(m.plan_id);
+      require(it != deployments.end() && it->second->mounts && m.mount_index < it->second->mount_count &&
+                  m.data && m.byte_length && m.byte_length <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(m.data) &&
+                  m.retain && m.release && by_plan[m.plan_id].emplace(m.mount_index, &m).second,
+              "invalid or duplicate pinned mount", HEFRA_STATUS_INVALID_ARGUMENT);
     }
     require(o.domain_count <= ids.size(), "surplus domain deployments");
     std::map<uint32_t, const HefraDomainDeployment *> domains;
@@ -1468,12 +1635,17 @@ extern "C" HefraStatus hefra_session_open(const uint8_t *bytes, size_t n, const 
       auto it = deployments.find(id);
       const HefraPlanDeployment none{};
       auto domain = domains.find(id);
+      const PinnedMounts no_pins;
+      auto pins = by_plan.find(id);
       last = guard([&] {
         session->state = candidate(v, id, it == deployments.end() ? none : *it->second,
-                                   domain == domains.end() ? nullptr : domain->second, o);
+                                   domain == domains.end() ? nullptr : domain->second, o,
+                                   pins == by_plan.end() ? no_pins : pins->second, staging, session->staging);
       });
       if (!last.code) {
         session->state->stats.candidates_tried = attempts;
+        HEFRA_TRACE(session->state->startup.begin = open_start;
+                    session->state->startup.end = profile::timestamp();)
         *out = session.release();
         return;
       }
@@ -1490,7 +1662,8 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
             HEFRA_STATUS_DEVICE_ERROR);
     auto &st = *s->state;
     HEFRA_TRACE(profile::Capture capture(st.stats.device_kind == HEFRA_PLAN_CUDA, st.stats.plan_id,
-                                         st.info.reserved_vram_bytes, st.trace_ordinals);)
+                                         st.info.reserved_vram_bytes, st.trace_ordinals);
+                const auto download_before = st.download_ns;)
 #ifdef HEFRA_TEST_PHASE_TIMING
     st.profile_uploads = uploads;
 #else
@@ -1525,10 +1698,14 @@ static HefraStatus invoke(HefraSession *s, uint32_t ordinal, const HefraHostCall
     st.delivered.clear();
     auto hw_status =
         guard([&] { must(st.hal->drain()); }); // also waits on failure, under the same admission lock
+    // Failed/cancelled HAL jobs may not have waited for their prefetched
+    // chunks. Retire those readers before destroying the capture they use.
+    if (vm_status.code || hw_status.code) st.store.stop_readers();
     st.reset_fences();
-    auto elapsed = std::chrono::steady_clock::now() - start;
-    st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    HEFRA_TRACE(capture.finish(vm_status.code ? vm_status.code : hw_status.code);)
+    const auto end = Clock::now();
+    st.info.invocation_wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    HEFRA_TRACE(capture.finish(vm_status.code ? vm_status.code : hw_status.code, &st.startup,
+                               profile::timestamp(start), profile::timestamp(end), st.download_ns - download_before);)
     if (vm_status.code || hw_status.code) {
       st.stats.quarantined = 1;
       for (auto *r : rr) hefra_vm_ref_release(r);
@@ -1593,6 +1770,11 @@ extern "C" HefraStatus hefra_session_inspect(HefraSession *s, HefraSessionStats 
   auto st = inspect(s, &info);
   *out = info.stats;
   return st;
+}
+extern "C" HefraStatus hefra_session_inspect_staging(HefraSession *s, HefraStagingOptions *out) {
+  if (!s || !out) return status(HEFRA_STATUS_INVALID_ARGUMENT, "missing staging inspection argument");
+  *out = s->staging;
+  return status();
 }
 extern "C" HefraStatus hefra_session_inspect_timing(HefraSession *s, uint64_t *execution_ns, uint64_t *end_to_end_ns) {
   return guard([&] {

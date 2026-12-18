@@ -20,8 +20,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
+import subprocess
 import sys
 from time import perf_counter
 
@@ -37,6 +39,15 @@ MESHES = [(r, t) for r in (2, 3) for t in ('p2p', 'host_staged')]
 OFFLINE = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1' or
                              not shutil.which(os.environ.get('HEFRA_NVCC', 'nvcc')),
                              reason='requires HEFRA_TEST_NATIVE=1 and real offline nvcc')
+
+
+def _require_sm70():
+    nvcc = os.environ.get('HEFRA_NVCC', 'nvcc')
+    probe = subprocess.run([nvcc, '--list-gpu-code'], capture_output=True, text=True)
+    # An inconclusive probe (older nvcc or wrapper) must still try the real build.
+    codes = set(re.findall(r'\bsm_[0-9]+[af]?\b', probe.stdout))
+    if probe.returncode == 0 and codes and 'sm_70' not in codes:
+        pytest.skip(f'{nvcc} does not support sm_70')
 
 
 def _mesh(ranks, transport):
@@ -400,7 +411,10 @@ def _audit(path, fmt, sm, ranks, transport, *, degree=8):
                 rank, ordinal, slot = args[:3]
                 assert 0 <= rank < ranks and 0 <= ordinal < len(params)
                 assert 0 <= slot < len(res['slot_bytes'])
-                assert int(params[ordinal]['byte_length']) <= int(res['slot_bytes'][slot])
+                entry = params[ordinal]
+                spans = entry['rank_spans'][rank] if 'rank_spans' in entry else entry['spans']
+                used = sum(int(s['byte_length']) for s in spans)
+                assert 0 < used <= int(entry['slot_bytes']) <= int(res['slot_bytes'][slot])
                 loaded.add(ordinal)
         assert loaded == set(range(len(params)))
     return dispatch, insns, calls, params, len(code), len(him)
@@ -481,8 +495,50 @@ def test_offline_async_bundle(tmp_path, monkeypatch, weighted, cubin_cache, rank
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
     monkeypatch.setitem(sys.modules, 'hefra.runtime_bridge', None)  # any attempted import fails
     sm = 80 if ranks == 1 else 70
+    if sm == 70:
+        _require_sm70()
     path = _compile_weighted(weighted, tmp_path, cubin_cache, sm, ranks, transport)
-    _audit(path, weighted.fmt, sm, ranks, transport)
+    _, _, _, entries, *_ = _audit(path, weighted.fmt, sm, ranks, transport)
+    # Check the actual bytes gathered from independently generated keys. The
+    # rotation is after the first rescale, not at the level of the relin key.
+    n, q, p, levels, digits = _catalog(weighted.fmt)
+    pair = 2*n*(4 if weighted.fmt == U32 else 8)
+    for e in entries:
+        if e['scope'] != 'evk':
+            continue
+        src = weighted.mounts['evk', e['content_id']].read_bytes()
+        assert int(e['byte_length']) == len(src) and e['digit_ids'] == list(range(len(digits)))
+        work = levels[2 if e['evk_direction'] == 's2-to-s' else 1]
+        spans = [e['spans']] if ranks == 1 else e['rank_spans']
+        assert len(spans) == ranks
+        lengths = []
+        for r, slices in enumerate(spans):
+            packed = bytearray()
+            for s in slices:
+                start, size = int(s['src_byte_offset']), int(s['byte_length'])
+                assert int(s['dst_byte_offset']) == len(packed)
+                packed.extend(src[start:start+size])
+            expected = [d*len(q+p)+j for d in range(r, len(digits), ranks) if set(digits[d]) & set(work)
+                        for j, prime in enumerate(q+p) if prime in work+p]
+            assert packed == b''.join(src[i*pair:(i+1)*pair] for i in expected)
+            lengths.append(len(packed))
+        assert max(lengths) == int(e['slot_bytes']) <= len(src)
+        if work != q:
+            assert sum(lengths) < len(src)
+
+
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires Stage 2 parameter planner')
+def test_sparse_evk_projection():
+    from types import SimpleNamespace
+    from hefra.stage2._native_params import project_evk
+    ctx = SimpleNamespace(N=8, working_prime_universe=(11, 13, 17, 19), ordered_P=(23, 29),
+                          digit_partition=((19,), (17,), (11,), (13,)))
+    uses = [((11, 23, 29), (2,)), ((11, 13, 23, 29), (2, 3))]
+    a, b, c = project_evk(ctx, 4, 3, uses)
+    assert a.digits == (3,) and c.digits == (2,) and not b.spans and b.size == 0
+    assert a.basis == c.basis == (11, 13, 23, 29)
+    assert c.spans == ((12*64, 128, 0), (16*64, 128, 128))
+    assert project_evk(ctx, 4, 3, reversed(uses)) == (a, b, c)
 
 
 def _op_counts(module, prefix):
@@ -497,7 +553,7 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
     from benchmarks._native_dsl_engine import make_benchmark_context, trace_benchmark_callable
     from hefra.stage1.native import compile_stage1
     from hefra.stage2 import compile_stage2
-    from hefra.stage2._native_wire import parameter_entry
+    from hefra.stage2._native_wire import parameter_entry, parameter_identity
     s1, store = tmp_path/'model.s1', tmp_path/'params'
     # Trace only once. compile_stage1 preserves the input trace and returns
     # the reloaded RNS artifact. Bounds on a traced pair are positional.
@@ -530,7 +586,8 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
     manifest = json.loads((store/'manifest.json').read_bytes())
     assert (manifest['version'], manifest['context_id'], manifest['word_bytes']) == (1, ctx.context_id, 8)
     params = manifest['parameters']
-    assert entries == [parameter_entry(p, p['byte_length']) for p in params]
+    assert [parameter_identity(e) for e in entries] == [
+        parameter_identity(parameter_entry(p, p['byte_length'])) for p in params]
     slabs = [p for p in params if p['scope'] != 'evk']
     assert slabs and calls['hal.dispatch_range_async'] < dispatch['hds1_sites']
     for p in params:
@@ -559,6 +616,8 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
 @OFFLINE
 @pytest.mark.parametrize('name,ranks', [('b1', 1), ('b1', 2), ('stage3b', 2)])
 def test_full_n32768_scaling(tmp_path, cubin_cache, name, ranks):
+    if ranks > 1:  # The multi-rank scaling targets are V100 meshes.
+        _require_sm70()
     slots = 16384
     if name == 'b1':
         from benchmarks.bsgs_conv_block.model import seeded_fixture

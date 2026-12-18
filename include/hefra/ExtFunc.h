@@ -18,6 +18,7 @@ extern "C" {
 // Select the version explicitly; v1 view callbacks keep the original layout.
 #define HEFRA_HOST_CALL_ABI_VERSION 1u
 #define HEFRA_BUFFER_CALL_ABI_VERSION 2u
+#define HEFRA_BUFFER_CALL_ABI_VERSION_V3 3u
 
 typedef enum HefraStatusCode {
   HEFRA_STATUS_OK = 0,
@@ -154,6 +155,10 @@ const HefraHostExportTable* hefra_host_executable_query_v1(void);
 #define HEFRA_BUFFER_DSO_QUERY_SYMBOL "hefra_host_executable_query_v2"
 const HefraHostExportTable* hefra_host_executable_query_v2(void);
 
+// The v3 query uses the same two-list signature and table, version 3.
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL_V3 "hefra_host_executable_query_v3"
+const HefraHostExportTable* hefra_host_executable_query_v3(void);
+
 #define HEFRA_BUFFER_CPU 1u
 #define HEFRA_BUFFER_CUDA 2u
 // data includes the subspan offset. It is a CPU address or a CUDA device
@@ -196,12 +201,38 @@ typedef struct HefraBufferCallContext {
                        uint32_t rank_index, HefraBufferShard* out);
 } HefraBufferCallContext;
 
+// V3: ordered NTT-domain ports. ncomp=1 is PT, 2 or 3 is CT. scale_bits
+// is the positive finite IEEE binary64 bit pattern. For each shard use this
+// port's own basis and moduli, indexed by the shard's limb_indices.
+typedef struct HefraBufferPort {
+  uint32_t ncomp, basis_count;
+  uint64_t scale_bits;
+  const uint64_t *basis, *moduli;
+} HefraBufferPort;
+
+// Same borrowed lifetime, access and synchronization rules as v2. Check
+// version 3 and sizeof(HefraBufferCallContextV3) before casting. ref_args[0]
+// and [1] are the input and output lists, indexed [port][rank] in that order.
+// Each direction has 1..256 ports; empty ranks are independent per port.
+// params is NUL-terminated canonical UTF-8 JSON; params_size excludes the NUL.
+typedef struct HefraBufferCallContextV3 {
+  HefraHostCallContext base;
+  uint32_t ring_degree, dtype, rank_count, input_count, output_count, params_size;
+  const HefraBufferPort *inputs, *outputs;
+  const char *params;
+  int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef* list,
+                       uint32_t port_index, uint32_t rank_index, HefraBufferShard* out);
+} HefraBufferCallContextV3;
+
 // Process-wide alternative to a v2 DSO. Copies the non-builtin import name;
 // code and user_data must outlive all calls. Same name/fn/dtype keeps the
 // first user_data. Returns NULL on success or static error text. Registration
 // neither authorizes an import nor makes this function directly VM-callable.
 const char* hefra_register_buffer_fn(const char* name, HefraHostFn fn, uint32_t dtype,
                                      void* user_data) HEFRA_HOST_NOEXCEPT;
+// V3 registration shares the name namespace, but never matches a v2 site.
+const char* hefra_register_buffer_fn_v3(const char* name, HefraHostFn fn, uint32_t dtype,
+                                        void* user_data) HEFRA_HOST_NOEXCEPT;
 #undef HEFRA_HOST_NOEXCEPT
 
 #ifdef __cplusplus
@@ -292,6 +323,26 @@ HEFRA_HOST_FIELD(HefraBufferCallContext, rank_count, 72);
 HEFRA_HOST_FIELD(HefraBufferCallContext, basis, 80);
 HEFRA_HOST_FIELD(HefraBufferCallContext, moduli, 88);
 HEFRA_HOST_FIELD(HefraBufferCallContext, get_shard, 96);
+
+HEFRA_HOST_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION_V3 == 3u, "multiport buffer call ABI version");
+HEFRA_HOST_ASSERT(sizeof(HefraBufferPort) == 32, "HefraBufferPort size");
+HEFRA_HOST_FIELD(HefraBufferPort, ncomp, 0);
+HEFRA_HOST_FIELD(HefraBufferPort, basis_count, 4);
+HEFRA_HOST_FIELD(HefraBufferPort, scale_bits, 8);
+HEFRA_HOST_FIELD(HefraBufferPort, basis, 16);
+HEFRA_HOST_FIELD(HefraBufferPort, moduli, 24);
+HEFRA_HOST_ASSERT(sizeof(HefraBufferCallContextV3) == 112, "HefraBufferCallContextV3 size");
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, base, 0);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, ring_degree, 56);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, dtype, 60);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, rank_count, 64);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, input_count, 68);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, output_count, 72);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, params_size, 76);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, inputs, 80);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, outputs, 88);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, params, 96);
+HEFRA_HOST_FIELD(HefraBufferCallContextV3, get_shard, 104);
 
 #undef HEFRA_HOST_FIELD
 #undef HEFRA_HOST_ASSERT

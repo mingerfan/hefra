@@ -233,6 +233,19 @@ class DialectTest(unittest.TestCase):
                     f"%a = rns.drop_limbs %x {{target_basis={basis('5')}}} : ({c}) -> {poly('coeff', '5')} }}",
                     "non-source prime ID")
 
+    def test_centered_working_basis_lift(self):
+        def lift(src, dst):
+            return ('module {' + input_value('x', src) +
+                    f'%y = rns.mod_raise %x : ({src}) -> {dst} }}')
+
+        bottom, top = poly('coeff', '7, 3'), poly('coeff', '7, 3, 5, 2')
+        self.round_trip(lift(bottom, top))
+        for dst in (bottom, poly('coeff', '7'), poly('coeff', '3, 7, 5')):
+            self.reject(lift(bottom, dst), 'strictly extend')
+        for src, dst in ((bottom.replace('coeff', 'ntt'), top), (bottom, top.replace('coeff', 'ntt')),
+                         (bottom, top.replace('@ctx', '@other'))):
+            self.reject(lift(src, dst), 'coefficient-domain.*same context')
+
     def test_rns_type_schema(self):
         c = poly("coeff")
         for ty in (c[:-1] + ", width=u32>", c[:-1] + ", u64>", c.replace(", domain=coeff", ""),

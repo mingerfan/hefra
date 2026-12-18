@@ -50,7 +50,7 @@ typedef struct HefraChannelRank {
  * ALL_GATHER: recv is [rank_count][limbs][coeffs], including the local rank.
  * ALL_REDUCE_MOD: each recv gets a payload, summing aligned coefficients
  * modulo moduli[limb]. Caller supplies canonical inputs (< that modulus)
- * and an already verified ordered context basis: odd primes < 2^30 for u32,
+ * and an already verified ordered context basis: odd primes < 2^32 for u32,
  * < 2^60 for u64. We check the width profile, not primality or payloads.
  * GATHER_LIMBS: one component per call. Rank r sends consecutive local rows j
  * for global limbs j*rank_count+r < limbs (no padding). Only root receives

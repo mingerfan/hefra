@@ -7,6 +7,7 @@ from ._native_hw import cuda_queue_count
 from ._native_math import require
 from ._native_mlir import _block, _constant, _host, _integer, _op
 from ._native_stream import _function, lower_tensor_transfer
+from ._native_wire import load_spans
 
 
 class _Operands:
@@ -82,7 +83,9 @@ def _fill(task, operands, affinity, wait):
 
 
 def _ranked_views(operands, reads, writes):
-    return [operands[i].view(r, off, size) for spans in (reads, writes)
+    # Each direction is a separate port-major sequence, with no omission
+    # of empty shards or deduplication of repeated read operands.
+    return [operands[i % len(operands)].view(r, off, size) for spans in (reads, writes)
             for i, (r, _, off, size) in enumerate(spans)]
 
 
@@ -129,16 +132,26 @@ def placed_transfer_stream(flow, placements, target):
     return stream, records
 
 
-def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=()):
+def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=(), initialized=None):
     """Emit the actual, post-packing inference program, plus HDS and initializer."""
     require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
     queues = cuda_queue_count(target)
     if copy_queue is None:
         copy_queue = int(queues > 1)
     require(type(copy_queue) is int and 0 <= copy_queue < queues, 'unavailable CUDA copy queue')
-    batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg)
+    batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg,
+                                               initialized=initialized)
     require(len(sites) <= _hds.MAX_SCHEDULE_SITES, 'too many HDS1 schedule sites')
     init_order = list(_init_ranges(init))
+    # Reuse the initializer's one signal, including when there are no table
+    # kernels. build_vm awaits it before returning; Session then drains and
+    # resets the bank. No inference fence depends on an initializer fence.
+    for (rank, slot), param in (initialized or {}).items():
+        wait = int(bool(init_order))
+        if len(target.devices) > 1 and copy_queue == int(queues > 1):
+            init_order.append(('param.load_slot_async', rank, param, slot, wait, 1))
+        else:
+            init_order.append(('param.load_slot_async_on', rank, param, slot, copy_queue, wait, 1))
     module = ir.Module.create()
     tp = ir.Type.parse('!stream.timepoint')
     owners = [ir.FlatSymbolRefAttr.get(name) for name in target.devices]
@@ -172,10 +185,10 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
             if task.kind == 'load':
                 s, p = task.args
                 param = parameters[p]
-                span = ir.ArrayAttr.get([_integer(n) for n in (0, param['byte_length'], 0)])
+                spans = [ir.ArrayAttr.get([_integer(n) for n in span]) for span in load_spans(param, r)]
                 done[task] = _op('stream.param_load', [operands[r].roots[2 + s], wait], [tp],
                                  scope=ir.StringAttr.get(param['scope']), key=ir.StringAttr.get(param['key']),
-                                 spans=ir.ArrayAttr.get([span]), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
+                                 spans=ir.ArrayAttr.get(spans), copy_affinity=copy[r], **{'hefra.param': _integer(p, 32)}).result
             elif task.kind == 'transfer':
                 index, t = task.args
                 views = [operands[rank].view(root, off, size) for rank, (root, _, off, size), _ in t.accesses()]

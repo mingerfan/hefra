@@ -247,6 +247,54 @@ void test(const Bytes &image, const Bytes &wrong, uint32_t sm, const CUuuid &uui
   reject(bad, "accepted excessive shared_bytes");
   digest = sha(file);
   HefraSession *raw;
+  // The memory provider owns a primary context independently of the Session.
+  // No current context is required of the thread calling open.
+  CUdevice dev;
+  CUcontext context, popped;
+  cuda_ok(cuDeviceGet(&dev, 0));
+  cuda_ok(cuDevicePrimaryCtxRetain(&context, dev));
+  cuda_ok(cuCtxPushCurrent(context));
+  void *data = nullptr;
+  cuda_ok(cuMemHostAlloc(&data, 2*nbytes, CU_MEMHOSTALLOC_PORTABLE));
+  cuda_ok(cuCtxPopCurrent(&popped));
+  int refs = 0;
+  HefraPinnedMount pins[2]{};
+  for (unsigned j = 0; j < 2; ++j) {
+    auto *p = static_cast<uint64_t *>(data) + j*count;
+    for (unsigned i = 0; i < count; ++i) p[i] = weight(j, i);
+    pins[j] = {2, j, p, nbytes, &refs, [](void *o) { ++*static_cast<int *>(o); },
+              [](void *o) { --*static_cast<int *>(o); }};
+  }
+  auto pageable = pins[0];
+  std::array<uint64_t, count> unpinned{};
+  pageable.data = unpinned.data();
+  m.mounts[0].immutable_path = nullptr;
+  check(hefra_session_open_with_pinned(file.data(), file.size(), &opts, &pageable, 1, &raw).code &&
+        !raw && !refs, "accepted pageable host allocation");
+  for (unsigned n : {1u, 2u}) {
+    m.mounts[n-1].immutable_path = nullptr;
+    must(hefra_session_open_with_pinned(file.data(), file.size(), &opts, pins, n, &raw));
+    std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)> owner(raw, hefra_session_destroy);
+    check(refs == int(n), "incorrect pinned source lease count");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      must(invoke(raw, 1, {}));
+      int64_t value = 0;
+      must(invoke(raw, 2, {0, nbytes + 8*17}, &value));
+      check(uint64_t(value) == 3 + 2*(seed + 7*17) + weight(0,17) + weight(1,17), "wrong pinned upload");
+    }
+    HefraSessionInspection snapshot{};
+    must(hefra_session_inspect_full(raw, &snapshot));
+    check(snapshot.stats.file_bytes_read == (2-n)*2*nbytes && snapshot.stats.parameter_loads == 4 &&
+          snapshot.h2d_bytes == 4*nbytes && snapshot.stats.staging_bytes == (2-n)*512 &&
+          !snapshot.validation_bytes_read, "wrong CUDA pinned accounting");
+    must(hefra_session_close(raw));
+    check(!refs, "pinned source lease outlived clean close");
+  }
+  cuda_ok(cuCtxPushCurrent(context));
+  cuda_ok(cuMemFreeHost(data));
+  cuda_ok(cuCtxPopCurrent(&popped));
+  cuda_ok(cuDevicePrimaryCtxRelease(dev));
+  for (unsigned j = 0; j < 2; ++j) m.mounts[j].immutable_path = m.paths[j].c_str();
   must(hefra_session_open(file.data(), file.size(), &opts, &raw));
   std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)> session(raw, hefra_session_destroy);
   Bytes{}.swap(file); // all launch/metadata views must have been retired

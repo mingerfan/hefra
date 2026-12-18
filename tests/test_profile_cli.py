@@ -99,6 +99,13 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
         subprocess.run([sys.executable, '-IS', '-c', code, str(verifier)], env=env, check=True)
         self.assertEqual(json.loads(Path('segments.json').read_bytes()), [dict(sample=0, segment='head', invoke=10)])
 
+    def test_default_report_directory_and_history(self):
+        out = cli._destination(None, cli._key(self.script))
+        self.assertEqual(out.parent, self.root / 'build/profiler/benchmarks/custom')
+        (out / 'summary.json').write_text('{}')
+        self.assertEqual(cli._history(self.script.parent), [out.relative_to(self.root)])
+        self.assertEqual(cli._destination(Path('custom-output'), cli._key(self.script)), self.root / 'custom-output')
+
     def test_no_trace_child_failure_and_stale_output(self):
         out = self.root / 'capture'
         args = ['profile', '-o', str(out), '--', sys.executable, '-c']
@@ -149,6 +156,31 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
             self.assertTrue(Path(name + '.html').is_file())
 
     @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
+    def test_session_phase_timing_matches_second_inspection_delta(self):
+        from hefra._native.profile_trace import read_trace
+
+        build = ROOT / os.environ['HEFRA_TRACE_TEST_BUILD']
+        trace = self.root / 'trace.pftrace'
+        env = dict(os.environ, HEFRA_TRACE_FILE=str(trace), HEFRA_TRACE_INVOKE='2', HEFRA_TRACE_GPU='0',
+                   HEFRA_TRACE_SERIES='0', HEFRA_TRACE_EVENTS='8192')
+        output = subprocess.check_output([build / 'test_session_multi_gpu', build / 'libtest_multi_cpu_image.so',
+                                          '--profile-phases'], env=env)
+        execution, wall = map(int, output.split())
+        self.assertEqual(cli.main(['view', '.']), 0, self.err.getvalue())
+        capture, = json.loads(Path('summary.json').read_text())['captures']
+        p = capture['phases']
+        self.assertEqual((p['execution']['ns'], p['invoke']['ns']), (execution, wall))
+        self.assertEqual(p['download']['ns'], wall - execution)
+        self.assertLessEqual(p['vm_initialization']['ns'], p['initialization']['ns'])
+        self.assertLess(p['initialization']['ranges'][0][1], p['invoke']['ranges'][0][0])
+        events = [e for lane in read_trace(trace)['lanes'] for e in lane['events']]
+        inputs = [e for e in events if e['name'] == 'CPU copy / Input']
+        self.assertEqual(len(inputs), 3)
+        self.assertEqual(p['upload']['ranges'], [[p['invoke']['ranges'][0][0], max(e['t'] + e['d'] for e in inputs)]])
+        self.assertEqual(sum(e['name'] == 'Download' for e in events), 15)
+        self.assertEqual(p['compute']['ns'] + p['upload']['ns'], execution)
+
+    @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
     def test_history_selection_integrity_and_output_safety(self):
         build = ROOT / os.environ['HEFRA_TRACE_TEST_BUILD']
         out = cli._destination(None, cli._key(self.script))
@@ -169,6 +201,26 @@ assert 'HEFRA_TRACE_SERIES' not in os.environ and 'hefra' not in sys.modules
         Path('alias.html').symlink_to(trace)
         self.assertEqual(cli.main(['view', str(trace), '-o', 'alias.html']), 1)
         self.assertEqual(trace.read_bytes(), original)
+
+    def test_segment_bandwidth_pools_bytes_and_device_time(self):
+        from hefra._native import profile_outputs
+
+        def capture(i):
+            args = dict(invocation=str(i), status='0', runtime_dropped='0', gpu_dropped='0', gpu_unattributed='0')
+            return dict(file='trace', span=100, incomplete=0, waterlines=[], lanes=[
+                dict(name='00 Session', events=[dict(name='Invoke', t=0, d=100, args=args)]),
+                dict(name='30 GPU 0 / S1', events=[dict(name='H2D', t=0, d=10*i, args=dict(kind='copy', bytes='120'))])])
+
+        Path('segments.json').write_text(json.dumps([dict(segment='part', sample=i-1, invoke=i) for i in (1, 2)]))
+        for i in (1, 2):
+            Path(f'trace-{i:04d}.pftrace').write_bytes(b'trace')
+        with mock.patch.object(profile_outputs, '_read', side_effect=[capture(1), capture(2)]):
+            self.assertTrue(profile_outputs.process(Path('.'), 'test', metadata={}))
+        summary = json.loads(Path('summary.json').read_text())
+        self.assertEqual([r['bandwidth_by_size'][0]['avg_gb_s'] for r in summary['captures']], [12, 6])
+        row, = summary['bandwidth_by_size']
+        self.assertEqual((row['count'], row['total_bytes'], row['duration_ns'], row['avg_gb_s']), (2, 240, 30, 8))
+        self.assertIn('8 GB/s', Path('index.html').read_text())
 
     @unittest.skipUnless(os.getenv('HEFRA_TRACE_TEST_BUILD'), 'requires standalone CTest')
     def test_segment_index_and_missing_trace(self):
