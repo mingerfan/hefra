@@ -359,6 +359,19 @@ template <typename T> int run(const HefraRnsContext &ctx, const HefraRnsCall &ca
     for (size_t l = 0; l < limbs; ++l)
       transform(ctx, l, out + l * n, call.op == HEFRA_RNS_INTT);
     break;
+  case HEFRA_RNS_EMBED_P: {
+    const size_t cut = limbs - call.arg;
+    for (size_t i = 0; i < cut; ++i) {
+      const u64 q = ctx.primes[i];
+      u64 factor = 1;
+      for (size_t j = cut; j < limbs; ++j)
+        factor = residueMul<T>(factor, ctx.primes[j], q);
+      for (size_t k = i * n; k < (i + 1) * n; ++k)
+        out[k] = residueMul<T>(a[k], factor, q);
+    }
+    std::fill(out + cut * n, out + span, T(0));
+    break;
+  }
   case HEFRA_RNS_MOD_UP:
   case HEFRA_RNS_MOD_DOWN:
   case HEFRA_RNS_RESCALE_LAST:

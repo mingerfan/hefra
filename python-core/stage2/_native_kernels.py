@@ -96,6 +96,13 @@ def _crt_indices(op, context):
     return tuple(src.index(x) for x in ids)
 
 
+def _embed_suffix(context, src, dst):
+    special = tuple(_get(context, 'ordered_P'))
+    require(src and special and dst == src + special and src == tuple(_get(context, 'working_prime_universe')),
+            'expected C2S EmbedP from B to ordered B || P')
+    return special
+
+
 def scratch_count(op, context):
     return len(_crt_indices(op, context)) if op.name in CRT else 0
 
@@ -328,6 +335,16 @@ class _Image:
             return '\n'.join(['for (size_t l=l0;l<l1;++l) {',
                               f'if (!copy_canonical(out0+l*N,in0+l*N,N,{qs}[l])) return HEFRA_STATUS_VERIFICATION_FAILED;',
                               'switch (l) {', *cases, '} }'])
+        if name == 'rns.embed_p':
+            src = self.basis(inputs[0])
+            product = math.prod(_embed_suffix(self.context, src, dst))
+            factors = self.array('word', (product % q for q in src))
+            return f'''for (size_t l=l0;l<l1;++l) for (size_t j=j0;j<j1;++j) {{
+              size_t k=l*N+j;
+              if (l>={len(src)}) {{ out0[k]=0; continue; }}
+              word q={qs}[l], v=in0[k];
+              if (v>=q) return HEFRA_STATUS_VERIFICATION_FAILED;
+              out0[k]=mulm(v,{factors}[l],q); }}'''
         if name in CRT:
             return self.crt(op, self.basis(inputs[0]), dst)
         if name == 'rns.key_switch_inner':

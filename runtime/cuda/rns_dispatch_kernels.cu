@@ -55,6 +55,8 @@
  *   garner(A,X,Ms,Ps,W ; N,D)         grid(ceil(N/256),1), X[D] u32 source
  *     row indices, Ms[D] in selected order, Ps[D][D] where Ps[i][t] is
  *     the ordered radix pair for Ms[i],Ms[t]; W raw T[D+1][N], last row sign 0/1.
+ *   embed_p(A,M,P,O ; N,D)           A[L-D][N], M[L], P[L-D][D] pairs
+ *     with trailing D primes. Multiply prefix by their product, zero tail.
  *   mod_up(W,M,P,O ; N,D)             P[L][D]: radix pairs for M[l],Ms[t].
  *   {mod_down,rescale_last,rescale_basis}(A,Xkeep,W,M,P,O ; N,D)
  *   mod_down_add(A,Xkeep,W,M,P,B,Down,O ; N,D)  write Down=mod_down and
@@ -177,6 +179,22 @@ template <class T> DEVICE void init_pairs(R mods, R radices, W out, u64 count) {
   Mod<T> m = ro<Mod<T>>(mods)[l];
   T radix = mont(T(ro<Mod<T>>(radices)[t].q % m.q), m.r2, m);
   rw<Pair<T>>(out)[l*count+t] = {radix, pow_mont(radix, m.q-2, m)};
+}
+
+template <class T> DEVICE void embed_p(R a, R mods, R pairs, W out, u64 n, u64 d) {
+  const u32 i = blockIdx.y, j = coord();
+  if (j >= n) return;
+  require(d && d < gridDim.y);
+  const u64 k = i*n + j;
+  if (i >= gridDim.y - d) {
+    rw<T>(out)[k] = 0;
+    return;
+  }
+  const Mod<T> m = ro<Mod<T>>(mods)[i];
+  const auto *row = ro<Pair<T>>(pairs) + i*d;
+  T factor = row[0].radix;
+  for (u64 t = 1; t < d; ++t) factor = mont(factor, row[t].radix, m);
+  rw<T>(out)[k] = mont(canonical(a, k, m.q), factor, m);
 }
 
 enum class Op { copy, neg, add, sub, mul, madd };
@@ -517,6 +535,7 @@ WORD_KERNEL(intt_rows, (R a, R tw, R m, W o, u64 n), ntt_tile<T,true,false>(a,tw
 WORD_KERNEL(intt_cols, (R a, R tw, R m, W o, u64 n), ntt_tile<T,true,true>(a,tw,m,o,n))
 
 WORD_KERNEL(garner, (R a, R x, R m, R p, W w, u64 n, u64 d), garner<T>(a,x,m,p,w,n,d))
+WORD_KERNEL(embed_p, (R a, R m, R p, W o, u64 n, u64 d), embed_p<T>(a,m,p,o,n,d))
 WORD_KERNEL(mod_up, (R w, R m, R p, W o, u64 n, u64 d), project<T,false,false>(nullptr,nullptr,w,m,p,nullptr,nullptr,o,n,d))
 #define DIVIDE_KERNEL(name) \
   WORD_KERNEL(name, (R a, R x, R w, R m, R p, W o, u64 n, u64 d), project<T,true,false>(a,x,w,m,p,nullptr,nullptr,o,n,d))

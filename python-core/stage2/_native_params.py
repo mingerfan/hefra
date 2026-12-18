@@ -290,6 +290,29 @@ class ParamPlanner:
         self._narrowed = {}
         self._slab_tmp = None
         self._encodes = {}
+        self._qp = {}
+
+    def _spool(self):
+        if self._slab_tmp is None:
+            if self._directory is not None:
+                self._directory.mkdir(parents=True, exist_ok=True)
+            self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
+        return ContentStore(Path(self._slab_tmp.name))
+
+    def stage_qp_plaintexts(self):
+        """Consume once into a private spool; never reopen a checked Stage 1 PT."""
+        import numpy as np
+        from ..stage1 import consume_qp_plaintexts
+        basis = self.ctx.working_prime_universe + self.ctx.ordered_P
+        require(max(basis) < 1 << (8*self.word_bytes), 'QP basis exceeds target residue width')
+        store = self._spool()
+        for name, data in consume_qp_plaintexts(self.artifact):
+            rows = np.frombuffer(data, dtype='<u8').reshape(len(basis), self.ctx.N)
+            require(all(int(row.max()) < q for row, q in zip(rows, basis, strict=True)),
+                    'noncanonical C2S QP residue')
+            packed = data if self.word_bytes == 8 else rows.astype('<u4').tobytes()
+            key = store.put(BytesIO(packed))
+            self._qp[name] = (sha256(data).hexdigest(), key, store.path(key))
 
     def bind_evks(self, content_ids):
         if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
@@ -347,8 +370,16 @@ class ParamPlanner:
         basis = list(ty['basis'])
         row_bytes = self.ctx.N * self.word_bytes
         if op.name == 'rns.pt_ref':
-            key, length, path = self._reference(op, 'pt')
             size = len(basis) * row_bytes
+            if tuple(basis) == self.ctx.working_prime_universe + self.ctx.ordered_P and self.ctx.ordered_P:
+                name = op.attributes['pt_id'].value
+                require(name in self._qp, 'unverified C2S QP plaintext')
+                digest, key, path = self._qp[name]
+                require(digest == op.attributes['sha256'].value and
+                        op.attributes['byte_len'].value == 8*len(basis)*self.ctx.N, 'C2S QP handle changed')
+                descriptor = self._encoding(ty['scale']) | self._rns(basis, special=self.ctx.ordered_P)
+                return self._add('pt', key, size, descriptor, path)
+            key, length, path = self._reference(op, 'pt')
             descriptor = self._encoding(ty['scale']) | self._rns(basis)
             if self.word_bytes == 4 and length == 2*size:
                 if not basis or max(basis) >= 1 << 32:
@@ -558,12 +589,7 @@ class ParamPlanner:
                 # but needs neither retained bytes nor a temporary store.
                 if source is not None and self._directory is not None:
                     if spool:
-                        if self._slab_tmp is None:
-                            # Keep the spool on the destination filesystem so
-                            # even a small tmpfs can compile a large library.
-                            self._directory.mkdir(parents=True, exist_ok=True)
-                            self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
-                        tmp = ContentStore(Path(self._slab_tmp.name))
+                        tmp = self._spool()
                         tmp.put(BytesIO(source), expected_sha256=rec['key'], expected_size=rec['byte_length'])
                         source = tmp.path(rec['key'])
                     sources[ordinal] = source
@@ -585,6 +611,9 @@ class ParamPlanner:
         of the original Stage 1 artifact (never symlink into its directory).
         """
         if self._directory is None:
+            if self._slab_tmp is not None:
+                self._slab_tmp.cleanup()
+                self._slab_tmp = None
             return
         self._directory.mkdir(parents=True, exist_ok=True)
         for i, source in self._sources.items():

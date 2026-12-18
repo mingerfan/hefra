@@ -225,6 +225,19 @@ void directBoundary(int device, int devices) {
   }
   cu(cudaSetDevice(device));
 
+  c = op(HEFRA_RNS_EMBED_P, 1);
+  c.a = row.d + 1;
+  c.out = arena.d;
+  CHECK(run(c) == invalid); // short prefix
+  c.a = arena.d;
+  c.out = row.d;
+  CHECK(run(c) == invalid); // tail must also fit
+  c.out = arena.d + n - 1;
+  CHECK(run(c) == invalid); // last input word overlaps
+  c.out = arena.d + n;
+  c.count = 1;
+  CHECK(run(c) == invalid);
+
   // All three key-switch inputs have a digit dimension, unlike its outputs.
   Array<u32> digits(2 * span);
   c = op(HEFRA_RNS_KEY_SWITCH_INNER);
@@ -545,6 +558,15 @@ template <class T> void suite(int device, u32 n, const std::vector<u64> &q) {
   std::copy_n(a.h.begin(), src.h.size(), src.h.begin());
   src.upload(f.stream);
   f.run(lift, src, out);
+  for (u32 cut : {1u, 4u}) {
+    for (size_t k = 0; k < span; ++k) {
+      W x = k < size_t(cut) * n ? src.h[k] : 0;
+      for (u32 t = cut; t < l; ++t)
+        x = x * q[t] % q[k / n];
+      out1.h[k] = x;
+    }
+    f.checkDevice(op(HEFRA_RNS_EMBED_P, l - cut), src, out1);
+  }
   if (n > 4) {
     // Independent target-limb check for P/2 on either side. Compute P mod
     // 2q, never P itself (three wide source primes exceed even 128 bits).
