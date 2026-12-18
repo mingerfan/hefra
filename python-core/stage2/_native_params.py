@@ -303,16 +303,25 @@ class ParamPlanner:
         """Consume once into a private spool; never reopen a checked Stage 1 PT."""
         import numpy as np
         from ..stage1 import consume_qp_plaintexts
-        basis = self.ctx.working_prime_universe + self.ctx.ordered_P
-        require(max(basis) < 1 << (8*self.word_bytes), 'QP basis exceeds target residue width')
+        # Use the verified static ports, not the expanded call count or a
+        # prefix guessed from byte_len. P retains its global prime IDs.
+        special = self.ctx.ordered_P
+        bases = {work + special for work in self.ctx.basis_at_level}
+        pending = {r['pt_id']: (tuple(r['port']['basis']), r['port']['scale_bits'], r['sha256'])
+                   for r in self.artifact.manifest['pt_blobs'] if tuple(r['port']['basis']) in bases}
+        require(special and pending and not self._qp, 'expected unstaged C2S QP plaintexts')
         store = self._spool()
         for name, data in consume_qp_plaintexts(self.artifact):
+            require(name in pending, 'unexpected or repeated C2S QP plaintext')
+            basis, scale, digest = pending.pop(name)
+            require(max(basis) < 1 << (8*self.word_bytes), 'QP basis exceeds target residue width')
             rows = np.frombuffer(data, dtype='<u8').reshape(len(basis), self.ctx.N)
             require(all(int(row.max()) < q for row, q in zip(rows, basis, strict=True)),
                     'noncanonical C2S QP residue')
             packed = data if self.word_bytes == 8 else rows.astype('<u4').tobytes()
-            key = store.put(BytesIO(packed))
-            self._qp[name] = (sha256(data).hexdigest(), key, store.path(key))
+            key = store.put(BytesIO(packed), expected_sha256=digest if self.word_bytes == 8 else None)
+            self._qp[name] = (basis, scale, digest, key, store.path(key))
+        require(not pending, 'missing C2S QP plaintext')
 
     def bind_evks(self, content_ids):
         if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
@@ -371,13 +380,16 @@ class ParamPlanner:
         row_bytes = self.ctx.N * self.word_bytes
         if op.name == 'rns.pt_ref':
             size = len(basis) * row_bytes
-            if tuple(basis) == self.ctx.working_prime_universe + self.ctx.ordered_P and self.ctx.ordered_P:
+            special = self.ctx.ordered_P
+            qp = special and tuple(basis[-len(special):]) == special
+            if qp or (self._qp and op.attributes['pt_id'].value in self._qp):
                 name = op.attributes['pt_id'].value
                 require(name in self._qp, 'unverified C2S QP plaintext')
-                digest, key, path = self._qp[name]
-                require(digest == op.attributes['sha256'].value and
+                expected, scale, digest, key, path = self._qp[name]
+                require(tuple(basis) == expected and scale_bits(ty['scale']) == scale and
+                        digest == op.attributes['sha256'].value and
                         op.attributes['byte_len'].value == 8*len(basis)*self.ctx.N, 'C2S QP handle changed')
-                descriptor = self._encoding(ty['scale']) | self._rns(basis, special=self.ctx.ordered_P)
+                descriptor = self._encoding(ty['scale']) | self._rns(basis, special=special)
                 return self._add('pt', key, size, descriptor, path)
             key, length, path = self._reference(op, 'pt')
             descriptor = self._encoding(ty['scale']) | self._rns(basis)

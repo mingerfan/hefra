@@ -18,4 +18,10 @@
 #define GET_OP_CLASSES
 #include "rns/Ops.h.inc"
 
+namespace hefra::rns {
+/// Match ordered stable prime IDs, not limb counts or just the top level.
+bool isWorkingBasis(mlir::DictionaryAttr spec, BasisAttr basis);
+bool isFullQPBasis(mlir::DictionaryAttr spec, BasisAttr work, BasisAttr full);
+} // namespace hefra::rns
+
 #endif // HEFRA_DIALECT_RNS_RNSDIALECT_H

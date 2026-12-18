@@ -1,82 +1,124 @@
-"""Stage 2 owns no C2S matcher: replay Gate 1B on the just-opened SSA."""
+"""Expand Gate 1B's checked v1 Region calls. Stage 2 owns no C2S matcher."""
 from contextlib import contextmanager
-from itertools import chain
+from dataclasses import dataclass, replace
 
 from ..mlir import ir
-from ..stage1._native_artifact import _port
-from ..stage1._native_c2s_verify import recover
-from ..stage1._native_sse import verify_lifts
 from ._native_math import require
 from ._native_mlir import _block, _host, _new_host_stage, _op
 
 
-def recover_c2s(artifact, allow_research):
-    """Called only after verify_stage1_artifact, before any IR transforms."""
-    ctx, m = artifact.context, artifact.manifest
-    if not any('region' in p for p in m.get('bootstrap', {}).get('plans', ())):
+_MARKER = 'hefra.c2s_private'
+
+
+@dataclass(frozen=True)
+class _Segment:
+    ordinal: int  # dynamic call, not static definition
+    site_scope: str
+    region_id: str
+    ops: tuple
+
+
+def _clone(body, source):
+    """Clone a checked single-CT body (exclusive unpack through final pack)."""
+    values = {body[0].operands[0]: source}
+    result = []
+    for op in body:
+        new = _op(op.name, [values[v] for v in op.operands], [v.type for v in op.results], **dict(op.attributes))
+        values.update(zip(op.results, new.results, strict=True))
+        result.append(new.operation)
+    return tuple(result)
+
+
+def expand_c2s(artifact, allow_research):
+    """Consume the independently reopened module, never the caller's in-memory artifact."""
+    module, manifest = artifact.module, artifact.manifest
+    plans = manifest.get('bootstrap', {}).get('plans', ())
+    require(not any('region' in plan for plan in plans), 'retired flat plan.region; recompile the Stage 1 artifact')
+    if 'regions' not in manifest:
         return ()
-    require(allow_research is True and m['version'] == 1, 'C2S requires research opt-in and Gate 1B')
-    block = _block(_host(artifact.module))
-    ops = [v.operation for v in block.operations]
-    types, ports = {}, {}
-    for v in chain(block.arguments, *(op.results for op in ops)):
-        if v.type not in types:
-            types[v.type] = _port(v.type, ctx, region=True)
-        ports[v] = types[v.type]
-    lifts = verify_lifts(ops, ports, ctx, m, allow_research)
-    require(len(lifts) == 1, 'expected one C2S SSE exit')
-    (_, _, end, _, _), = lifts.values()
-    checked = recover(ctx, ops, ops[end-1])
-    return tuple(op for op in ops if op in checked.operations)
+    require(allow_research is True and manifest['version'] == 1, 'C2S requires research opt-in and Gate 1B')
+    main, *functions = [v.operation for v in module.body.operations]
+    bodies = {}
+    for definition, fn in zip(manifest['regions']['definitions'], functions, strict=True):
+        *ops, _ = [v.operation for v in _block(fn).operations]  # omit func.return
+        bodies[definition['definition_id']] = (definition['region_id'], fn.attributes['sym_name'].value, ops)
+
+    # Snapshot call order before editing the block. Each call gets a fresh
+    # SSA map, including its own PT and EVK refs even for a shared definition.
+    calls = [v.operation for v in _block(main).operations if v.operation.name == 'func.call']
+    bindings = (r for plan in plans for r in plan.get('region_calls', ()))
+    segments = []
+    for ordinal, (call, binding) in enumerate(zip(calls, bindings, strict=True)):
+        region_id, symbol, body = bodies[binding['definition_id']]
+        require(binding['region_id'] == region_id and call.attributes['callee'].value == symbol,
+                'C2S call mapping changed after Gate 1B')
+        with ir.InsertionPoint(call):
+            ops = _clone(body, call.operands[0])
+        segments.append(_Segment(ordinal, binding['site_scope'], region_id, ops))
+        call.result.replace_all_uses_with(ops[-1].result)
+        call.erase()
+    for fn in functions:
+        fn.erase()
+    del module.operation.attributes['hefra.region_binding']
+    # Do not fold the caller's fresh unpack or its real rescale pair.
+    module.operation.verify()
+    return tuple(segments)
 
 
-def isolate_c2s(module, segment):
-    """Research timing ABI: copy exactly the verified region, not its rescale.
-
-    This is an internal Flow input, never a replacement Stage 1 handoff.
-    The only substitution is the SSE exit CT -> fresh host argument.
-    """
-    require(segment, 'c2s0_only requires a verified C2S region')
-    src, dst = segment[0].operands[0], segment[-1].result
+def isolate_c2s(module, segments):
+    """Research timing ABI: copy one unambiguous L0, not its external rescale."""
+    matches = [s for s in segments if s.region_id == 'c2s.l0']
+    require(matches, 'c2s0_only requires a verified C2S L0 region')
+    require(len(matches) == 1, 'ambiguous c2s0_only: multiple C2S L0 call sites')
+    segment, = matches
+    src, dst = segment.ops[0].operands[0], segment.ops[-1].result
     flow, block = _new_host_stage(module, [src.type], [dst.type])
-    values = {src: block.arguments[0]}
     with ir.InsertionPoint(block):
-        for op in segment:
-            new = _op(op.name, [values[v] for v in op.operands], [v.type for v in op.results], **dict(op.attributes))
-            values.update(zip(op.results, new.results, strict=True))
-        _op('func.return', [values[dst]])
+        ops = _clone(segment.ops, block.arguments[0])
+        _op('func.return', [ops[-1].result])
     flow.operation.verify()
-    return flow
+    return flow, (replace(segment, ops=ops),)
+
+
+def _users(value):
+    return [use.owner for use in value.uses]
 
 
 @contextmanager
-def cse_boundary(flow, segment):
-    """Prevent CSE even of equal typed references across the CT boundary.
-
-    Distinct temporary attributes keep each verified interior definition
-    private. Check closure again and strip them before pointwise outlining.
-    Closed Stream lifetimes then allow reuse of dead bytes, not live SSA.
-    """
-    if not segment:
+def cse_boundary(flow, segments):
+    """Keep each instance private through simplification, then prove closure again."""
+    if not segments:
         yield
         return
-    src = segment[0].operands[0]
-    dst, = (u.owner for u in segment[-1].result.uses)
-    marker = 'hefra.c2s_private'
-    for i, op in enumerate(segment):
-        op.attributes[marker] = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), i)
+    boundaries = []
+    for segment in segments:
+        body = segment.ops
+        users = _users(body[-1].result)
+        require(len(users) == 1 and users[0].name in ('rns.ct_unpack', 'func.return'), 'ambiguous C2S output')
+        boundaries.append((body[0].operands[0], users[0]))
+        for i, op in enumerate(body):
+            op.attributes[_MARKER] = ir.DenseI32ArrayAttr.get([segment.ordinal, i])
     yield
-    body = [v.operation for v in _block(_host(flow)).operations if marker in v.operation.attributes]
-    require(len(body) == len(segment), 'C2S definition lost during simplification')
-    private = set(body)
-    require(body[0].name == 'rns.ct_unpack' and body[0].operands[0] == src and
-            body[-1].name == 'rns.ct_pack' and [u.owner for u in body[-1].result.uses] == [dst],
-            'C2S ciphertext boundary changed')
-    for i, op in enumerate(body):
-        require(int(op.attributes[marker]) == i and
-                (not i or all(isinstance(v, ir.OpResult) and v.owner.operation in private for v in op.operands)) and
-                (op == body[-1] or all(u.owner in private for v in op.results for u in v.uses)),
-                'cross-region C2S value after simplification')
+    marked = [v.operation for v in _block(_host(flow)).operations if _MARKER in v.operation.attributes]
+    require(len(marked) == sum(len(s.ops) for s in segments), 'C2S definition lost during simplification')
+    offset = 0
+    for segment, (src, dst) in zip(segments, boundaries, strict=True):
+        end = offset + len(segment.ops)
+        body = marked[offset:end]
+        offset = end
+        require(all(tuple(op.attributes[_MARKER]) == (segment.ordinal, i) for i, op in enumerate(body)),
+                'cross-region C2S marker changed during simplification')
+        entry, exit_pack = body[0], body[-1]
+        require(entry.name == 'rns.ct_unpack' and tuple(entry.operands) == (src,) and _users(src) == [entry] and
+                exit_pack.name == 'rns.ct_pack' and _users(exit_pack.result) == [dst], 'C2S ciphertext boundary changed')
+        private = set(body)
+        for op in body[1:]:
+            require(all(isinstance(v, ir.OpResult) and v.owner.operation in private for v in op.operands),
+                    'cross-region C2S operand after simplification')
+        for op in body[:-1]:
+            for value in op.results:
+                users = _users(value)
+                require(users and all(u in private for u in users), 'dead or cross-region C2S value after simplification')
     # MLIR operation hashes can change when attributes are removed.
-    for op in body:
-        del op.attributes[marker]
+    for op in marked:
+        del op.attributes[_MARKER]

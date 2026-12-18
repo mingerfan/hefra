@@ -225,6 +225,44 @@ static bool isProperPrefix(ArrayRef<int64_t> prefix, ArrayRef<int64_t> full) {
          full.take_front(prefix.size()) == prefix;
 }
 
+// A catalogue may use {id, value} records; level rows are always bare IDs.
+static int64_t primeId(Attribute entry, bool allowRecords = false) {
+  if (allowRecords)
+    if (auto record = dyn_cast<DictionaryAttr>(entry))
+      entry = record.get("id");
+  auto i = dyn_cast_if_present<IntegerAttr>(entry);
+  return i && i.getType().isSignlessInteger(64) ? i.getInt() : -1;
+}
+
+bool isWorkingBasis(DictionaryAttr spec, BasisAttr basis) {
+  if (!spec)
+    return false;
+  auto levels = spec.getAs<ArrayAttr>("basis_at_level");
+  auto p = spec.getAs<ArrayAttr>("ordered_P");
+  auto ids = basis.getIds();
+  // A malformed level table cannot reclassify a QP plaintext as working Q.
+  if (!levels || !p || !llvm::all_of(p, [&](Attribute entry) {
+        auto id = primeId(entry, /*allowRecords=*/true);
+        return id >= 0 && !llvm::is_contained(ids, id);
+      }))
+    return false;
+  return llvm::any_of(levels, [&](Attribute row) {
+    auto level = dyn_cast<ArrayAttr>(row);
+    return level && llvm::equal(level, ids, [](Attribute entry, int64_t id) {
+             return primeId(entry) == id;
+           });
+  });
+}
+
+bool isFullQPBasis(DictionaryAttr spec, BasisAttr work, BasisAttr full) {
+  auto q = work.getIds(), qp = full.getIds();
+  return isProperPrefix(q, qp) && isWorkingBasis(spec, work) &&
+         llvm::equal(spec.getAs<ArrayAttr>("ordered_P"),
+                     qp.drop_front(q.size()), [](Attribute entry, int64_t id) {
+                       return primeId(entry, /*allowRecords=*/true) == id;
+                     });
+}
+
 LogicalResult RescaleBasisOp::verify() {
   auto in = getInput().getType(), out = getOut().getType();
   if (failed(verifyCoeffMap(*this, in, out)))
@@ -266,20 +304,7 @@ LogicalResult EmbedPOp::verify() {
   if (!module || !module->hasAttr("rns.crypto_context"))
     return success();
   auto spec = module->getAttrOfType<DictionaryAttr>("rns.crypto_context");
-  auto matches = [](Attribute row, ArrayRef<int64_t> ids) {
-    auto a = dyn_cast_or_null<ArrayAttr>(row);
-    if (!a)
-      return false;
-    return llvm::equal(a, ids, [](Attribute v, int64_t id) {
-      auto i = dyn_cast<IntegerAttr>(v);
-      return i && i.getType().isSignlessInteger(64) && i.getInt() == id;
-    });
-  };
-  auto levels = spec ? spec.getAs<ArrayAttr>("basis_at_level") : ArrayAttr();
-  if (!levels ||
-      !llvm::any_of(levels,
-                    [&](Attribute row) { return matches(row, work); }) ||
-      !matches(spec.get("ordered_P"), full.drop_front(work.size())))
+  if (!isFullQPBasis(spec, in.getBasis(), out.getBasis()))
     return emitOpError("expected a working basis and the ordered auxiliary P");
   return success();
 }

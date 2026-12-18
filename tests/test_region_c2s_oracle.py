@@ -1,13 +1,15 @@
-"""6b: noisy coefficient-domain integer oracle, independent of Hefra and its NTT.
+"""6b toy oracle and 6f-2 arithmetic replay of portable SIGNED512 functions.
 
-Toy parameters only.  The checked straight-line program is also the input to
-our Double evaluator.  No secret, execution result, or producer-supplied term
-summary enters the verifier.  The ordinary algorithms use a separate loop.
+At N=32 the checked straight-line program is also the input to our Double
+evaluator. Its local toy grammar is not a portable artifact recognizer.
+No secret, execution result, or producer-supplied term summary enters the
+verifier. The ordinary algorithms use a separate loop.
 """
 from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import prod
+import os
 from random import Random
 
 import pytest
@@ -690,3 +692,11 @@ def test_reject_resealed_mutations(fault):
         'other_bucket_c0': 'different PT on two components',
     }.get(fault)):
         verify(ops, hashes)
+
+
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+def test_signed512_private_functions_all_residues(tmp_path):
+    from region_signed_oracle import check_signed
+    from test_region_c2s_lowering import build_signed
+
+    check_signed(build_signed(tmp_path))

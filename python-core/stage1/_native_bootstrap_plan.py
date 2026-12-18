@@ -117,7 +117,7 @@ class BootstrapPlan:
     schedule: tuple
     keys: tuple
     pre_steps: int
-    region: object = None
+    regions: tuple = ()
 
     @classmethod
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
@@ -152,8 +152,8 @@ class BootstrapPlan:
         frozen = self.ideal, self.schedule, self.keys, self.pre_steps
         require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
-        if self.region:
-            self.region.replay(ctx, self, module.body.operations[0].regions[0].blocks[0])
+        for region in self.regions:
+            region.replay(ctx, module.body.operations[0].regions[0].blocks[0])
         return module, self.literals
 
     def manifest(self):
@@ -162,16 +162,17 @@ class BootstrapPlan:
         if self.contract.real_projection:
             prefix['real_projection'] = True
         schedule, keys = self.schedule, self.keys
-        if self.region:
-            from ._native_c2s import REFERENCE_OPS, ROTATIONS
-            prefix['region'] = self.region.record
-            # Only one physical ct_pack for the entire interval. The logical
-            # rotations, by contrast, come from the checked Witness.
-            start = self.pre_steps
-            level = schedule[start][0]
-            schedule = schedule[:start] + schedule[start+REFERENCE_OPS-1:]
-            i = next(i for i, k in enumerate(keys) if k[2] == level)
-            keys = keys[:i] + tuple(('rot', g, level) for _, g in self.region.switches) + keys[i+ROTATIONS:]
+        if self.regions:
+            prefix['region_calls'] = [dict(site_scope=self.symbol, region_id=r.spec.region_id, definition_id=r.symbol)
+                                      for r in self.regions]
+            # Work backwards at transient FHE coordinates. One state per
+            # call; the ordinary rescale following each cut stays intact.
+            for r in reversed(self.regions):
+                start, level = r.start, r.spec.level
+                schedule = schedule[:start] + schedule[start+r.spec.extent-1:]
+                i = next(i for i, k in enumerate(keys) if k[2] == level)
+                rotations = tuple(('rot', g, level) for _, g in r.spec.anchors)
+                keys = keys[:i] + rotations + keys[i+len(rotations):]
         return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
                     context_id=self.context_id, keyset=self.keyset,
                     input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=schedule,
@@ -183,6 +184,20 @@ class BootstrapPlan:
 class BootstrapBindings:
     plans: tuple[BootstrapPlan, ...]
     input_digest: str | None = None
+
+    def definitions(self):
+        unique = {}
+        for plan in self.plans:
+            for r in plan.regions:
+                prior = unique.setdefault(r.symbol, r)
+                require(prior.record == r.record and prior.implementation == r.implementation,
+                        'conflicting C2S definition')
+        return tuple(unique.values())
+
+    def region_manifest(self):
+        definitions = [r.record for r in self.definitions()]
+        if definitions:
+            return dict(version=1, definitions=definitions)
 
     def origins(self, block):
         symbols = {p.symbol for p in self.plans}

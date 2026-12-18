@@ -120,13 +120,14 @@ class WideEncoder:
                 'expected an ordered working basis at a catalog level')
         return self._encode(primes, scale, values)
 
-    def _encode_qp(self, scale, values):
+    def _encode_qp(self, scale, values, working_level):
         """Internal only: use ONE certified signed polynomial for Q and P.
 
         Check every NTT row independently from the returned i64 coefficients.
         Never accept an arbitrary Q plaintext as a joint centered lift.
         """
-        q = self._levels[-1]
+        require(type(working_level) is int and 0 <= working_level < len(self._levels), 'invalid QP working level')
+        q = self._levels[working_level]
         require(self._p and prod(q) >= 1 << 64, 'insufficient QP plaintext capacity')
         return self._encode(q + self._p, scale, values, joint=True)
 
@@ -156,7 +157,7 @@ class WideEncoder:
             require(2*max(int(coeff.max()), -int(coeff.min())) < modulus,
                     'bootstrap plaintext exceeds centered capacity')
         if joint:
-            # The first five inverse butterflies have unit-magnitude entries.
+            # Each approved five-butterfly layer has gain at most one.
             # A factor two covers binary64 twiddle and rounding error.
             require(max(int(coeff.max()), -int(coeff.min())) <= 2*scale, 'QP PT coefficient bound')
             replay = np.empty_like(out)

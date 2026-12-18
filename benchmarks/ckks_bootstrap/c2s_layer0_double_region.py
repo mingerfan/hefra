@@ -20,8 +20,18 @@ def _reduce(pairs, add):
     return tuple(reduce(add, parts) for parts in zip(*pairs, strict=True))
 
 
+def _buckets(count):
+    # Arguments follow sorted cyclic diagonal offsets: 0..31, then -31..-1.
+    # In particular the negative Horner tail starts at (-4, baby 1).
+    buckets = {}
+    for i in range(count):
+        g, b = divmod(i if i < 32 else i-count, 8)
+        buckets.setdefault(g, []).append((b, i))
+    return buckets
+
+
 class DoubleHoist:
-    policy = 'c2s0.double-hybrid-c1-final-pair.v1'
+    policy = 'c2s.double-hybrid-c1-final-pair.v1'
 
     def match(self, main, template):
         block = _block(template)
@@ -48,11 +58,11 @@ class DoubleHoist:
         with ir.InsertionPoint(block):
             babies = [x] + [rotate(x, i) for i in range(1, 8)]
             buckets = []
-            for j in range(0, 32, 8):
-                terms = [ir.Operation.create('fhe.mul_plain', operands=[v, pts[j+i]], results=[ty]).result
-                         for i, v in enumerate(babies)]
+            for g, items in _buckets(len(pts)).items():
+                terms = [ir.Operation.create('fhe.mul_plain', operands=[babies[b], pts[i]], results=[ty]).result
+                         for b, i in items]
                 bucket = reduce(add, terms)
-                buckets.append(rotate(bucket, j) if j else bucket)
+                buckets.append(rotate(bucket, 8*g) if g else bucket)
             ir.Operation.create('func.return', operands=[reduce(add, buckets)])
 
     def implement(self, module):
@@ -60,7 +70,8 @@ class DoubleHoist:
         # Only L0 binds refs; this module contains no paths or byte payloads.
         block = _block(module)
         x, *args = block.arguments
-        pts, keys = args[:32], args[32:]
+        count = sum(inspect_type(v.type)['kind'] == 'rns.pt' for v in args)
+        pts, keys = args[:count], args[count:]
         output = ir.FunctionType(module.body.operations[0].attributes['function_type'].value).results[0]
 
         def poly(v, domain):
@@ -96,16 +107,30 @@ class DoubleHoist:
             shared = digits(emit('intt', c1, ty=qc))
             babies = [zero] + [switch(zero[0], shared, key) for key in keys[:7]]
             buckets = []
-            for j in range(4):
+            for j, items in enumerate(_buckets(len(pts)).values()):
                 terms = []
-                for i, baby in enumerate(babies):
-                    pt = emit('pt_unpack', pts[8*j+i])
-                    terms.append(tuple(emit('poly_mul', z, pt) for z in baby))
+                for b, i in items:
+                    pt = emit('pt_unpack', pts[i])
+                    terms.append(tuple(emit('poly_mul', z, pt) for z in babies[b]))
                 u, v = _reduce(terms, add)
                 # No Q CT here: u stays in QP; only v is rounded for the KS.
                 buckets.append(switch(u, digits(project(v)), keys[6+j]) if j else (u, v))
             final = [emit('ntt', project(z), ty=q) for z in _reduce(buckets, add)]
             ir.Operation.create('func.return', operands=[emit('ct_pack', *final, ty=output)])
+
+
+class TripleDouble(DoubleHoist):
+    """Propose all three intervals, excluding their genuine rescale ops."""
+    def match(self, main, template):
+        start, _ = super().match(main, template)
+        intervals = []
+        for view in _block(template).operations:
+            op = view.operation
+            if op.name == 'fhe.rescale_next' and inspect_type(op.operands[0].type)['level'] == 39-len(intervals):
+                intervals.append((start, op.operands[0]))
+                start = op.result
+                if len(intervals) == 3:
+                    return tuple(intervals)
 
 
 def main():

@@ -23,6 +23,10 @@ REAL_RECIPE = 'hefra.bootstrap@2:s2c_first_real'
 # N=64, test-only-ternary, otherwise exactly the Q43/P11 ladder. A separate
 # recipe: one five-butterfly layer covers all 32 slots, not all 32768.
 SMALL_RECIPE = 'hefra.bootstrap@2:c2s_fixture64'
+# A structural/arithmetical fixture. The three overlapping five-stage
+# transforms exercise signed diagonals; they are NOT a 15-stage DFT.
+SIGNED_RECIPE = 'hefra.bootstrap@2:c2s_signed512'
+SIGNED512 = '32a4d9a396d36eca6ceec6f70e56f27ab8507967294aaf1a92b03d3f828124b4'
 SMALL = 'e1ba7e8badb967fb30502d54a31370485235a6b4c88be672500d4e47521e1297'
 Q43 = ('e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7',  # P11
        'faa2db962c57e36912500df5bcef68767aefc8c33678d6a5ee14cd1a03c4b9ca')  # P12
@@ -100,6 +104,7 @@ class S2CFirst:
     recovery: int
     real_k: int | None = None
     fixture64: bool = False
+    signed512: bool = False
 
     @property
     def real_projection(self):
@@ -123,6 +128,11 @@ class S2CFirst:
 
     def fingerprint(self):
         c = _series(self.k, self.recovery, self.degree)
+        if self.signed512:
+            return dict(recipe_id=SIGNED_RECIPE, recipe_sha256=digest([SIGNED_RECIPE, self.max_abs_input, SIGNED512]),
+                        coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
+                        template_sha256=digest(['pow5-5x3/stride8-2-1/sse-h32/real-da3/v1', REAL_DROPS]),
+                        evidence_sha256=digest('test-only; structural and arithmetic checks, not a DFT'))
         if self.fixture64:
             return dict(recipe_id=SMALL_RECIPE, recipe_sha256=digest([SMALL_RECIPE, self.max_abs_input, SMALL]),
                         coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
@@ -140,8 +150,9 @@ class S2CFirst:
                     evidence_sha256=digest('research only; neither security nor accuracy certified'))
 
     def check(self, ctx, port, target, lift):
-        if self.fixture64:
-            require(ctx.context_id == SMALL and self.real_k == 17 and self.recovery == 32,
+        if self.fixture64 or self.signed512:
+            require(not (self.fixture64 and self.signed512) and
+                    ctx.context_id == (SIGNED512 if self.signed512 else SMALL) and self.real_k == 17 and self.recovery == 32,
                     'invalid test-only C2S fixture')
         elif self.real_projection:
             feasible(ctx.context_id in Q43, 'real S2C-first requires the Q43/P11 or Q43/P12 catalogue')
@@ -188,10 +199,13 @@ class S2CFirst:
             scale = ctx.divisor(t['level'])*desired/t['scale']
             if self.fixture64 and stride != 1024:
                 return plan.emit('rescale_next', [pt(x, gain, scale)])
-            diagonals = _diagonals(1, inverse, 32) if self.fixture64 else _diagonals(stride, inverse)
             unsigned = stride == 1024
+            slots = ctx.N//2
             if self.fixture64:
                 stride = 1
+            elif self.signed512:
+                stride = {1024: 8, 32: 2, 1: 1}[stride]
+            diagonals = _diagonals(stride, inverse, slots)
             # Baby table with one rotation key. Signed giant Horner chains
             # share one key per direction; the last block is cyclic.
             jump = 8*stride
@@ -201,8 +215,8 @@ class S2CFirst:
             blocks = {}
             for k, d in sorted(diagonals.items()):
                 g, b = divmod(k, jump)
-                if not unsigned and g*jump >= SLOTS//2:
-                    g -= SLOTS//jump
+                if not unsigned and g*jump >= slots//2:
+                    g -= slots//jump
                 row = np.roll(d, g*jump)*gain
                 term = pt(babies[b//stride], row.astype('<c16', copy=False).tobytes(), scale)
                 blocks[g] = term if g not in blocks else plan.emit('add', [blocks[g], term])

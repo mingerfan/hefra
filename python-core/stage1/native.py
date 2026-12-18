@@ -117,12 +117,13 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
-def _check_cached(artifact, key, storage, switches, plans):
+def _check_cached(artifact, key, storage, switches, plans, regions=None):
     # Old artifacts can be valid in isolation but are not valid hits for a
     # compiler that froze a different (or additional) plan, even in a race.
     m = artifact.manifest
     require(m['cache_key'] == key and m.get('evk_storage', 'full') == storage and
             canonical_json(m.get('keyswitch')) == canonical_json(switches) and
+            canonical_json(m.get('regions')) == canonical_json(regions) and
             canonical_json(m.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
             'cached artifact key mismatch')
 
@@ -180,7 +181,7 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                                                        bootstrap_profile=bindings, keyswitches=switches, warn=False)
                             if region is not None:
                                 from ._native_c2s_plan import implement
-                                bindings = implement(scratch, bindings, ctx, switches, region)
+                                bindings, switches = implement(scratch, bindings, ctx, switches, region)
                         return ctx, scratch, sources, bindings, switches
                     except PlanningUnsat:
                         choices = trial.next_choices() if trial else None
@@ -213,9 +214,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     A research SSE template pins both cross-key sites and requires compact
     storage even with the default same-key strategy.
 
-    region_candidates is an ordered research-only list of C2S0 proposals.
+    region_candidates is an ordered research-only list of C2S proposals
+    (first layer or all three, shared by compatible real K17 refreshes).
     Without bootstrap_passes it uses the unmodified L0 real K17 reference.
-    No post-planning passes, custom calls or multiple refreshes on this path.
+    No post-planning passes, custom calls or v2 islands on this path.
 
     preserve_fhe=True freezes v2 planned FHE before target selection. It
     supports prelower_neg=True for a verified negation island, but not Route A,
@@ -311,9 +313,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
             implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count or ks_passes else None
             if region_candidates is not None:
-                require(boot_count == 1 and not calls, 'C2S requires one refresh and no custom calls')
+                require(boot_count and not calls, 'C2S requires refreshes and no custom calls')
             if region_candidates is not None and bootstrap_passes is None:
-                template = 's2c_n64_real_k17' if first.N == 64 else 's2c_q43_real_k17'
+                template = {64: 's2c_n64_real_k17', 512: 's2c_signed512'}.get(first.N, 's2c_q43_real_k17')
                 candidates = (BootstrapProposal(C2S_BASE, template, 1., implementation, input_level=3),)
             else:
                 candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
@@ -328,16 +330,16 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             # Planning replaces the original function, possibly the entire module.
             block = _function(module, custom_calls, bindings).regions[0].blocks[0]
             plans = []
+            regions = bindings.region_manifest() if bindings else None
             passes = [dict(name=p, options={}) for p in extra_passes]
             if bindings:
                 plans = [p.manifest() for p in bindings.plans]
                 fingerprints.extend(p.contract.profile.fingerprint() for p in bindings.plans)
                 passes.insert(0, dict(name='bootstrap-search-v1', options=dict(
                     candidates=[asdict(c) for c in candidates], plans=plans)))
-                if region_candidates is not None:
-                    region = bindings.plans[0].region
-                    passes.append(dict(name='c2s0-double-v1', options=dict(
-                        witness=sha256(region.witness).hexdigest(), implementation=sha256(region.implementation).hexdigest())))
+                if regions:
+                    planning_version = 'native-v1-explicit-regions-1'
+                    passes.append(dict(name='c2s-double-explicit-v1', options=regions))
             inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
             records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
                        dict(error=b.error) for b in inputs.values()]
@@ -369,7 +371,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 dest = cache_dir/'stage1'/key
                 if dest.exists():
                     cached = verify(dest, allow_research=allow_research)
-                    _check_cached(cached, key, storage, switch_plan, plans)
+                    _check_cached(cached, key, storage, switch_plan, plans, regions)
                     return _publish(cached, root, allow_research, hit=True)
             analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                   raw_sources=raw, allow_research=allow_research, recipes=recipes,
@@ -382,7 +384,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                    bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches,
                                    staged=pt_store)
                 serialize = serialize_stage1_artifact
-                options = dict(bootstrap_plans=plans, keyswitches=switches, evk_storage=storage, staged_pt=pt_store)
+                options = dict(bootstrap_plans=plans, keyswitches=switches, evk_storage=storage, staged_pt=pt_store,
+                               regions=regions)
             # Serialize privately: another compiler can finish at any point
             # after the cache lookup, even before our serializer starts. Only
             # a conflicting *publication* can turn an I/O error into a hit.
@@ -400,7 +403,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
                     raise
                 result = verify(dest, allow_research=allow_research)
-                _check_cached(result, key, storage, switch_plan, plans)
+                _check_cached(result, key, storage, switch_plan, plans, regions)
             else:
                 result = replace(result, root=dest)
         return _publish(result, root, allow_research, hit=False)

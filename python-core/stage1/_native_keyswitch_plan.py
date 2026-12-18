@@ -5,7 +5,6 @@ from io import BytesIO
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
-from ._native_c2s import REFERENCE_OPS
 from ._native_data import require
 from ._native_island import has_island, recover_neg
 from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element, variant
@@ -118,6 +117,7 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
             recover_neg(module, ctx)
     fn, declarations = function_layout(module, calls, bootstrap)
     requests, inner = [], []
+    definitions, multiplicity = {}, Counter()
     count = 0
 
     def fresh():
@@ -146,9 +146,17 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                                                  ctx.basis_at_level[t['level']], scope, contract, port))
             return site
 
+        cuts = {}
         if pre:
             x, top = (v for v in block.arguments if info(v.type)['kind'] == 'fhe.ct')
             values[x] = incoming
+            for region in pre.regions:
+                anchors = region.replay(ctx, block)
+                record = (ctx.basis_at_level[region.spec.level], anchors)
+                require(definitions.setdefault(region.symbol, record) == record, 'conflicting C2S switch definition')
+                multiplicity[region.symbol] += 1
+                end = region.start + region.spec.extent
+                cuts.update(dict.fromkeys(range(region.start, end), end-1))
         else:
             for v in block.arguments:
                 define(v)
@@ -157,15 +165,9 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                 low = block.operations[-1].operands[0]
                 sparse(pre.contract.lift, scope, values[low])
                 define(top)  # exit CT, after both cross-key sites
-                if pre.region:
-                    for origin, g in pre.region.replay(ctx, pre, block):
-                        site = len(requests)
-                        requests.append(KeySwitchRequirement(site, origin, 'rot', 'ks0', 'ks0', g,
-                                                             ctx.basis_at_level[-1], pre.region.record['scope']))
-                        inner.append(site)
-            if pre and pre.region and pre.pre_steps <= index < pre.pre_steps+REFERENCE_OPS:
-                if index == pre.pre_steps+REFERENCE_OPS-1:
-                    define(view.operation.result)  # just the final pack, not the Witness CTs
+            if index in cuts:
+                if index == cuts[index]:
+                    define(view.operation.result)  # exactly one CT per dynamic call
                 continue
             op = view.operation
             key = primitive(op, ctx)
@@ -209,10 +211,17 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                 define(v)
 
     walk(fn.regions[0].blocks[0])
-    return bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research)
+    # Physical table order is main, then each unique definition, not the
+    # dynamically inlined order. Source IDs here are local witness anchors.
+    for symbol, (basis, anchors) in definitions.items():
+        for origin, g in anchors:
+            site = len(requests)
+            requests.append(KeySwitchRequirement(site, origin, 'rot', 'ks0', 'ks0', g, basis, symbol))
+            inner.append(site)
+    return bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research, multiplicity)
 
 
-def bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research):
+def bind_requests(ctx, requests, inner, passes, implementation, replay, allow_research, multiplicity=None):
     lift = any(r.kind == 'cross' for r in requests)
     if lift:
         require(allow_research is True, 'SSE requires research opt-in')
@@ -222,7 +231,7 @@ def bind_requests(ctx, requests, inner, passes, implementation, replay, allow_re
     selection = replay.selection if replay is not None else None
     if passes and requests:
         require(replay is None, 'KeySwitch replay must not run a pass')
-        selection = select(ctx.N, scheme, requests, passes, implementation)
+        selection = select(ctx.N, scheme, requests, passes, implementation, multiplicity=multiplicity)
     if selection is None:
         require(not lift, 'missing pinned SSE schemes')
         sites = tuple(scheme.bind(r) for r in requests)

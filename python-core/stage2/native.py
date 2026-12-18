@@ -404,7 +404,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     ir_dump_dir optionally receives the logical Stream and, for async CUDA,
     the post-packing Stream and HAL schedules in target rank order.
     c2s0_only=True is a research measurement ABI: after full Gate 1B,
-    expose only the checked C2S0 CT -> CT region, before real rescale.
+    expose only the unique checked C2S L0 CT -> CT call, before real
+    rescale. Multiple L0 call sites are ambiguous and rejected.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
     """
@@ -434,16 +435,16 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
     with flow.context, ir.Location.unknown():
-        from ._native_c2s import recover_c2s, isolate_c2s, cse_boundary
+        from ._native_c2s import expand_c2s, isolate_c2s, cse_boundary
         if type(c2s0_only) is not bool:
             raise ValueError('c2s0_only must be a boolean')
-        segment = recover_c2s(artifact, allow_research)
-        if segment and len(target.devices) != 1:
+        segments = expand_c2s(artifact, allow_research)
+        if segments and len(target.devices) != 1:
             raise ValueError('C2S QP plaintexts require single-device placement')
         if c2s0_only:
             if host_pipeline is not None or artifact.manifest['host_pipeline']:
                 raise ValueError('C2S measurement cannot inherit a host pipeline')
-            flow = isolate_c2s(flow, segment)
+            flow, segments = isolate_c2s(flow, segments)
         direct = lower_planned(artifact, target, kernel_bindings, allow_research)
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
@@ -464,9 +465,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
                               evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes)
-        if segment:
+        if segments:
             params.stage_qp_plaintexts()
-        with cse_boundary(flow, () if c2s0_only else segment):
+        with cse_boundary(flow, segments):
             simplify_rns(flow, params)
         if callable(evk_content_ids):
             from ._native_fhe import requirements

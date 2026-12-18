@@ -98,7 +98,8 @@ def _crt_indices(op, context):
 
 def _embed_suffix(context, src, dst):
     special = tuple(_get(context, 'ordered_P'))
-    require(src and special and dst == src + special and src == tuple(_get(context, 'working_prime_universe')),
+    require(src and special and dst == src + special and
+            any(src == tuple(basis) for basis in _get(context, 'basis_at_level')),
             'expected C2S EmbedP from B to ordered B || P')
     return special
 

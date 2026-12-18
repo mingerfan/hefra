@@ -99,10 +99,11 @@ struct ConvertFheToRnsPass final
     module->removeAttr("fhe.crypto_context");
 
     // Dialect conversion legalizes SSA ports, not arbitrary nested type attrs
-    // (e.g. custom_call params). Never report success for an artifact the
-    // independent reload gate would reject.
+    // (e.g. custom_call params). Replay the common RNS checks now. Bootstrap,
+    // Route A and planned island symbols still need to be resolved before the
+    // independent portable-artifact gate can check the final layout.
     OpPassManager post(ModuleOp::getOperationName());
-    post.addPass(createVerifyRnsArtifactPass());
+    post.addPass(createVerifyConvertedRnsPass());
     if (failed(runPipeline(post, module)))
       signalPassFailure();
   }

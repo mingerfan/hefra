@@ -86,7 +86,7 @@ def _choices(record, fixed, manifest, allow_research):
     return {s['scheme_id']: (variant(fixed, p, w), w) for s, (p, w) in zip(record['schemes'], pairs, strict=True)}
 
 
-def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked=None):
+def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked=None, private_ops=()):
     record = manifest['keyswitch']
     fixed = KeySwitchScheme.fixed(ctx)
     schemes = _choices(record, fixed, manifest, allow_research)
@@ -100,18 +100,23 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
     cts.extend(v for op in ops for v in op.results if ports[v]['kind'] == 'rns.ct')
     expected, opaque, ordered = [], [], []
     owned = set() if checked else None
-    region_scope = manifest['bootstrap']['plans'][0]['region']['scope'] if checked else None
+    if checked:
+        # Only main CTs participate in the global source numbering. The
+        # private inners follow them in static definition order.
+        ops = [*ops, *private_ops]
+        scopes.update(checked.scopes)
+        require(record['version'] == 2 and inner == list(range(len(sites))), 'invalid C2S static KS mapping')
     for i, site in enumerate(sites):
         require(type(site) is dict and type(site.get('requirement')) is dict, 'invalid KeySwitch record')
         req = KeySwitchRequirement(**site['requirement'])
         j = req.source_value_id
         require(type(j) is int and type(req.site_id) is int and req.site_id == i, 'invalid KeySwitch site or source')
         scheme, width = schemes[site['scheme_id']]
-        if checked and req.scope == region_scope:
+        if checked and req.scope in checked.bases:
             require(req.kind == 'rot' and req.contract_id is None and scheme == fixed and not width,
                     'invalid C2S scheme or site')
             source = None  # compare against actual logical source below, never cts[j]
-            t = dict(keyset='ks0', basis=ctx.basis_at_level[-1])
+            t = dict(keyset='ks0', basis=checked.bases[req.scope])
         else:
             require(0 <= j < len(cts), 'invalid KeySwitch site or source')
             source = cts[j]

@@ -37,10 +37,13 @@ def build_region(ctx, root):
 def region_ports(a):
     from hefra.mlir import ir
     from hefra.stage1._native_artifact import _port
-    from hefra.stage2._native_c2s import recover_c2s
     with a.module.context, ir.Location.unknown():
         assert a.module.operation.verify()
-        body = recover_c2s(a, True)
+        main, fn = a.module.body.operations
+        definition, = a.manifest['regions']['definitions']
+        assert definition['region_id'] == 'c2s.l0' and definition['definition_id'] == fn.attributes['sym_name'].value
+        assert sum(v.operation.name == 'func.call' for v in main.regions[0].blocks[0].operations) == 1
+        *body, _ = [v.operation for v in fn.regions[0].blocks[0].operations]
         src, dst = (_port(v.type, a.context) for v in (body[0].operands[0], body[-1].result))
         return src, dst, Counter(op.name.removeprefix('rns.') for op in body)
 
@@ -107,7 +110,7 @@ def cpu_d(work, cache, a, fmt, x, ideal, tail=None):
     files = {name: Path(mounts['evk', key]) for name, key in ids.items()}
     pt = [p for p in json.loads((store/'manifest.json').read_bytes())['parameters'] if p['scope'] == 'pt']
     assert len(pt) == 32
-    scale = m['bootstrap']['plans'][0]['region']['plaintexts']['scale_bits']
+    scale = m['regions']['definitions'][0]['plaintexts']['scale_bits']
     for i, p in enumerate(pt):
         assert p['descriptor']['scale_bits'] == scale and p['descriptor']['ordered_prime_ids'] == list(range(54))
         files[i] = store/'pt'/(p['key']+'.bin')
@@ -188,6 +191,7 @@ def main():
         io = tail.manifest['interface']
         tails = {fmt: (compile_stage2_cpu(tail.root, work/fmt, residue_format=fmt, allow_research=True),
                        io['inputs'][0], io['outputs'][0]) for fmt in wide.WORDS}
+        previous = {}
         for case in 'ACD':
             with TemporaryDirectory(dir=work) as folder:
                 path = Path(folder)

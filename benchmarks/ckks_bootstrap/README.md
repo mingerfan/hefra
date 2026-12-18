@@ -1,5 +1,11 @@
 # CKKS 刷新：策略示例与大环实验
 
+## B4.6.6 Step 6f-2：显式 Region 与三层 C2S Double Hoisting
+
+[双卡实测与复现](q43-c2s-6f2-results.md) · [逐次数据及独立 CUPTI](q43-c2s-6f2-results.json) · [边界契约](../../docs/roadmap/boot/B4.6.6-6f-region-boundary.md)
+
+`q43_6f2.py` 对比完整 `Q6 → Q24` 实支刷新：Standard/v1、仅 L0 `DoubleHoist()`、三层 `TripleDouble()`。两种候选均通过 `region_candidates` 显式选择，需 `allow_research=True`。旧实验性平铺 `plan.region` 工件须重编；无 Region 的 Standard/v1 不迁移。`SIGNED512` 只用于结构与算术测试，不是生产 DFT。
+
 ## B4.6.5：Q43/P11 单实支刷新，P12 对照
 
 [误差、性能与复现](q43-results.md) · [真机记录](q43-results.csv) · [原生投影契约](../../docs/roadmap/boot/B4.6.5-real.md)
