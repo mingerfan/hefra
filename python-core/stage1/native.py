@@ -150,7 +150,7 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                         if not trial:
                             # Drift and other port constraints are candidate-specific,
                             # including when v2 defers all physical switch choices.
-                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes)
+                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes, raw_sources=sources)
                         if preserve_fhe:
                             # V2 freezes the logical FHE graph. Only after target
                             # selection is the set of native KS sites known.
