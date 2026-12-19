@@ -16,7 +16,7 @@ import tempfile
 
 from ..cache import ContentStore, StatIndex, canonical_json, stage1_key
 from ..dsl.native import FheFunction
-from ..mlir import ir, passmanager
+from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
@@ -242,7 +242,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         require(cache_dir.stat().st_dev == root.parent.stat().st_dev, 'cache must share artifact filesystem')
-    with tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp:
+    with inspect_scope(), tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp:
         work = Path(temp) if cache_dir is None else cache_dir
         index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
         store = ContentStore(work/'raw')

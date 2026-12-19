@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from io import BytesIO
+from types import MappingProxyType
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
@@ -32,6 +33,16 @@ class KeySwitchBindings:
     inner_sites: tuple[int, ...]
     selection: Selection | None = None
 
+    def __post_init__(self):
+        ordinary = {}
+        for site in self.sites:
+            req = site.requirement
+            if req.contract_id is None and req.kind != 'cross':
+                ordinary.setdefault(req.scope, []).append(site)
+        # Preserve inlined order within each scope, outside the frozen wire data.
+        index = {scope: tuple(sites) for scope, sites in ordinary.items()}
+        object.__setattr__(self, '_ordinary', MappingProxyType(index))
+
     def manifest(self):
         if self.sites:
             common = dict(sites=[asdict(p) for p in self.sites], inner_sites=self.inner_sites)
@@ -60,8 +71,7 @@ class KeySwitchBindings:
 
     def annotate(self, module, block, ctx, scope=None):
         """Attach temporary, checked inputs to the actual native conversion patterns."""
-        sites = (p for p in self.sites if p.requirement.scope == scope and p.requirement.contract_id is None
-                 and p.requirement.kind != 'cross')
+        sites = iter(self._ordinary.get(scope, ()))
         attrs = module.operation.attributes
         require(_MARKER not in attrs and KS_BINDING not in attrs, 'unexpected KeySwitch module binding')
         attrs[_MARKER] = attr(True)

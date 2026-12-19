@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from io import BytesIO
 import struct
+from types import MappingProxyType
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite, _body
@@ -185,6 +186,12 @@ class BootstrapBindings:
     plans: tuple[BootstrapPlan, ...]
     input_digest: str | None = None
 
+    def __post_init__(self):
+        by_symbol = {p.symbol: p for p in self.plans}
+        require(len(by_symbol) == len(self.plans), 'duplicate bootstrap symbol')
+        # Derived, not a dataclass field: replace rebuilds it; asdict omits it.
+        object.__setattr__(self, '_by_symbol', MappingProxyType(by_symbol))
+
     def definitions(self):
         unique = {}
         for plan in self.plans:
@@ -200,11 +207,10 @@ class BootstrapBindings:
             return dict(version=1, definitions=definitions)
 
     def origins(self, block):
-        symbols = {p.symbol for p in self.plans}
-        return digest([(k, args) for k, args in input_origins(block) if k in symbols])
+        return digest([(k, args) for k, args in input_origins(block) if k in self._by_symbol])
 
     def resolve(self, symbol):
-        plan = next((p for p in self.plans if p.symbol == symbol), None)
+        plan = self._by_symbol.get(symbol)
         require(plan is not None, 'unverified bootstrap declaration: no frozen site')
         return BootstrapSite(plan.contract.profile, plan.target, plan)
 

@@ -7,12 +7,15 @@ external strategy cannot supply constants or receive a sparse-key value.
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from functools import lru_cache
+from hashlib import sha256
 from io import BytesIO
 import math
+import struct
 
+from .._native.inspect_cache import active_scope
 from ..mlir import ir
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
-from ._native_data import feasible, require
+from ._native_data import feasible, require, scale_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type
 from .nonlinear import DEFAULT_RECIPES, digest
 
@@ -327,20 +330,45 @@ def _constant(primes, n, scale, value):
     return data.tobytes()
 
 
-def bind_constants(args, literals, ctx, staged):
-    """Stream multi-GiB portable NTT assets through the immutable content store."""
+def _template_key(context_id, ordered_basis, scale, word_bytes, z):
+    # The diagonal encoder and exact scalar monomial are distinct even for
+    # identical byte patterns. Never narrow arbitrary numeric objects to f64.
+    if type(z) is bytes:
+        kind, contents = 'slots', z
+    elif type(z) in (float, complex):
+        kind, contents = 'monomial', struct.pack('<dd', z.real, z.imag)
+    else:
+        return None
+    return context_id, ordered_basis, scale_bits(scale), word_bytes, kind, sha256(contents).digest()
+
+
+def _stage_constant(staged, encoder, ctx, q, scale, z):
     import numpy as np
+    if isinstance(z, bytes):
+        data = encoder.encode(q, scale, np.frombuffer(z, dtype='<c16'))
+    else:
+        data = _constant(q, ctx.N, scale, z)
+    return staged.put(BytesIO(data)), len(data)
+
+
+def bind_constants(args, literals, ctx, staged):
+    """Stream ordinary portable u64 NTT assets; never memoize the QP proof path."""
     from ._native_wide_encoding import WideEncoder
     require(staged is not None, 'S2C-first requires the Stage 1 staging store')
+    scope = active_scope()
+    refs = scope.pt_refs.setdefault(staged, {}) if scope is not None else None
     with WideEncoder(ctx) as encoder:
         for arg, z in zip(args, literals, strict=True):
             t = info(arg.type)
             q, scale = tuple(t['basis']), t['scale']
-            if isinstance(z, bytes):
-                data = encoder.encode(q, scale, np.frombuffer(z, dtype='<c16'))
+            key = _template_key(ctx.context_id, q, scale, 8, z) if refs is not None else None
+            if key is not None and key in refs:
+                h, size = refs[key]
+                staged.validate(h, size)
             else:
-                data = _constant(q, ctx.N, scale, z)
-            h = staged.put(BytesIO(data))
-            attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(len(data)))
+                h, size = _stage_constant(staged, encoder, ctx, q, scale, z)
+                if key is not None:
+                    refs[key] = h, size
+            attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(size))
             v = ir.Operation.create('rns.pt_ref', results=[arg.type], attributes=attrs).result
             arg.replace_all_uses_with(v)
