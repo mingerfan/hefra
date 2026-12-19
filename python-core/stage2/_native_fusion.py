@@ -13,15 +13,21 @@ _ALLOWED = {
 class FusionPolicy:
     """Validated Stage 2 fusion policy.
 
-    ``madd=None`` preserves the historical default: multi-GPU contracts
-    single-use ``poly_mul + poly_add`` while single-GPU does not. Explicit
-    ``'off'`` disables contraction everywhere; ``'auto'`` and ``'static'``
-    enable it on single-device targets as well.
+    By default, the bit-exact Step 7b passes are enabled via ``'auto'``:
+    - ``cancel_ntt='auto'``: cancel exact ``rns.ntt -> rns.intt`` round-trips;
+    - ``madd='auto'``: contract single-use ``rns.poly_mul + rns.poly_add``;
+    - ``pt_view='auto'``: forward canonical read-only PT views from arena and
+      proven-resident CUDA slots (falling back to ``pt_unpack`` for streaming,
+      multi-rank, non-canonical, or black-box ``flow.buffer_call`` escapes).
+
+    Pass explicit ``'off'`` for any pass to disable it. ``madd=None`` preserves
+    the legacy multi-GPU-only contraction behavior for callers that construct
+    ``LEGACY_FUSION_POLICY`` directly.
     """
 
-    cancel_ntt: str = 'off'
-    madd: str | None = None
-    pt_view: str = 'off'
+    cancel_ntt: str = 'auto'
+    madd: str | None = 'auto'
+    pt_view: str = 'auto'
 
     def effective_madd(self, *, ranks: int) -> bool:
         if self.madd is None:
@@ -39,7 +45,8 @@ class FusionPolicy:
         return tuple(sorted(self.to_dict().items()))
 
 
-LEGACY_FUSION_POLICY = FusionPolicy()
+DEFAULT_FUSION_POLICY = FusionPolicy()
+LEGACY_FUSION_POLICY = FusionPolicy(cancel_ntt='off', madd=None, pt_view='off')
 
 
 def parse_fusion_args(items) -> dict[str, str] | None:
@@ -67,9 +74,9 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
     """Validate and resolve a Stage 2 fusion specification for a concrete target."""
     del fuse_pointwise_nvptx  # Reserved for downstream NVPTX/static interaction checks.
     if spec is None:
-        return LEGACY_FUSION_POLICY
+        return DEFAULT_FUSION_POLICY
     if isinstance(spec, FusionPolicy):
-        raw = {k: v for k, v in spec.to_dict().items() if v is not None}
+        policy = spec
     elif isinstance(spec, Mapping):
         raw = {}
         for k, v in spec.items():
@@ -78,16 +85,20 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
             if not isinstance(v, str) or v not in _ALLOWED[k]:
                 raise ValueError(f'invalid mode {v!r} for Stage 2 fusion {k!r}; expected one of {_ALLOWED[k]}')
             raw[k] = v
+        policy = FusionPolicy(
+            cancel_ntt=raw.get('cancel_ntt', DEFAULT_FUSION_POLICY.cancel_ntt),
+            madd=raw.get('madd', DEFAULT_FUSION_POLICY.madd),
+            pt_view=raw.get('pt_view', DEFAULT_FUSION_POLICY.pt_view),
+        )
     elif isinstance(spec, (list, tuple)):
         raw = parse_fusion_args(spec) or {}
+        policy = FusionPolicy(
+            cancel_ntt=raw.get('cancel_ntt', DEFAULT_FUSION_POLICY.cancel_ntt),
+            madd=raw.get('madd', DEFAULT_FUSION_POLICY.madd),
+            pt_view=raw.get('pt_view', DEFAULT_FUSION_POLICY.pt_view),
+        )
     else:
         raise TypeError('stage2_fusions must be None, FusionPolicy, a mapping, or a sequence of NAME=MODE strings')
-
-    policy = FusionPolicy(
-        cancel_ntt=raw.get('cancel_ntt', 'off'),
-        madd=raw.get('madd', None),
-        pt_view=raw.get('pt_view', 'off'),
-    )
     if policy.pt_view == 'resident':
         if backend != 'cuda':
             raise ValueError("stage2_fusions['pt_view']='resident' requires a CUDA backend")

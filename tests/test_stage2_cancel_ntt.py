@@ -203,14 +203,14 @@ def test_cpu_every_residue(pairs, tmp_path, fmt):
     digest = sha256(blob).hexdigest()
     key = tmp_path/'relin.bin'
     key.write_bytes(blob)
-    for name, policy in [('legacy', None), ('cancel', {'cancel_ntt': 'on'}),
-                         ('both', {'cancel_ntt': 'auto', 'madd': 'auto'})]:
+    for name, policy in [('legacy', {'cancel_ntt': 'off', 'madd': 'off'}), ('default', None),
+                         ('cancel', {'cancel_ntt': 'on'}), ('both', {'cancel_ntt': 'auto', 'madd': 'auto'})]:
         store = tmp_path/name
         path = compile_stage2_cpu(pairs, tmp_path/(name+'.hefra'), residue_format=fmt, stage2_fusions=policy,
                                   evk_content_ids={'ks0.relin': digest}, param_store_dir=store, ir_dump_dir=store)
         flow = (store/'logical.flow.mlir').read_text()
         assert flow.count('rns.rescale_last') == 8
-        assert flow.count('rns.intt') == (14 if policy is None else 10)
+        assert flow.count('rns.intt') == (14 if name == 'legacy' else 10)
         out, _, stats = run_cpu_bundle(path, *(_flatten(x.components) for x in inputs), allowlist=BUILTINS,
                                        residue_format=fmt, bundle_sha256=sha256(path.read_bytes()).digest(),
                                        param_store_dir=store, mounts={('evk', digest): key})
@@ -232,9 +232,12 @@ def test_cuda_exact_transform_sites(pairs, tmp_path, sm):
         *_, sites = _wire_contract(path, sm, U32)
         return Counter(kernel for kernel, init, *_ in sites if not init)
 
-    old = launches('legacy', None)
-    new = launches('cancel', {'cancel_ntt': 'on'})
+    old = launches('legacy', {'cancel_ntt': 'off', 'madd': 'off', 'pt_view': 'off'})
+    new = launches('cancel', {'cancel_ntt': 'on', 'madd': 'off', 'pt_view': 'off'})
+    default = launches('default', None)
     # N=8 uses one row launch per direction, not a rows + cols pair.
     assert old['hefra_ntt_rows_u32'] == 18 and old['hefra_intt_rows_u32'] == 14
     assert new['hefra_rescale_last_u32'] == 8
     assert old == new + Counter(hefra_ntt_rows_u32=4, hefra_intt_rows_u32=4)
+    assert default['hefra_ntt_rows_u32'] == new['hefra_ntt_rows_u32']
+    assert default['hefra_intt_rows_u32'] == new['hefra_intt_rows_u32']

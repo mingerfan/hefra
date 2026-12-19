@@ -135,12 +135,12 @@ def test_cpu_every_residue(product, tmp_path):
     digest = sha256(blob).hexdigest()
     key = tmp_path/'relin.bin'
     key.write_bytes(blob)
-    for name, policy in [('legacy', None), ('contracted', {'madd': 'auto'})]:
+    for name, policy in [('legacy', {'madd': 'off'}), ('default', None), ('contracted', {'madd': 'auto'})]:
         store = tmp_path/name
         path = compile_stage2_cpu(artifact, tmp_path/(name+'.hefra'), residue_format=fmt, stage2_fusions=policy,
                                   evk_content_ids={'ks0.relin': digest}, param_store_dir=store, ir_dump_dir=store)
         flow = (store/'logical.flow.mlir').read_text()
-        assert flow.count('rns.poly_madd') == (1 if policy is None else 2)
+        assert flow.count('rns.poly_madd') == (1 if name == 'legacy' else 2)
         out, _, stats = run_cpu_bundle(path, *(_flatten(x.components) for x in inputs), allowlist=BUILTINS,
                                        residue_format=fmt, bundle_sha256=sha256(path.read_bytes()).digest(),
                                        param_store_dir=store, mounts={('evk', digest): key})
@@ -182,11 +182,13 @@ def test_cuda_madd_sites(product, tmp_path, sm, fuse):
         *_, sites = _wire_contract(path, sm, fmt)
         flow = (tmp_path/name/'logical.flow.mlir').read_text()
         assert flow.count('flow.dispatch') == 2
-        assert flow.count('rns.poly_madd') == (1 if policy is None else 2)
+        assert flow.count('rns.poly_madd') == (1 if name == 'legacy' else 2)
         return [(kernel, bindings) for kernel, init, _, bindings in sites if not init]
 
-    legacy = launches('legacy', None)
+    legacy = launches('legacy', {'madd': 'off'})
+    default = launches('default', None)
     contracted = launches('contracted', {'madd': 'static'})
+    assert default == contracted
     old, new = (Counter(k for k, _ in sites) for sites in (legacy, contracted))
     if fuse and mlir.has_nvptx_codegen():
         # Both component trees are already one dispatch each in the NVPTX path.

@@ -151,15 +151,14 @@ def test_resident_slice_identity_and_flow_fanout(tmp_path, sm, packed):
     def compile(mode):
         return _cuda(tmp_path, artifact, sm, mode, packed=packed, slot_bytes=736)
 
-    baseline, init, infer = compile(None)
+    baseline, init, infer = compile('off')
     legacy = (tmp_path/'cuda').read_bytes()
-    assert compile('off') == (baseline, init, infer) and (tmp_path/'cuda').read_bytes() == legacy
     assert compile('arena') == (baseline, init, infer)
     assert not infer and len(init) == (3 if packed else 8)
     copies = [bs[0] for name, bs in baseline if name == 'hefra_pt_unpack_u32']
     assert copies == [(2+i//3, 1, 256*(i%3), 224) if packed else (2+i, 1, 0, 224) for i in range(8)]
     expected = [*copies, copies[0], *reversed(copies), copies[-1]]
-    for mode in ('resident', 'auto'):
+    for mode in (None, 'resident', 'auto'):
         sites, now, loads = compile(mode)
         assert now == init and not loads
         assert [name for name, _ in sites] == [name for name, _ in baseline if name != 'hefra_pt_unpack_u32']

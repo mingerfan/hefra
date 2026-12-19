@@ -3,6 +3,7 @@ import pytest
 
 from hefra.cli import main as cli_main
 from hefra.stage2._native_fusion import (
+    DEFAULT_FUSION_POLICY,
     LEGACY_FUSION_POLICY,
     FusionPolicy,
     parse_fusion_args,
@@ -10,14 +11,22 @@ from hefra.stage2._native_fusion import (
 )
 
 
-def test_legacy_policy_defaults():
+def test_default_and_legacy_policy():
     p = resolve_fusions(None, backend='cuda', ranks=1, parameter_residency='resident')
-    assert p == LEGACY_FUSION_POLICY
-    assert p.cancel_ntt == 'off'
-    assert p.madd is None
-    assert p.pt_view == 'off'
-    assert p.effective_madd(ranks=1) is False
+    assert p == DEFAULT_FUSION_POLICY
+    assert p.cancel_ntt == 'auto'
+    assert p.madd == 'auto'
+    assert p.pt_view == 'auto'
+    assert p.effective_madd(ranks=1) is True
     assert p.effective_madd(ranks=2) is True
+
+    legacy = resolve_fusions(LEGACY_FUSION_POLICY, backend='cuda', ranks=1, parameter_residency='resident')
+    assert legacy == LEGACY_FUSION_POLICY
+    assert legacy.cancel_ntt == 'off'
+    assert legacy.madd is None
+    assert legacy.pt_view == 'off'
+    assert legacy.effective_madd(ranks=1) is False
+    assert legacy.effective_madd(ranks=2) is True
 
 
 def test_explicit_modes_and_cache_key():
