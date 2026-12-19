@@ -1,11 +1,13 @@
 """Unified Stage 2 bit-exact fusion policy, validation and CLI parsing."""
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _ALLOWED = {
     'cancel_ntt': ('off', 'auto', 'on'),
     'madd': ('off', 'auto', 'static'),
     'pt_view': ('off', 'auto', 'arena', 'resident'),
+    'ks_digits': ('off', 'auto', '2', '3', '4', 'all'),
+    'multi_mac': ('off', 'auto', '4', '8'),
 }
 
 
@@ -20,6 +22,8 @@ class FusionPolicy:
       proven-resident CUDA slots (falling back to ``pt_unpack`` for streaming,
       multi-rank, non-canonical, or black-box ``flow.buffer_call`` escapes).
 
+    Single-GPU static ``ks_digits`` (up to four) and ``multi_mac`` (four
+    or eight products) are opt-in. Numeric modes cap each dispatch width.
     Pass explicit ``'off'`` for any pass to disable it. ``madd=None`` preserves
     the legacy multi-GPU-only contraction behavior for callers that construct
     ``LEGACY_FUSION_POLICY`` directly.
@@ -28,6 +32,16 @@ class FusionPolicy:
     cancel_ntt: str = 'auto'
     madd: str | None = 'auto'
     pt_view: str = 'auto'
+    ks_digits: str = 'off'
+    multi_mac: str = 'off'
+
+    @property
+    def ks_width(self) -> int:
+        return {'off': 1, 'auto': 4, 'all': 4, '2': 2, '3': 3, '4': 4}[self.ks_digits]
+
+    @property
+    def mac_width(self) -> int:
+        return {'off': 0, 'auto': 8, '4': 4, '8': 8}[self.multi_mac]
 
     def effective_madd(self, *, ranks: int) -> bool:
         if self.madd is None:
@@ -39,6 +53,8 @@ class FusionPolicy:
             'cancel_ntt': self.cancel_ntt,
             'madd': self.madd,
             'pt_view': self.pt_view,
+            'ks_digits': self.ks_digits,
+            'multi_mac': self.multi_mac,
         }
 
     def cache_key(self) -> tuple[tuple[str, str | None], ...]:
@@ -76,29 +92,21 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
     if spec is None:
         return DEFAULT_FUSION_POLICY
     if isinstance(spec, FusionPolicy):
-        policy = spec
+        raw = spec.to_dict()
     elif isinstance(spec, Mapping):
-        raw = {}
-        for k, v in spec.items():
-            if not isinstance(k, str) or k not in _ALLOWED:
-                raise ValueError(f'unknown Stage 2 fusion pass {k!r}; expected one of {sorted(_ALLOWED)}')
-            if not isinstance(v, str) or v not in _ALLOWED[k]:
-                raise ValueError(f'invalid mode {v!r} for Stage 2 fusion {k!r}; expected one of {_ALLOWED[k]}')
-            raw[k] = v
-        policy = FusionPolicy(
-            cancel_ntt=raw.get('cancel_ntt', DEFAULT_FUSION_POLICY.cancel_ntt),
-            madd=raw.get('madd', DEFAULT_FUSION_POLICY.madd),
-            pt_view=raw.get('pt_view', DEFAULT_FUSION_POLICY.pt_view),
-        )
+        raw = dict(spec)
     elif isinstance(spec, (list, tuple)):
         raw = parse_fusion_args(spec) or {}
-        policy = FusionPolicy(
-            cancel_ntt=raw.get('cancel_ntt', DEFAULT_FUSION_POLICY.cancel_ntt),
-            madd=raw.get('madd', DEFAULT_FUSION_POLICY.madd),
-            pt_view=raw.get('pt_view', DEFAULT_FUSION_POLICY.pt_view),
-        )
     else:
         raise TypeError('stage2_fusions must be None, FusionPolicy, a mapping, or a sequence of NAME=MODE strings')
+    for k, v in raw.items():
+        if not isinstance(k, str) or k not in _ALLOWED:
+            raise ValueError(f'unknown Stage 2 fusion pass {k!r}; expected one of {sorted(_ALLOWED)}')
+        if k == 'madd' and v is None and isinstance(spec, FusionPolicy):
+            continue
+        if not isinstance(v, str) or v not in _ALLOWED[k]:
+            raise ValueError(f'invalid mode {v!r} for Stage 2 fusion {k!r}; expected one of {_ALLOWED[k]}')
+    policy = FusionPolicy(**raw)
     if policy.pt_view == 'resident':
         if backend != 'cuda':
             raise ValueError("stage2_fusions['pt_view']='resident' requires a CUDA backend")
@@ -108,4 +116,6 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
         raise ValueError(f'unsupported backend {backend!r} for pt_view')
     if ranks < 1:
         raise ValueError('ranks must be positive')
+    if backend != 'cuda' or ranks != 1:
+        policy = replace(policy, ks_digits='off', multi_mac='off')
     return policy

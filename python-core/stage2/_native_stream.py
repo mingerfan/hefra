@@ -293,6 +293,11 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 # until the initializer's final (rank, slot) map is known.
                 attrs['hefra.pt_readers'] = _integer(count, 32)
         if op.name == 'rns.key_switch_inner':
+            # Carry the resolved single-device cap on the outlined primitive.
+            # Both v2 and the G=1 rank planner consume the same HAL clone.
+            attrs.pop('hefra.ks_digits', None)
+            if reusable_slots and fusion_policy is not None and fusion_policy.ks_width > 1:
+                attrs['hefra.ks_digits'] = _integer(fusion_policy.ks_width, 32)
             # Bind before outlining: the cloned primitive sees only an entry
             # block argument, and equal EVK types can have different files.
             evk = params.parameters[external[args[-1]]]['evk']

@@ -36,6 +36,27 @@ __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_c
 _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
+def _static_fusions(policy, kernel_dir, width):
+    """An explicitly supplied, older CUDA SDK may lack optional exports."""
+    root = kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR')
+    if not root or not (policy.mac_width or policy.ks_width > 1):
+        return policy
+    from .._native.cuda_image import validate_cuda_sidecar
+    source = Path(root) / 'rns_dispatch_kernels.cu'
+    meta = validate_cuda_sidecar(source.with_suffix('.meta.json'), expected_source=source.name)
+    names = {k['entry_name'] for k in meta['kernels']}
+    # Greedy chunking needs every smaller width as a possible remainder.
+    for d in range(2, policy.ks_width+1):
+        if f'hefra_key_switch_inner_d{d}_u{8*width}' not in names:
+            policy = replace(policy, ks_digits='off' if d == 2 else str(d-1))
+            break
+    for k in (4, 8):
+        if k <= policy.mac_width and f'hefra_poly_mac{k}_u{8*width}' not in names:
+            policy = replace(policy, multi_mac='off' if k == 4 else '4')
+            break
+    return policy
+
+
 def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits):
     """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
     from ..cache import ContentStore
@@ -175,7 +196,6 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
                  parameter_residency, parameter_budget_bytes, fusion_policy=None):
-    del fusion_policy  # Hook frozen for Step 7b.3 / 7c CUDA fusion passes.
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -195,7 +215,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
     names = {i: k[0].attributes['hefra.flow_symbol'].value for i, k in enumerate(kernels)
-             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and k[0].name == 'flow.executable'}
+             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and
+             k[0].name == 'flow.executable' and 'hefra.mac_width' not in k[0].attributes}
     # Logical image slots 0/1 are reserved for static/fused kernels. Compact
     # only the images actually referenced by physical dispatches at emission.
     provider_slots, provider_images, external_indices = {}, {}, {}
@@ -370,6 +391,23 @@ def _plaintext_count(flow):
     return len(keys)
 
 
+def _slot_plaintexts(flow, params):
+    """MAC captures that may need a simultaneous set of immutable mounts.
+
+    Online encodes consume a slot earlier and produce ordinary arena values.
+    Use the same cached route as Stream, without assigning parameter ordinals.
+    """
+    blocked = set()
+    for view in _block(_host(flow)).operations:
+        op = view.operation
+        if op.name == 'rns.pt_unpack':
+            source = op.operands[0].owner
+            kind = getattr(source, 'name', None)
+            if kind == 'rns.pt_ref' or (kind == 'rns.encode_ckks' and params._constant(source)[0] == 'pt'):
+                blocked.add(op.result)
+    return blocked
+
+
 def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='canonical_u64_le',
                    encode_route='auto', num_slots=None, slot_bytes=None, param_store_dir=None,
                    include_host_summary=None, host_pipeline=None, allow_research=False,
@@ -431,6 +469,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         parameter_residency=parameter_residency if cuda else None,
         fuse_pointwise_nvptx=fuse_pointwise_nvptx if cuda else False,
     )
+    if cuda:
+        fusion_policy = _static_fusions(fusion_policy, kernel_dir, width)
     if cuda and force_single_workgroup:
         raise ValueError('force_single_workgroup is a CPU-only geometry')
     if any(x is not None and type(x) is not bool for x in (pack_slabs, async_queues)):
@@ -486,6 +526,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         materialize_passthrough(flow)
         if fusion_policy.effective_madd(ranks=len(target.devices)):
             contract_multiply_add_rns(flow, mode=fusion_policy.madd or 'auto')
+        if fusion_policy.mac_width:
+            from ._native_mac import outline_mac_trees
+            # A streaming slot can be overwritten between two unpack sites.
+            # Don't require concurrent mounts in a budgeted/streaming plan.
+            budgeted = num_slots is not None or parameter_budget_bytes is not None
+            may_stream = parameter_residency == 'streaming' or (parameter_residency == 'auto' and budgeted)
+            outline_mac_trees(flow, fusion_policy, blocked_pt=_slot_plaintexts(flow, params) if may_stream else set())
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
         # Async assigns physical slots *after* packing; logical siblings in

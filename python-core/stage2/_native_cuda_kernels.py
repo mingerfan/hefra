@@ -321,17 +321,29 @@ class _Planner:
             self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
-    def key_switch(self, digits, evk, layout, writes, qs):
+    def key_switch(self, digits, evk, layout, writes, qs, *, max_digits=1):
         # A key can be shared by many levels. Use the uploaded stride and
         # local digit positions even for a lower-level invocation.
         require(layout is not None and digits and len(writes) == 2 and
                 evk[3] == layout.size == 2*self.row*len(layout.basis)*len(layout.digits),
                 'incorrect projected EVK extent')
+        require(type(max_digits) is int and 1 <= max_digits <= 4, 'invalid KeySwitch dispatch width')
+        spans, ids = zip(*digits, strict=True)
+        local = tuple(layout.digits.index(d) for d in ids)
+        if max_digits > 1:
+            require(all(0 <= i < 65536 for i in local), 'KeySwitch local digit exceeds 16 bits')
+            # Even the first chunk must not destroy inputs of a later one.
+            require(not any(_overlap(out, src) for out in writes for src in spans),
+                    'overlapping KeySwitch input/output')
         indices, m, w = self.indices(map(layout.basis.index, qs)), self.mods(qs), self.width
-        for pos, (digit, original) in enumerate(digits):
-            self.static('key_switch_inner', (digit, evk, indices, m), writes,
-                        (self.n, len(layout.basis), layout.digits.index(original), int(pos != 0)),
-                        aligns=(w, w, 4, w, w, w), gy=len(qs))
+        for pos in range(0, len(spans), max_digits):
+            chunk = spans[pos:pos+max_digits]
+            packed = sum(i << (16*t) for t, i in enumerate(local[pos:pos+max_digits]))
+            d = len(chunk)
+            name = 'key_switch_inner' if d == 1 else f'key_switch_inner_d{d}'
+            self.static(name, (*chunk, evk, indices, m), writes,
+                        (self.n, len(layout.basis), packed, int(pos != 0)),
+                        aligns=(w,)*d + (w, 4, w, w, w), gy=len(qs))
 
     def raw(self, op, raw):
         n, bits = self.n, _info(op.result.type)['scale_bits']
@@ -415,6 +427,24 @@ class _Planner:
         args, body, result = _flow_body(op, inputs, outputs)
         env = dict(zip(args, reads, strict=True))
         out, = writes
+        if 'hefra.mac_width' in op.attributes:
+            # Recheck the outlined scalar semantics and operand order; don't
+            # substitute a kernel merely because an attribute names a width.
+            k = int(op.attributes['hefra.mac_width'])
+            acc = len(args) - 2*k
+            require(fused is None and k in (4, 8) and acc in (0, 1) and len(body) == k and
+                    all(t == outputs[0] for t in inputs), 'invalid CUDA MAC signature')
+            last = args[-1] if acc else None
+            for t, (inst, vals, v) in enumerate(body):
+                pair = args[2*t:2*t+2]
+                expected = ('rns.poly_mul', pair) if last is None else ('rns.poly_madd', (*pair, last))
+                require((inst.name, vals) == expected, 'invalid CUDA MAC chain')
+                last = v
+            require(last == result, 'invalid CUDA MAC result')
+            qs = self.basis(outputs[0])
+            c = reads[-1] if acc else reads[0]
+            self.static(f'poly_mac{k}', (*reads[:2*k], c, self.mods(qs)), (out,), (self.n, acc), gy=len(qs))
+            return
         if fused is not None:
             # NVPTX bakes in N, ordered moduli and any reindexing maps. Only
             # data pointers cross the ABI, in exported argument/result order.
@@ -542,8 +572,9 @@ class _Planner:
             if op.name == 'rns.key_switch_inner':
                 active = _info(op.operands[-1].type)['active_digits']
                 require(len(set(active)) == len(active), 'invalid projected EVK digits')
+                cap = int(op.attributes['hefra.ks_digits']) if 'hefra.ks_digits' in op.attributes else 1
                 self.key_switch(list(zip(reads[:-1], active, strict=True)), reads[-1], evk, writes,
-                                self.basis(op.results[0].type))
+                                self.basis(op.results[0].type), max_digits=cap)
             else:
                 self.primitive(op, route, reads, writes)
         require(self.group, 'empty CUDA site expansion')

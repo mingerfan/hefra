@@ -1,6 +1,6 @@
-"""Read-only Multi-MAC analysis on verified RNS SSA, before Flow/arena packing.
+"""Multi-MAC analysis and static CUDA outlining before Flow/arena packing.
 
-Step 7c.2 static CUDA ABI draft (not an emitter):
+Step 7c.2 static CUDA ABI:
 
   hefra_poly_mac{4,8}_{u32,u64}(A0,B0,...,A{k-1},B{k-1},C,M,O ; N,acc)
 
@@ -18,7 +18,7 @@ Step 7c.2 static CUDA ABI draft (not an emitter):
   residency, offsets, extents and disjointness after physical placement.
   Otherwise keep the original path. SSA input counts are not slot proofs.
 
-The records borrow MLIR handles; consume them before mutating the module.
+The analysis is read-only. Its records borrow MLIR handles.
 """
 from __future__ import annotations
 
@@ -334,3 +334,80 @@ def match_mac_trees(module, *, min_terms=2, max_width=8, require_pt_factor=False
         # Keep the caller's diagnostics JSON-friendly and independent of the plan.
         stats.update({k: dict(v) if isinstance(v, Mapping) else v for k, v in summary.items()})
     return MacPlan(trees, MappingProxyType(plans), MappingProxyType(summary))
+
+
+def _mac_entry(module, symbols, ty, width, accumulate):
+    """Outline one exact chunk as a typed Flow export with a scalar RNS body."""
+    from ._native_mlir import _integer, _op
+    from ._native_stream import _function
+    box = ir.RankedTensorType.get([], ty)
+    inputs = [box] * (2*width + accumulate)
+    with ir.InsertionPoint(module.body):
+        exe = _op('flow.executable', regions=1, sym_name=ir.StringAttr.get('hefra_mac'),
+                  sym_visibility=ir.StringAttr.get('private'), **{'hefra.mac_width': _integer(width, 32)})
+    symbol = symbols.insert(exe).value  # preserve even a user function named hefra_mac
+    with ir.InsertionPoint(ir.Block.create_at_start(exe.regions[0])):
+        _op('flow.executable_export', entry=ir.FlatSymbolRefAttr.get('entry'))
+        fn = _function('entry', inputs, [box])
+    body = ir.Block.create_at_start(fn.regions[0], inputs)
+    with ir.InsertionPoint(body):
+        factors = [_op('builtin.unrealized_conversion_cast', [v], [ty]).result for v in body.arguments]
+        acc = factors.pop() if accumulate else None
+        for i in range(0, len(factors), 2):
+            args = factors[i:i+2]
+            if acc is not None:
+                args.append(acc)
+            acc = _op(_MUL if acc is None else _MADD, args, [ty]).result
+        _op('func.return', [_op('builtin.unrealized_conversion_cast', [acc], [box]).result])
+    return ir.SymbolRefAttr.get([symbol, 'entry']), box
+
+
+def outline_mac_trees(module, policy, *, blocked_pt=frozenset()):
+    """Replace disjoint SSA trees at their sinks, before generic pointwise fusion.
+
+    Each chunk is a separate logical site. Thus even repeated PT captures
+    count once per reader group and every intermediate gets a closed arena
+    interval through its successor. No physical offsets are guessed here.
+    """
+    from ._native_mlir import _constant, _op
+    if not policy.mac_width:
+        return
+    plan = match_mac_trees(module, min_terms=4, max_width=policy.mac_width)
+    if not plan:
+        return
+    affinity = module.operation.attributes['flow.affinity']
+    placement = _affinity(module.operation)
+    local = placement['device'], tuple(placement['queues'])
+    symbols, entries = ir.SymbolTable(module.operation), {}
+    # Consumers first: replacing a producer then updates all newly outlined
+    # captures too, without consulting a stale result in the borrowed plan.
+    for tree in reversed(plan.trees):
+        if tree.affinity != local or (blocked_pt and not blocked_pt.isdisjoint(tree.inputs)):
+            continue
+        ty, acc = tree.poly_type, tree.residual
+        with tree.root_op.location, ir.InsertionPoint(tree.root_op):
+            for chunk in plan.chunks_by_tree[tree]:
+                if chunk.is_fallback:
+                    for term in chunk.terms:
+                        pair = [term.lhs, term.rhs]
+                        if policy.effective_madd(ranks=1):
+                            acc = _op(_MADD, [*pair, acc], [ty]).result
+                        else:
+                            prod = _op(_MUL, pair, [ty]).result
+                            acc = _op(_ADD, [acc, prod], [ty]).result
+                    continue
+                key = ty, chunk.width, acc is not None
+                if key not in entries:
+                    entries[key] = _mac_entry(module, symbols, *key)
+                ref, box = entries[key]
+                inputs = [v for t in chunk.terms for v in (t.lhs, t.rhs)]
+                if acc is not None:
+                    inputs.append(acc)
+                args = [_op('builtin.unrealized_conversion_cast', [v], [box]).result for v in inputs]
+                one, zero = (_constant(n, ir.IndexType.get()) for n in (1, 0))
+                call = _op('flow.dispatch', [one]*6 + [zero, *args], [box], callee=ref, affinity=affinity)
+                acc = _op('builtin.unrealized_conversion_cast', [call.result], [ty]).result
+        tree.result.replace_all_uses_with(acc)
+        for op in reversed(tree.all_ops):
+            op.erase()
+    module.operation.verify()
