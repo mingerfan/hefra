@@ -17,6 +17,8 @@ def test_default_and_legacy_policy():
     assert p.cancel_ntt == 'auto'
     assert p.madd == 'auto'
     assert p.pt_view == 'auto'
+    assert p.ks_digits == p.multi_mac == 'off'
+    assert (p.ks_width, p.mac_width) == (1, 0)
     assert p.effective_madd(ranks=1) is True
     assert p.effective_madd(ranks=2) is True
 
@@ -25,6 +27,7 @@ def test_default_and_legacy_policy():
     assert legacy.cancel_ntt == 'off'
     assert legacy.madd is None
     assert legacy.pt_view == 'off'
+    assert legacy.ks_digits == legacy.multi_mac == 'off'
     assert legacy.effective_madd(ranks=1) is False
     assert legacy.effective_madd(ranks=2) is True
 
@@ -37,10 +40,31 @@ def test_explicit_modes_and_cache_key():
     assert p == FusionPolicy(cancel_ntt='on', madd='static', pt_view='resident')
     assert p.effective_madd(ranks=1) is True
     assert p.effective_madd(ranks=4) is True
-    assert p.cache_key() == (('cancel_ntt', 'on'), ('madd', 'static'), ('pt_view', 'resident'))
+    assert p.cache_key() == (('cancel_ntt', 'on'), ('ks_digits', 'off'), ('madd', 'static'),
+                             ('multi_mac', 'off'), ('pt_view', 'resident'))
 
     p_off = resolve_fusions({'madd': 'off'}, backend='cuda', ranks=4, parameter_residency='resident')
     assert p_off.effective_madd(ranks=4) is False
+
+
+@pytest.mark.parametrize('ks,width', [('auto', 4), ('all', 4), ('2', 2), ('3', 3), ('4', 4)])
+@pytest.mark.parametrize('mac,k', [('auto', 8), ('4', 4), ('8', 8)])
+def test_static_fusions_single_cuda_only(ks, width, mac, k):
+    cli = [f'ks_digits={ks}', f'multi_mac={mac}']
+    p = FusionPolicy(ks_digits=ks, multi_mac=mac)
+    for spec in [p, cli, parse_fusion_args(cli)]:
+        assert resolve_fusions(spec, backend='cuda', ranks=1) == p
+        for backend, ranks in [('cuda', 2), ('cpu', 1)]:
+            assert resolve_fusions(spec, backend=backend, ranks=ranks) == DEFAULT_FUSION_POLICY
+    assert (p.ks_width, p.mac_width) == (width, k)
+    assert dict(p.cache_key()) == p.to_dict() != DEFAULT_FUSION_POLICY.to_dict()
+
+
+@pytest.mark.parametrize('key,mode', [('ks_digits', '8'), ('ks_digits', '1'), ('multi_mac', '2'), ('multi_mac', 'all')])
+def test_invalid_widths_rejected_even_on_fallback(key, mode):
+    for spec in [[f'{key}={mode}'], {key: mode}, FusionPolicy(**{key: mode})]:
+        with pytest.raises(ValueError, match='invalid mode'):
+            resolve_fusions(spec, backend='cuda', ranks=2)
 
 
 def test_parse_cli_args_and_rejections():

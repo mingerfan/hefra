@@ -34,6 +34,8 @@
  * always corresponds to the prime of row l. No full NTT/CRT tables in HVM.
  *
  *   poly_{add,sub,mul}(A,B,M,O ; N); poly_madd(A,B,C,M,O ; N) = A*B+C;
+ *   poly_mac{4,8}(A0,B0,...,Ak-1,Bk-1,C,M,O ; N,acc) = sum(Ai*Bi) +
+ *     (acc ? C : 0). Bind A0 again for unused C. No output aliases.
  *   poly_neg(A,M,O ; N); copy(A,M,O ; N); pt_unpack(A,M,O ; N).
  *   ct_pack(A,B[,C],M,O ; N); ct_unpack(A,M,O0,O1[,O2] ; N). The 3-part
  *     entries have suffix 3 before _u32/_u64. Layout [component][limb][j].
@@ -63,9 +65,11 @@
  *     O=Down+B (canonical B[L][N]); preserve both logical results.
  *     Xkeep[L] u32 maps destination rows to source rows; rescale_last D=1.
  *   key_switch_inner(digit,EVK,X,M,Bout,Aout ; N,full_limbs,original_digit,acc)
- *     ONE call per active digit, in order, acc=0 first, 1 thereafter (RW
- *     accumulators). EVK full canonical [original digit][full_limbs][2][N]
- *     in b,a order. X[L] u32 = full-basis indices of projected output rows.
+ *   key_switch_inner_d{2,3,4}(d0,...,d{D-1},EVK,X,M,Bout,Aout ; N,full_limbs,packed,acc)
+ *     One call per ordered chunk, acc=0 first, 1 thereafter (RW accumulators).
+ *     packed holds D little-endian 16-bit digit positions in the mounted EVK,
+ *     canonical [digit][full_limbs][2][N] in b,a order. X[L] u32 maps the
+ *     projected output rows to columns of that same EVK.
  *
  * OnlineEncode of compact real slots, ZERO extended to N/2, exact binary64
  * scale bits, single certified nearest-even rounding. UNSUFFIXED phases:
@@ -197,6 +201,10 @@ template <class T> DEVICE void embed_p(R a, R mods, R pairs, W out, u64 n, u64 d
   rw<T>(out)[k] = mont(canonical(a, k, m.q), factor, m);
 }
 
+template <class T> DEVICE T mul(T x, T y, Mod<T> m) {
+  return mont(mont(x, m.r2, m), y, m);
+}
+
 enum class Op { copy, neg, add, sub, mul, madd };
 template <class T, Op op> DEVICE void arithmetic(R a, R b, R c, R mods, W out, u64 n) {
   u32 j = coord();
@@ -210,11 +218,25 @@ template <class T, Op op> DEVICE void arithmetic(R a, R b, R c, R mods, W out, u
   case Op::add: x = add(x, y, m.q); break;
   case Op::sub: x = sub(x, y, m.q); break;
   case Op::mul: case Op::madd:
-    x = mont(mont(x, m.r2, m), y, m);
+    x = mul(x, y, m);
     if (op == Op::madd) x = add(x, canonical(c, k, m.q), m.q);
     break;
   }
   rw<T>(out)[k] = x;
+}
+template <class T, int K>
+DEVICE void poly_mac(const R *pairs, R c, R mods, W out, u64 n, bool accumulate) {
+  u32 j = coord();
+  if (j >= n) return;
+  u64 k = blockIdx.y*n+j;
+  Mod<T> m = ro<Mod<T>>(mods)[blockIdx.y];
+  T sum = accumulate ? canonical(c, k, m.q) : 0;
+  #pragma unroll
+  for (int t = 0; t < K; ++t) {
+    T prod = mul(canonical(pairs[2*t], k, m.q), canonical(pairs[2*t+1], k, m.q), m);
+    sum = add(sum, prod, m.q);
+  }
+  rw<T>(out)[k] = sum;
 }
 template <class T> DEVICE void pack_ct(R a, R b, R c, R mods, W out, u64 n) {
   u32 j = coord();
@@ -393,6 +415,26 @@ template <class T> DEVICE void key_switch(R digit, R evk, R indices, R mods, W b
   rw<T>(a)[k] = v;
 }
 
+template <class T, int D>
+DEVICE void key_switch_multi(const R *digits, R evk, R indices, R mods, W b, W a,
+                             u64 n, u64 full_limbs, u64 packed, bool accumulate) {
+  u32 j = coord(), l = blockIdx.y;
+  if (j >= n) return;
+  Mod<T> m = ro<Mod<T>>(mods)[l];
+  u64 k = l*n+j, idx = ro<u32>(indices)[l];
+  T u = accumulate ? rw<T>(b)[k] : 0, v = accumulate ? rw<T>(a)[k] : 0;
+  #pragma unroll
+  for (int t = 0; t < D; ++t) {
+    u64 orig = (packed >> (16*t)) & 0xffff;
+    u64 key = (orig*full_limbs+idx)*2*n+j;
+    T d = mont(canonical(digits[t], k, m.q), m.r2, m);
+    u = add(u, mont(d, canonical(evk, key, m.q), m), m.q);
+    v = add(v, mont(d, canonical(evk, key+n, m.q), m), m.q);
+  }
+  rw<T>(b)[k] = u;
+  rw<T>(a)[k] = v;
+}
+
 namespace fft = hefra_cert::fft;
 using fft::Complex;
 static_assert(sizeof(Complex) == 32 && alignof(Complex) <= 16, "Q112 workspace layout");
@@ -515,6 +557,12 @@ WORD_KERNEL(poly_add, (R a, R b, R m, W o, u64 n), arithmetic<T,Op::add>(a,b,nul
 WORD_KERNEL(poly_sub, (R a, R b, R m, W o, u64 n), arithmetic<T,Op::sub>(a,b,nullptr,m,o,n))
 WORD_KERNEL(poly_mul, (R a, R b, R m, W o, u64 n), arithmetic<T,Op::mul>(a,b,nullptr,m,o,n))
 WORD_KERNEL(poly_madd, (R a, R b, R c, R m, W o, u64 n), arithmetic<T,Op::madd>(a,b,c,m,o,n))
+WORD_KERNEL(poly_mac4, (R a0, R b0, R a1, R b1, R a2, R b2, R a3, R b3, R c, R m, W o, u64 n, u64 acc),
+            const R pairs[] = {a0,b0,a1,b1,a2,b2,a3,b3}; poly_mac<T,4>(pairs,c,m,o,n,acc != 0))
+WORD_KERNEL(poly_mac8, (R a0, R b0, R a1, R b1, R a2, R b2, R a3, R b3,
+                        R a4, R b4, R a5, R b5, R a6, R b6, R a7, R b7, R c, R m, W o, u64 n, u64 acc),
+            const R pairs[] = {a0,b0,a1,b1,a2,b2,a3,b3,a4,b4,a5,b5,a6,b6,a7,b7};
+            poly_mac<T,8>(pairs,c,m,o,n,acc != 0))
 WORD_KERNEL(poly_neg, (R a, R m, W o, u64 n), arithmetic<T,Op::neg>(a,nullptr,nullptr,m,o,n))
 WORD_KERNEL(copy, (R a, R m, W o, u64 n), arithmetic<T,Op::copy>(a,nullptr,nullptr,m,o,n))
 WORD_KERNEL(ct_pack, (R a, R b, R m, W o, u64 n), pack_ct<T>(a,b,nullptr,m,o,n))
@@ -546,6 +594,13 @@ WORD_KERNEL(mod_down_add, (R a, R x, R w, R m, R p, R b, W down, W o, u64 n, u64
             project<T,true,true>(a,x,w,m,p,b,down,o,n,d))
 WORD_KERNEL(key_switch_inner, (R d, R evk, R x, R m, W b, W a, u64 n, u64 full, u64 orig, u64 acc),
             key_switch<T>(d,evk,x,m,b,a,n,full,orig,acc != 0))
+
+WORD_KERNEL(key_switch_inner_d2, (R d0, R d1, R evk, R x, R m, W b, W a, u64 n, u64 full, u64 packed, u64 acc),
+            const R ds[] = {d0,d1}; key_switch_multi<T,2>(ds,evk,x,m,b,a,n,full,packed,acc != 0))
+WORD_KERNEL(key_switch_inner_d3, (R d0, R d1, R d2, R evk, R x, R m, W b, W a, u64 n, u64 full, u64 packed, u64 acc),
+            const R ds[] = {d0,d1,d2}; key_switch_multi<T,3>(ds,evk,x,m,b,a,n,full,packed,acc != 0))
+WORD_KERNEL(key_switch_inner_d4, (R d0, R d1, R d2, R d3, R evk, R x, R m, W b, W a, u64 n, u64 full, u64 packed, u64 acc),
+            const R ds[] = {d0,d1,d2,d3}; key_switch_multi<T,4>(ds,evk,x,m,b,a,n,full,packed,acc != 0))
 
 #undef DIVIDE_KERNEL
 #undef WORD_KERNEL
