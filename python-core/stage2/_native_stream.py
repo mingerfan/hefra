@@ -118,7 +118,8 @@ def _sites(src, external, materialized):
 
 
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
-              reusable_slots=False, externals=None):
+              reusable_slots=False, externals=None, fusion_policy=None):
+    del fusion_policy  # Hook frozen for Step 7b.3 (Astra-B pt_view).
     fn = _host(flow)
     src = _block(fn)
     module = ir.Module.create()

@@ -110,6 +110,32 @@ def simplify_rns(module, params):
     module.operation.verify()
 
 
+def cancel_inverse_pairs(module, *, mode='off', stats=None):
+    """Cancel bit-exact adjacent ``rns.ntt -> rns.intt`` round-trips on verified SSA.
+
+    Hook frozen for Step 7b.1 (Astra-A). ``mode='off'`` is a strict no-op.
+    """
+    del module, stats
+    if mode not in ('off', 'auto', 'on'):
+        raise ValueError(f'unsupported cancel_ntt mode: {mode!r}')
+    return 0
+
+
+def contract_multiply_add_rns(module, *, mode='auto', stats=None):
+    """Contract single-use ``rns.poly_mul + rns.poly_add -> rns.poly_madd``.
+
+    Hook frozen for Step 7b.2 (Astra-A). Delegates to the existing SSA contractor.
+    """
+    del stats
+    if mode not in ('off', 'auto', 'static'):
+        raise ValueError(f'unsupported madd mode: {mode!r}')
+    if mode == 'off':
+        return 0
+    from ._native_multigpu import contract_multiply_add
+    contract_multiply_add(module)
+    return 0
+
+
 def materialize_passthrough(module):
     """Even a pure passthrough must supply a nonempty HDS1 schedule."""
     block = _block(_host(module))

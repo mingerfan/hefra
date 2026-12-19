@@ -17,13 +17,14 @@ from . import _native_wire as wire
 from ._external_cuda import CudaKernel
 from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
+from ._native_fusion import FusionPolicy, resolve_fusions
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
 from ._native_hw import cuda_queue_count, select_target
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
-from ._native_simplify import materialize_passthrough, simplify_rns
+from ._native_simplify import cancel_inverse_pairs, contract_multiply_add_rns, materialize_passthrough, simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
 from ._sync_host import LinkedHostEntry, SyncHostFunction
@@ -173,7 +174,8 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                 parameter_residency, parameter_budget_bytes):
+                 parameter_residency, parameter_budget_bytes, fusion_policy=None):
+    del fusion_policy  # Hook frozen for Step 7b.3 / 7c CUDA fusion passes.
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -375,7 +377,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
-                   parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False):
+                   parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
+                   stage2_fusions=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
@@ -423,6 +426,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         raise ValueError('parameter_budget_bytes must be a positive integer')
     if not cuda and (parameter_residency != 'streaming' or parameter_budget_bytes is not None):
         raise ValueError('parameter residency and parameter budgets require CUDA')
+    fusion_policy = resolve_fusions(
+        stage2_fusions, backend=target.backend, ranks=len(target.devices),
+        parameter_residency=parameter_residency if cuda else None,
+        fuse_pointwise_nvptx=fuse_pointwise_nvptx if cuda else False,
+    )
     if cuda and force_single_workgroup:
         raise ValueError('force_single_workgroup is a CPU-only geometry')
     if any(x is not None and type(x) is not bool for x in (pack_slabs, async_queues)):
@@ -473,10 +481,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             from ._native_fhe import requirements
             request = requirements(artifact, target, calls, externals, flow=flow)
             params.bind_evks(evk_content_ids(request))
+        if fusion_policy.cancel_ntt != 'off':
+            cancel_inverse_pairs(flow, mode=fusion_policy.cancel_ntt)
         materialize_passthrough(flow)
-        if len(target.devices) > 1:
-            from ._native_multigpu import contract_multiply_add
-            contract_multiply_add(flow)
+        if fusion_policy.effective_madd(ranks=len(target.devices)):
+            contract_multiply_add_rns(flow, mode=fusion_policy.madd or 'auto')
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
         # Async assigns physical slots *after* packing; logical siblings in
@@ -485,7 +494,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         logical_limit = None if preplan_async or parameter_residency != 'streaming' else num_slots
         stream = to_stream(flow, ctx, width, params, logical_limit,
                            None if cuda else slot_bytes, hw=target.limits,
-                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
+                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals,
+                           fusion_policy=fusion_policy)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)
             (dump_dir / 'logical.flow.mlir').write_text(str(flow) + '\n')
@@ -499,7 +509,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                                  parameter_residency, parameter_budget_bytes)
+                                  parameter_residency, parameter_budget_bytes, fusion_policy=fusion_policy)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:
