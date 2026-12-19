@@ -1,5 +1,5 @@
-"""Exact zero propagation on verified, fully typed RNS SSA, before Flow fusion."""
-from ..mlir import inspect_type, ir, passmanager, selected_components
+"""Bit-exact simplifications on verified RNS SSA, before Flow fusion and packing."""
+from ..mlir import inspect_attr, inspect_type, ir, passmanager, selected_components
 from ..stage1._native_contracts import _basis_attr
 from ._native_mlir import _block, _host, _op
 
@@ -110,30 +110,118 @@ def simplify_rns(module, params):
     module.operation.verify()
 
 
-def cancel_inverse_pairs(module, *, mode='off', stats=None):
-    """Cancel bit-exact adjacent ``rns.ntt -> rns.intt`` round-trips on verified SSA.
+# INTT(NTT(x)) canonicalizes x. Type equality alone is not a range proof:
+# Gate 1B does not admit bare polynomial host arguments, and a cast or an
+# external producer does not establish canonical residues.
+_CANONICAL_POLYS = {
+    'rns.rescale_last', 'rns.rescale_basis', 'rns.mod_down', 'rns.mod_up', 'rns.mod_raise',
+    'rns.intt', 'rns.ct_unpack', 'rns.drop_limbs', 'rns.poly_add', 'rns.poly_sub',
+    'rns.poly_mul', 'rns.poly_madd', 'rns.poly_neg', 'rns.automorphism', 'rns.mod_reduce',
+}
+_INVALID_AFFINITY = object()
 
-    Hook frozen for Step 7b.1 (Astra-A). ``mode='off'`` is a strict no-op.
-    """
-    del module, stats
+
+def _affinity(op):
+    """Use the innermost placement, as in FlowFusePointwise::getAffinity."""
+    while op is not None:
+        plain = op.attributes.get('affinity')
+        scoped = op.attributes.get('flow.affinity')
+        if plain is not None or scoped is not None:
+            if plain is not None and scoped is not None and plain != scoped:
+                return _INVALID_AFFINITY
+            placement = inspect_attr(plain if plain is not None else scoped)
+            if not placement or placement['kind'] != 'flow.device_affinity':
+                return _INVALID_AFFINITY
+            return placement
+        op = op.parent
+    return None
+
+
+def _local_producer(value, name, consumer):
+    """Match one direct, forward SSA edge, never through a pack or a call."""
+    if not isinstance(value, ir.OpResult):
+        return None
+    op = value.owner.operation
+    if op.name != name or op.block != consumer.block or not op.is_before_in_block(consumer):
+        return None
+    # These four Gate 1B primitives have no intrinsic attributes. Never
+    # discard an unfamiliar convention, scale annotation or isolation marker.
+    if any(key not in ('affinity', 'flow.affinity') for inst in (op, consumer) for key in inst.attributes):
+        return None
+    placement = _affinity(op)
+    if placement is _INVALID_AFFINITY or placement != _affinity(consumer):
+        return None
+    return op
+
+
+def cancel_inverse_pairs(module, *, mode='off', stats=None):
+    """Bypass exact NTT -> INTT edges and erase only the last user's NTT."""
     if mode not in ('off', 'auto', 'on'):
         raise ValueError(f'unsupported cancel_ntt mode: {mode!r}')
-    return 0
+    if mode == 'off':
+        return 0
+    pairs = bypasses = 0
+    block = _block(_host(module))
+    # Snapshot only consumers. In SSA order, each subsequent INTT sees the
+    # updated source of its NTT, and no erased producer is ever revisited.
+    inverses = [v.operation for v in block.operations if v.operation.name == 'rns.intt']
+    for inv in inverses:
+        ntt = _local_producer(inv.operands[0], 'rns.ntt', inv)
+        if ntt is None:
+            continue
+        src = ntt.operands[0]
+        if (not isinstance(src, ir.OpResult) or src.owner.operation.name not in _CANONICAL_POLYS
+                or src.type != inv.result.type):
+            continue
+        coeff, transformed = inspect_type(src.type), inspect_type(ntt.result.type)
+        if (coeff['kind'] != 'rns.poly' or coeff['domain'] != 'coeff'
+                or transformed != dict(coeff, domain='ntt')):
+            continue
+        inv.result.replace_all_uses_with(src)
+        inv.erase()
+        if any(ntt.result.uses):
+            bypasses += 1
+        else:
+            ntt.erase()
+            pairs += 1
+    module.operation.verify()
+    erased = pairs + bypasses
+    if stats is not None:
+        stats.update(pairs_deleted=pairs, bypasses_deleted=bypasses, intts_erased=erased, ntts_erased=pairs)
+    return erased
 
 
 def contract_multiply_add_rns(module, *, mode='auto', stats=None):
-    """Contract single-use ``rns.poly_mul + rns.poly_add -> rns.poly_madd``.
-
-    Hook frozen for Step 7b.2 (Astra-A). Delegates to the existing SSA contractor.
-    """
-    del stats
+    """Form exact modular MADD at the consumer, before packing SSA lifetimes."""
     if mode not in ('off', 'auto', 'static'):
         raise ValueError(f'unsupported madd mode: {mode!r}')
     if mode == 'off':
         return 0
-    from ._native_multigpu import contract_multiply_add
-    contract_multiply_add(module)
-    return 0
+    contracted = 0
+    block = _block(_host(module))
+    adds = [v.operation for v in block.operations if v.operation.name == 'rns.poly_add']
+    for add in adds:
+        a, b = add.operands
+        for x, y in ((a, b), (b, a)):
+            mul = _local_producer(x, 'rns.poly_mul', add)
+            if mul is None or len(list(x.uses)) != 1:
+                continue
+            # On verified SSA, both factors dominate the earlier same-block
+            # mul, hence the add. Delay their last read, not the addend's def.
+            u, v = mul.operands
+            if not (u.type == v.type == x.type == y.type == add.result.type):
+                continue
+            with add.location, ir.InsertionPoint(add):
+                madd = _op('rns.poly_madd', [u, v, y], [add.result.type], **dict(add.attributes))
+            add.result.replace_all_uses_with(madd.result)
+            add.erase()
+            mul.erase()
+            contracted += 1
+            break  # mul + mul keeps the other product as the addend.
+    module.operation.verify()
+    if stats is not None:
+        stats['contracted'] = contracted
+    return contracted
 
 
 def materialize_passthrough(module):
