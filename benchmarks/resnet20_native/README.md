@@ -1,5 +1,13 @@
 # Q43/32-bit ResNet-20
 
+## B4.6.7 Phase 3 — Stage 2 Bit-Exact 静态核融合全开 + Track S3 编译加速
+
+[整网 Phase 3 实测](b467-phase3-results.md) · [机器可读记录](b467-phase3-results.json) · [单站 Q43 Phase 3 演进](../ckks_bootstrap/q43-phase3-results.md)。基于 `main@e8bf194`，在 D3 上默认开启 7b（`cancel_ntt`、`madd`、`pt_view`）、7c（`ks_digits`、`multi_mac`）与 7d.2（`ntt_mod_down`、`ntt_rescale`）全部单卡静态 CUDA bit-exact 融合，并启用 Wave-1 Track S3（有界 MLIR 类型/属性缓存 + 普通模板明文去重）：
+
+- **稳态 exec（18 样本合并中位数）**：A800 `5.253 → 4.456 → 3.308 s`（较 Phase 2 D3 −25.76% / 1.347×，较初始 A −37.02% / 1.588×）；V100 `7.382 → 7.033 → 4.520 s`（较 Phase 2 D3 −35.74% / 1.556×，较初始 A −38.77% / 1.633×）；
+- **推理 kernel 数**：`175,758 → 109,425`（−37.74%，`pt_unpack = 0`），Runtime 预留显存 `14.772 → 14.749 GiB`（−23.25 MiB）；
+- **Stage 1 编译耗时（Track S3）**：`1550.299 → 723.540 s`（2.143×），Stage 1 根摘要与全部 6 组输出密文均 100% 逐余数一致。
+
 ## B4.6.6 Step 6g — 18 站共享 C2S 三层 Double Hoisting
 
 [双站与整网实测](b466-6g-c2s-results.md) · [原始逐次记录和 CUPTI 汇总](b466-6g-c2s-results.json)。**仅在大内存编译机执行大环步骤**。沿用下节流程，先 `ulimit -Sn 65536`（整网 CPU 计划有 8053 个挂载），使用新工作目录，将 `full stage1` 换为 `full stage1 --d3`，两个 CUDA 目标都省略 `--parameter-budget-bytes`（D3 默认 16 GiB，A 仍为 12 GiB）。无需在后续步骤重复指定 D3。`full audit` 重放 Region 提案、KS 绑定和 18 站模板，分别记录静态 PT 引用与动态使用。D3 汇总要求两卡各一次独立 CUPTI 和显存探针，`boot_parts` 的 EvalMod 含末端恢复。先保留所有密文与 CPU Golden，直到 `summarize_full` 完整对拍结束。
