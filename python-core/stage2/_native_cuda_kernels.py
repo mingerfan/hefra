@@ -25,7 +25,7 @@ alignment per pointer), constants (u64 slots appended after all pointers).
 No launch requires an in-place pair. Deduplicate HCK1 metadata by image/name,
 not by logical ordinal. Neither geometry nor constants nor span lengths are executable IDs.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 import re
 
@@ -59,6 +59,7 @@ class Launch:
     access: tuple
     aligns: tuple
     constants: tuple
+    pt_readers: int = 0  # conditional unpack: logical reader groups, never part of HDS/HCK
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,6 +400,8 @@ class _Planner:
                         (self.n,), gy=len(qs))
         elif name == 'rns.pt_unpack':
             self.static('pt_unpack', (*reads, self.mods(qs)), writes, (self.n,), gy=len(qs))
+            if 'hefra.pt_readers' in op.attributes:
+                self.group[-1] = replace(self.group[-1], pt_readers=int(op.attributes['hefra.pt_readers']))
         elif name == 'rns.ct_pack':
             for i, val in enumerate(reads):
                 self.copy(val, _sub(out, i*val[3], val[3]), qs)

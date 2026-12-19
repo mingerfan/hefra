@@ -117,11 +117,71 @@ def _sites(src, external, materialized):
         yield op
 
 
+def _pt_readers(src, out, ctx, width):
+    """Count distinct whole-polynomial RO sites, following Flow boxing only.
+
+    No uses is NOT a proof: _sites creates copies with implicit buffer_call
+    readers. A host/public/unknown use anywhere rejects the entire alias.
+    """
+    pt, poly = _info(src.type), _info(out.type)
+    if not (pt['kind'] == 'rns.pt' and poly['kind'] == 'rns.poly' and
+            pt['ctx'] == poly['ctx'] and pt['basis'] == poly['basis'] and
+            pt['domain'] == poly['domain'] == 'ntt' and
+            _size(src, ctx, width) == _size(out, ctx, width) == width * ctx.N * len(pt['basis'])):
+        return 0
+    pending, readers = [out], set()
+    while pending:
+        for use in pending.pop().uses:
+            user = use.owner.operation
+            if user.name == 'builtin.unrealized_conversion_cast':
+                pending.append(user.result)
+            elif user.name in ('rns.poly_add', 'rns.poly_sub', 'rns.poly_neg', 'rns.poly_mul', 'rns.poly_madd',
+                               'rns.automorphism', 'rns.drop_limbs', 'rns.intt', 'rns.ct_pack', 'flow.dispatch'):
+                readers.add(user)
+            else:
+                return 0
+    return len(readers)
+
+
+def _canonical_pt(src, params, index):
+    """Prove the logical item canonical *before* it can become part of a raw slab."""
+    rec = params.parameters[index]
+    pt = _info(src.type)
+    ctx, width = params.ctx, params.word_bytes
+    desc = rec['descriptor']
+    catalog = ctx.working_prime_universe + ctx.ordered_P
+    if not (rec['scope'] == 'pt' and rec['byte_length'] == _size(src, ctx, width) and
+            desc.get('context_id') == ctx.context_id and desc.get('residue_format') == f'canonical_u{8*width}_le' and
+            desc.get('scale_bits') == f"{pt['scale_bits']:016x}" and
+            desc.get('ordered_prime_ids') == [catalog.index(q) for q in pt['basis']]):
+        return False
+    if src.owner.name == 'rns.encode_ckks':
+        return True  # ParamPlanner's offline encoder produces canonical residues.
+    if src.owner.name != 'rns.pt_ref':
+        return False
+    # Gate 1B checks the type and size, not arbitrary same-width PT words.
+    # Only narrowing and staged QP sources already checked every residue.
+    if src.owner.attributes['pt_id'].value in params._qp:
+        return True
+    if int(src.owner.attributes['byte_len']) != rec['byte_length']:
+        return width == 4 and int(src.owner.attributes['byte_len']) == 2 * rec['byte_length']
+    import numpy as np
+    from ._native_params import _verified_bytes
+    data = _verified_bytes(rec, params._sources[index])
+    rows = np.frombuffer(data, dtype=f'<u{width}').reshape(len(pt['basis']), ctx.N)
+    return all(int(row.max()) < q for row, q in zip(rows, pt['basis'], strict=True))
+
+
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
               reusable_slots=False, externals=None, fusion_policy=None):
-    del fusion_policy  # Hook frozen for Step 7b.3 (Astra-B pt_view).
+    pt_view = fusion_policy.pt_view if fusion_policy is not None else 'off'
     fn = _host(flow)
     src = _block(fn)
+    # 'resident' excludes streaming at policy validation. With only one
+    # possible mount even budgeted auto must dedicate it or reject the plan.
+    # This proof also works before v2 (single-queue) and cyclic rank binding.
+    sole_mount = reusable_slots and pt_view == 'resident' and sum(
+        v.operation.name in ('rns.pt_ref', 'rns.evk_ref', 'rns.encode_ckks') for v in src.operations) == 1
     module = ir.Module.create()
     module.operation.attributes['rns.crypto_context'] = flow.operation.attributes['rns.crypto_context']
     fmt = 1 if width == 4 else 2
@@ -212,6 +272,26 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             raise ValueError(f'unsupported CPU instruction {op.name}')
         ins, outs = _types(args), _types(outputs)
         attrs = _attrs(impl)
+        if op.name == 'rns.pt_unpack' and pt_view != 'off' and params.word_bytes == width:
+            source = aliases.get(args[0], args[0])
+            count = _pt_readers(source, op.result, ctx, width)
+            if count and source in starts and getattr(source.owner, 'name', None) == 'rns.encode_ckks':
+                # Only coeff/raw reach the arena. Keep the consumer's poly
+                # signature, but extend the encoder's interval at EVERY use.
+                aliases[op.result] = source
+                continue
+            if (count and reusable_slots and pt_view in ('resident', 'auto') and source in external
+                    and _canonical_pt(source, params, external[source])):
+                if sole_mount:
+                    # Each real consumer now registers its own logical RO
+                    # operand; parameter_uses/bind_parameters project it.
+                    aliases[op.result] = source
+                    continue
+                # Neither logical_limit nor 'resident' alone proves permanence:
+                # async streaming also plans unlimited logical slots, and
+                # auto residency may evict. Keep a real scheduled fallback
+                # until the initializer's final (rank, slot) map is known.
+                attrs['hefra.pt_readers'] = _integer(count, 32)
         if op.name == 'rns.key_switch_inner':
             # Bind before outlining: the cloned primitive sees only an entry
             # block argument, and equal EVK types can have different files.
