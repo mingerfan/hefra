@@ -118,7 +118,7 @@ def _sites(src, external, materialized):
 
 
 def _pt_readers(src, out, ctx, width):
-    """Count distinct whole-polynomial RO sites, following Flow boxing only.
+    """Count distinct logical whole-polynomial RO sites, following Flow boxing only.
 
     No uses is NOT a proof: _sites creates copies with implicit buffer_call
     readers. A host/public/unknown use anywhere rejects the entire alias.
@@ -222,7 +222,9 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 external[op.result] = index
                 continue
         elif op.name == 'flow.dispatch':
-            # Flow's logical dispatch is specialized to the selected CPU below.
+            # Typed composites (MAC and NTT-CRT) capture whole SSA values here,
+            # before slot scheduling and closed-interval arena placement. Only
+            # the physical CUDA planner may split a capture into row slices.
             read_launch_geometry(args[:7])
             require(op.attributes['affinity'] == affinity, 'nonlocal CPU dispatch')
             symbol, entry = op.attributes['callee'].value
@@ -308,6 +310,12 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         key = (impl.name, ins, outs, tuple(sorted(attrs.items())), route)
         if key not in entries:
             i = len(entries)
+            if impl.name == 'flow.executable' and 'hefra.ntt_crt' in attrs:
+                # Verify the actual call types before they become byte spans.
+                # Equal lengths alone cannot distinguish two ordered bases.
+                fn_type = ir.SymbolTable(impl)['entry'].attributes['function_type'].value
+                require(reusable_slots and fn_type == ir.FunctionType.get(ins, outs),
+                        'invalid NTT-CRT dispatch placement or capture types')
             if op.name == 'flow.extern_kernel':
                 # A flat ref names a linked image export, not a generated MLIR function.
                 geometry, ref, work = entry.geometry, ir.FlatSymbolRefAttr.get(op.attributes['manifest_ref'].value), 0

@@ -60,6 +60,7 @@ class Launch:
     aligns: tuple
     constants: tuple
     pt_readers: int = 0  # conditional unpack: logical reader groups, never part of HDS/HCK
+    first_read_parent: tuple | None = None  # whole arena capture for a sliced RO port 0; planning only
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +322,44 @@ class _Planner:
             self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
+    def ntt_crt(self, site, reads, out):
+        """One logical read of A, split only after closed arena and slot placement."""
+        qs = tuple(self.catalog[i] for i in site.dst_basis)
+        radices = tuple(self.catalog[i] for i in site.removed_basis)
+        b, d = len(qs), len(radices)
+        a, *z = reads
+        keep = _sub(a, 0, b*self.row)
+        suffix = _sub(a, b*self.row, d*self.row)
+        m, pairs = self.mods(qs), self.pairs(qs, radices)
+        mark = self.scratch.end
+        # D>1: U and C alternate with W. Reserve max(B,D) rows below W
+        # so projection can overwrite dead U, never the live digits/sign.
+        # D=1: U is still live at center, so put it above C instead.
+        lower = self.scratch.alloc(max(b, d)*self.row, self.fmt)
+        c = _sub(lower, 0, b*self.row)
+        u = self.scratch.alloc(self.row, self.fmt) if d == 1 else _sub(lower, 0, d*self.row)
+        live = self.scratch.end
+        first = len(self.group)
+        self.ntt(suffix, u, radices, inverse=True)
+        self.scratch.end = live  # any inverse tile is dead
+        if d == 1:
+            self.static('ntt_crt_center', (u, m), (c,), (self.n, radices[0]), gy=b)
+        else:
+            self.crt_rows('rns.mod_up', u, tuple(range(d)), radices, qs, c)
+        # Only C survives. Two-pass transforms ping-pong C -> tile -> R;
+        # for a single pass R must instead live alongside C.
+        self.scratch.end = c[2] + c[3]
+        r = c if self.n > (1 << _NTT_ROW_BITS) else self.scratch.alloc(c[3], self.fmt)
+        self.ntt(c, r, qs, inverse=False)
+        self.static('ntt_crt_correct_add' if z else 'ntt_crt_correct', (keep, r, m, pairs, *z),
+                    (out,), (self.n, d), gy=b)
+        if a[0] == 0:
+            # A conditional resident PT copy must forward BOTH slices and
+            # retire exactly one logical reader, not two independent views.
+            for i in (first, -1):
+                self.group[i] = replace(self.group[i], first_read_parent=a)
+        self.scratch.end = mark
+
     def key_switch(self, digits, evk, layout, writes, qs, *, max_digits=1):
         # A key can be shared by many levels. Use the uploaded stride and
         # local digit positions even for a lower-level invocation.
@@ -424,6 +463,12 @@ class _Planner:
             raise ValueError(f'unsupported single-device CUDA instruction {name}')
 
     def flow(self, op, inputs, outputs, reads, writes, fused):
+        if 'hefra.ntt_crt' in op.attributes:
+            from ._native_ntt_crt import checked_ntt_crt_body
+            require(fused is None, 'NTT-CRT cannot use a pointwise image')
+            site = checked_ntt_crt_body(op, inputs, outputs, self.ctx)
+            self.ntt_crt(site, reads, writes[0])
+            return
         args, body, result = _flow_body(op, inputs, outputs)
         env = dict(zip(args, reads, strict=True))
         out, = writes

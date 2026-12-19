@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 
 from . import _hds
-from ._native_cuda_kernels import _PERSISTENT, _overlap
+from ._native_cuda_kernels import _PERSISTENT, _overlap, _sub
 from ._native_math import require
 from ._native_wire import slot_size
 from ._native_communication import Transfer, TransferHazards, check_links, collective
@@ -298,9 +298,16 @@ def _resident_pt_views(groups, mappings, initialized):
             _, rank, site = cmd
             bindings = None
             for j, span in enumerate(site.bindings):
-                if span not in live:
+                # Suffix INTT and prefix correction share one typed capture.
+                # Use its exact parent, never infer identity by containment.
+                parent = site.first_read_parent if j == 0 and site.first_read_parent is not None else span
+                if parent not in live:
                     continue
-                src, p, _ = live[span]
+                src, p, _ = live[parent]
+                if parent != span:
+                    delta = span[2] - parent[2]
+                    require(_sub(parent, delta, span[3]) == span, 'invalid sliced plaintext reader')
+                    src = _sub(src, delta, span[3])
                 slot = src[0] - 2
                 require(not site.access[j] and src[2] % site.aligns[j] == 0 and selected.get(p, slot) == slot,
                         'invalid resident plaintext reader')
@@ -308,7 +315,7 @@ def _resident_pt_views(groups, mappings, initialized):
                 if bindings is None:
                     bindings = list(site.bindings)
                 bindings[j] = src
-                readers.add(span)
+                readers.add(parent)
             if bindings is not None:
                 cmd = ('launch', rank, replace(site, bindings=tuple(bindings)))
             commands.append(cmd)

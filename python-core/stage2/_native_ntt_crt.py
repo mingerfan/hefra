@@ -1,7 +1,7 @@
-"""Read-only NTT/CRT recipes on verified RNS SSA after cancellation, before Flow.
+"""NTT/CRT recipes and typed Flow outlining on verified RNS SSA after cancellation.
 
-Step 7d.2 static CUDA ABI draft (single GPU; no emitter here)
-----------------------------------------------------------------
+Step 7d.2 static CUDA ABI (single GPU)
+-------------------------------------
 One logical site reads canonical NTT A[B+D,N] and optionally Z[B,N],
 writes one fresh canonical NTT O[B,N]. B is the ordered prefix, D the
 removed suffix (1..64). T is LE u32 or u64 (q < 2**32 or 2**60).
@@ -207,7 +207,7 @@ def _with_tail(site, segments, available, claimed, skipped):
     return replace(site, tail_add_op=add, tail_addend=other, output_val=add.result)
 
 
-def _block_sites(block, ctx, enabled, match_tail_add, skipped, tail_skipped):
+def _block_sites(block, ctx, enabled, tail_kinds, skipped, tail_skipped):
     from ._native_kernels import _catalog, _get
 
     catalogue = None
@@ -242,7 +242,7 @@ def _block_sites(block, ctx, enabled, match_tail_add, skipped, tail_skipped):
         if isinstance(site, str):
             skipped[site] += 1
             continue
-        if match_tail_add:
+        if site.kind in tail_kinds:
             site = _with_tail(site, segments, available, claimed, tail_skipped)
         # Single-use edges make the cores disjoint. Two windows may compete
         # for the same add; the first owns it, the other still emits its NTT.
@@ -259,7 +259,7 @@ def _block_sites(block, ctx, enabled, match_tail_add, skipped, tail_skipped):
 
 
 def match_ntt_crt(module, ctx, *, match_mod_down=True, match_rescale_last=True, match_tail_add=True,
-                  stats=None) -> NttCrtPlan:
+                  match_mod_down_add=True, stats=None) -> NttCrtPlan:
     """Match direct post-cancel windows, never rewriting or looking through SSA.
 
     Kind counts include their *_add subsets. Row savings and remaining INTT
@@ -268,10 +268,13 @@ def match_ntt_crt(module, ctx, *, match_mod_down=True, match_rescale_last=True, 
     standalone dialect fragments). No matching by phase or level.
     """
     enabled = {'rns.mod_down': match_mod_down, 'rns.rescale_last': match_rescale_last}
+    tails = {'rescale_last', 'mod_down'} if match_tail_add else set()
+    if not match_mod_down_add:
+        tails.discard('mod_down')  # leave a contested add available to RescaleLast
     skipped, tail_skipped = Counter(), Counter()
     sites = tuple(site for fn in module.body.operations if fn.operation.name == 'func.func'
                   for block in fn.regions[0].blocks
-                  for site in _block_sites(block, ctx, enabled, match_tail_add, skipped, tail_skipped))
+                  for site in _block_sites(block, ctx, enabled, tails, skipped, tail_skipped))
     kinds = Counter(s.kind for s in sites)
     adds = Counter(s.kind for s in sites if s.tail_add_op is not None)
     summary = dict(mod_down=kinds['mod_down'], mod_down_add=adds['mod_down'],
@@ -283,6 +286,105 @@ def match_ntt_crt(module, ctx, *, match_mod_down=True, match_rescale_last=True, 
     if stats is not None:
         stats.update({k: dict(v) if isinstance(v, Mapping) else v for k, v in summary.items()})
     return NttCrtPlan(sites, MappingProxyType(summary))
+
+
+def _crt_entry(module, symbols, site, inputs, output):
+    """Keep the original RNS semantics inside a single, typed, non-pointwise export."""
+    from ..mlir import ir
+    from ._native_mlir import _op
+    from ._native_stream import _function
+
+    with ir.InsertionPoint(module.body):
+        exe = _op('flow.executable', regions=1, sym_name=ir.StringAttr.get('hefra_ntt_crt'),
+                  sym_visibility=ir.StringAttr.get('private'), **{'hefra.ntt_crt': ir.StringAttr.get(site.kind)})
+    symbol = symbols.insert(exe).value
+    with ir.InsertionPoint(ir.Block.create_at_start(exe.regions[0])):
+        _op('flow.executable_export', entry=ir.FlatSymbolRefAttr.get('entry'))
+        fn = _function('entry', inputs, [output])
+    body = ir.Block.create_at_start(fn.regions[0], inputs)
+    with ir.InsertionPoint(body):
+        value, *tail = [_op('builtin.unrealized_conversion_cast', [arg], [arg.type.element_type]).result
+                        for arg in body.arguments]
+        for op in site.all_ops:
+            args = [value, *tail] if op.name == 'rns.poly_add' else [value]
+            value = _op(op.name, args, [op.result.type]).result
+        _op('func.return', [_op('builtin.unrealized_conversion_cast', [value], [output]).result])
+    return ir.SymbolRefAttr.get([symbol, 'entry'])
+
+
+def checked_ntt_crt_body(exe, inputs, outputs, ctx):
+    """Recover the recipe from the cloned export, not its name or marker alone."""
+    from ._native_kernels import _unbox
+    from ._native_mlir import _block
+
+    export, fn = (v.operation for v in _block(exe).operations)
+    require(export.name == 'flow.executable_export' and fn.name == 'func.func' and
+            export.attributes['entry'].value == fn.attributes['sym_name'].value == 'entry',
+            'invalid NTT-CRT export')
+    block = _block(fn)
+    kind = exe.attributes['hefra.ntt_crt'].value
+    require(kind in ('mod_down', 'rescale_last') and 'hefra.mac_width' not in exe.attributes,
+            'invalid NTT-CRT kind')
+    # Re-prove prefix, catalogue, _crt_indices and the exclusive chain, then
+    # require exactly one unbox per ordered input and one boxed return.
+    sites = tuple(_block_sites(block, ctx, {'rns.'+kind: True}, {kind}, Counter(), Counter()))
+    require(len(sites) == 1, 'expected one NTT-CRT chain matching the export kind and catalogue')
+    site, = sites
+    captures = (site.input_val,) if site.tail_addend is None else (site.input_val, site.tail_addend)
+    ops = tuple(v.operation for v in block.operations)
+    casts, box, ret = ops[:len(captures)], ops[-2], ops[-1]
+    cast = 'builtin.unrealized_conversion_cast'
+    require(ops[len(captures):-2] == site.all_ops and tuple(v.type for v in block.arguments) == tuple(inputs)
+            and all(op.name == cast and tuple(op.operands) == (arg,) and op.result == value
+                    and value.type == _unbox(arg.type)
+                    for op, arg, value in zip(casts, block.arguments, captures, strict=True))
+            and box.name == cast and tuple(box.operands) == (site.output_val,)
+            and site.output_val.type == _unbox(box.result.type) and tuple(outputs) == (box.result.type,)
+            and ret.name == 'func.return' and tuple(ret.operands) == (box.result,), 'invalid NTT-CRT body')
+    return site
+
+
+def outline_ntt_crt(module, ctx, policy):
+    """Reserve windows before MAC/pointwise fusion and before computing any lifetimes."""
+    from ..mlir import ir
+    from ._native_mlir import _constant, _op
+    from ._native_simplify import _INVALID_AFFINITY, _affinity
+
+    placement = _affinity(module.operation)
+    if (not policy.ntt_crt or placement is _INVALID_AFFINITY or not placement
+            or 'flow.affinity' not in module.operation.attributes):
+        return
+    plan = match_ntt_crt(module, ctx, match_mod_down=policy.ntt_mod_down != 'off',
+                         match_rescale_last=policy.ntt_rescale != 'off',
+                         match_mod_down_add=policy.ntt_mod_down in ('auto', 'add'))
+    if not plan:
+        return
+    affinity = module.operation.attributes['flow.affinity']
+    local = placement['device'], tuple(placement['queues'])
+    symbols, entries = ir.SymbolTable(module.operation), {}
+    # Consumers first: replacing an earlier producer updates already outlined
+    # captures (including late addends), never a stale borrowed result.
+    for site in reversed(plan.sites):
+        if site.affinity != local:
+            continue
+        captures = [site.input_val]
+        if site.tail_addend is not None:
+            captures.append(site.tail_addend)
+        inputs = tuple(ir.RankedTensorType.get([], v.type) for v in captures)
+        output = ir.RankedTensorType.get([], site.output_val.type)
+        key = site.kind, inputs, output
+        with site.insert_anchor.location, ir.InsertionPoint(site.insert_anchor):
+            if key not in entries:
+                entries[key] = _crt_entry(module, symbols, site, inputs, output)
+            args = [_op('builtin.unrealized_conversion_cast', [v], [ty]).result
+                    for v, ty in zip(captures, inputs, strict=True)]
+            one, zero = (_constant(n, ir.IndexType.get()) for n in (1, 0))
+            call = _op('flow.dispatch', [one]*6 + [zero, *args], [output], callee=entries[key], affinity=affinity)
+            result = _op('builtin.unrealized_conversion_cast', [call.result], [site.output_val.type]).result
+        site.output_val.replace_all_uses_with(result)
+        for op in reversed(site.all_ops):
+            op.erase()
+    module.operation.verify()
 
 
 def _intt(row, q):

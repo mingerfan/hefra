@@ -104,6 +104,21 @@ def _embed_suffix(context, src, dst):
     return special
 
 
+def check_ntt_crt_dispatch(entry, context, access):
+    """A typed Flow group has no coefficient primitive's trailing scratch port.
+
+    Only the physical CUDA planner owns its transient workspace. The logical
+    grid still tiles the B output rows like any other whole-poly Flow export.
+    """
+    exe, inputs, outputs, work, geometry = entry
+    require(exe.name == 'flow.executable' and len(inputs) in (1, 2) and len(outputs) == 1
+            and (len(inputs) == 1 or inputs[1] == outputs[0]) and tuple(access) == (0,)*len(inputs)+(1,)
+            and not work and not scratch_count(exe, context), 'invalid logical NTT-CRT signature')
+    rows = len(_info(outputs[0])['basis'])
+    require(geometry == geometry_for_tile(exe.name, degree(context), rows, geometry.tile_n, 0),
+            'invalid logical NTT-CRT geometry')
+
+
 def scratch_count(op, context):
     return len(_crt_indices(op, context)) if op.name in CRT else 0
 

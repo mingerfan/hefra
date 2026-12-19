@@ -8,6 +8,8 @@ _ALLOWED = {
     'pt_view': ('off', 'auto', 'arena', 'resident'),
     'ks_digits': ('off', 'auto', '2', '3', '4', 'all'),
     'multi_mac': ('off', 'auto', '4', '8'),
+    'ntt_mod_down': ('off', 'auto', 'plain', 'add'),
+    'ntt_rescale': ('off', 'auto', 'last'),
 }
 
 
@@ -24,6 +26,9 @@ class FusionPolicy:
 
     Single-GPU static ``ks_digits`` (up to four) and ``multi_mac`` (four
     or eight products) are opt-in. Numeric modes cap each dispatch width.
+    ``ntt_mod_down`` and ``ntt_rescale`` opt into suffix-only inverse NTTs
+    for ModDown and isolated RescaleLast. A legal trailing add is included
+    except for ModDown in ``'plain'`` mode.
     Pass explicit ``'off'`` for any pass to disable it. ``madd=None`` preserves
     the legacy multi-GPU-only contraction behavior for callers that construct
     ``LEGACY_FUSION_POLICY`` directly.
@@ -34,6 +39,12 @@ class FusionPolicy:
     pt_view: str = 'auto'
     ks_digits: str = 'off'
     multi_mac: str = 'off'
+    ntt_mod_down: str = 'off'
+    ntt_rescale: str = 'off'
+
+    @property
+    def ntt_crt(self) -> bool:
+        return self.ntt_mod_down != 'off' or self.ntt_rescale != 'off'
 
     @property
     def ks_width(self) -> int:
@@ -55,6 +66,8 @@ class FusionPolicy:
             'pt_view': self.pt_view,
             'ks_digits': self.ks_digits,
             'multi_mac': self.multi_mac,
+            'ntt_mod_down': self.ntt_mod_down,
+            'ntt_rescale': self.ntt_rescale,
         }
 
     def cache_key(self) -> tuple[tuple[str, str | None], ...]:
@@ -117,5 +130,5 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
     if ranks < 1:
         raise ValueError('ranks must be positive')
     if backend != 'cuda' or ranks != 1:
-        policy = replace(policy, ks_digits='off', multi_mac='off')
+        policy = replace(policy, ks_digits='off', multi_mac='off', ntt_mod_down='off', ntt_rescale='off')
     return policy

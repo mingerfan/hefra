@@ -64,6 +64,11 @@
  *   mod_down_add(A,Xkeep,W,M,P,B,Down,O ; N,D)  write Down=mod_down and
  *     O=Down+B (canonical B[L][N]); preserve both logical results.
  *     Xkeep[L] u32 maps destination rows to source rows; rescale_last D=1.
+ *   ntt_crt_center(U,M,C ; N,p)       D=1: project centered U[1][N] mod p
+ *     onto M[L] as C[L][N]. For D>1 use garner and mod_up instead.
+ *   ntt_crt_correct(K,R,M,P,O ; N,D)  K,R,O are NTT polynomials [L][N].
+ *   ntt_crt_correct_add(K,R,M,P,Z,O ; N,D)  additionally add NTT Z[L][N].
+ *     R=NTT(C); divide K-R by each radix via P[L][D]. Only O is written.
  *   key_switch_inner(digit,EVK,X,M,Bout,Aout ; N,full_limbs,original_digit,acc)
  *   key_switch_inner_d{2,3,4}(d0,...,d{D-1},EVK,X,M,Bout,Aout ; N,full_limbs,packed,acc)
  *     One call per ordered chunk, acc=0 first, 1 thereafter (RW accumulators).
@@ -402,6 +407,31 @@ DEVICE void project(R a, R keep, R work, R mods, R pairs, R b, W down, W out, u6
   rw<T>(out)[k] = x;
 }
 
+template <class T> DEVICE void ntt_crt_center(R u, R mods, W out, u64 n, T p) {
+  u32 j = coord(), l = blockIdx.y;
+  if (j >= n) return;
+  T d = canonical(u, j, p), q = ro<Mod<T>>(mods)[l].q;
+  // The half digit itself is positive. Reduce the magnitude before negating:
+  // p can exceed q, including by more than a factor of two.
+  bool neg = d > (p >> 1);
+  T mag = neg ? p - d : d;
+  T r = mag >= q ? mag % q : mag;
+  rw<T>(out)[l*n+j] = neg && r ? q - r : r;
+}
+
+template <class T, bool plus>
+DEVICE void ntt_crt_correct(R keep, R correction, R mods, R pairs, R z, W out, u64 n, u64 count) {
+  u32 j = coord(), l = blockIdx.y;
+  if (j >= n) return;
+  u64 k = l*n+j;
+  Mod<T> m = ro<Mod<T>>(mods)[l];
+  const Pair<T> *p = ro<Pair<T>>(pairs) + l*count;
+  T x = sub(canonical(keep, k, m.q), canonical(correction, k, m.q), m.q);
+  for (u64 i = 0; i < count; ++i) x = mont(x, p[i].inverse, m);
+  if (plus) x = add(x, canonical(z, k, m.q), m.q);
+  rw<T>(out)[k] = x;
+}
+
 template <class T> DEVICE void key_switch(R digit, R evk, R indices, R mods, W b, W a,
                                            u64 n, u64 full_limbs, u64 orig, bool accumulate) {
   u32 j = coord(), l = blockIdx.y;
@@ -592,6 +622,11 @@ DIVIDE_KERNEL(rescale_last)
 DIVIDE_KERNEL(rescale_basis)
 WORD_KERNEL(mod_down_add, (R a, R x, R w, R m, R p, R b, W down, W o, u64 n, u64 d),
             project<T,true,true>(a,x,w,m,p,b,down,o,n,d))
+WORD_KERNEL(ntt_crt_center, (R u, R m, W c, u64 n, u64 p), ntt_crt_center<T>(u,m,c,n,T(p)))
+WORD_KERNEL(ntt_crt_correct, (R k, R r, R m, R p, W o, u64 n, u64 d),
+            ntt_crt_correct<T,false>(k,r,m,p,nullptr,o,n,d))
+WORD_KERNEL(ntt_crt_correct_add, (R k, R r, R m, R p, R z, W o, u64 n, u64 d),
+            ntt_crt_correct<T,true>(k,r,m,p,z,o,n,d))
 WORD_KERNEL(key_switch_inner, (R d, R evk, R x, R m, W b, W a, u64 n, u64 full, u64 orig, u64 acc),
             key_switch<T>(d,evk,x,m,b,a,n,full,orig,acc != 0))
 

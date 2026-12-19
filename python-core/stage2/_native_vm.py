@@ -92,6 +92,11 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
                     impl = kernel(hal, ref, ctx, launch)
                 kernels[ordinal] = ((ref, launch), impl)
             require((ref, launch) == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
+            if not isinstance(ref, ir.FlatSymbolRefAttr):
+                entry = kernels[ordinal][1]
+                if not isinstance(entry[0], tuple) and 'hefra.ntt_crt' in entry[0].attributes:
+                    from ._native_kernels import check_ntt_crt_dispatch
+                    check_ntt_crt_dispatch(entry, ctx, a['hefra.access'])
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
                 r, off, n = spans[val]

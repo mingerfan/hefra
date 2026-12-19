@@ -39,7 +39,7 @@ _FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_
 def _static_fusions(policy, kernel_dir, width):
     """An explicitly supplied, older CUDA SDK may lack optional exports."""
     root = kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR')
-    if not root or not (policy.mac_width or policy.ks_width > 1):
+    if not root or not (policy.mac_width or policy.ks_width > 1 or policy.ntt_crt):
         return policy
     from .._native.cuda_image import validate_cuda_sidecar
     source = Path(root) / 'rns_dispatch_kernels.cu'
@@ -54,6 +54,9 @@ def _static_fusions(policy, kernel_dir, width):
         if k <= policy.mac_width and f'hefra_poly_mac{k}_u{8*width}' not in names:
             policy = replace(policy, multi_mac='off' if k == 4 else '4')
             break
+    if policy.ntt_crt and not all(f'hefra_ntt_crt_{op}_u{8*width}' in names
+                                  for op in ('center', 'correct', 'correct_add')):
+        policy = replace(policy, ntt_mod_down='off', ntt_rescale='off')
     return policy
 
 
@@ -216,7 +219,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     fused = fused and ranks == 1
     names = {i: k[0].attributes['hefra.flow_symbol'].value for i, k in enumerate(kernels)
              if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and
-             k[0].name == 'flow.executable' and 'hefra.mac_width' not in k[0].attributes}
+             k[0].name == 'flow.executable' and 'hefra.mac_width' not in k[0].attributes and
+             'hefra.ntt_crt' not in k[0].attributes}
     # Logical image slots 0/1 are reserved for static/fused kernels. Compact
     # only the images actually referenced by physical dispatches at emission.
     provider_slots, provider_images, external_indices = {}, {}, {}
@@ -526,6 +530,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         materialize_passthrough(flow)
         if fusion_policy.effective_madd(ranks=len(target.devices)):
             contract_multiply_add_rns(flow, mode=fusion_policy.madd or 'auto')
+        if cuda and len(target.devices) == 1 and fusion_policy.ntt_crt:
+            from ._native_ntt_crt import outline_ntt_crt
+            outline_ntt_crt(flow, ctx, fusion_policy)
         if fusion_policy.mac_width:
             from ._native_mac import outline_mac_trees
             # A streaming slot can be overwritten between two unpack sites.
