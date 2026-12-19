@@ -81,13 +81,17 @@ def fixture(seed):
         ideal_entries=[sim.norm(z) for name, z in ref.items() if '.boot' in name])
 
 
-def compile_graph(root):
+def compile_graph(root, *, d3=False):
     from hefra.stage1 import Profile, compile_stage1, verify_rns_artifact
     segments.register()
     ctx = segments.context()
+    options = {}
+    if d3:
+        from .c2s import TripleDouble
+        options['region_candidates'] = [TripleDouble()]
     start = perf_counter()
     a = compile_stage1(graph(), root, context=ctx, profile=Profile(E_max=1.e-8), evk_storage='compact',
-                       allow_research=True, bootstrap_passes=[segments.PASS])
+                       allow_research=True, bootstrap_passes=[segments.PASS], **options)
     compile_s = perf_counter()-start
     print('Stage 1 compiled', compile_s, a.root_digest, flush=True)
     digest = a.root_digest
@@ -96,7 +100,8 @@ def compile_graph(root):
     a = verify_rns_artifact(root, allow_research=True)
     reload_s = perf_counter()-start
     p.check(a.root_digest == digest, 'Gate 1B reload')
-    return a, dict(compile_s=compile_s, reload_s=reload_s, stage1_sha256=digest)
+    p.check(('regions' in a.manifest) == d3, 'unexpected C2S policy')
+    return a, dict(compile_s=compile_s, reload_s=reload_s, stage1_sha256=digest, **({'c2s': 'D3'} if d3 else {}))
 
 
 def _ports(block, plans, bounds):
@@ -169,6 +174,7 @@ def _ports(block, plans, bounds):
 def gate_report(manifest):
     """Gate 1A's intermediate ideal intervals aren't serialized. Reproduce them."""
     from hefra.cache import canonical_json
+    from hefra.mlir import ir
     from hefra.stage1 import (Profile, fhe_expand_and_inline, fhe_level_and_scale_plan,
                               verify_fhe_crypto_contract)
     from hefra.stage1._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
@@ -186,17 +192,64 @@ def gate_report(manifest):
     trial = BootstrapTrial(BootstrapProposal(**proposal).contract(ctx), ())
     fhe_expand_and_inline(module, ctx, raw_sources=raw)
     fhe_level_and_scale_plan(module, ctx, profile, raw_sources=raw, allow_research=True, bootstrap_profile=trial)
-    with module.context:
+    with module.context, ir.Location.unknown():
         p.check(module.operation.verify(), 'planned MLIR')
         block, = (fn.regions[0].blocks[0] for fn in module.body.operations if len(fn.regions[0].blocks))
         bindings = BootstrapBindings(tuple(trial.plans))
-        bindings = replace(bindings, input_digest=bindings.origins(block))
+        switches = None
+        kwargs = dict(raw_sources=raw, allow_research=True, input_bounds={0: model.input_bounds['x']}, warn=False)
+        if 'regions' in manifest:
+            from hefra.stage1._native_c2s_plan import implement, propose
+            from hefra.stage1._native_contracts import DEFAULT_CUSTOM_CALLS
+            from hefra.stage1._native_keyswitch_plan import plan_keyswitches
+            from .c2s import TripleDouble
+            candidate = TripleDouble()
+            bindings = propose(module, bindings, ctx, candidate)
+            bindings = replace(bindings, input_digest=bindings.origins(block))
+            switches = plan_keyswitches(module, ctx, DEFAULT_CUSTOM_CALLS, bindings, profile, allow_research=True,
+                                       implementation=manifest['keyswitch']['implementation_sha256'])
+            verify_fhe_crypto_contract(module, ctx, profile, bootstrap_profile=bindings, keyswitches=switches, **kwargs)
+            bindings, switches = implement(module, bindings, ctx, switches, candidate)
+            p.check(canonical_json(bindings.region_manifest()) == canonical_json(manifest['regions']) and
+                    canonical_json(switches.manifest()) == canonical_json(manifest['keyswitch']), 'D3 binding replay')
+        else:
+            bindings = replace(bindings, input_digest=bindings.origins(block))
         p.check(canonical_json([b.manifest() for b in bindings.plans]) == canonical_json(plans), 'template replay')
-        result = verify_fhe_crypto_contract(module, ctx, profile, raw_sources=raw, allow_research=True,
-                                            input_bounds={0: model.input_bounds['x']}, warn=False,
-                                            bootstrap_profile=bindings)
+        result = verify_fhe_crypto_contract(module, ctx, profile, bootstrap_profile=bindings, keyswitches=switches, **kwargs)
         p.check(result.conclusion == result.conditional_conclusion == 'Unknown', 'Gate 1A status')
         return _ports(block, plans, result.bounds)
+
+
+def private_pts(records, sites, d3):
+    """QP references live once in private definitions, ordinary refs once per site."""
+    unique = {r['sha256']: r['byte_len']//2 for r in records}
+    qp = [r for r in records if len(r['port']['basis']) > 43]
+    qp_ids = {r['sha256'] for r in qp}
+    p.check(Counter(len(r['port']['basis']) for r in qp) == ({54: 32, 53: 63, 52: 63} if d3 else {}) and
+            len(qp_ids) == len(qp) and len(unique) == 357, 'QP PT inventory')
+    p.check(Counter(r['sha256'] for r in records) == Counter({h: 1 if h in qp_ids else sites for h in unique}),
+            'private PT reuse')
+    return unique, sum(unique[h] for h in qp_ids)
+
+
+def _regions(a, bodies, calls):
+    from hefra.mlir import inspect_type
+    defs = a.manifest['regions']['definitions']
+    names = [d['definition_id'] for d in defs]
+    p.check(len(set(names)) == len(defs) == len(bodies) == 3 and calls == names*18, 'D3 sharing')
+    layers = []
+    for i, (d, fn) in enumerate(zip(defs, bodies, strict=True)):
+        p.check(fn.attributes['sym_visibility'].value == 'private' and fn.attributes['sym_name'].value == names[i]
+                and fn.attributes['hefra.region_id'].value == d['region_id'] == f'c2s.l{i}', 'D3 function')
+        ops = [v.operation for v in fn.regions[0].blocks[0].operations]
+        counts = Counter(op.name for op in ops)
+        basis = p.Q[:43-i]+a.context.ordered_P
+        p.check(counts['rns.pt_ref'] == (32, 63, 63)[i] and counts['rns.key_switch_inner'] == (10, 14, 14)[i]
+                and counts['rns.embed_p'] == 2 and counts['rns.ct_pack'] == 1 and not counts['func.call']
+                and all(tuple(inspect_type(op.result.type)['basis']) == basis for op in ops if op.name == 'rns.pt_ref'),
+                'D3 body')
+        layers.append(dict(definition_id=names[i], region_id=d['region_id'], ops=counts))
+    return dict(definitions=layers, calls=len(calls), qp_pt=158, static_ks=38, dynamic_ks=38*18)
 
 
 def audit(a):
@@ -209,21 +262,31 @@ def audit(a):
         p.check(tuple(port['basis']) == p.Q[:q] and port['scale_bits'] == p.bits(p.D) and
                 port['ncomp'] == 2 and port['keyset'] == 'ks0', side)
     expected, encodes, gate = gate_report(m)
-    counts, packs, pts = Counter(), [], []
+    counts, packs, pts, calls = Counter(), [], [], []
+    d3 = 'regions' in m
     with a.module.context:
         p.check(a.module.operation.verify(), 'reloaded MLIR')
-        fn, = a.module.body.operations
+        fn, *bodies = a.module.body.operations
         for view in fn.regions[0].blocks[0].operations:
             op = view.operation
             counts[op.name] += 1
-            if op.name in ('rns.ct_pack', 'rns.encode_ckks'):
+            if op.name in ('rns.ct_pack', 'func.call', 'rns.encode_ckks'):
                 t = inspect_type(op.result.type)
                 q = len(t['basis'])
                 p.check(q in p.PREFIX and tuple(t['basis']) == p.Q[:q], 'illegal working basis')
-                if op.name == 'rns.ct_pack':
-                    packs.append((q, p.bits(t['scale']), t['ncomp']))
-                else:
+                if op.name == 'rns.encode_ckks':
                     pts.append((q, p.bits(t['scale'])))
+                else:
+                    # A call contributes one state; do not append the private pack a second time.
+                    if op.name == 'func.call':
+                        calls.append(op.attributes['callee'].value)
+                    packs.append((q, p.bits(t['scale']), t['ncomp']))
+        if d3:
+            regions = _regions(a, bodies, calls)
+            for layer in regions['definitions']:
+                counts.update(layer['ops'])
+        else:
+            p.check(not bodies and not calls, 'unexpected functions in A')
     p.check(counts['rns.mod_raise'] == 36 and not counts['rns.opaque_call'], 'non-native lifts')
     p.check(packs == expected and pts == encodes, 'Gate 1B CT/PT edges differ from planned schedule')
     keys = {e['key_name']: e for e in m['evks']}
@@ -232,8 +295,9 @@ def audit(a):
         s = e['storage']
         return 2*capacity.ROW*len(s['digit_ids'])*(len(s['storage_Q'])+len(s['ordered_P']))
 
-    private = {e['sha256']: e['byte_len']//2 for e in m['pt_blobs']}
-    p.check(Counter(e['sha256'] for e in m['pt_blobs']) == Counter({k: 18 for k in private}), 'private PT reuse')
+    private, qp_bytes = private_pts(m['pt_blobs'], 18, d3)
+    p.check(counts['rns.key_switch_inner'] == len(m['evks']) == len(m['keyswitch']['sites']) and
+            len(m['evks']) + (17*38 if d3 else 0) == 2740, 'static/dynamic KS inventory')
     # Gate 1B counts CSE'd encodes, not calls. Confirm that even after
     # rounding there are no further aliases using the certified encoder.
     distinct = set()
@@ -252,13 +316,14 @@ def audit(a):
     app_bytes = capacity.ROW*sum(q for q, _, _ in distinct)
     return dict(context_id=a.context.context_id, numerical_status=m['numerical_status'],
                 conditional_status=m['conditional_status'], input_q=25, output_q=2, scale_bits=p.bits(p.D),
-                gate1a=gate, rns_counts=dict(counts), mlir_ops=counts.total()+2,
+                gate1a=gate, rns_counts=dict(counts), mlir_ops=counts.total()+2+len(bodies),
+                **(dict(regions=regions, qp_u32_bytes=qp_bytes, main_ct_states=len(packs)) if d3 else {}),
                 ct_pack_sha256=sha256(repr(packs).encode()).hexdigest(),
                 switches=dict(Counter(e['kind'] for e in m['evks'])),
                 unique_keys=dict(Counter(e['kind'] for e in keys.values())), evk_bytes=sum(map(size, keys.values())),
                 raw_count=len(m['raw_blobs']), app_encodes=len(pts), app_pt_unique=len(distinct),
                 app_u32_ntt_bytes=app_bytes, private_pt_refs=len(m['pt_blobs']),
                 private_pt_unique=len(private), private_u32_ntt_bytes=sum(private.values()),
-                pt_uses=gate['app_pt_uses']+len(m['pt_blobs']), pt_unique=len(distinct)+len(private),
+                pt_uses=gate['app_pt_uses']+18*len(private), pt_unique=len(distinct)+len(private),
                 pt_u32_bytes=gate['app_pt_u32_bytes']+18*sum(private.values()),
                 pt_unique_u32_bytes=app_bytes+sum(private.values()))

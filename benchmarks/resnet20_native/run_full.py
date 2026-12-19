@@ -125,7 +125,7 @@ def prepare(work, root, seed, samples, workers):
 
 def cpu(work, root, info, mounts):
     from hefra.hw import NativeHwQuery
-    from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
+    from hefra.stage2 import compile_stage2_cpu
     device = ['cpu', 'cpu', ['llvm-cpu'], 0, 'unprofiled', [24 << 30, 1, 1, None]]
     hw = NativeHwQuery(json.dumps([1, [device], [], [], [], [], []]))
     store = root/'cpu-params'
@@ -136,6 +136,14 @@ def cpu(work, root, info, mounts):
     report = dict(compile_s=elapsed, **vm_report(bundle))
     save(root/'cpu-plan.json', report)
     print('CPU compiled', report, flush=True)
+    return cpu_golden(root, info, mounts)
+
+
+def cpu_golden(root, info, mounts):
+    """Run an already compiled plan (also usable after raising the host's FD limit)."""
+    from hefra.stage2 import run_cpu_bundle
+    bundle, store = root/'cpu.hefra', root/'cpu-params'
+    report = load(root/'cpu-plan.json')
     x = array('I', (root/'x0.bin').read_bytes())
     p.check(sha256(x).hexdigest() == info['samples'][0]['input_sha256'], 'input digest')
     start = perf_counter()
@@ -229,20 +237,23 @@ def main():
     parser.add_argument('--samples', type=int, default=3)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--sm', type=int, choices=TARGET)
-    parser.add_argument('--parameter-budget-bytes', type=int, default=12 << 30)
+    parser.add_argument('--d3', action='store_true', help='stage1 only: use all three C2S Double Hoist regions')
+    parser.add_argument('--parameter-budget-bytes', type=int, help='defaults to 12 GiB (A) or 16 GiB (D3)')
     parser.add_argument('--plan-only', action='store_true', help='another SM publishes identical slabs for this seed')
     parser.add_argument('--pack', type=Path)
     parser.add_argument('--result', type=Path)
     args = parser.parse_args()
     if not __debug__ or args.samples < 1:
         parser.error('enable assertions and use at least one sample')
+    if args.d3 and args.step != 'stage1':
+        parser.error('--d3 is frozen at stage1; later steps read the artifact')
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     root = work/f'seed{args.seed}'
     from hefra._build.build import build_native
     build_native(extensions='benchmarks/resnet20_native')
     if args.step == 'stage1':
-        _, report = full.compile_graph(work/'model.s1')
+        _, report = full.compile_graph(work/'model.s1', d3=args.d3)
         save(work/'stage1.json', report)
     elif args.step == 'audit':
         from hefra.stage1 import verify_rns_artifact
@@ -261,8 +272,10 @@ def main():
         elif args.step == 'cuda':
             if not args.sm:
                 parser.error('cuda needs --sm')
-            save(root/f'sm{args.sm}.json', cuda(work, root, info, args.sm, args.parameter_budget_bytes,
-                                                 plan_only=args.plan_only))
+            budget = args.parameter_budget_bytes
+            if budget is None:
+                budget = (16 if load(work/'stage1.json').get('c2s') == 'D3' else 12) << 30
+            save(root/f'sm{args.sm}.json', cuda(work, root, info, args.sm, budget, plan_only=args.plan_only))
         elif args.step == 'export':
             if not args.pack:
                 parser.error('export needs --pack')

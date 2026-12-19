@@ -1,5 +1,31 @@
 # Q43/32-bit ResNet-20
 
+## B4.6.6 Step 6g — 18 站共享 C2S 三层 Double Hoisting
+
+[双站与整网实测](b466-6g-c2s-results.md) · [原始逐次记录和 CUPTI 汇总](b466-6g-c2s-results.json)。**仅在大内存编译机执行大环步骤**。沿用下节流程，先 `ulimit -Sn 65536`（整网 CPU 计划有 8053 个挂载），使用新工作目录，将 `full stage1` 换为 `full stage1 --d3`，两个 CUDA 目标都省略 `--parameter-budget-bytes`（D3 默认 16 GiB，A 仍为 12 GiB）。无需在后续步骤重复指定 D3。`full audit` 重放 Region 提案、KS 绑定和 18 站模板，分别记录静态 PT 引用与动态使用。D3 汇总要求两卡各一次独立 CUPTI 和显存探针，`boot_parts` 的 EvalMod 含末端恢复。先保留所有密文与 CPU Golden，直到 `summarize_full` 完整对拍结束。
+
+双站在同一编译机、仓库根、单独的空目录 `$twice` 运行，使用下节的 CUDA 工具链：
+
+```bash
+for c in A D3; do
+  uv run --locked python -m benchmarks.ckks_bootstrap.q43_twice_gpu "$twice" "$c"
+done
+# 在对应 GPU 的临时目录中，分别进入各 case 的 pack/；sm=70 或 80。
+python3 -ISu verify_twice.py --runtime-lib "$RT" --sm "$sm" --repeat 9 > "../$sm.json"
+# 将两个结果文件带回编译机 $twice/$c/ 后合并：
+uv run --locked python -m benchmarks.ckks_bootstrap.q43_twice_gpu "$twice" summary > "$twice/summary.json"
+```
+
+任一部署只需 1 张卡，按下节选健康 V100 或申请 `gpu9`，使用含 `EMBED_P` 和 CUPTI 的 Runtime。双站的三个输出均在 Invoke 返回后验证；整网只下载末端 Q2。报告 JSON 的 `q43_twice` 为上面的 `summary.json`，`resnet20` 为下节 `summarize_full` 产生的 `results.json`（含 `comparison_b473`）。归档 JSON 后删除所有大工件。
+
+小内存机器只核对 PT 库存和已归档的对拍、精度、计时与 CUPTI 记录，不触发原生构建：
+
+```bash
+uv run --locked --offline --with pytest python -m pytest -q tests/test_b466_6g_multisite.py -k 'not signed512'
+```
+
+在大内存编译机上，下节的 `HEFRA_TEST_NATIVE=1` 回归命令另加 `tests/test_region_c2s_signed.py tests/test_b466_6g_multisite.py`，包含双站 SIGNED512 入口漂移与定义共享测试。
+
 ## B4.7.3 — 单次 Invoke 整网
 
 [整网实测](b473-full-results.md) · [机器可读记录](b473-full-results.json)。`full.py` 把同一套 BSGS map 串成一个 Q25→Q2 函数；独立 CHW 参考不用槽布局。固定权重 seed 20，图像 seed 0/1/2，主秘密 seed 17/23。下列各步在仓库根运行，`HEFRA_NVCC`、`HEFRA_PTXAS` 与下文相同。建议预留 48 GiB 临时盘；若空间紧张，每套密钥验收后可先删除部署包、EVK 和 CPU/CUDA 参数目录，保留小型 JSON、模型 bundle 及输出密文供汇总。部署端不需要秘密，返回的仅是最终密文和性能记录。

@@ -103,7 +103,14 @@ def test_replay_full_artifact():
         subprocess.run([sys.executable, '-m', 'benchmarks.resnet20_native.run_full', 'audit', str(work)],
                        cwd=Path(__file__).resolve().parents[1], check=True, env=dict(os.environ, TMPDIR=tmp))
     result = run_full.load(work/'audit.json')
-    assert result['unique_keys'] == dict(rot=215, relin=1, cross=2, conj=1)
+    d3 = run_full.load(work/'stage1.json').get('c2s') == 'D3'
+    assert result['unique_keys'] == dict(rot=221 if d3 else 215, relin=1, cross=2, conj=1)
     assert result['gate1a']['pairs'] == 57 and max(result['gate1a']['ideal_entries']) <= 1.
     assert result['pt_uses'] == 14316 and result['pt_unique'] == 7831
-    assert result['evk_bytes'] + result['pt_unique_u32_bytes'] == 22945202176
+    if d3:
+        assert result['evk_bytes'] == 7143948288
+        assert result['private_pt_refs'] == 18*199+158
+        assert result['regions']['calls'] == 54 and result['regions']['dynamic_ks'] == 684
+        assert result['main_ct_states'] == 33372-18*348
+    else:
+        assert result['evk_bytes'] + result['pt_unique_u32_bytes'] == 22945202176
