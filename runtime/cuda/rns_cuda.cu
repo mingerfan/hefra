@@ -315,6 +315,24 @@ template <class T, bool inverse> void ntt(const HefraCudaRnsContext &c, const T 
   }
 }
 
+// base[i,j].radix is q_j * R mod q_i. Keep the ordered suffix
+// product in Montgomery form until the final canonical multiply.
+template <class T>
+__global__ void embed_p(const T *a, T *out, const Mod<T> *mods, const BaseChange<T> *base, u32 n, u32 cut) {
+  const u32 i = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  const size_t k = size_t(i) * n + j;
+  if (i >= cut) {
+    out[k] = 0;
+    return;
+  }
+  const auto *row = base + size_t(i) * gridDim.y;
+  T factor = row[cut].radix;
+  for (u32 t = cut + 1; t < gridDim.y; ++t)
+    factor = mont(factor, row[t].radix, mods[i]);
+  out[k] = mont(a[k], factor, mods[i]);
+}
+
 template <class T>
 __global__ void elementwise(HefraRnsCall call, const Mod<T> *mods, u32 n, u32 l, u32 bits) {
   u32 j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -568,6 +586,11 @@ template <class T> void dispatch(const HefraCudaRnsContext &c, HefraRnsCall call
   case HEFRA_RNS_NEG:
     pointwise();
     break;
+  case HEFRA_RNS_EMBED_P:
+    embed_p<<<dim3(blocks(c.n), c.limbs), threads, 0, s>>>(
+        a, out, c.mods.as<Mod<T>>(), c.base.as<BaseChange<T>>(), c.n, c.limbs - call.arg);
+    check(cudaGetLastError());
+    break;
   case HEFRA_RNS_RESCALE_LAST:
   case HEFRA_RNS_MOD_DOWN:
   case HEFRA_RNS_MOD_UP:
@@ -688,6 +711,10 @@ extern "C" int hefra_rns_cuda(HefraCudaRnsContext *c, const HefraRnsCall *call, 
       check(cudaSetDevice(c->device));
     require(current_context() == c->owner);
     auto s = static_cast<cudaStream_t>(stream);
+    if (s) {
+      CUcontext owner = nullptr;
+      require(cuStreamGetCtx(s, &owner) == CUDA_SUCCESS && owner == c->owner);
+    }
     try {
       require(accessible(*c, call, sizeof(*call), true) && call->abi_version == HEFRA_DISPATCH_ABI_VERSION &&
               call->struct_size >= sizeof(*call) &&

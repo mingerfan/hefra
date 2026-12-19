@@ -1,6 +1,7 @@
 #include "hefra/Dialect/RNS/RNSDialect.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -251,6 +252,35 @@ LogicalResult ModUpOp::verify() {
     return failure();
   if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
     return emitOpError("must extend B to B || P in order");
+  return success();
+}
+LogicalResult EmbedPOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  auto work = in.getBasis().getIds(), full = out.getBasis().getIds();
+  if (in.getCtx() != out.getCtx() || in.getDomain() != "ntt" ||
+      out.getDomain() != "ntt" || !isProperPrefix(work, full))
+    return emitOpError("requires same-context NTT B -> B || nonempty P");
+  // Standalone dialect fragments have only ordered IDs, like ModDown. When
+  // the module carries a catalogue, also require the actual B and full P.
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  if (!module || !module->hasAttr("rns.crypto_context"))
+    return success();
+  auto spec = module->getAttrOfType<DictionaryAttr>("rns.crypto_context");
+  auto matches = [](Attribute row, ArrayRef<int64_t> ids) {
+    auto a = dyn_cast_or_null<ArrayAttr>(row);
+    if (!a)
+      return false;
+    return llvm::equal(a, ids, [](Attribute v, int64_t id) {
+      auto i = dyn_cast<IntegerAttr>(v);
+      return i && i.getType().isSignlessInteger(64) && i.getInt() == id;
+    });
+  };
+  auto levels = spec ? spec.getAs<ArrayAttr>("basis_at_level") : ArrayAttr();
+  if (!levels ||
+      !llvm::any_of(levels,
+                    [&](Attribute row) { return matches(row, work); }) ||
+      !matches(spec.get("ordered_P"), full.drop_front(work.size())))
+    return emitOpError("expected a working basis and the ordered auxiliary P");
   return success();
 }
 LogicalResult ModRaiseOp::verify() {

@@ -905,6 +905,28 @@ template <class T> void basisChanges(const HefraRnsContext *ctx, const Basis &qs
     CHECK(hefra_rns_cpu(ctx, &call) != 0);
   }
 
+  static_assert(HEFRA_RNS_ONLINE_ENCODE == 16 && HEFRA_RNS_EMBED_P == 17);
+  call = kernel(HEFRA_RNS_EMBED_P, want.data(), out.data());
+  for (u32 drop : {1u, 2u, 3u}) {
+    call.arg = drop;
+    out.fill(T(-1));
+    CHECK(hefra_rns_cpu(ctx, &call) == 0);
+    for (size_t i = 0; i < L; ++i)
+      for (size_t j = 0; j < N; ++j) {
+        wide x = want[i * N + j];
+        for (size_t t = L - drop; t < L; ++t)
+          x = x * qs[t] % qs[i];
+        CHECK(out[i * N + j] == x);
+      }
+  }
+  for (u32 bad : {0u, u32(L), UINT32_MAX}) {
+    call.arg = bad;
+    CHECK(hefra_rns_cpu(ctx, &call) == HEFRA_STATUS_INVALID_ARGUMENT);
+  }
+  call.arg = 1;
+  call.indices = selected;
+  CHECK(hefra_rns_cpu(ctx, &call) == HEFRA_STATUS_INVALID_ARGUMENT);
+
   // Check each individual rescale and a two-prime mod_down; also verify
   // that successive single-prime tail deletions implement the same division.
   const int quotient[N] = {-7, 9, 0, -1, 4, -2, 1, 3};

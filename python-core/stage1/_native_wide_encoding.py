@@ -15,6 +15,7 @@ from ._native_data import Stage1Error, positive, require
 
 # HefraBindingFormat, HefraRnsOp and HefraStatusCode (runtime ABI v1).
 _CANONICAL_U64_LE = 2
+_COEFF_TO_NTT = 15
 _ONLINE_ENCODE = 16
 _OUT_OF_MEMORY = 2
 _UNSUPPORTED = 6
@@ -73,6 +74,7 @@ class WideEncoder:
     """
     def __init__(self, ctx):
         self._n, self._levels = ctx.N, ctx.basis_at_level
+        self._p = ctx.ordered_P
         require(type(self._n) is int and 2 <= self._n <= 65536 and not self._n & (self._n-1),
                 'invalid wide bootstrap ring degree')
         self._create, self._run, self._destroy = _bindings()
@@ -116,6 +118,19 @@ class WideEncoder:
             raise Stage1Error('invalid bootstrap plaintext basis') from exc
         require(0 < len(primes) < 2**32 and all(2 < q < 2**60 for q in primes) and primes in self._levels,
                 'expected an ordered working basis at a catalog level')
+        return self._encode(primes, scale, values)
+
+    def _encode_qp(self, scale, values):
+        """Internal only: use ONE certified signed polynomial for Q and P.
+
+        Check every NTT row independently from the returned i64 coefficients.
+        Never accept an arbitrary Q plaintext as a joint centered lift.
+        """
+        q = self._levels[-1]
+        require(self._p and prod(q) >= 1 << 64, 'insufficient QP plaintext capacity')
+        return self._encode(q + self._p, scale, values, joint=True)
+
+    def _encode(self, primes, scale, values, *, joint=False):
         scale = positive(float(scale) if isinstance(scale, (np.integer, np.floating)) else scale)
         re, im = _components(values, self._n//2)
         # ONLINE_ENCODE certifies nearest-even rounding of the exact binary64
@@ -124,7 +139,7 @@ class WideEncoder:
         # products. Only request the signed coefficients if i64 alone does
         # not already imply the Stage 1 centered-capacity check.
         modulus = prod(primes)
-        coeff = np.empty(self._n, dtype=np.int64) if modulus < 1 << 64 else None
+        coeff = np.empty(self._n, dtype=np.int64) if joint or modulus < 1 << 64 else None
         out = np.empty((len(primes), self._n), dtype=np.uint64)
         call = _Call(abi=1, size=ct.sizeof(_Call), op=_ONLINE_ENCODE, scale=scale,
                      a=re.ctypes.data, b=im.ctypes.data, out=out.ctypes.data,
@@ -140,4 +155,14 @@ class WideEncoder:
             # Widen to Python int before negation (abs(INT64_MIN) overflows).
             require(2*max(int(coeff.max()), -int(coeff.min())) < modulus,
                     'bootstrap plaintext exceeds centered capacity')
+        if joint:
+            # The first five inverse butterflies have unit-magnitude entries.
+            # A factor two covers binary64 twiddle and rounding error.
+            require(max(int(coeff.max()), -int(coeff.min())) <= 2*scale, 'QP PT coefficient bound')
+            replay = np.empty_like(out)
+            call = _Call(abi=1, size=ct.sizeof(_Call), op=_COEFF_TO_NTT,
+                         a=coeff.ctypes.data, out=replay.ctypes.data)
+            with self._lock:
+                rc = self._run(self._plan(primes), ct.byref(call))
+            require(not rc and np.array_equal(out, replay), 'not a single bounded QP PT')
         return out.tobytes()

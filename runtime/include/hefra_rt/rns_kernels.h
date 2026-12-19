@@ -13,7 +13,7 @@ typedef enum HefraRnsOp {
  HEFRA_RNS_NTT, HEFRA_RNS_INTT, HEFRA_RNS_RESCALE_LAST, HEFRA_RNS_MOD_UP,
  HEFRA_RNS_KEY_SWITCH_INNER, HEFRA_RNS_MOD_DOWN, HEFRA_RNS_AUTOMORPHISM_COEFF,
  HEFRA_RNS_AUTOMORPHISM_NTT, HEFRA_RNS_MOD_REDUCE, HEFRA_RNS_COEFF_TO_NTT,
- HEFRA_RNS_ONLINE_ENCODE
+ HEFRA_RNS_ONLINE_ENCODE, HEFRA_RNS_EMBED_P = 17
 } HefraRnsOp;
 /* Native kernel interface, not an untrusted bytecode format. Supply live
  * contiguous arrays of at least the documented lengths, naturally aligned
@@ -22,7 +22,10 @@ typedef enum HefraRnsOp {
  * Unless noted otherwise, operands are limb-major [L][N] in the context's
  * canonical u32/u64 LE format with residues in [0,q_l). Raw pointers do not
  * carry dtype or subview length: callers guarantee those and canonical values.
- * Unused operands are ignored. MADD = a*b+c.
+ * Unless noted, unused operands are ignored. MADD = a*b+c.
+ * EMBED_P: NTT basis B||P, 0<arg=|P|<L. Read a[L-arg][N], multiply
+ * each B row by product(P) modulo its prime, zero the remaining output
+ * rows. count=0; indices/b/c/out1 must be null. No scale change.
  * RESCALE_LAST: L>=2, out[L-1][N]. MOD_DOWN: 0<arg<L trailing P limbs,
  * out[L-arg][N]. MOD_UP: indices[count] selects distinct source limbs of a
  * (0<count<=L, a extends through the largest selected limb); out contains
@@ -184,6 +187,11 @@ bool valid_operands(const HefraRnsCall &s, uint32_t n, uint32_t limbs, uint32_t 
     a = (size_t(last) + 1) * n; // not necessarily the full destination basis
     break;
   }
+  case HEFRA_RNS_EMBED_P:
+    if (s.struct_size != sizeof(s) || !s.arg || s.arg >= limbs || s.count || s.indices || s.b || s.c || s.out1)
+      return false;
+    a = size_t(limbs - s.arg) * n;
+    break;
   case HEFRA_RNS_RESCALE_LAST:
   case HEFRA_RNS_MOD_DOWN: {
     const uint32_t drop = s.op == HEFRA_RNS_RESCALE_LAST ? 1 : s.arg;

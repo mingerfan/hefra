@@ -32,7 +32,7 @@ import re
 from . import _hds
 from ._external_cuda import LinkedCudaEntry
 from ._native_geometry import CRT, CRT_LIFTS
-from ._native_kernels import _catalog, _crt_indices, _evk_coordinates, _info, _unbox, _unwrap
+from ._native_kernels import _catalog, _crt_indices, _embed_suffix, _evk_coordinates, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
 from ._native_schedule import pack
 from ._native_wire import slot_size
@@ -366,6 +366,12 @@ class _Planner:
             self.simple(op, reads, out)
         elif name in ('rns.ntt', 'rns.intt'):
             self.ntt(reads[0], out, qs, name == 'rns.intt')
+        elif name == 'rns.embed_p':
+            src = self.basis(op.operands[0].type)
+            special = _embed_suffix(self.ctx, src, qs)
+            require(reads[0][3] == len(src)*self.row and out[3] == len(qs)*self.row, 'EmbedP binding extent')
+            self.static('embed_p', (*reads, self.mods(qs), self.pairs(src, special)), writes,
+                        (self.n, len(special)), gy=len(qs))
         elif name in CRT:
             self.crt(op, reads[0], out, qs)
         elif name == 'rns.encode_ckks':

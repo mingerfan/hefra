@@ -21,7 +21,10 @@ from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
-from ._native_bootstrap_strategy import BootstrapProposal, check_strategy
+from ._native_bootstrap_strategy import BootstrapProposal, C2S_BASE, check_strategy
+from ._native_c2s import control, verify_qp_store
+from ._native_c2s_verify import recover as recover_c2s
+from ._native_s2c_first import SMALL_RECIPE
 from ._native_contracts import CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
                            _nonnegative, _real_sequence, require, scale_bits)
@@ -139,8 +142,8 @@ def _check_metadata(m, *, version=1):
     status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
     if any(r['recipe_id'] in BOOTSTRAP_RECIPES for r in m['recipes']):
         bootstrap_ids = {r['recipe_id'] for r in m['recipes']} & BOOTSTRAP_RECIPES
-        wide = bool(bootstrap_ids & S2C_RECIPES)
-        if wide:
+        wide = bool(bootstrap_ids & S2C_RECIPES) and SMALL_RECIPE not in bootstrap_ids
+        if bootstrap_ids & S2C_RECIPES:
             require('bootstrap' in m and len(bootstrap_ids) == 1, 'missing S2C-first plan')
         require(ctx.security_profile == ('128-bit-ternary' if wide else 'test-only-ternary') and
                 status == conditional == 'Unknown',
@@ -164,7 +167,7 @@ def _check_inputs(names, bounds, arity):
                 'invalid input bounds')
 
 
-def _port(ty, ctx):
+def _port(ty, ctx, *, region=False):
     """Validate *every* SSA type relative to the catalog, not just the ABI."""
     if isinstance(ty, ir.RankedTensorType):
         dims, dtype = list(ty.shape), str(ty.element_type)
@@ -194,13 +197,15 @@ def _port(ty, ctx):
                  and (kind == 'rot' and g % 4 == 1 or kind == 'conj' and g == 2*ctx.N-1)),
                 'invalid EVK kind, direction or Galois element')
     elif d['kind'] in ('rns.ct', 'rns.pt'):
-        require(d['domain'] == 'ntt' and b in ctx.basis_at_level, 'invalid aggregate domain or working level')
+        qp = region and d['kind'] == 'rns.pt' and b == ctx.basis_at_level[-1]+ctx.ordered_P
+        require(d['domain'] == 'ntt' and (b in ctx.basis_at_level or qp), 'invalid aggregate domain or working level')
         d['scale_bits'] = scale_bits(d.pop('scale'))
     return d
 
 
 _NO_ATTRS = ('poly_add', 'poly_sub', 'poly_neg', 'poly_mul', 'poly_madd', 'ntt', 'intt',
-             'rescale_basis', 'rescale_last', 'mod_raise', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks')
+             'rescale_basis', 'rescale_last', 'mod_raise', 'mod_down', 'ct_pack', 'ct_unpack', 'pt_unpack', 'encode_ckks',
+             'embed_p')
 _OP_ATTRS = {k: () for k in _NO_ATTRS} | {
     'drop_limbs': ('target_basis',), 'mod_up': ('digit_idx', 'hefra.digit_width'),
     'key_switch_inner': ('active_digit_ids',),
@@ -341,13 +346,15 @@ def _s2c_boundary(ops, ports, end, first, low, prefix, ctx, prefix_gain):
     return source, segment, refs
 
 
-def _closed_half(segment, src, refs, ctx):
+def _closed_half(segment, src, refs, ctx, checked=None):
     live = {src, *refs}
     region = set(segment)
     for op in segment:
-        require(op.name not in ('rns.opaque_call', 'rns.pt_ref', 'rns.raw_ref', 'rns.encode_ckks') and
-                all(x in live for x in op.operands), 'S2C-first bypassed lift boundary')
-        if op.name == 'rns.pt_unpack':
+        local = checked is not None and op in checked.operations
+        require(op.name not in ('rns.opaque_call', 'rns.raw_ref', 'rns.encode_ckks') and
+                (op.name != 'rns.pt_ref' or local) and all(x in live for x in op.operands),
+                'S2C-first bypassed lift boundary')
+        if op.name == 'rns.pt_unpack' and not local:
             pt = op.operands[0]
             require(pt in refs, 'unexpected S2C-first plaintext')
             attrs = pt.owner.attributes
@@ -447,9 +454,9 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
                 'uncertified centered lift cannot certify accuracy')
     from ._native_sse import verify_lifts
     regions = verify_lifts(ops, ports, ctx, manifest, allow_research)
-    scopes = {}
+    scopes, checked = {}, None
     if 'bootstrap' not in manifest:  # B4.1 lifts and pre-strategy v1 artifacts
-        return scopes
+        return scopes, checked
     record = manifest['bootstrap']
     plans = record['plans']
     recipes = [r for r in manifest['recipes'] if r['recipe_id'] in BOOTSTRAP_RECIPES]
@@ -460,7 +467,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     for i, (plan, recipe) in enumerate(zip(plans, recipes, strict=True)):
         require(_fields(plan, ('site_id', 'proposal', 'context_id', 'keyset', 'target_level', 'input_scale_bits',
                                'schedule', 'key_requirements', 'strategy_sha256', 'constants_sha256',
-                               'decomposition_sha256'), ('pre_steps', 'real_projection')) and
+                               'decomposition_sha256'), ('pre_steps', 'real_projection', 'region')) and
                 plan['context_id'] == ctx.context_id and
                 _digest(plan['constants_sha256']) and _digest(plan['decomposition_sha256']) and
                 logical_id(plan['site_id']) and plan['site_id'] not in seen and
@@ -469,6 +476,13 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         p = BootstrapProposal(**plan['proposal'])
         check_strategy(p.strategy, allow_research)
         contract = p.contract(ctx)
+        if 'region' in plan:
+            require(allow_research is True and len(plans) == 1 and not manifest['custom_contracts'] and
+                    contract.real_projection and contract.profile.k == 17 and plan['keyset'] == 'ks0' and
+                    plan['input_scale_bits'] == scale_bits(2.**40) and
+                    _same(plan['region'], control(ctx, plan['site_id'])), 'invalid C2S Region control or authorization')
+        else:
+            require(p.strategy != C2S_BASE and recipe['recipe_id'] != SMALL_RECIPE, 'missing C2S Region control')
         require(('pre_steps' in plan) == contract.pre_transform, 'unexpected bootstrap pre-transform')
         require(('real_projection' in plan) == contract.real_projection and
                 plan.get('real_projection', False) is contract.real_projection, 'bootstrap projection mismatch')
@@ -520,6 +534,8 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             require(port['keyset'] == plan['keyset'], 'bootstrap changed keyset')
             return levels.index(tuple(port['basis'])), port['scale_bits'], port['ncomp']
         require(state(pack.result) == (len(levels)-1, lifted_bits, 2), 'bootstrap raised type mismatch')
+        if 'region' in plan:
+            checked = recover_c2s(ctx, ops, pack)
         end = finish
         schedule, keys = [], []
 
@@ -527,7 +543,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             if op.name == 'rns.ct_pack':
                 schedule.append(state(op.result))
             elif op.name == 'rns.key_switch_inner':
-                scopes[op] = plan['site_id']
+                scopes[op] = (plan['region']['scope'] if checked and op in checked.switches else plan['site_id'])
             elif op.name == 'rns.evk_ref':
                 key = ports[op.result]
                 require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
@@ -542,10 +558,13 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         if contract.pre_transform:
             require(end > finish and ops[end-1].name == 'rns.ct_pack', 'missing S2C-first suffix')
             suffix = ops[finish:end]
-            _closed_half(suffix, pack.result, refs, ctx)
+            _closed_half(suffix, pack.result, refs, ctx, checked)
             region = set(suffix)
             require(all(use.owner in region for use in pack.result.uses), 'S2C-first lifted ciphertext escaped')
             pairs = _rescale_pairs(suffix, ports, ctx)
+            if checked:
+                require(next(iter(pairs), None) == checked.tail and checked.operations <= region,
+                        'C2S not closed at first real rescale')
             drops = [len(ports[op.result]['basis']) for op in pairs]
             projections = [op for op in suffix if op.name == 'rns.drop_limbs']
             last = len(levels[contract.max_target])
@@ -569,7 +588,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')
     require(not regions, 'unplanned bootstrap SSE lift')
-    return scopes
+    return scopes, checked
 
 
 def _split(basis, ctx):
@@ -580,7 +599,7 @@ def _split(basis, ctx):
 
 
 def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
-          compact=False, variable=False):
+          compact=False, variable=False, region=False):
     # Replay the registered C++ dialect verifiers before inspecting any assumed
     # operand arities or properties. C++ does not have the disk manifest.
     try:
@@ -606,12 +625,18 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
     # Type identity is interned in this MLIR context. Catalog checks need only
     # run once per distinct type, even for very large arithmetic programs.
     types = {}
+    if manifest is not None:
+        region = any('region' in p for p in manifest.get('bootstrap', {}).get('plans', ()))
+    qp = ctx.basis_at_level[-1]+ctx.ordered_P
 
     def port(v):
         ty = v.type
         if ty not in types:
-            types[ty] = _port(ty, ctx)
-        return types[ty]
+            types[ty] = _port(ty, ctx, region=region)
+        t = types[ty]
+        if region and t['kind'] == 'rns.pt' and tuple(t['basis']) == qp:
+            require(isinstance(v, ir.OpResult) and v.owner.operation.name == 'rns.pt_ref', 'uncontrolled QP PT')
+        return t
 
     inputs = [port(v) for v in b.arguments]
     require(all(t['kind'] in ('rns.ct', 'rns.pt', 'tensor') for t in inputs), 'invalid function input type')
@@ -683,6 +708,9 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
             evks.append(dict(ctx=out['ctx'], keyset=out['keyset'], key_name=key_name, kind=kind, galois_elt=g,
                              basis=out['basis'], active_digits=out['active_digits'], src=out['src'], dst=out['dst'],
                              dir=out['src']+'->'+out['dst']))
+        elif k == 'embed_p':
+            require(region and tuple(ins[0]['basis']) == ctx.basis_at_level[-1] and tuple(out['basis']) == qp,
+                    'unplanned or invalid C2S EmbedP')
         elif k == 'mod_raise':
             # A lift uses every bottom limb and no auxiliary primes. It must
             # never acquire the owner-only digit provenance of a KS ModUp.
@@ -766,14 +794,18 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
                     v.owner.operation.operands[0].owner.operation.name == 'rns.key_switch_inner',
                     'unbound variable KeySwitch ModDown')
     if manifest is not None:
-        scopes = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
+        scopes, checked = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
+        if region:
+            require(checked is not None and KS_BINDING in a and all(
+                op in checked.operations for op in ops if op.name == 'rns.embed_p' or
+                op.name == 'rns.pt_ref' and tuple(ports[op.result]['basis']) == qp), 'unowned C2S operation')
         plans = manifest.get('bootstrap', {}).get('plans')
         require((PLAN_BINDING in a) == bool(plans) and
                 (not plans or a[PLAN_BINDING] == attr(_sha(canonical_json(plans)))), 'bootstrap plan binding mismatch')
         require((KS_BINDING in a) == ('keyswitch' in manifest), 'missing KeySwitch plan binding')
         if KS_BINDING in a:
             require(a[KS_BINDING] == attr(_sha(canonical_json(manifest['keyswitch']))), 'KeySwitch plan digest mismatch')
-            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research)
+            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked)
     if compact:
         layouts = {k: schemes[k].storage(work) for k, work in coverage.items() if k not in opaque_keys}
         for key in evks:
@@ -900,7 +932,8 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
             require(evk_storage in ('full', 'compact'), 'expected full or compact EVK storage')
             derived = _scan(module, context, list(input_names), list(input_records), contracts,
                             list(analysis.pending.values()), allow_research, compact=evk_storage == 'compact',
-                            variable=keyswitches is not None and keyswitches.selection is not None)
+                            variable=keyswitches is not None and keyswitches.selection is not None,
+                            region=any('region' in p for p in bootstrap_plans))
             index = canonical_json(_index(derived['raw_blobs']))
             m = dict(version=1, cache_key=cache_key, context_id=context.context_id, crypto_context=context.to_dict(),
                      profile=profile.manifest(), recipes=recipes, custom_contracts=custom_contracts,
@@ -924,5 +957,6 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
         (dest / _INDEX).write_bytes(index)
         (dest / _MANIFEST).write_bytes(canonical_json(dict(m, program_sha256=_sha((dest / _PROGRAM).read_bytes()))))
         artifact = verify_rns_artifact(dest, allow_research=allow_research)
+        verify_qp_store(artifact)
         dest.rename(root)
         return replace(artifact, root=root)

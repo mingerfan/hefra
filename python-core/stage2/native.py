@@ -397,7 +397,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
-                   parameter_residency='streaming', parameter_budget_bytes=None,
+                   parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
                    extra_passes=(), kernel_overrides=None, report=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
@@ -426,6 +426,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     physical slot capacities per GPU, in addition to the target memory limit.
     ir_dump_dir optionally receives the logical Stream and, for async CUDA,
     the post-packing Stream and HAL schedules in target rank order.
+    c2s0_only=True is a research measurement ABI: after full Gate 1B,
+    expose only the checked C2S0 CT -> CT region, before real rescale.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
 
@@ -482,6 +484,16 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
     with flow.context, ir.Location.unknown():
+        from ._native_c2s import recover_c2s, isolate_c2s, cse_boundary
+        if type(c2s0_only) is not bool:
+            raise ValueError('c2s0_only must be a boolean')
+        segment = recover_c2s(artifact, allow_research)
+        if segment and len(target.devices) != 1:
+            raise ValueError('C2S QP plaintexts require single-device placement')
+        if c2s0_only:
+            if host_pipeline is not None or artifact.manifest['host_pipeline']:
+                raise ValueError('C2S measurement cannot inherit a host pipeline')
+            flow = isolate_c2s(flow, segment)
         direct = lower_planned(artifact, target, kernel_bindings, allow_research)
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
@@ -508,10 +520,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
                               evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes)
-        simplify_rns(flow, params)
+        if segment:
+            params.stage_qp_plaintexts()
+        with cse_boundary(flow, () if c2s0_only else segment):
+            simplify_rns(flow, params)
         if callable(evk_content_ids):
             from ._native_fhe import requirements
-            request = requirements(artifact, target, calls, externals)
+            request = requirements(artifact, target, calls, externals, flow=flow)
             params.bind_evks(evk_content_ids(request))
         materialize_passthrough(flow)
         if len(target.devices) > 1:

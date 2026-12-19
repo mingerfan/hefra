@@ -14,16 +14,16 @@ import struct
 
 from ..mlir import ir, passmanager
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, _basis_attr
-from ._native_data import feasible, positive, require, scale_from_bits
+from ._native_data import Stage1Error, feasible, positive, require, scale_from_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_ntt import ntt
-from ._native_s2c_first import RECIPE as S2C_RECIPE, REAL_RECIPE, S2CFirst
+from ._native_s2c_first import RECIPE as S2C_RECIPE, REAL_RECIPE, SMALL_RECIPE, S2CFirst
 from .nonlinear import DEFAULT_RECIPES, digest
 
 
 _DENSE = 'hefra.bootstrap@1:complex_taylor'
 _RADIX2 = 'hefra.bootstrap@1:radix2_taylor'
-S2C_RECIPES = frozenset((S2C_RECIPE, REAL_RECIPE))
+S2C_RECIPES = frozenset((S2C_RECIPE, REAL_RECIPE, SMALL_RECIPE))
 BOOTSTRAP_RECIPES = frozenset((_DENSE, _RADIX2)) | S2C_RECIPES
 _PROFILE = 'hefra.bootstrap_profile_sha256'
 _TARGET = 'hefra.bootstrap_target'
@@ -175,6 +175,9 @@ class BootstrapSite:
                 'bootstrap lowering requires one ciphertext and a plaintext source table')
         x = op.operands[0]
         module, literals = self.body(ctx, numeric, info(x.type) or {})
+        region = self.plan and self.plan.region
+        if region:
+            region.detach(module, self.plan)
         keyswitches.annotate(module, module.body.operations[0].regions[0].blocks[0], ctx, unpack(op.attributes['callee']))
         passmanager.PassManager.parse('builtin.module(hefra-convert-fhe-to-rns)').run(module.operation)
         keyswitches.converted(module)
@@ -185,11 +188,16 @@ class BootstrapSite:
         with ir.InsertionPoint(op):
             if self.plan and self.plan.pre_steps:
                 from ._native_s2c_first import bind_constants
-                source, top = (v for v in block.arguments if info(v.type)['kind'] == 'rns.ct')
+                source, top, *handoff = (v for v in block.arguments if info(v.type)['kind'] == 'rns.ct')
                 require(source.type == x.type, 'bootstrap pre-transform input mismatch')
                 source.replace_all_uses_with(x)
                 pts = [v for v in block.arguments if info(v.type)['kind'] == 'rns.pt']
-                bind_constants(pts, literals, ctx, staged)
+                if region:
+                    ordinary = [(a, z) for i, (a, z) in enumerate(zip(pts, literals, strict=True))
+                                if i not in region.indices]
+                    bind_constants(*zip(*ordinary), ctx, staged)
+                else:
+                    bind_constants(pts, literals, ctx, staged)
                 x = ret.operands[0]
                 cut = body.index(x.owner.operation)+1
                 for inst in body[:cut]:
@@ -200,13 +208,23 @@ class BootstrapSite:
             lift = self.plan and self.plan.contract.lift
             raised = (lift.inline(ctx, keyswitches, self.plan.symbol, x, op) if lift else _lift(x, top.type))
             require(raised.type == top.type, 'bootstrap lift type mismatch')
-            top.replace_all_uses_with(raised)
+            if region:
+                try:
+                    region.inline(ctx, keyswitches, raised, handoff[0], literals, staged, op)
+                except Exception as exc:
+                    raise Stage1Error(f'C2S Implementation: {exc}') from exc
+            else:
+                top.replace_all_uses_with(raised)
             if not (self.plan and self.plan.pre_steps):
                 for arg, slots in zip(pts, literals, strict=True):
                     arg.replace_all_uses_with(_plaintext(arg.type, slots, ctx, sources))
         ret.erase()
         for inst in body:
             inst.move_before(op)
+        if region:
+            from ._native_c2s_verify import recover
+            ops = [v.operation for v in op.parent.regions[0].blocks[0].operations]
+            recover(ctx, ops, raised.owner.operation)
         op.result.replace_all_uses_with(y)
         op.erase()
 

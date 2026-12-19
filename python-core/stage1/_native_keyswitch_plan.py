@@ -5,6 +5,7 @@ from io import BytesIO
 
 from ..mlir import ir
 from ._native_bootstrap import BootstrapSite
+from ._native_c2s import REFERENCE_OPS
 from ._native_data import require
 from ._native_island import has_island, recover_neg
 from ._native_keyswitch_scheme import KeySwitchPlan, KeySwitchRequirement, KeySwitchScheme, galois_element, variant
@@ -156,6 +157,16 @@ def plan_keyswitches(module, ctx, calls, bootstrap, profile, *, passes=(), imple
                 low = block.operations[-1].operands[0]
                 sparse(pre.contract.lift, scope, values[low])
                 define(top)  # exit CT, after both cross-key sites
+                if pre.region:
+                    for origin, g in pre.region.replay(ctx, pre, block):
+                        site = len(requests)
+                        requests.append(KeySwitchRequirement(site, origin, 'rot', 'ks0', 'ks0', g,
+                                                             ctx.basis_at_level[-1], pre.region.record['scope']))
+                        inner.append(site)
+            if pre and pre.region and pre.pre_steps <= index < pre.pre_steps+REFERENCE_OPS:
+                if index == pre.pre_steps+REFERENCE_OPS-1:
+                    define(view.operation.result)  # just the final pack, not the Witness CTs
+                continue
             op = view.operation
             key = primitive(op, ctx)
             if key:

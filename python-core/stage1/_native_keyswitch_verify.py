@@ -10,7 +10,7 @@ from ._native_keyswitch_strategy import Selection, check_site, scheme_table
 from ._native_mlir import unpack
 
 
-def _primitive(ops, pos, source, ports, digits, req):
+def _primitive(ops, pos, source, ports, digits, req, owned=None):
     """Check the exact switch-first convention, including both projected parts.
 
     Conversion may bypass ct_unpack when the input was a ct_pack. Checking
@@ -28,6 +28,15 @@ def _primitive(ops, pos, source, ports, digits, req):
     relin = req.kind == 'relin'
     require(ports[source]['ncomp'] == (3 if relin else 2) and inv.name == 'rns.intt' and
             part(inv.operands[0], 2 if relin else 1), 'KeySwitch source SSA mismatch')
+    if owned is not None:
+        # The Double track permits sharing only inside the checked interval.
+        for d in sw.operands[:-1]:
+            fwd = d.owner.operation
+            up = fwd.operands[0].owner.operation
+            require(fwd.name == 'rns.ntt' and up.name == 'rns.mod_up' and up not in owned and
+                    up.operands[0] == inv.result, 'ambiguous ordinary ModUp ownership')
+            owned.add(up)
+        owned.add(sw)
     # Before Stage 2 CSE each primitive is a contiguous pair of projections,
     # additions and optional automorphisms, followed by the aggregate port.
     require(pos + (9 if relin else 8 if req.kind == 'cross' else 10) < len(ops), 'truncated KeySwitch projection')
@@ -37,6 +46,9 @@ def _primitive(ops, pos, source, ports, digits, req):
         pos += 1
         op = ops[pos]
         require(op.name == 'rns.'+name and tuple(op.operands) == xs, 'KeySwitch projection wiring mismatch')
+        if owned is not None and name in ('mod_down', 'automorphism'):
+            require(op not in owned, 'ambiguous ordinary KeySwitch ownership')
+            owned.add(op)
         return op.result
 
     u = [take('ntt', take('mod_down', take('intt', y))) for y in sw.results]
@@ -74,7 +86,7 @@ def _choices(record, fixed, manifest, allow_research):
     return {s['scheme_id']: (variant(fixed, p, w), w) for s, (p, w) in zip(record['schemes'], pairs, strict=True)}
 
 
-def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research):
+def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked=None):
     record = manifest['keyswitch']
     fixed = KeySwitchScheme.fixed(ctx)
     schemes = _choices(record, fixed, manifest, allow_research)
@@ -87,14 +99,23 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
     cts = [v for v in fn.regions[0].blocks[0].arguments if ports[v]['kind'] == 'rns.ct']
     cts.extend(v for op in ops for v in op.results if ports[v]['kind'] == 'rns.ct')
     expected, opaque, ordered = [], [], []
+    owned = set() if checked else None
+    region_scope = manifest['bootstrap']['plans'][0]['region']['scope'] if checked else None
     for i, site in enumerate(sites):
         require(type(site) is dict and type(site.get('requirement')) is dict, 'invalid KeySwitch record')
         req = KeySwitchRequirement(**site['requirement'])
         j = req.source_value_id
-        require(type(j) is int and 0 <= j < len(cts) and type(req.site_id) is int and req.site_id == i,
-                'invalid KeySwitch site or source')
-        t = ports[cts[j]]
+        require(type(j) is int and type(req.site_id) is int and req.site_id == i, 'invalid KeySwitch site or source')
         scheme, width = schemes[site['scheme_id']]
+        if checked and req.scope == region_scope:
+            require(req.kind == 'rot' and req.contract_id is None and scheme == fixed and not width,
+                    'invalid C2S scheme or site')
+            source = None  # compare against actual logical source below, never cts[j]
+            t = dict(keyset='ks0', basis=ctx.basis_at_level[-1])
+        else:
+            require(0 <= j < len(cts), 'invalid KeySwitch site or source')
+            source = cts[j]
+            t = ports[source]
         check_site(record.get('strategy'), req, (len(scheme.ordered_P), width), fixed)
         require(req.source_keyset == t['keyset'] and req.working_basis == tuple(t['basis']) and
                 canonical_json(site) == canonical_json(asdict(scheme.bind(req, width))), 'KeySwitch plan mismatch')
@@ -112,7 +133,7 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
             if route == 'B':
                 opaque.append(i)
                 ordered.append(i)
-        expected.append((req, cts[j], (site['evk_id'], req.working_basis + scheme.ordered_P)))
+        expected.append((req, source, (site['evk_id'], req.working_basis + scheme.ordered_P)))
 
     def signature(v):
         t = ports[v]
@@ -136,7 +157,12 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
                     (req.kind != 'cross' or evk['dst'] == req.destination_keyset), 'KeySwitch site binding mismatch')
             if req.contract_id is None:
                 used.append(i)
-                _primitive(ops, pos, source, ports, digits, req)
+                if checked and op in checked.switches:
+                    require(source is None and checked.switches[op] == (req.source_value_id, req.galois_elt),
+                            'C2S Witness logical switch anchor mismatch')
+                else:
+                    require(source is not None, 'missing ordinary KeySwitch source')
+                    _primitive(ops, pos, source, ports, digits, req, owned)
             else:
                 require(contracts[req.contract_id][0] == 'A', 'opaque EVK cannot implement a template switch')
         elif op.name == 'rns.opaque_call':
@@ -150,3 +176,9 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
                 require((req.contract_id, req.contract_port) == (callee, k) and source == op.operands[e.input_index]
                         and key == signature(op.operands[len(c.inputs)+k]), 'opaque KeySwitch source or key mismatch')
     require(n == len(inner) and used == ordered and consumed == len(opaque), 'KeySwitch count or order mismatch')
+    if checked:
+        sensitive = {op for op in ops if op.name in ('rns.mod_up', 'rns.mod_down', 'rns.automorphism',
+                                                     'rns.key_switch_inner', 'rns.embed_p')}
+        require(owned.isdisjoint(checked.operations) and sensitive == owned | (sensitive & checked.operations),
+                'unowned or overlapping KeySwitch/CRT operation')
+        require(all(len(list(v.uses)) == 1 for v in refs), 'unowned or shared EVK ref')

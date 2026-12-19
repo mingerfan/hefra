@@ -20,6 +20,10 @@ RECIPE = 'hefra.bootstrap@2:s2c_first_complex'
 # Exact N, prime order, level catalogue, security profile and HYBRID partition.
 Q34 = 'fc6eb33eaaa09595a1542295053a706414084d97546af615af547d805c61ed48'
 REAL_RECIPE = 'hefra.bootstrap@2:s2c_first_real'
+# N=64, test-only-ternary, otherwise exactly the Q43/P11 ladder. A separate
+# recipe: one five-butterfly layer covers all 32 slots, not all 32768.
+SMALL_RECIPE = 'hefra.bootstrap@2:c2s_fixture64'
+SMALL = 'e1ba7e8badb967fb30502d54a31370485235a6b4c88be672500d4e47521e1297'
 Q43 = ('e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7',  # P11
        'faa2db962c57e36912500df5bcef68767aefc8c33678d6a5ee14cd1a03c4b9ca')  # P12
 REAL_DROPS = (3, 2, 1, 2, 1, 2, 1, 2)  # Q39 -> Q25, then one more for -i
@@ -57,11 +61,11 @@ def _series(k, recovery, degree=30):
     return tuple(result) + (0j,)*(31-degree)  # zero-padded 32-leaf storage
 
 
-def _diagonals(stride, inverse):
+def _diagonals(stride, inverse, slots=SLOTS):
     """Compose five pow5 butterflies as cyclic diagonals, never an S x S array."""
     import numpy as np
-    index = np.arange(SLOTS)
-    table = {0: np.ones(SLOTS)}
+    index = np.arange(slots)
+    table = {0: np.ones(slots)}
     for j in (reversed(range(5)) if inverse else range(5)):
         h = stride << j
         a = index % (2*h)
@@ -73,7 +77,7 @@ def _diagonals(stride, inverse):
         result = {}
         for shift, d in layer:
             for offset, v in table.items():
-                key = (shift+offset) % SLOTS
+                key = (shift+offset) % slots
                 result[key] = result.get(key, 0.) + d*np.roll(v, -shift)
         table = result
     return table  # unnormalized in both directions
@@ -95,6 +99,7 @@ class S2CFirst:
     max_abs_input: float
     recovery: int
     real_k: int | None = None
+    fixture64: bool = False
 
     @property
     def real_projection(self):
@@ -118,6 +123,11 @@ class S2CFirst:
 
     def fingerprint(self):
         c = _series(self.k, self.recovery, self.degree)
+        if self.fixture64:
+            return dict(recipe_id=SMALL_RECIPE, recipe_sha256=digest([SMALL_RECIPE, self.max_abs_input, SMALL]),
+                        coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
+                        template_sha256=digest(['pow5-5/gain-only/sse-h32/real-da3/v1', REAL_DROPS]),
+                        evidence_sha256=digest('test-only; no security or accuracy certificate'))
         if self.real_projection:
             return dict(recipe_id=REAL_RECIPE,
                         recipe_sha256=digest([REAL_RECIPE, self.max_abs_input, self.k, self.recovery, Q43]),
@@ -130,7 +140,10 @@ class S2CFirst:
                     evidence_sha256=digest('research only; neither security nor accuracy certified'))
 
     def check(self, ctx, port, target, lift):
-        if self.real_projection:
+        if self.fixture64:
+            require(ctx.context_id == SMALL and self.real_k == 17 and self.recovery == 32,
+                    'invalid test-only C2S fixture')
+        elif self.real_projection:
             feasible(ctx.context_id in Q43, 'real S2C-first requires the Q43/P11 or Q43/P12 catalogue')
             require(self.real_k in (12, 17) and self.recovery == 32, 'invalid real S2C-first approximation')
         else:
@@ -173,7 +186,12 @@ class S2CFirst:
             import numpy as np
             t = info(x.type)
             scale = ctx.divisor(t['level'])*desired/t['scale']
-            diagonals = _diagonals(stride, inverse)
+            if self.fixture64 and stride != 1024:
+                return plan.emit('rescale_next', [pt(x, gain, scale)])
+            diagonals = _diagonals(1, inverse, 32) if self.fixture64 else _diagonals(stride, inverse)
+            unsigned = stride == 1024
+            if self.fixture64:
+                stride = 1
             # Baby table with one rotation key. Signed giant Horner chains
             # share one key per direction; the last block is cyclic.
             jump = 8*stride
@@ -183,7 +201,7 @@ class S2CFirst:
             blocks = {}
             for k, d in sorted(diagonals.items()):
                 g, b = divmod(k, jump)
-                if stride != 1024 and g*jump >= SLOTS//2:
+                if not unsigned and g*jump >= SLOTS//2:
                     g -= SLOTS//jump
                 row = np.roll(d, g*jump)*gain
                 term = pt(babies[b//stride], row.astype('<c16', copy=False).tobytes(), scale)
@@ -254,7 +272,7 @@ class S2CFirst:
             top = block.add_argument(ct_type(level=len(ctx.basis_at_level)-1, scale=low_scale), ir.Location.unknown())
             # Real/imag extraction below doubles each component. Normalize by
             # S, by the actual B/Delta (not the requested gain), and by K.
-            gain = low_scale/(bottom*2*self.k*SLOTS)
+            gain = low_scale/(bottom*2*self.k*(ctx.N//2))
             x = layer(top, 1024, True, 1., 2.**67)
             x = layer(x, 32, True, 2.**-6, 2.**80)
             x = layer(x, 1, True, gain*64, _angle_scale(ctx, drops, self.exit_level))

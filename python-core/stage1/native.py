@@ -8,6 +8,7 @@ import errno
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from io import BytesIO
+from itertools import product
 from pathlib import Path
 import os
 import shutil
@@ -22,7 +23,8 @@ from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_co
 from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
 from ._native_bootstrap import BootstrapProfile
 from ._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
-from ._native_bootstrap_strategy import proposals
+from ._native_bootstrap_strategy import BootstrapProposal, C2S_BASE, proposals
+from ._native_c2s import consume_qp_plaintexts, verify_qp_store
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
                                 InputRule, NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
 from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
@@ -77,6 +79,8 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
 def _publish(artifact, root, allow_research, hit):
     # Payloads stay immutable and are only ever hard-linked. Copy small controls
     # so edits to a published manifest cannot mutate the cache object.
+    if hit:
+        verify_qp_store(artifact)  # freshly serialized candidates already checked their staged bytes
     with tempfile.TemporaryDirectory(prefix='.publish-', dir=root.parent) as tmp:
         dest = Path(tmp) / 's1'
         dest.mkdir()
@@ -124,7 +128,7 @@ def _check_cached(artifact, key, storage, switches, plans):
 
 
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
-                 ks_passes, implementation, preserve_fhe, *, has_opaque=False):
+                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,)):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if candidates[0] is not None or len(contexts) > 1:
@@ -134,7 +138,7 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
     failures = []
     for index, ctx in enumerate(contexts):
         ctx.security_check()
-        for proposal in candidates:
+        for proposal, region in product(candidates, region_candidates):
             choices = ()
             try:
                 contract = proposal.contract(ctx) if proposal else None
@@ -150,7 +154,7 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                         if not trial:
                             # Drift and other port constraints are candidate-specific,
                             # including when v2 defers all physical switch choices.
-                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes)
+                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes, raw_sources=sources)
                         if preserve_fhe:
                             # V2 freezes the logical FHE graph. Only after target
                             # selection is the set of native KS sites known.
@@ -158,6 +162,14 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                         bindings = None
                         if trial:
                             bindings = BootstrapBindings(tuple(trial.plans))
+                            if region is not None:
+                                from ._native_c2s_plan import propose
+                                try:
+                                    bindings = propose(scratch, bindings, ctx, region)
+                                except Stage1Error:
+                                    raise
+                                except Exception as exc:
+                                    raise Stage1Error(f'invalid C2S proposal: {exc}') from exc
                             block = _function(scratch, calls, bindings).regions[0].blocks[0]
                             bindings = replace(bindings, input_digest=bindings.origins(block))
                         switches = plan_keyswitches(scratch, ctx, calls, bindings, profile, passes=ks_passes,
@@ -166,6 +178,9 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                             verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
                                                        raw_sources=sources, allow_research=allow_research, recipes=recipes,
                                                        bootstrap_profile=bindings, keyswitches=switches, warn=False)
+                            if region is not None:
+                                from ._native_c2s_plan import implement
+                                bindings = implement(scratch, bindings, ctx, switches, region)
                         return ctx, scratch, sources, bindings, switches
                     except PlanningUnsat:
                         choices = trial.next_choices() if trial else None
@@ -184,7 +199,8 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
                    host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None,
-                   keyswitch_passes=None, evk_storage=None, preserve_fhe=False, prelower_neg=False):
+                   keyswitch_passes=None, evk_storage=None, preserve_fhe=False, prelower_neg=False,
+                   region_candidates=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
@@ -196,6 +212,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     keyswitch_passes list (compact by default) to plan a scheme at each site.
     A research SSE template pins both cross-key sites and requires compact
     storage even with the default same-key strategy.
+
+    region_candidates is an ordered research-only list of C2S0 proposals.
+    Without bootstrap_passes it uses the unmodified L0 real K17 reference.
+    No post-planning passes, custom calls or multiple refreshes on this path.
 
     preserve_fhe=True freezes v2 planned FHE before target selection. It
     supports prelower_neg=True for a verified negation island, but not Route A,
@@ -244,6 +264,11 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                host_pipeline.trace(module.context, stat_index=index, store=store))
         _host_manifest(host)
         extra_passes = tuple(extra_passes)
+        if region_candidates is not None:
+            require(type(region_candidates) in (list, tuple) and region_candidates and
+                    all(c is not None for c in region_candidates) and allow_research and not preserve_fhe and
+                    bootstrap_profile is None and not extra_passes and len(contexts) == 1,
+                    'C2S requires research opt-in, one context and no extra_passes or planned artifacts')
         fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw)
         with module.context, ir.Location.unknown():
             block = _function(module).regions[0].blocks[0]
@@ -285,11 +310,18 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
             implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count or ks_passes else None
-            candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
+            if region_candidates is not None:
+                require(boot_count == 1 and not calls, 'C2S requires one refresh and no custom calls')
+            if region_candidates is not None and bootstrap_passes is None:
+                template = 's2c_n64_real_k17' if first.N == 64 else 's2c_q43_real_k17'
+                candidates = (BootstrapProposal(C2S_BASE, template, 1., implementation, input_level=3),)
+            else:
+                candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
                                                                 recipes, custom_calls, allow_research,
                                                                 ks_passes, implementation, preserve_fhe,
-                                                                has_opaque=any(c.route == 'B' for c in calls))
+                                                                has_opaque=any(c.route == 'B' for c in calls),
+                                                                region_candidates=region_candidates or (None,))
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -302,6 +334,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 fingerprints.extend(p.contract.profile.fingerprint() for p in bindings.plans)
                 passes.insert(0, dict(name='bootstrap-search-v1', options=dict(
                     candidates=[asdict(c) for c in candidates], plans=plans)))
+                if region_candidates is not None:
+                    region = bindings.plans[0].region
+                    passes.append(dict(name='c2s0-double-v1', options=dict(
+                        witness=sha256(region.witness).hexdigest(), implementation=sha256(region.implementation).hexdigest())))
             inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
             records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
                        dict(error=b.error) for b in inputs.values()]

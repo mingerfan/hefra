@@ -121,10 +121,10 @@ def lower_planned(artifact, target, selectors, allow_research):
     return slots
 
 
-def requirements(artifact, target, calls, externals):
-    """Detached client input. Never attribute an external key to native ParamStore."""
+def requirements(artifact, target, calls, externals, *, flow=None):
+    """Live EVKs come from the selected Flow; storage comes from the verified handoff."""
     evks, selected, digests = [], [], {}
-    for view in _block(_host(artifact.module)).operations:
+    for view in _block(_host(artifact.module if flow is None else flow)).operations:
         op = view.operation
         if op.name == 'rns.evk_ref':
             ty = inspect_type(op.result.type)

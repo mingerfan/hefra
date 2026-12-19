@@ -88,6 +88,14 @@ def RNS_DropLimbsOp : RNS_PolyMap<"drop_limbs", (ins RNS_Poly:$input, RNS_BasisA
 def RNS_RescaleBasisOp : RNS_PolyMap<"rescale_basis">;
 def RNS_RescaleLastOp : RNS_PolyMap<"rescale_last">;
 def RNS_ModUpOp : RNS_PolyMap<"mod_up", (ins RNS_Poly:$input, ConfinedAttr<I32Attr, [IntNonNegative]>:$digit_idx)>;
+def RNS_EmbedPOp : RNS_PolyMap<"embed_p"> {
+  let summary = "NTT embedding B -> B || P with one factor of product(P)";
+  let description = [{
+    Multiply each B row by product(P) modulo its prime and append zero P
+    rows. This is neither a digit ModUp nor a joint centered ModRaise.
+    In particular it is not the encoding of a plaintext on B || P.
+  }];
+}
 def RNS_ModRaiseOp : RNS_PolyMap<"mod_raise"> {
   let summary = "Centered CRT lift from the bottom to the top working basis";
   let description = [{

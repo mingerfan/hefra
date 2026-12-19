@@ -6,7 +6,7 @@ __all__ = ['BootstrapProfile', 'CryptoContext', 'NumericWarning', 'PlanningUnsat
            'DEFAULT_CUSTOM_CALLS', 'EVKRequirement', 'NumericalTransfer', 'InputRule', 'OutputRule', 'RnsTemplate', 'SelfAddTemplate',
            'TemplateStep', 'TemplateType', 'fhe_expand_and_inline', 'fhe_level_and_scale_plan', 'verify_fhe_crypto_contract',
            'convert_fhe_to_rns', 'VerifiedNativeArtifact', 'serialize_stage1_artifact', 'verify_rns_artifact',
-           'verify_stage1_artifact', 'compile_stage1']
+           'verify_stage1_artifact', 'compile_stage1', 'consume_qp_plaintexts']
 
 
 def __getattr__(name):

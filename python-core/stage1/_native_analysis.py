@@ -4,19 +4,23 @@ Bounds describe the *source* reference value and a separate perturbation in
 current decoded-slot units. Failure to prove a bound is not evidence of wrap.
 Only deterministic unwrapped integer coefficients can witness an unsafe edge.
 """
+from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
+from itertools import product
 import math
 import struct
 import warnings
+
+import numpy as np
 
 from ..mlir import ir, passmanager, inspect_attr
 from ._native_bootstrap import BootstrapSite
 from ._native_bootstrap_plan import BootstrapBindings
 from ._native_contracts import DEFAULT_CUSTOM_CALLS, logical_data
-from ._native_data import (CryptoContext, NumericWarning, Profile, Stage1Error, feasible,
+from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, Profile, Stage1Error, feasible,
                            _fields, _integer, _nonnegative, _real_sequence,
                            positive, require)
 from ._native_keyswitch_plan import plan_keyswitches, primitive
@@ -99,6 +103,64 @@ def _mul(a, b, *, square=False):
         products = [Fraction(x)*Fraction(y) for x in (a.lo, a.hi) for y in (b.lo, b.hi)]
         lo, hi = min(products), max(products)
     return Bound(_round(lo, -math.inf), _round(hi), error)
+
+
+@dataclass(frozen=True)
+class _SlotBound:
+    """Ideal slots only. None for lo denotes complex disks, not real intervals."""
+    lo: np.ndarray | None
+    hi: np.ndarray
+
+    @property
+    def magnitude(self):
+        return self.hi if self.lo is None else np.maximum(-self.lo, self.hi)
+
+    def map(self, fn):
+        return _SlotBound(None if self.lo is None else fn(self.lo), fn(self.hi))
+
+    def tighten(self, y):
+        hi = float(self.hi.max())
+        if self.lo is None:
+            return replace(y, hi=min(y.hi, hi))
+        return replace(y, lo=max(y.lo, float(self.lo.min())), hi=min(y.hi, hi))
+
+
+def _vec_mul_outward(a, b, direction):
+    r = a * b
+    # Only an exact zero factor justifies skipping the outward step. In
+    # particular a nonzero product that underflows to zero still needs it.
+    return np.nextafter(r, direction, out=r, where=(a != 0) & (b != 0))
+
+
+def _vec_add_outward(a, b, direction):
+    r = a + b
+    return np.nextafter(r, direction, out=r, where=(a != 0) & (b != 0) & (a != -b))
+
+
+def _slot_binary(name, a, b):
+    add = name in ('add', 'add_plain', 'sub', 'sub_plain')
+    if a.lo is None or b.lo is None:
+        op = _vec_add_outward if add else _vec_mul_outward
+        return _SlotBound(None, op(a.magnitude, b.magnitude, math.inf))
+    if add:
+        lo, hi = (-b.hi, -b.lo) if name.startswith('sub') else (b.lo, b.hi)
+        return _SlotBound(_vec_add_outward(a.lo, lo, -math.inf), _vec_add_outward(a.hi, hi, math.inf))
+    if name == 'square':
+        # The minimum can be in the interior, unlike independent products.
+        near = np.maximum(0., np.maximum(a.lo, -a.hi))
+        far = a.magnitude
+        return _SlotBound(_vec_mul_outward(near, near, -math.inf), _vec_mul_outward(far, far, math.inf))
+    # A literal has just one endpoint. Otherwise all four corners matter.
+    def endpoints(v):
+        return (v.lo,) if v.lo is v.hi else (v.lo, v.hi)
+
+    corners = product(endpoints(a), endpoints(b))
+    x, z = next(corners)
+    lo, hi = _vec_mul_outward(x, z, -math.inf), _vec_mul_outward(x, z, math.inf)
+    for x, z in corners:
+        np.minimum(lo, _vec_mul_outward(x, z, -math.inf), out=lo)
+        np.maximum(hi, _vec_mul_outward(x, z, math.inf), out=hi)
+    return _SlotBound(lo, hi)
 
 
 def _scale_error(x, ratio=Fraction(1), extra=0.):
@@ -191,8 +253,6 @@ def _small_coeffs(values, scale, n):
 def _encode(x, values, count, scale, context, profile):
     n = context.N
     c = None
-    if values is not None:
-        x = Bound(min(values), max(values), 0.)
     # Compact tensors omit trailing slots; the *encoded* range includes zero.
     if count < n//2 and x.lo is not None:
         x = replace(x, lo=min(x.lo, 0.), hi=max(x.hi, 0.))
@@ -200,7 +260,7 @@ def _encode(x, values, count, scale, context, profile):
         if x.lo == x.hi:
             c = (round(Fraction(x.lo)*Fraction(scale)),) + (0,)*(n-1)
         elif n <= 64:
-            c = _small_coeffs(values, scale, n)
+            c = _small_coeffs(values.tolist(), scale, n)
     e = max(profile.E_enc_allow, _round(Fraction(n, 2)/Fraction(scale)))
     if c is not None and x.lo == x.hi and c[0] == Fraction(x.lo)*Fraction(scale):
         e = profile.E_enc_allow
@@ -275,7 +335,54 @@ _PRIMITIVES = {'fhe.' + s for s in ('add', 'sub', 'neg', 'square', 'mul', 'mul_p
                                       'conjugate', 'encode', 'const_raw', 'reinterpret_scale', 'custom_call')}
 
 
-def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None):
+def _closed_rescale_pair(rs1, types, context, profile, raw_sources):
+    """Only the internal quotient of a closed, unit-lifted CT product may drift."""
+    if raw_sources is None:
+        return False
+    mid = rs1.result
+    uses = list(mid.uses)
+    if len(uses) != 1:
+        return False
+    rs2 = uses[0].owner
+    if rs2.name != 'fhe.rescale_next' or rs2.operands[0] != mid:
+        return False
+    lift = rs1.operands[0]
+    level = types[lift]['level']
+    basis = context.basis_at_level
+    # rs2 is ahead of the walk; read its actual type, not a predicted port.
+    if not (level >= 2 and types[mid]['level'] == level-1 and _type(rs2.result.type, context)['level'] == level-2
+            and basis[level][:-1] == basis[level-1] and basis[level-1][:-1] == basis[level-2]):
+        return False
+
+    def defined_by(v, *names):
+        return isinstance(v, ir.OpResult) and v.owner.operation.name in names
+
+    def closed(v, ncomp, *names):
+        return (defined_by(v, *names) and types[v]['kind'] == 'fhe.ct'
+                and types[v]['ncomp'] == ncomp and len(list(v.uses)) == 1)
+
+    if not closed(lift, 2, 'fhe.mul_plain'):
+        return False
+    rel, unit = lift.owner.operands
+    if not closed(rel, 2, 'fhe.relin') or not defined_by(unit, 'fhe.encode'):
+        return False
+    prod = rel.owner.operands[0]
+    if not closed(prod, 3, 'fhe.square', 'fhe.mul'):
+        return False
+    for inp in prod.owner.operands:
+        t = types[inp]
+        if not (t['kind'] == 'fhe.ct' and t['ncomp'] == 2 and t['ctx'] == types[lift]['ctx']
+                and t['keyset'] == types[lift]['keyset']):
+            return False
+        _steady(t, profile)
+    raw = unit.owner.operands[0]
+    slots = context.N//2
+    if not defined_by(raw, 'fhe.const_raw') or types[raw]['count'] != slots:
+        return False
+    return _inline_bytes(raw.owner, slots, raw_sources) == struct.pack('<d', 1.) * slots
+
+
+def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None, raw_sources=None):
     # Use the *registered native pass* to replay the dialect verifiers. In
     # particular, scale products/quotients are checked in APFloat binary64.
     try:
@@ -307,7 +414,12 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
         if op.name == 'fhe.encode':
             feasible(math.log2(outs[0]['scale']) >= profile.b_min, 'encode scale below b_min')
         elif op.name == 'fhe.rescale_next':
-            _steady(outs[0], profile)
+            try:
+                _steady(outs[0], profile)
+            except PlanningUnsat:
+                # The second quotient cannot match: it consumes rs1, not a lift.
+                if not _closed_rescale_pair(op, types, context, profile, raw_sources):
+                    raise
         elif op.name == 'fhe.reinterpret_scale':
             require(ins[0]['scale'] < outs[0]['scale'] and _close(ins[0]['scale'], outs[0]['scale'], profile.rel_tol),
                     'reinterpret_scale must raise the smaller scale within rel_tol')
@@ -319,7 +431,7 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
     return args, ops[:-1], returns, types, calls, resolve_recipe_anchors(module, recipes, custom_calls, bootstrap_profile)
 
 
-def _inline_values(op, count, raw_sources):
+def _inline_bytes(op, count, raw_sources):
     # Bind all trusted bytes to the content ID on this exact SSA edge. Paths,
     # external content-store entries and absent sources supply *no* interval.
     digest = unpack(op.attributes['sha256'])
@@ -328,14 +440,65 @@ def _inline_values(op, count, raw_sources):
     if type(source) is not bytes:
         return None
     require(len(source) == 8*count and sha256(source).hexdigest() == digest, 'constant content mismatch')
-    values = tuple(x for (x,) in struct.iter_unpack('<d', source))
-    require(all(map(math.isfinite, values)), 'nonfinite inline raw value')
+    return source
+
+
+def _inline_values(op, count, raw_sources):
+    source = _inline_bytes(op, count, raw_sources)
+    if source is None:
+        return None
+    values = np.frombuffer(source, dtype='<f8')
+    require(np.all(np.isfinite(values)), 'nonfinite inline raw value')
     return values
 
 
 def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed):
     env = _bounds_for_args(args, context, profile, input_bounds)
     literals, pending = {}, {}
+    slots = context.N//2
+    # Missing entries use their scalar Bound, broadcast only when mixed with
+    # a nonuniform edge. Never retain slot vectors in Analysis.bounds.
+    slot_env = None
+    remaining = Counter(returns)
+    for op in ops:
+        remaining.update(op.operands)
+
+    def consume(vs):
+        for v in vs:
+            remaining[v] -= 1
+            if not remaining[v]:
+                literals.pop(v, None)
+                if slot_env is not None:
+                    slot_env.pop(v, None)
+
+    def broadcast(v):
+        b = env[v]
+        return _SlotBound(None if b.lo is None else np.broadcast_to(b.lo, slots), np.broadcast_to(b.hi, slots))
+
+    def arithmetic(name, vs, y, doublings=None):
+        if slot_env is None:
+            return y, None
+        a, b = slot_env.get(vs[0]), slot_env.get(vs[-1])
+        if doublings is not None:
+            if a is None or not math.isfinite(env[vs[0]].magnitude):
+                return y, None
+        elif (a is None and b is None) or any(not math.isfinite(env[v].magnitude) for v in vs):
+            return y, None
+        # Do not let nextafter turn an overflowing intermediate back into
+        # a finite endpoint. Subnormal rounding, on the other hand, is valid.
+        try:
+            with np.errstate(over='raise', invalid='raise', under='ignore'):
+                if doublings is not None:
+                    sb = a.map(lambda z: np.ldexp(z, doublings))
+                else:
+                    sb = _slot_binary(name, a or broadcast(vs[0]), b or broadcast(vs[-1]))
+            if np.all(np.isfinite(sb.hi)) and (sb.lo is None or np.all(np.isfinite(sb.lo))):
+                return sb.tighten(y), sb
+        except FloatingPointError:
+            pass
+        # A lost interval must not discard a deterministic wrap witness.
+        return replace(_UNBOUNDED, coeffs=y.coeffs), None
+
     unknown = None
     failed_proof = False
     moduli = tuple(map(math.prod, context.basis_at_level))
@@ -381,29 +544,49 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
         name = op.name.removeprefix('fhe.')
         if name == 'const_raw':
             values = _inline_values(op, t['count'], raw_sources)
-            env[out] = _UNBOUNDED if values is None else Bound(min(values), max(values), 0.)
-            literals[out] = values
+            env[out] = _UNBOUNDED if values is None else Bound(float(values.min()), float(values.max()), 0.)
+            if values is not None and remaining[out]:
+                literals[out] = values
             continue
         x = env[vs[0]]
         src = types[vs[0]]
+        # Unary identity/permutation transfers inherit an already intersected
+        # scalar bound; only arithmetic can produce a tighter slot envelope.
+        sb = None if slot_env is None else slot_env.get(vs[0])
         if name == 'encode':
-            y = _encode(x, literals.get(vs[0]), src['count'], t['scale'], context, profile)
+            values = literals.get(vs[0])
+            y = _encode(x, values, src['count'], t['scale'], context, profile)
+            if values is not None and (src['count'] < slots or x.lo != x.hi):
+                if slot_env is None:
+                    slot_env = {}
+                if src['count'] < slots:
+                    values = np.pad(values, (0, slots-src['count']))
+                sb = _SlotBound(values, values)
         elif name in ('add', 'add_plain', 'sub', 'sub_plain'):
             sub = name.startswith('sub')
             # Distinct Python wrappers may refer to the same native value.
-            y = Bound(0., 0., 0., (0,)*context.N) if sub and vs[0] == vs[1] else _add(x, env[vs[1]], sub)
+            if sub and vs[0] == vs[1]:
+                y, sb = Bound(0., 0., 0., (0,)*context.N), None
+            else:
+                y, sb = arithmetic(name, vs, _add(x, env[vs[1]], sub))
         elif name in ('mul', 'mul_plain', 'square'):
             rhs = vs[0] if name == 'square' else vs[1]
             y = _mul(x, env[rhs], square=name == 'square')
             y = _scale_error(y, Fraction(src['scale'])*Fraction(types[rhs]['scale'])/Fraction(t['scale']))
+            y, sb = arithmetic(name, vs, y)
         elif name == 'neg':
             y = Bound(None if x.lo is None else -x.hi, x.hi if x.lo is None else -x.lo, x.error,
                       None if x.coeffs is None else tuple(-c for c in x.coeffs))
+            if sb is not None and sb.lo is not None:
+                sb = _SlotBound(-sb.hi, -sb.lo)
         elif name == 'reinterpret_scale':
             y = _scale_error(x, Fraction(src['scale'])/Fraction(t['scale']))
         elif name == 'mod_drop':
             y = x
         elif name in ('rotate', 'conjugate', 'relin'):
+            if sb is not None and name == 'rotate':
+                step = unpack(op.attributes['step']) % slots
+                sb = sb.map(lambda z: np.roll(z, -step))
             if op in changed:
                 # The fixed-profile E_ks is not a proof for a different P or digit.
                 y = replace(x, error=math.inf, coeffs=None)
@@ -423,6 +606,8 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             site = calls[op]
             if site.plan and site.plan.contract.real_projection and x.lo is None:
                 y = Bound(-x.magnitude, x.magnitude, math.inf)
+                if sb is not None:
+                    sb = _SlotBound(-sb.hi, sb.hi)
             else:
                 y = replace(x, error=math.inf, coeffs=None)
             note(out, 'bootstrap accuracy is not certified')
@@ -436,7 +621,9 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
                     site_proven = False
                 else:
                     m = 1 << transfer.doublings
-                    y = _mul(x, Bound(m, m, 0.))
+                    y, sb = arithmetic(name, vs, _mul(x, Bound(m, m, 0.)), transfer.doublings)
+                    if sb is not None and remaining[result]:
+                        slot_env[result] = sb
                     site_proven = capacity(result, y) and site_proven
                     if y.error > profile.E_max:
                         note(result, 'custom call output error budget cannot be proven')
@@ -446,6 +633,7 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             if calls[op].route == 'B':
                 pending[out] = site_proven
                 note(out, 'custom call awaits Stage 2 numerical provider approval', awaiting_approval=True)
+            consume(vs)
             continue
         else:
             raise Stage1Error(f'unsupported Gate 1A transfer for {op.name}')
@@ -454,13 +642,18 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             require(out in captured, 'nonlinear anchor must start before its exit')
             r = exits[out]
             y = _recipe_exit(y, captured.pop(out), r.fn, r.approx_error)
+            sb = None  # The polynomial's slots no longer describe the reference function.
             capacity(out, y)
+        if sb is not None and remaining[out]:
+            slot_env[out] = sb
+        consume(vs)
         env[out] = y
         capture(out)
     require(not captured, 'dangling nonlinear anchor')
     for v in returns:
         if env[v].error > profile.E_max:
             note(v, 'output error budget cannot be proven')
+    consume(returns)
     if unknown is not None and warn:
         warnings.warn('Unknown: ' + unknown, NumericWarning, stacklevel=3)
     return Analysis('Verified' if unknown is None else 'Unknown', unknown, env, pending,
@@ -473,7 +666,8 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
                                keyswitches=None) -> Analysis:
     """Reject structural errors and deterministic wrap; warn once on a failed proof."""
     with module.context, ir.Location.unknown():
-        graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile)
+        graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile,
+                           raw_sources=raw_sources)
         changed = set()
         if keyswitches is not None:
             require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile,

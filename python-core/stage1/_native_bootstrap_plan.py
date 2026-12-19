@@ -117,6 +117,7 @@ class BootstrapPlan:
     schedule: tuple
     keys: tuple
     pre_steps: int
+    region: object = None
 
     @classmethod
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
@@ -151,6 +152,8 @@ class BootstrapPlan:
         frozen = self.ideal, self.schedule, self.keys, self.pre_steps
         require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
+        if self.region:
+            self.region.replay(ctx, self, module.body.operations[0].regions[0].blocks[0])
         return module, self.literals
 
     def manifest(self):
@@ -158,10 +161,21 @@ class BootstrapPlan:
         prefix = dict(pre_steps=self.pre_steps) if self.pre_steps else {}
         if self.contract.real_projection:
             prefix['real_projection'] = True
+        schedule, keys = self.schedule, self.keys
+        if self.region:
+            from ._native_c2s import REFERENCE_OPS, ROTATIONS
+            prefix['region'] = self.region.record
+            # Only one physical ct_pack for the entire interval. The logical
+            # rotations, by contrast, come from the checked Witness.
+            start = self.pre_steps
+            level = schedule[start][0]
+            schedule = schedule[:start] + schedule[start+REFERENCE_OPS-1:]
+            i = next(i for i, k in enumerate(keys) if k[2] == level)
+            keys = keys[:i] + tuple(('rot', g, level) for _, g in self.region.switches) + keys[i+ROTATIONS:]
         return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
                     context_id=self.context_id, keyset=self.keyset,
-                    input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=self.schedule,
-                    key_requirements=self.keys, constants_sha256=self.constants_sha256,
+                    input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=schedule,
+                    key_requirements=keys, constants_sha256=self.constants_sha256,
                     decomposition_sha256=sha256(self.body).hexdigest())
 
 
