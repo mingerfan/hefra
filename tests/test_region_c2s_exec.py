@@ -427,7 +427,9 @@ def test_offline(sm, fmt, small, tmp_path, cubin_cache):
     sites = [desc[i] for i in order if not desc[i].flags & 1]
     counts = Counter(s.name for s in sites)
     suffix = fmt.split('_')[1]
-    assert [counts[f'hefra_{op}_{suffix}'] for op in ('embed_p', 'mod_up', 'mod_down', 'ct_pack')] == [2, 16, 5, 1]
+    crt = counts[f'hefra_ntt_crt_correct_{suffix}'] + counts[f'hefra_ntt_crt_correct_add_{suffix}']
+    assert [counts[f'hefra_{op}_{suffix}'] for op in ('embed_p', 'mod_up', 'mod_down', 'ct_pack')] == [2, 18, 3, 1]
+    assert crt == 2
     for s in sites:
         if s.name == f'hefra_embed_p_{suffix}':
             assert (s.nbind, s.nconst) == (4, 2) and struct.unpack('<2Q', s.record[-16:]) == (64, 11)

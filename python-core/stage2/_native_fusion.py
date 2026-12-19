@@ -17,7 +17,8 @@ _ALLOWED = {
 class FusionPolicy:
     """Validated Stage 2 fusion policy.
 
-    By default, the bit-exact Step 7b and Step 7c passes are enabled via ``'auto'``:
+    By default, the bit-exact Step 7b, Step 7c, and Step 7d.2 passes are enabled
+    via ``'auto'``:
     - ``cancel_ntt='auto'``: cancel exact ``rns.ntt -> rns.intt`` round-trips;
     - ``madd='auto'``: contract single-use ``rns.poly_mul + rns.poly_add``;
     - ``pt_view='auto'``: forward canonical read-only PT views from arena and
@@ -25,14 +26,18 @@ class FusionPolicy:
       multi-rank, non-canonical, or black-box ``flow.buffer_call`` escapes);
     - ``ks_digits='auto'``: single-GPU multi-digit KeySwitch (up to four);
     - ``multi_mac='auto'``: single-GPU static MAC4/MAC8 fusion (falling back
-      when simultaneous residency cannot be proven).
+      when simultaneous residency cannot be proven);
+    - ``ntt_mod_down='auto'``: single-GPU suffix-only inverse NTT ModDown with
+      legal trailing add fusion (use ``'plain'`` to skip trailing add);
+    - ``ntt_rescale='auto'``: single-GPU suffix-only inverse NTT isolated
+      RescaleLast with legal trailing add fusion.
 
-    Numeric modes cap each dispatch width. ``ntt_mod_down`` and ``ntt_rescale``
-    opt into suffix-only inverse NTTs for ModDown and isolated RescaleLast. A
-    legal trailing add is included except for ModDown in ``'plain'`` mode.
-    Pass explicit ``'off'`` for any pass to disable it. ``madd=None`` preserves
-    the legacy multi-GPU-only contraction behavior for callers that construct
-    ``LEGACY_FUSION_POLICY`` directly.
+    Numeric modes cap each dispatch width. Single-GPU static CUDA fusions
+    (``ks_digits``, ``multi_mac``, ``ntt_mod_down``, ``ntt_rescale``) resolve
+    to ``'off'`` on CPU or multi-rank targets. Pass explicit ``'off'`` for any
+    pass to disable it. ``madd=None`` preserves the legacy multi-GPU-only
+    contraction behavior for callers that construct ``LEGACY_FUSION_POLICY``
+    directly.
     """
 
     cancel_ntt: str = 'auto'
@@ -40,8 +45,8 @@ class FusionPolicy:
     pt_view: str = 'auto'
     ks_digits: str = 'auto'
     multi_mac: str = 'auto'
-    ntt_mod_down: str = 'off'
-    ntt_rescale: str = 'off'
+    ntt_mod_down: str = 'auto'
+    ntt_rescale: str = 'auto'
 
     @property
     def ntt_crt(self) -> bool:

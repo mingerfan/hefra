@@ -328,8 +328,11 @@ def test_mixed_cuda_sources(tmp_path, monkeypatch, cubin_cache, sm, ranks, trans
         return site.rank, struct.unpack_from('<I', site.record, 20)[0], struct.unpack('<Q', site.record[-8:])[0]
 
     # Repeated lifts may be CSE'd. Both ModDown results must still be computed on every nonempty Q shard.
-    assert {crt_shape(s) for s in sites if s.name.startswith('hefra_mod_up_')} == lifts
-    assert Counter(crt_shape(s) for s in sites if s.name.startswith('hefra_mod_down_')) == down
+    fused_down = Counter(crt_shape(s) for s in sites if s.name.startswith('hefra_ntt_crt_correct'))
+    assert not fused_down or ranks == 1
+    assert {crt_shape(s) for s in sites if s.name.startswith('hefra_mod_up_')} == lifts | {
+        shape for shape in fused_down if shape[2] > 1}
+    assert Counter(crt_shape(s) for s in sites if s.name.startswith('hefra_mod_down_')) + fused_down == down
     if ranks > 1:
         row = dict(ranks=ranks, N=N, residue_format=fmt, transport=2 if transport == 'p2p' else 1,
                    root_bytes=[int(meta['resources'][k]) for k in ('arena_bytes', 'workspace_bytes')])

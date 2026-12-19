@@ -173,7 +173,7 @@ def test_cuda_madd_sites(product, tmp_path, sm, fuse):
     artifact, fmt, _, _ = product
     suffix = fmt.split('_')[1]
 
-    def launches(name, policy):
+    def launches(name, policy, *, expect_dispatches=2):
         path = compile_stage2_cuda(artifact, tmp_path/(name+'.hefra'), hw_query=TARGET[sm], residue_format=fmt,
                                    evk_content_ids={'ks0.relin': 'ab'*32}, param_store_dir=tmp_path/name,
                                    async_queues=False, fuse_pointwise_nvptx=fuse, stage2_fusions=policy,
@@ -181,14 +181,16 @@ def test_cuda_madd_sites(product, tmp_path, sm, fuse):
         _verify(path.read_bytes(), fmt)
         *_, sites = _wire_contract(path, sm, fmt)
         flow = (tmp_path/name/'logical.flow.mlir').read_text()
-        assert flow.count('flow.dispatch') == 2
+        if expect_dispatches is not None:
+            assert flow.count('flow.dispatch') == expect_dispatches
         assert flow.count('rns.poly_madd') == (1 if name == 'legacy' else 2)
         return [(kernel, bindings) for kernel, init, _, bindings in sites if not init]
 
-    legacy = launches('legacy', {'madd': 'off'})
-    default = launches('default', None)
-    contracted = launches('contracted', {'madd': 'static'})
-    assert default == contracted
+    iso = {'ntt_mod_down': 'off', 'ntt_rescale': 'off'}
+    legacy = launches('legacy', {'madd': 'off', **iso})
+    contracted = launches('contracted', {'madd': 'static', **iso})
+    default = launches('default', None, expect_dispatches=None)
+    assert default == launches('default_static', {'madd': 'static'}, expect_dispatches=None)
     old, new = (Counter(k for k, _ in sites) for sites in (legacy, contracted))
     if fuse and mlir.has_nvptx_codegen():
         # Both component trees are already one dispatch each in the NVPTX path.

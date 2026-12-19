@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from ..mlir import ir, passmanager
+from ..mlir import inspect_scope, ir, passmanager
 from ..stage1.native import VerifiedNativeArtifact, verify_stage1_artifact
 from ._native_fhe import NATIVE, ckks, lower_planned
 from . import _native_wire as wire
@@ -455,7 +455,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
-    artifact = verify_stage1_artifact(directory, allow_research=allow_research)
+    with inspect_scope():
+        artifact = verify_stage1_artifact(directory, allow_research=allow_research)
     widths = {'canonical_u64_le': 8, 'canonical_u32_le': 4}
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
@@ -486,7 +487,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         async_queues = True
     dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
-    with flow.context, ir.Location.unknown():
+    with inspect_scope(), flow.context, ir.Location.unknown():
         from ._native_c2s import expand_c2s, isolate_c2s, cse_boundary
         if type(c2s0_only) is not bool:
             raise ValueError('c2s0_only must be a boolean')

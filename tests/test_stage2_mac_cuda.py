@@ -95,6 +95,7 @@ def _compile(root, artifact, sm, fmt, mac, *, ks='all', queues=True, residency='
                                allow_research=True, encode_route='pt', c2s0_only=artifact.context.N == 64,
                                async_queues=queues, pack_slabs=queues, parameter_residency=residency,
                                stage2_fusions=dict(cancel_ntt='on', madd=madd, ks_digits=ks, multi_mac=mac,
+                                                   ntt_mod_down='off', ntt_rescale='off',
                                                    pt_view='auto' if residency == 'streaming' else 'resident'),
                                fuse_pointwise_nvptx=False, **opts)
 

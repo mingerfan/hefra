@@ -232,8 +232,10 @@ def test_cuda_exact_transform_sites(pairs, tmp_path, sm):
         *_, sites = _wire_contract(path, sm, U32)
         return Counter(kernel for kernel, init, *_ in sites if not init)
 
-    old = launches('legacy', {'cancel_ntt': 'off', 'madd': 'off', 'pt_view': 'off'})
-    new = launches('cancel', {'cancel_ntt': 'on', 'madd': 'off', 'pt_view': 'off'})
+    old = launches('legacy', {'cancel_ntt': 'off', 'madd': 'off', 'pt_view': 'off',
+                              'ntt_mod_down': 'off', 'ntt_rescale': 'off'})
+    new = launches('cancel', {'cancel_ntt': 'on', 'madd': 'off', 'pt_view': 'off',
+                              'ntt_mod_down': 'off', 'ntt_rescale': 'off'})
     default = launches('default', None)
     # N=8 uses one row launch per direction, not a rows + cols pair.
     assert old['hefra_ntt_rows_u32'] == 18 and old['hefra_intt_rows_u32'] == 14

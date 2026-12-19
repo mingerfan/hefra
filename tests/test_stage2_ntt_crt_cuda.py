@@ -341,7 +341,7 @@ def test_signed512_d3_all_fusions(tmp_path, monkeypatch, sm):
     old, init, before = _compile(tmp_path, artifact, U32, sm, off, allow_research=True)
     plain, _, _ = _compile(tmp_path, artifact, U32, sm, _ALL | dict(ntt_mod_down='plain'), allow_research=True)
     assert _windows(plain, 512, 4) == {(11, False): 132, (2, False): 2, (1, False): 21, (1, True): 1}
-    sites, now, peak = _compile(tmp_path, artifact, U32, sm, _ALL, allow_research=True)
+    sites, now, peak = _compile(tmp_path, artifact, U32, sm, None, allow_research=True)
     assert init == now and init and before == peak == 108*512*4
     assert _windows(sites, 512, 4) == {(11, False): 69, (11, True): 63, (2, False): 1, (2, True): 1,
                                       (1, False): 21, (1, True): 1}
