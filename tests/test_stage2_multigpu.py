@@ -310,7 +310,8 @@ def _check_small_sites(sites, fmt, ranks):
             compute_ranks.add(site.rank)
     assert compute_ranks == set(range(ranks))
     suffix = 'u32' if fmt == U32 else 'u64'
-    assert {f'hefra_{name}_{suffix}' for name in ('key_switch_inner', 'mod_up', 'intt_rows', 'ntt_rows')} <= kernels
+    assert {f'hefra_{name}_{suffix}' for name in ('mod_up', 'intt_rows', 'ntt_rows')} <= kernels
+    assert any(name.startswith('hefra_key_switch_inner_') and name.endswith('_'+suffix) for name in kernels)
     assert any('mod_down' in name for name in kernels)
     assert f"hefra_rescale_{'basis' if fmt == U32 else 'last'}_{suffix}" in kernels
 

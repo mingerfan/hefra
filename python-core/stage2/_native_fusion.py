@@ -17,18 +17,19 @@ _ALLOWED = {
 class FusionPolicy:
     """Validated Stage 2 fusion policy.
 
-    By default, the bit-exact Step 7b passes are enabled via ``'auto'``:
+    By default, the bit-exact Step 7b and Step 7c passes are enabled via ``'auto'``:
     - ``cancel_ntt='auto'``: cancel exact ``rns.ntt -> rns.intt`` round-trips;
     - ``madd='auto'``: contract single-use ``rns.poly_mul + rns.poly_add``;
     - ``pt_view='auto'``: forward canonical read-only PT views from arena and
       proven-resident CUDA slots (falling back to ``pt_unpack`` for streaming,
-      multi-rank, non-canonical, or black-box ``flow.buffer_call`` escapes).
+      multi-rank, non-canonical, or black-box ``flow.buffer_call`` escapes);
+    - ``ks_digits='auto'``: single-GPU multi-digit KeySwitch (up to four);
+    - ``multi_mac='auto'``: single-GPU static MAC4/MAC8 fusion (falling back
+      when simultaneous residency cannot be proven).
 
-    Single-GPU static ``ks_digits`` (up to four) and ``multi_mac`` (four
-    or eight products) are opt-in. Numeric modes cap each dispatch width.
-    ``ntt_mod_down`` and ``ntt_rescale`` opt into suffix-only inverse NTTs
-    for ModDown and isolated RescaleLast. A legal trailing add is included
-    except for ModDown in ``'plain'`` mode.
+    Numeric modes cap each dispatch width. ``ntt_mod_down`` and ``ntt_rescale``
+    opt into suffix-only inverse NTTs for ModDown and isolated RescaleLast. A
+    legal trailing add is included except for ModDown in ``'plain'`` mode.
     Pass explicit ``'off'`` for any pass to disable it. ``madd=None`` preserves
     the legacy multi-GPU-only contraction behavior for callers that construct
     ``LEGACY_FUSION_POLICY`` directly.
@@ -37,8 +38,8 @@ class FusionPolicy:
     cancel_ntt: str = 'auto'
     madd: str | None = 'auto'
     pt_view: str = 'auto'
-    ks_digits: str = 'off'
-    multi_mac: str = 'off'
+    ks_digits: str = 'auto'
+    multi_mac: str = 'auto'
     ntt_mod_down: str = 'off'
     ntt_rescale: str = 'off'
 
@@ -75,7 +76,10 @@ class FusionPolicy:
 
 
 DEFAULT_FUSION_POLICY = FusionPolicy()
-LEGACY_FUSION_POLICY = FusionPolicy(cancel_ntt='off', madd=None, pt_view='off')
+LEGACY_FUSION_POLICY = FusionPolicy(
+    cancel_ntt='off', madd=None, pt_view='off',
+    ks_digits='off', multi_mac='off', ntt_mod_down='off', ntt_rescale='off',
+)
 
 
 def parse_fusion_args(items) -> dict[str, str] | None:
@@ -103,23 +107,24 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
     """Validate and resolve a Stage 2 fusion specification for a concrete target."""
     del fuse_pointwise_nvptx  # Reserved for downstream NVPTX/static interaction checks.
     if spec is None:
-        return DEFAULT_FUSION_POLICY
-    if isinstance(spec, FusionPolicy):
-        raw = spec.to_dict()
-    elif isinstance(spec, Mapping):
-        raw = dict(spec)
-    elif isinstance(spec, (list, tuple)):
-        raw = parse_fusion_args(spec) or {}
+        policy = DEFAULT_FUSION_POLICY
     else:
-        raise TypeError('stage2_fusions must be None, FusionPolicy, a mapping, or a sequence of NAME=MODE strings')
-    for k, v in raw.items():
-        if not isinstance(k, str) or k not in _ALLOWED:
-            raise ValueError(f'unknown Stage 2 fusion pass {k!r}; expected one of {sorted(_ALLOWED)}')
-        if k == 'madd' and v is None and isinstance(spec, FusionPolicy):
-            continue
-        if not isinstance(v, str) or v not in _ALLOWED[k]:
-            raise ValueError(f'invalid mode {v!r} for Stage 2 fusion {k!r}; expected one of {_ALLOWED[k]}')
-    policy = FusionPolicy(**raw)
+        if isinstance(spec, FusionPolicy):
+            raw = spec.to_dict()
+        elif isinstance(spec, Mapping):
+            raw = dict(spec)
+        elif isinstance(spec, (list, tuple)):
+            raw = parse_fusion_args(spec) or {}
+        else:
+            raise TypeError('stage2_fusions must be None, FusionPolicy, a mapping, or a sequence of NAME=MODE strings')
+        for k, v in raw.items():
+            if not isinstance(k, str) or k not in _ALLOWED:
+                raise ValueError(f'unknown Stage 2 fusion pass {k!r}; expected one of {sorted(_ALLOWED)}')
+            if k == 'madd' and v is None and isinstance(spec, FusionPolicy):
+                continue
+            if not isinstance(v, str) or v not in _ALLOWED[k]:
+                raise ValueError(f'invalid mode {v!r} for Stage 2 fusion {k!r}; expected one of {_ALLOWED[k]}')
+        policy = FusionPolicy(**raw)
     if policy.pt_view == 'resident':
         if backend != 'cuda':
             raise ValueError("stage2_fusions['pt_view']='resident' requires a CUDA backend")

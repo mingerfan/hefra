@@ -186,7 +186,7 @@ def test_signed512_d3_qp_views(tmp_path, monkeypatch, sm):
     assert len(copies) == len(set(copies)) == 357 and len({b[0] for b in copies}) == 49
     assert sum(bool(b[2]) for b in copies) == 308
     assert [name for name, _ in sites] == [name for name, _ in legacy if name != 'hefra_pt_unpack_u32']
-    reads = Counter(b for name, bs in sites if name != 'hefra_key_switch_inner_u32'
+    reads = Counter(b for name, bs in sites if not name.startswith('hefra_key_switch_inner_')
                     for b in bs if 2 <= b[0] < PERSISTENT)
     assert set(reads) == set(copies)
     assert Counter(reads.values()) == {1: 20, 2: 334, 4: 1, 8: 1, 16: 1}

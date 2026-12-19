@@ -188,7 +188,7 @@ def test_older_kernel_directory_caps_static_widths(tmp_path):
     meta = json.loads(SIDECAR.read_bytes())
     policy = FusionPolicy(ks_digits='all', multi_mac='auto')
     for missing, expected in [(('inner_d4_u32', 'mac8_u32'), FusionPolicy(ks_digits='3', multi_mac='4')),
-                              (('inner_d2_u32', 'mac4_u32'), FusionPolicy())]:
+                              (('inner_d2_u32', 'mac4_u32'), FusionPolicy(ks_digits='off', multi_mac='off'))]:
         meta['kernels'] = [k for k in meta['kernels'] if not k['entry_name'].endswith(missing)]
         (tmp_path/SIDECAR.name).write_text(json.dumps(meta))
         assert _static_fusions(policy, tmp_path, 4) == expected

@@ -295,8 +295,15 @@ def test_mixed_cuda_sources(tmp_path, monkeypatch, cubin_cache, sm, ranks, trans
     sections = {r['id']: image[r['offset']:r['offset']+r['length']] for r in report['toc']}
     _, desc, order = _async_hds(sections[meta['dispatch_table_id']], ranks)
     sites = [desc[i] for i in order]
-    switches = Counter((s.rank, *struct.unpack('<4Q', s.record[-32:])[1:]) for s in sites
-                       if s.name.startswith('hefra_key_switch_inner_'))
+    switches = Counter()
+    for s in sites:
+        if not s.name.startswith('hefra_key_switch_inner_'):
+            continue
+        stride, packed, acc = struct.unpack('<4Q', s.record[-32:])[1:]
+        width = int(s.name.split('_d')[1].split('_')[0]) if '_d' in s.name else 1
+        for t in range(width):
+            orig = (packed >> (16*t)) & 0xffff if width > 1 else packed
+            switches[s.rank, stride, orig, int(acc or t > 0)] += 1
     expected, scatter, reduce = Counter(), Counter(), Counter()
     lifts, down = set(), Counter()
     for name, k in USES:

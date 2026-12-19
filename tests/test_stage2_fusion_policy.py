@@ -17,11 +17,18 @@ def test_default_and_legacy_policy():
     assert p.cancel_ntt == 'auto'
     assert p.madd == 'auto'
     assert p.pt_view == 'auto'
-    assert p.ks_digits == p.multi_mac == p.ntt_mod_down == p.ntt_rescale == 'off'
+    assert p.ks_digits == 'auto'
+    assert p.multi_mac == 'auto'
+    assert p.ntt_mod_down == p.ntt_rescale == 'off'
     assert not p.ntt_crt
-    assert (p.ks_width, p.mac_width) == (1, 0)
+    assert (p.ks_width, p.mac_width) == (4, 8)
     assert p.effective_madd(ranks=1) is True
     assert p.effective_madd(ranks=2) is True
+
+    cpu_default = resolve_fusions(None, backend='cpu', ranks=1)
+    assert cpu_default.ks_digits == cpu_default.multi_mac == 'off'
+    mgpu_default = resolve_fusions(None, backend='cuda', ranks=2, parameter_residency='resident')
+    assert mgpu_default.ks_digits == mgpu_default.multi_mac == 'off'
 
     legacy = resolve_fusions(LEGACY_FUSION_POLICY, backend='cuda', ranks=1, parameter_residency='resident')
     assert legacy == LEGACY_FUSION_POLICY
@@ -41,8 +48,8 @@ def test_explicit_modes_and_cache_key():
     assert p == FusionPolicy(cancel_ntt='on', madd='static', pt_view='resident')
     assert p.effective_madd(ranks=1) is True
     assert p.effective_madd(ranks=4) is True
-    assert p.cache_key() == (('cancel_ntt', 'on'), ('ks_digits', 'off'), ('madd', 'static'),
-                             ('multi_mac', 'off'), ('ntt_mod_down', 'off'), ('ntt_rescale', 'off'),
+    assert p.cache_key() == (('cancel_ntt', 'on'), ('ks_digits', 'auto'), ('madd', 'static'),
+                             ('multi_mac', 'auto'), ('ntt_mod_down', 'off'), ('ntt_rescale', 'off'),
                              ('pt_view', 'resident'))
 
     p_off = resolve_fusions({'madd': 'off'}, backend='cuda', ranks=4, parameter_residency='resident')
@@ -54,12 +61,13 @@ def test_explicit_modes_and_cache_key():
 def test_static_fusions_single_cuda_only(ks, width, mac, k):
     cli = [f'ks_digits={ks}', f'multi_mac={mac}']
     p = FusionPolicy(ks_digits=ks, multi_mac=mac)
+    fallback = FusionPolicy(ks_digits='off', multi_mac='off')
     for spec in [p, cli, parse_fusion_args(cli)]:
         assert resolve_fusions(spec, backend='cuda', ranks=1) == p
         for backend, ranks in [('cuda', 2), ('cpu', 1)]:
-            assert resolve_fusions(spec, backend=backend, ranks=ranks) == DEFAULT_FUSION_POLICY
+            assert resolve_fusions(spec, backend=backend, ranks=ranks) == fallback
     assert (p.ks_width, p.mac_width) == (width, k)
-    assert dict(p.cache_key()) == p.to_dict() != DEFAULT_FUSION_POLICY.to_dict()
+    assert dict(p.cache_key()) == p.to_dict()
 
 
 @pytest.mark.parametrize('down', ['off', 'auto', 'plain', 'add'])
@@ -67,10 +75,11 @@ def test_static_fusions_single_cuda_only(ks, width, mac, k):
 def test_ntt_crt_static_modes(down, rescale):
     p = FusionPolicy(ntt_mod_down=down, ntt_rescale=rescale)
     cli = [f'ntt_mod_down={down}', f'ntt_rescale={rescale}']
+    fallback = FusionPolicy(ks_digits='off', multi_mac='off')
     for spec in [p, cli, parse_fusion_args(cli)]:
         assert resolve_fusions(spec, backend='cuda', ranks=1) == p
         for backend, ranks in [('cuda', 2), ('cpu', 1)]:
-            assert resolve_fusions(spec, backend=backend, ranks=ranks) == DEFAULT_FUSION_POLICY
+            assert resolve_fusions(spec, backend=backend, ranks=ranks) == fallback
     assert p.ntt_crt == (p.cache_key() != DEFAULT_FUSION_POLICY.cache_key())
 
 
