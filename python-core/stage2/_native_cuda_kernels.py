@@ -665,6 +665,21 @@ def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3
     require(all(type(i) is int and type(idx) is int and idx >= 0 for i, idx in external.items()) and
             external.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)} and
             external.keys().isdisjoint(fused), 'invalid external CUDA image mapping')
+    if not (fused or external or host_boundaries) and isinstance(sites, (list, tuple)) and sites:
+        from . import _cpp_physical
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            result = _cpp_physical.cuda(planner, kernels, sites, evks or {})
+            if mode == 'shadow':
+                reference = _expand_sites(_Planner(context, word_bytes, v3=v3), kernels, sites, fused, external,
+                                          host_boundaries, evks)
+                if result != reference:
+                    raise AssertionError('CUDA launches, table order or high water differ from Python')
+            return result
+    return _expand_sites(planner, kernels, sites, fused, external, host_boundaries, evks)
+
+
+def _expand_sites(planner, kernels, sites, fused, external, host_boundaries, evks):
     groups = []
     for i, _, grid, block, shared, bindings in sites:
         require(0 <= i < len(kernels), 'unknown logical CUDA kernel ordinal')

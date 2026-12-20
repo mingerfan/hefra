@@ -413,8 +413,11 @@ def _cuda_tables(sm, images, sites, *, v3=False):
     v3 = v3 or columns == 4
     _require(len(sites) <= (_hds.MAX_SCHEDULE_SITES if v3 else 16384), 'too many HDS1 sites')
     used_exports = [{} for _ in images]
+    compact_bytes = 0
     for row in sites:
         s = row[1]
+        if v3:
+            compact_bytes += 32 + 24 * len(s.bindings) + 8 * len(s.constants)
         _require(type(s.image) is int and 0 <= s.image < len(images), 'unknown CUDA executable')
         used_exports[s.image][s.name] = None
     for image_idx, (_, contracts) in enumerate(images):
@@ -459,7 +462,10 @@ def _cuda_tables(sm, images, sites, *, v3=False):
         return bytes(record)
 
     if v3:
-        dispatch = _hds.encode_static(map(encode, sites), len(sites))
+        # A highly repetitive v4 schedule can expand far beyond 64 MiB.
+        # Keep the streaming encoder rather than allocate unbounded columns.
+        launches = (images, sites, columns, ordinals, _cuda_ids) if compact_bytes <= _hds.MAX_BYTES else None
+        dispatch = _hds.encode_static(map(encode, sites), len(sites), launches=launches)
     else:
         table = bytearray(_hds.HEADER.pack(b'HDS1', 2, 0, len(sites), 0))
         for row in sites:

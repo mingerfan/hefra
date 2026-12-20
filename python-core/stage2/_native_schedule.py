@@ -8,6 +8,20 @@ def pack(sizes, starts, ends):
     """Byte intervals for already aligned, whole-word SSA buffers. End is inclusive:
     a dispatch cannot alias even a dying RO operand with one of its RW results.
     """
+    # Small pointwise bodies are cheaper inline. The native Flow index calls
+    # the C++ allocator directly without serializing its interval table.
+    if len(sizes) >= 128:
+        from . import _cpp_physical
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            result = _cpp_physical.pack(sizes, starts, ends)
+            if mode == 'shadow' and result != _python_pack(sizes, starts, ends):
+                raise AssertionError('arena offsets or high-water mark differ from Python')
+            return result
+    return _python_pack(sizes, starts, ends)
+
+
+def _python_pack(sizes, starts, ends):
     free, live, offsets = [], [], {}
     high = 0
     for v in sorted(sizes, key=starts.__getitem__):

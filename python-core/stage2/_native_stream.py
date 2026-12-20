@@ -6,7 +6,7 @@ from ._native_mlir import _block, _constant, _host, _integer, _op
 from ._native_geometry import plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
-from ._native_schedule import pack, prefetch
+from ._native_schedule import _python_pack, pack, prefetch
 from ._sync_host import LinkedHostEntry
 
 
@@ -174,6 +174,21 @@ def _canonical_pt(src, params, index):
 
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
               reusable_slots=False, externals=None, fusion_policy=None):
+    from . import _cpp_physical
+
+    def oracle(planner, evidence=None):
+        return _python_to_stream(flow, ctx, width, planner, num_slots, slot_bytes, hw, force_single_workgroup,
+                                 reusable_slots, externals, fusion_policy, evidence)
+
+    if reusable_slots and not externals and not force_single_workgroup and slot_bytes is None:
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            return _cpp_physical.stream(flow, ctx, width, params, num_slots, hw, fusion_policy, mode, oracle)
+    return oracle(params)
+
+
+def _python_to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw, force_single_workgroup,
+                      reusable_slots, externals, fusion_policy, evidence):
     pt_view = fusion_policy.pt_view if fusion_policy is not None else 'off'
     fn = _host(flow)
     src = _block(fn)
@@ -194,6 +209,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     max_work = 0
     affinity = flow.operation.attributes['flow.affinity']
     materialized = {}
+    symbols = ir.SymbolTable(flow.operation)
     for op in _sites(src, external, materialized):
         route = None
         impl = op
@@ -229,7 +245,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             require(op.attributes['affinity'] == affinity, 'nonlocal CPU dispatch')
             symbol, entry = op.attributes['callee'].value
             require(entry == 'entry', 'unknown pointwise export')
-            impl = ir.SymbolTable(flow.operation)[symbol].operation
+            impl = symbols[symbol].operation
             args = args[7:]
         elif op.name in ('rns.opaque_call', 'flow.buffer_call'):
             multi = op.name == 'flow.buffer_call'
@@ -361,7 +377,11 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     if slot_bytes is not None:
         require(type(slot_bytes) is int and slot_bytes > 0 and all(n <= slot_bytes for n in caps),
                 'parameter does not fit slot byte capacity')
-    offsets, arena = pack(sizes, starts, ends)
+    # The shadow liveness oracle must not call the allocator under test.
+    allocate = pack if evidence is None else _python_pack
+    offsets, arena = allocate(sizes, starts, ends)
+    if evidence is not None:
+        evidence.extend((starts[v], ends[v], size, offsets[v]) for v, size in sizes.items())
     res, slot, tp = map(ir.Type.parse, ('!stream.resource<transient>', '!stream.resource<slot>', '!stream.timepoint'))
     with ir.InsertionPoint(module.body):
         host = _function(fn.attributes['sym_name'].value, [], [res] * len(returned))
