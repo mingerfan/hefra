@@ -138,7 +138,11 @@ llvm::Error registerPasses() {
                     }},
                    {"convert-fhe-to-rns", createConvertFheToRnsPass},
                    {"hefra-verify-rns-artifact", createVerifyRnsArtifactPass},
-                   {"hefra-flow-fuse-pointwise", createFlowFusePointwisePass}});
+                   {"hefra-flow-fuse-pointwise", createFlowFusePointwisePass},
+                   {"hefra-rns-cancel-inverse", createCancelInversePass},
+                   {"hefra-rns-contract-madd", createContractMaddPass},
+                   {"hefra-flow-outline-ntt-crt", createOutlineNttCrtPass},
+                   {"hefra-flow-outline-mac", createOutlineMacPass}});
     llvm::StringSet<> seen;
     for (const auto &entry : passes) {
       if (entry.create()->getArgument() != entry.name)

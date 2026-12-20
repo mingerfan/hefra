@@ -46,7 +46,9 @@ function(hefra_add_python_bindings)
   declare_mlir_python_extension(HefraPythonRegistration
     MODULE_NAME _hefraRegistration
     ROOT_DIR "${PROJECT_SOURCE_DIR}/src/Bindings"
-    SOURCES PythonRegistration.cpp RegistrationCAPI.h)
+    SOURCES PythonRegistration.cpp RegistrationCAPI.h CompilerCAPI.h)
+  target_include_directories(HefraPythonRegistration INTERFACE
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>")
   list(APPEND groups HefraPythonRegistration)
   include("${HEFRA_COMPONENT_OUTPUT_DIR}/extensions.cmake")
 
@@ -116,18 +118,20 @@ function(hefra_add_python_bindings)
   cmake_path(GET mlir_include PARENT_PATH mlir_source)
   target_sources(HefraPythonCAPI PRIVATE
     "${PROJECT_SOURCE_DIR}/src/Bindings/RegistrationCAPI.cpp"
+    "${PROJECT_SOURCE_DIR}/src/Bindings/CompilerCAPI.cpp"
     "${PROJECT_SOURCE_DIR}/src/Hardware/HwQueryCAPI.cpp"
     "${mlir_source}/lib/CAPI/Transforms/Rewrite.cpp"
     ${hefra_extension_objects})
   # The aggregate normally inherits LLVM's -fno-exceptions. Catch errors at
   # our ABI boundary without enabling RTTI or changing other MLIR sources.
   if(MSVC)
-    set(hw_capi_flags /EHsc)
+    set(capi_flags /EHsc)
   else()
-    set(hw_capi_flags -fexceptions -fvisibility=hidden -fvisibility-inlines-hidden)
+    set(capi_flags -fexceptions -fvisibility=hidden -fvisibility-inlines-hidden)
   endif()
   set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/Hardware/HwQueryCAPI.cpp"
-    APPEND PROPERTY COMPILE_OPTIONS ${hw_capi_flags})
+                      "${PROJECT_SOURCE_DIR}/src/Bindings/CompilerCAPI.cpp"
+    APPEND PROPERTY COMPILE_OPTIONS ${capi_flags})
   set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/Hardware/HwQueryCAPI.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS HEFRA_HW_CAPI_EXPORTS)
   target_include_directories(HefraPythonCAPI PRIVATE "${HEFRA_COMPONENT_OUTPUT_DIR}")

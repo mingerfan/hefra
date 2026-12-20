@@ -18,6 +18,12 @@ std::unique_ptr<mlir::Pass> createVerifyConvertedRnsPass();
 std::unique_ptr<mlir::Pass> createVerifyRnsArtifactPass();
 std::unique_ptr<mlir::Pass> createFlowFusePointwisePass();
 
+// Stage 2 fusion hooks currently validate options without rewriting IR.
+std::unique_ptr<mlir::Pass> createCancelInversePass();
+std::unique_ptr<mlir::Pass> createContractMaddPass();
+std::unique_ptr<mlir::Pass> createOutlineNttCrtPass();
+std::unique_ptr<mlir::Pass> createOutlineMacPass();
+
 /// Register native L0 and selected upstream passes once per process.
 llvm::Error registerPasses();
 
