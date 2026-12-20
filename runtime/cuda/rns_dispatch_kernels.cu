@@ -234,18 +234,28 @@ template <class T, Op op> DEVICE void arithmetic(R a, R b, R c, R mods, W out, u
   }
   rw<T>(out)[k] = x;
 }
+// For u32, validate the whole lane once before storing either result.
+// A trap after every load would serialize otherwise independent reads.
+// All intervening arithmetic is unsigned and inputs never index memory.
+template <class T> DEVICE T mac_input(R p, u64 k, T q) {
+  if constexpr (sizeof(T) == 4) return ro<T>(p)[k];
+  return canonical(p, k, q);
+}
+
 template <class T, int K>
 DEVICE void poly_mac(const R *pairs, R c, R mods, W out, u64 n, bool accumulate) {
   u32 j = coord();
   if (j >= n) return;
   u64 k = blockIdx.y*n+j;
   Mod<T> m = ro<Mod<T>>(mods)[blockIdx.y];
-  T sum = accumulate ? canonical(c, k, m.q) : 0;
+  T sum = accumulate ? mac_input(c, k, m.q) : 0, largest = sum;
   #pragma unroll
   for (int t = 0; t < K; ++t) {
-    T prod = mul(canonical(pairs[2*t], k, m.q), canonical(pairs[2*t+1], k, m.q), m);
-    sum = add(sum, prod, m.q);
+    T x = mac_input(pairs[2*t], k, m.q), y = mac_input(pairs[2*t+1], k, m.q);
+    if constexpr (sizeof(T) == 4) largest = max(largest, max(x, y));
+    sum = add(sum, mul(x, y, m), m.q);
   }
+  if constexpr (sizeof(T) == 4) require(largest < m.q);
   rw<T>(out)[k] = sum;
 }
 template <class T> DEVICE void pack_ct(R a, R b, R c, R mods, W out, u64 n) {
@@ -482,10 +492,143 @@ DEVICE void ntt_tile_impl(R a, R tw, R mods, W out, u32 n) {
   tile_io<T,true,inverse,columns>(tile, rw<T>(out)+limb+first, size, cols, fold, m, columns || !high);
 }
 
+// Compile this variant only for 64K plans. Even an untaken runtime
+// branch changes register allocation for the smaller generic transforms.
+#if HEFRA_U32_BITS == 32 && defined(HEFRA_NTT_64K)
+// For N=65536 each thread can take a row pair or two column pairs
+// directly from global memory to registers. Only the transition between
+// s=6 and s=5 crosses warps. Within a warp exchange one register per pair
+// as in warp_layers, with a different lane permutation on each side.
+DEVICE void ntt_exchange(uint2 &x, u32 step) {
+  const bool high = threadIdx.x & step;
+  const u32 peer = __shfl_xor_sync(~0u, high ? x.x : x.y, step);
+  if (high) x.x = peer; else x.y = peer;
+}
+
+template <bool inverse, bool high, bool columns, int k = 0>
+DEVICE void ntt_64k_layers(uint2 &x, uint2 &y, u32 index, const u32 *roots, Mod<u32> m) {
+  // index is half the tile's twiddle base plus the butterfly lane. Fetch
+  // later roots first, then perform butterflies as the template unwinds.
+  // Scalar temporaries avoid a local-memory array on newer toolchains.
+  constexpr int first = high ? 6 : (columns ? 3 : 0), last = high ? 8 : 5;
+  constexpr int s = inverse ? last-k : first+k;
+  const u32 wx = __ldg(roots+(index >> s));
+  const u32 wy = columns ? __ldg(roots+((index+(high ? 256 : 16)) >> s)) : 0;
+  if constexpr (k < last-first) {
+    ntt_64k_layers<inverse,high,columns,k+1>(x, y, index, roots, m);
+    constexpr int bit = inverse ? s-1 : s;
+    if constexpr (columns && bit == 4) {
+      // Between s=5 and s=4 both bits are local to the four registers.
+      u32 tmp = x.y; x.y = y.x; y.x = tmp;
+    } else {
+      constexpr u32 step = 1u << (bit - (high ? 3 : 0));
+      ntt_exchange(x, step);
+      if (columns) ntt_exchange(y, step);
+    }
+  }
+  butterfly<u32,inverse,false>(x.x, x.y, wx, 0, m);
+  if (columns) butterfly<u32,inverse,false>(y.x, y.y, wy, 0, m);
+}
+
+// Fold logical bits 7,8 (and bit 6 for columns) into bank bits 3,4.
+// Each side of the transpose now touches 32 distinct banks per warp;
+// the XOR is an involution on the existing 512/1024 words, no padding.
+template <bool columns> DEVICE u32 ntt_64k_bank(u32 i) {
+  return i ^ ((i >> 4) & 24) ^ (columns ? (i >> 2) & 16 : 0);
+}
+
+DEVICE u32 ntt_64k_col(u32 i) { return (i >> 3)*512 + (i & 7); }
+
+template <bool inverse, bool columns>
+DEVICE void ntt_64k(R a, R tw, R mods, W out) {
+  extern __shared__ __align__(16) unsigned char storage[];
+  auto *tile = reinterpret_cast<u32 *>(storage);
+  const u32 t = threadIdx.x, limb = blockIdx.y << 16;
+  const u32 off = limb + (blockIdx.x << (columns ? 3 : 9));
+  const u32 *src = ro<u32>(a)+off, *roots = ro<u32>(tw)+limb;
+  u32 *dst = rw<u32>(out)+off;
+  const Mod<u32> m = ro<Mod<u32>>(mods)[blockIdx.y];
+  const u32 base = columns ? 512 : 32768 + (blockIdx.x << 8);
+
+  // High: map lane bits 4,3 to butterfly bits 7,6, keeping eight
+  // consecutive words. Low: use natural order, reserving bit 4 for the
+  // second column pair. Column runs are 8 words at a pitch of 512.
+  const u32 bh = (t & 7) | ((t & 24) << 3) | ((t >> 5) << 3);
+  const u32 bl = columns ? lower(t, 4) : t;
+  const u32 high = columns ? ntt_64k_col(bh) : bh;
+  const u32 low = columns ? ntt_64k_col(lower(bl, 3)) : 2*t;
+  const u32 i = lower(bh, 6), j = lower(bl, 5);
+  const u32 hi = ntt_64k_bank<columns>(i), hi2 = ntt_64k_bank<columns>(i+64);
+  const u32 lo = ntt_64k_bank<columns>(j), lo2 = ntt_64k_bank<columns>(j+16);
+  constexpr u32 stride = columns ? 16384 : 256;
+  uint2 x, y;
+  if (!inverse) {
+    x = {src[high], src[high+stride]};
+    require(x.x < m.q && x.y < m.q);
+    if (columns) {
+      y = {src[high+2*stride], src[high+3*stride]};
+      require(y.x < m.q && y.y < m.q);
+      // s=9 pairs the two register groups before the s=8..6 layers.
+      butterfly<u32,false,false>(x.x, y.x, __ldg(roots+1), 0, m);
+      butterfly<u32,false,false>(x.y, y.y, __ldg(roots+1), 0, m);
+    }
+    ntt_64k_layers<false,true,columns>(x, y, base+bh, roots, m);
+    tile[hi] = x.x; tile[hi2] = x.y;
+    if (columns) { tile[hi+512] = y.x; tile[hi2+512] = y.y; }
+  } else {
+    if (columns) {
+      x = {src[low], src[low+512]};
+      y = {src[low+2048], src[low+2560]};
+      require(y.x < m.q && y.y < m.q);
+    } else {
+      x = *reinterpret_cast<const uint2 *>(src+low);
+    }
+    require(x.x < m.q && x.y < m.q);
+    ntt_64k_layers<true,false,columns>(x, y, base+bl, roots, m);
+    tile[lo] = x.x; tile[lo+32] = x.y;
+    if (columns) { tile[lo2] = y.x; tile[lo2+32] = y.y; }
+  }
+  __syncthreads(); // all input words read, including exact in-place
+  if (!inverse) {
+    x = {tile[lo], tile[lo+32]};
+    if (columns) y = {tile[lo2], tile[lo2+32]};
+    ntt_64k_layers<false,false,columns>(x, y, base+bl, roots, m);
+    if (columns) {
+      dst[low] = x.x; dst[low+512] = x.y;
+      dst[low+2048] = y.x; dst[low+2560] = y.y;
+    } else {
+      *reinterpret_cast<uint2 *>(dst+low) = x;
+    }
+  } else {
+    x = {tile[hi], tile[hi2]};
+    if (columns) y = {tile[hi+512], tile[hi2+512]};
+    ntt_64k_layers<true,true,columns>(x, y, base+bh, roots, m);
+    if (columns) {
+      butterfly<u32,true,false>(x.x, y.x, __ldg(roots+1), 0, m);
+      butterfly<u32,true,false>(x.y, y.y, __ldg(roots+1), 0, m);
+      x = {mont(x.x, m.inv_n, m), mont(x.y, m.inv_n, m)};
+      dst[high+2*stride] = mont(y.x, m.inv_n, m);
+      dst[high+3*stride] = mont(y.y, m.inv_n, m);
+    }
+    dst[high] = x.x; dst[high+stride] = x.y;
+  }
+}
+#endif
+
 // Constant tile extents let ptxas unroll the hot path and schedule the
-// two independent column butterflies per thread together. N remains dynamic.
+// two independent column butterflies per thread together.
 template <class T, bool inverse, bool columns>
 DEVICE void ntt_tile(R a, R tw, R mods, W out, u32 n) {
+#if HEFRA_U32_BITS == 32 && defined(HEFRA_NTT_64K)
+  if constexpr (sizeof(T) == 4) {
+    // Only the short-stride row endpoint uses a uint2 transfer. HCK
+    // guarantees word alignment, so retain the scalar fallback there.
+    if (n == 65536 && (columns || !(uintptr_t(inverse ? a : out) & 7))) {
+      ntt_64k<inverse,columns>(a, tw, mods, out);
+      return;
+    }
+  }
+#endif
   if (n >= (columns ? 16384 : 512))
     ntt_tile_impl<T,inverse,columns,true>(a, tw, mods, out, n);
   else
@@ -543,8 +686,8 @@ template <class T> DEVICE void garner(R a, R indices, R mods, R pairs, W work, u
 constexpr int MAX_REG_GARNER = 12;
 
 template <class T>
-DEVICE void basis_conv(R a, R indices, R src, R inverse, R dst, R pairs, W out,
-                       u32 n, u32 count, u32 limbs) {
+DEVICE void basis_conv_impl(R a, R indices, R src, R inverse, R dst, R pairs, W out,
+                            u32 n, u32 count, u32 limbs) {
   const u32 j = coord();
   if (j >= n) return;
   require(count >= 2 && count <= MAX_REG_GARNER);
@@ -574,6 +717,20 @@ DEVICE void basis_conv(R a, R indices, R src, R inverse, R dst, R pairs, W out,
       if (t < count) x = horner(x, digits[t], row[t].radix, m);
     rw<T>(out)[l*n+j] = reduce_word(x, m);
   }
+}
+
+template <class T>
+DEVICE void basis_conv(R a, R indices, R src, R inverse, R dst, R pairs, W out,
+                       u32 n, u32 count, u32 limbs) {
+#if __CUDA_ARCH__ == 700 && HEFRA_U32_BITS == 32
+  // Keep the same checked solve and projection. A constant D removes the
+  // per-digit predicates and fixes the row stride in each Horner loop.
+  if constexpr (sizeof(T) == 4) {
+    if (n == 65536 && count == 11 && limbs >= 24 && limbs <= 54)
+      return basis_conv_impl<T>(a, indices, src, inverse, dst, pairs, out, n, 11, limbs);
+  }
+#endif
+  basis_conv_impl<T>(a, indices, src, inverse, dst, pairs, out, n, count, limbs);
 }
 
 template <class T, bool divide, bool plus>
@@ -644,14 +801,20 @@ DEVICE void key_switch_multi(const R *digits, R evk, R indices, R mods, W b, W a
   Mod<T> m = ro<Mod<T>>(mods)[l];
   u64 k = l*n+j, idx = ro<u32>(indices)[l];
   T u = accumulate ? rw<T>(b)[k] : 0, v = accumulate ? rw<T>(a)[k] : 0;
+  T largest = 0;
   #pragma unroll
   for (int t = 0; t < D; ++t) {
     u64 orig = (packed >> (16*t)) & 0xffff;
     u64 key = (orig*full_limbs+idx)*2*n+j;
-    T d = mont(canonical(digits[t], k, m.q), m.r2, m);
-    u = add(u, mont(d, canonical(evk, key, m.q), m), m.q);
-    v = add(v, mont(d, canonical(evk, key+n, m.q), m), m.q);
+    T x = mac_input(digits[t], k, m.q);
+    T d = mont(x, m.r2, m);
+    T y = mac_input(evk, key, m.q);
+    u = add(u, mont(d, y, m), m.q);
+    T z = mac_input(evk, key+n, m.q);
+    v = add(v, mont(d, z, m), m.q);
+    if constexpr (sizeof(T) == 4) largest = max(largest, max(x, max(y, z)));
   }
+  if constexpr (sizeof(T) == 4) require(largest < m.q);
   rw<T>(b)[k] = u;
   rw<T>(a)[k] = v;
 }

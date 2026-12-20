@@ -4,6 +4,7 @@ import ctypes as ct
 from dataclasses import replace
 from hashlib import sha256
 from itertools import islice
+import json
 from math import prod
 import os
 from random import Random
@@ -28,7 +29,9 @@ def test_basis_conv_policy(mode):
     assert FusionPolicy().basis_conv == 'off'
     for spec in (FusionPolicy(basis_conv=mode), {'basis_conv': mode}, [f'basis_conv={mode}']):
         p = resolve_fusions(spec, backend='cuda', ranks=1)
-        assert p.basis_conv == mode and dict(p.cache_key()) == p.to_dict()
+        key = dict(p.cache_key())
+        assert bool(key.pop('basis_conv_selector', None)) == (mode == 'auto')
+        assert p.basis_conv == mode and key == p.to_dict()
         assert ('basis_conv' in p.to_dict()) == (mode != 'off')
         for backend, ranks in [('cuda', 2), ('cpu', 1)]:
             assert resolve_fusions(spec, backend=backend, ranks=ranks).basis_conv == 'off'
@@ -36,11 +39,58 @@ def test_basis_conv_policy(mode):
         resolve_fusions(FusionPolicy(basis_conv='12'), backend='cpu', ranks=1)
 
 
+def test_basis_conv_auto_profile():
+    from hefra.stage2._native_fusion import basis_conv_auto
+    for d in (1, 2, 3, 8, 10, 11, 12, 13, 64):
+        for limbs in (1, 8, 23, 24, 37, 54, 55, 65535):
+            expected = d == 11 and 24 <= limbs <= 54
+            assert basis_conv_auto(70, 65536, 4, 32, d, limbs) == expected
+    for target in ((80, 65536, 4, 32), (None, 65536, 4, 32), (70, 32768, 4, 32),
+                   (70, 65536, 8, 32), (70, 65536, 4, 30), (70, 65536, 4, 31)):
+        assert not basis_conv_auto(*target, 11, 48)
+
+
+@pytest.mark.skipif(os.getenv('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+@pytest.mark.parametrize('mode', ['auto', 'on'])
+def test_basis_conv_old_sdk(tmp_path, mode):
+    from hefra.stage2._native_fusion import LEGACY_FUSION_POLICY
+    from hefra.stage2.native import _static_fusions
+    meta = json.loads(SIDECAR.read_bytes())
+    meta['kernels'] = [k for k in meta['kernels'] if k['entry_name'] != 'hefra_basis_conv_u32']
+    (tmp_path/SIDECAR.name).write_text(json.dumps(meta))
+    policy = replace(LEGACY_FUSION_POLICY, basis_conv=mode)
+    assert _static_fusions(policy, tmp_path, 4) == LEGACY_FUSION_POLICY
+    assert _static_fusions(policy, tmp_path, 8) == policy
+
+
 def _primes(bits, n, count):
     candidates = range((1 << bits) - 2*n + 1, 2, -2*n)
     result = tuple(islice(filter(_is_prime, candidates), count))
     assert len(result) == count
     return result
+
+
+@pytest.mark.skipif(os.getenv('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+def test_basis_conv_lift_shapes():
+    from hefra.mlir import create_context, ir
+    from hefra.stage2._native_stream import _basis_conv_shape
+    qs = _primes(32, 65536, 33)
+    work, p = qs[:2]+qs[11:22], qs[22:]
+    ctx = dict(working_prime_universe=qs[:22], ordered_P=p)
+    with create_context():
+        m = ir.Module.parse(f'''!base = !rns.poly<ctx=@ctx, basis=#rns.basis<ids={list(work[:2])}>, domain=coeff>
+            !src = !rns.poly<ctx=@ctx, basis=#rns.basis<ids={list(work)}>, domain=coeff>
+            !dst = !rns.poly<ctx=@ctx, basis=#rns.basis<ids={list(work+p)}>, domain=coeff>
+            module {{ func.func @lift(%x: !base) -> !dst {{
+              %r = rns.mod_raise %x : (!base) -> !src
+              %u = rns.mod_up %r {{digit_idx=1:i32, hefra.digit_width=11:i64}} : (!src) -> !dst
+              return %u : !dst }} }}''')
+        assert m.operation.verify()
+        lift, up, _ = (v.operation for v in m.body.operations[0].regions[0].blocks[0].operations)
+        assert _basis_conv_shape(lift, ctx) == (2, 13)
+        assert _basis_conv_shape(up, ctx) == (11, 24)  # not the last two rows of the active basis
+        up.attributes['digit_idx'] = ir.Attribute.parse('0:i32')
+        assert _basis_conv_shape(up, ctx) == (2, 24)
 
 
 def _vectors(qs, n, d):
@@ -102,13 +152,13 @@ def test_register_garner_integer_replay(width, bits):
                 digits[i] = z
                 if z != q//2:
                     neg = z > q//2
-            for l, q in enumerate(qs):
+            for limb, q in enumerate(qs):
                 x = q-1 if neg else 0
                 for t in reversed(range(d)):
                     a = mont(x, rad[t]*R % q, q, lazy=bits in (30, 60))
                     s = (a+digits[t]) % R
                     x = (s-q) % R if bits == 32 and s < a else s
-                assert reduce_word(x, q) == expected[l*n+j]
+                assert reduce_word(x, q) == expected[limb*n+j]
 
 
 @pytest.mark.parametrize('width', [4, 8])
@@ -184,7 +234,10 @@ def _build(tmp_path, sm, bits):
     source = SIDECAR.with_name('rns_dispatch_kernels.cu')
     nvcc, assembler = os.getenv('HEFRA_NVCC', 'nvcc'), os.getenv('HEFRA_PTXAS')
     cubin, ptx = tmp_path/'static.cubin', tmp_path/'static.ptx'
-    flags = [f'-DHEFRA_U32_BITS={bits}', source]
+    flags = [f'-DHEFRA_U32_BITS={bits}']
+    if sm == 70 and bits == 32:
+        flags.append('-DHEFRA_NTT_64K=1')
+    flags.append(source)
     if assembler:
         subprocess.run([nvcc, '--ptx', '-O3', f'-arch=compute_{sm}', *flags, '-o', ptx], check=True)
         cmd = [assembler, '-v', ptx]
@@ -227,9 +280,59 @@ def test_static_image_audit(tmp_path, sm, bits):
 def test_single_queue_basis_conv(tmp_path, fmt, monkeypatch):
     monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'shadow')
     artifact = _stage1(tmp_path, 'x4', fmt, _catalog(fmt))
-    sites, _, _ = _compile(tmp_path, artifact, fmt, 80, {'basis_conv': 'auto'}, queues=False)
+    auto = _compile(tmp_path, artifact, fmt, 80, {'basis_conv': 'auto'}, queues=False)
+    assert auto == _compile(tmp_path, artifact, fmt, 80, None, queues=False)
+    assert not any('basis_conv' in name for name, *_ in auto[0])
+    sites, _, _ = _compile(tmp_path, artifact, fmt, 80, {'basis_conv': 'on'}, queues=False)
     assert any(name == f'hefra_basis_conv_{fmt.split("_")[1]}' for name, *_ in sites)
     assert not any('mod_up' in name and 1 < cs[1] <= 12 for name, _, cs in sites)
+
+
+@OFFLINE
+@pytest.mark.parametrize('queues', [False, True])
+def test_auto_basis_conv_real_sites(tmp_path, monkeypatch, queues):
+    """Both Stream builders, both queue paths, real image and verified HDS bindings."""
+    _require_sm70()
+    from hefra.dsl.native import fhe, fhe_func
+    from hefra.stage1.native import CryptoContext, Profile, compile_stage1
+    from hefra.stage2 import _cpp_physical
+
+    @fhe_func(logN=16, input_bounds={'x': .5})
+    def powers(x: fhe.Ciphertext):
+        for _ in range(12):
+            x = x**2
+        return x
+
+    # Only P needs 32 bits. A working-only image test would miss this case.
+    n, row = 65536, 65536*4
+    q, p = _primes(30, n, 26), _primes(32, n, 11)
+    ctx = CryptoContext(n, q, p, tuple(q[:i] for i in range(2, 27, 2)),
+                        (q[:11], q[11:22], q[22:]), 'dual', 'test-only-ternary')
+    artifact = tmp_path/'powers.s1'
+    compile_stage1(powers, artifact, context=ctx, profile=Profile(bottom_scale=2.**59))
+    monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'python')
+    old, init, before = _compile(tmp_path, artifact, U32, 70, None, queues=queues)
+    policy = {'basis_conv': 'auto'}
+    sites, now, peak = _compile(tmp_path, artifact, U32, 70, policy, queues=queues)
+    image = (tmp_path/'cuda').read_bytes()
+    monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'native')
+    assert _cpp_physical.backend() == 'native'
+    assert _compile(tmp_path, artifact, U32, 70, policy, queues=queues) == (sites, now, peak)
+    assert (tmp_path/'cuda').read_bytes() == image and init == now and peak <= before
+    selected = Counter()
+    for name, ports, cs in sites:
+        if name == 'hefra_mod_up_u32':
+            assert cs[1] != 11 or ports[-1][3]//row < 24
+        if name != 'hefra_basis_conv_u32':
+            continue
+        a, *_, out = ports
+        assert cs == (n, 11, out[3]//row) and 24 <= cs[2] <= 54
+        selected[a[0], cs[2]] += 1
+        if a[0] == 1:
+            assert out[0] == 1 and out[2]+out[3] <= a[2] and a[3] == 11*row
+    assert len(old)-len(sites) == selected.total() == 14
+    assert selected[1, 24] == selected[1, 26] == selected[0, 37] == 2
+    assert selected[0, 25] == 1  # second digit is only three active rows
 
 
 @OFFLINE
@@ -320,6 +423,39 @@ class _Device:
 
 
 @GPU
+def test_device_basis_conv_suffix(tmp_path):
+    """Real two-pass inverse/forward scratch, including both fast-path boundaries."""
+    from hefra._native.cuda_image import audit_cuda_cubin
+    from hefra.stage2._native_cuda_kernels import _Planner
+    sm = int(os.environ.get('HEFRA_CUDA_ARCH', 80))
+    cubin, _ = _build(tmp_path, sm, 32)
+    assert not audit_cuda_cubin(cubin, sm, SIDECAR, expected_source='rns_dispatch_kernels.cu')
+    device = _Device(cubin)
+    try:
+        n, d = 65536, 11
+        qs = _primes(32, n, 54+d)
+        ctx = dict(ring={'N': n}, working_prime_universe=qs[:-d], ordered_P=qs[-d:])
+        p = prod(qs[-d:])
+        for b, add in [(23, False), (24, True), (54, False)]:
+            # Constant polynomials have a flat NTT. Centering p//2+1 is
+            # negative, so the quotient is 5, not 4, in every retained row.
+            site = SimpleNamespace(dst_basis=qs[:b], removed_basis=qs[-d:])
+            data = b''.join(struct.pack('<I', (4*p+p//2+1) % q)*n for q in qs[:b]+qs[-d:])
+            reads = [(0, 1, 0, len(data))]
+            if add:
+                reads.append((0, 1, len(data), b*n*4))
+                data += struct.pack('<I', 7)*(b*n)
+            want = struct.pack('<I', 12 if add else 5)*(b*n)
+            dst = (0, 1, len(data), len(want))
+            for fused in (False, True):
+                plan = _Planner(ctx, 4)
+                plan.ntt_crt(site, reads, dst, basis_conv=fused)
+                assert device.run(plan, data, dst[2], dst[3]) == want, (b, fused)
+    finally:
+        device.close()
+
+
+@GPU
 @pytest.mark.parametrize('width,bits,q', [(4, 30, 1073479681), (4, 31, 2147352577), (4, 32, 4293918721),
                                          (8, 60, 1152921504606584833)])
 def test_device_words(tmp_path, width, bits, q):
@@ -333,7 +469,8 @@ def test_device_words(tmp_path, width, bits, q):
 
     try:
         rng = Random(789)
-        for n in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768):
+        for log_n in range(1, 17):
+            n = 1 << log_n
             qs = (q, 786433)
             rows = tuple(tuple([0, p-1]+[rng.randrange(p) for _ in range(n-2)]) for p in qs)
             ctx = dict(ring={'N': n}, working_prime_universe=qs, ordered_P=[])

@@ -35,7 +35,7 @@ __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_c
 def _static_fusions(policy, kernel_dir, width):
     """An explicitly supplied, older CUDA SDK may lack optional exports."""
     root = kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR')
-    if not root or not (policy.mac_width or policy.ks_width > 1 or policy.ntt_crt):
+    if not root or not (policy.mac_width or policy.ks_width > 1 or policy.ntt_crt or policy.basis_conv != 'off'):
         return policy
     from .._native.cuda_image import validate_cuda_sidecar
     source = Path(root) / 'rns_dispatch_kernels.cu'
@@ -53,6 +53,8 @@ def _static_fusions(policy, kernel_dir, width):
     if policy.ntt_crt and not all(f'hefra_ntt_crt_{op}_u{8*width}' in names
                                   for op in ('center', 'correct', 'correct_add')):
         policy = replace(policy, ntt_mod_down='off', ntt_rescale='off')
+    if policy.basis_conv != 'off' and f'hefra_basis_conv_u{8*width}' not in names:
+        policy = replace(policy, basis_conv='off')
     return policy
 
 
@@ -273,7 +275,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         # Specialize once per image, never per thread. Include P even when
         # only a short working prefix appears at the model's public ports.
         bits = max(30, max(ctx.working_prime_universe + ctx.ordered_P).bit_length()) if width == 4 else None
-        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits)
+        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits, ring_degree=ctx.N)
     if 1 in used:
         entry_names = list(dict.fromkeys(names.values()))
         image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
@@ -482,7 +484,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         stream = to_stream(flow, ctx, width, params, logical_limit,
                            None if cuda else slot_bytes, hw=target.limits,
                            force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals,
-                           fusion_policy=fusion_policy)
+                           fusion_policy=fusion_policy, cuda_sm=target.sm)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)
             (dump_dir / 'logical.flow.mlir').write_text(str(flow) + '\n')

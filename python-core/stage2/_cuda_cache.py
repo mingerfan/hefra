@@ -146,7 +146,7 @@ def _cached_image(cache, output, fingerprint, build, audit):
         os.close(lock)
 
 
-def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits):
+def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits, *, ring_degree=None):
     """Build only checked-in device source. Audit the exact snapshot on hits and misses."""
     settings = os.environ.copy()
     env = {k: settings[k] for k in _TOOL_ENV if k in settings}
@@ -173,6 +173,10 @@ def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits):
     if (root/'rns_u32.h').is_file():
         if u32_bits is not None:
             args.append(f'-DHEFRA_U32_BITS={u32_bits}')
+            # Keep the large NTT branch out of smaller models' register
+            # allocation. Only enable on measured targets; argv keys the cache.
+            if sm == 70 and u32_bits == 32 and ring_degree == 65536:
+                args.append('-DHEFRA_NTT_64K=1')
     elif u32_bits is not None and u32_bits > 30:
         raise ValueError('31/32-bit primes require an updated CUDA kernel_dir with rns_u32.h')
     cache = Path(cache_dir or Path(settings.get('XDG_CACHE_HOME', Path.home()/'.cache'))/'hefra') / 'cuda-kernels'

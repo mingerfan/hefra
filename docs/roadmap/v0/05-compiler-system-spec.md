@@ -119,6 +119,19 @@ build/
 - **验证与摘要**：保留两次 Gate 1A 和新上下文 Gate 1B。Generic ASM 仍按完整函数顺序打印，单函数哈希原 UTF-8，多函数哈希原规范 JSON 数组；只对转义、编码与摘要分块，不复用自报摘要。私有离线批次不代替 Gate 1B 后的 QP 验证：按已核准的有序句柄逐项打开一次、对同一流核长度与 SHA-256，按句柄顺序报告首错。
 - **资源边界**：分片复制和 QP 验证按 `HEFRA_JOBS`、`HEFRA_COMPILE_MEMORY_MIB` 与文件描述符软限额选窗口，最多 32 个并发流，每流复用至多 1 MiB 载荷缓冲；I/O 深度单独限制传输，不占用哈希的并发额度。`HEFRA_JOBS=1` 串行处理。工作内存额度不是进程 RSS 上限。跨轮使用缓存见[Agent 操作规范](../../compiler-cache-runbook.md)。
 
+### 3.5 单卡 CUDA Basis Conversion 选形
+
+`stage2_fusions={'basis_conv': 'auto'}`（CLI `--stage2-fusion basis_conv=auto`）只在目标 **SM70、N=65536、u32 且完整 Q‖P 的最大素数为 32 位、D=11、24≤L≤54** 时选单发射。默认仍为 `off`；显式 `on` 对全部合法 D=2..12 请求融合。CPU、多 rank 或指定 SDK 缺少对应字宽的导出时关闭。其他 SM、N、字宽、30/31 位特化镜像及范围外形状没有自动开启的依据。这里的 SM 来自离线目标，不探测编译机。
+
+- D 是 ModRaise 的全部源行、ModUp 的**实际选中**行（全局分组后与活跃行相交），或 NTT-CRT 去除的后缀长度；L 是投影目的行数，不是源 Q 的大小。D=1 的 suffix 仍用 `ntt_crt_center`。普通 ModDown/Rescale 不套用 lift 规则。
+- Python 和原生 Stream 构造后统一标记，实际发射仍校验索引、类型和跨度。融合不物化 Garner 的 W；suffix 单发射的 U/C 必须不重叠，物理规划照常核算峰值，C2C1 复核绑定。定长分支与通用实现共用同一静态入口、字运算、符号判定和 sidecar。
+- 只有 `auto` 的策略键追加选择器版本；目标、格式和受验图仍分别入计划键。静态镜像按 §3.3 复用，不按 D/L 生成多个 CUBIN。复测方法与范围见 [Basis Conversion 留出实验](../../basis-conv.md)。
+
+### 3.6 静态 CUDA 镜像的 NTT 与累加特化
+
+- 仅当目标为 SM70、环维数 N=65536、u32 且 Q‖P 的最大素数为 32 位时，Stage 2 传 `-DHEFRA_NTT_64K=1`。其他环维数共用不含该分支的通用镜像，避免未执行的特化改变寄存器分配。编译选项已纳入 §3.3 的镜像键。运行时仍检查 N 和向量读写端的对齐，不满足时走原路径。正逆两遍的顺序、精确原位别名、根表和归一化约定不变。
+- `poly_mac4/8` 与多 digit `key_switch_inner_d2/3/4` 的 u32 路径对原先逐字检查的输入按线程取无符号最大值，在该线程写回前检查 `<q`。检查前这些值只参与无符号算术，不决定地址。u64 继续逐值检查。入口、绑定、累加规则和 sidecar 不变。
+
 ## 四、外部硬件配置 TOML 与 L0 只读 `HwQuery` API
 
 ### 4.1 `target.toml` 示例（单机双卡 NVLink）

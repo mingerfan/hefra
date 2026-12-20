@@ -14,6 +14,11 @@ _ALLOWED = {
 }
 
 
+def basis_conv_auto(sm, n, width, prime_bits, d, limbs):
+    """Measured static-image profile, not a legality or architecture fallback."""
+    return (sm, n, width, prime_bits, d) == (70, 65536, 4, 32, 11) and 24 <= limbs <= 54
+
+
 @dataclass(frozen=True, slots=True)
 class FusionPolicy:
     """Validated Stage 2 fusion policy.
@@ -32,8 +37,10 @@ class FusionPolicy:
       legal trailing add fusion (use ``'plain'`` to skip trailing add);
     - ``ntt_rescale='auto'``: single-GPU suffix-only inverse NTT isolated
       RescaleLast with legal trailing add fusion;
-    - ``basis_conv='off'``: opt in with ``'auto'`` or ``'on'`` to combine
-      Garner and ModUp for 2..12 selected radices on a single CUDA device.
+    - ``basis_conv='off'``: ``'on'`` combines Garner and ModUp for 2..12
+      selected radices on a single CUDA device. ``'auto'`` only selects the
+      measured SM70, N=65536, full-width u32 image, D=11, L=24..54 profile
+      (including the coefficient projection inside suffix NTT-CRT).
 
     Numeric modes cap each dispatch width. Single-GPU static CUDA fusions
     (``ks_digits``, ``multi_mac``, ``ntt_mod_down``, ``ntt_rescale``, ``basis_conv``) resolve
@@ -83,7 +90,12 @@ class FusionPolicy:
         }
 
     def cache_key(self) -> tuple[tuple[str, str | None], ...]:
-        return tuple(sorted(self.to_dict().items()))
+        # Do not reuse plans from the old auto == on policy. The target,
+        # residue format and verified graph are separate plan-key fields.
+        key = self.to_dict()
+        if self.basis_conv == 'auto':
+            key['basis_conv_selector'] = 'sm70-n65536-u32b32-d11-l24-54-v1'
+        return tuple(sorted(key.items()))
 
 
 DEFAULT_FUSION_POLICY = FusionPolicy()

@@ -107,6 +107,23 @@ def test_header_closure_and_flags(tmp_path, sdk, toolkit, monkeypatch):
     assert len((tmp_path/'builds').read_text().splitlines()) == 8
 
 
+def test_64k_ntt_image_selection(tmp_path, sdk, toolkit, monkeypatch):
+    calls, run = [], cuda.subprocess.run
+
+    def record(cmd, *args, **kwargs):
+        if '--cubin' in cmd and '--dryrun' not in cmd:
+            calls.append('-DHEFRA_NTT_64K=1' in cmd)
+        return run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cuda.subprocess, 'run', record)
+    for sm, bits, expected in [(70, 32, [False, True]), (70, 31, [False]), (80, 32, [False])]:
+        (tmp_path/'fixture').write_bytes(cubin_fixture(sm, 7, [('entry', 1)]))
+        calls.clear()
+        for n in (16384, 65536, 32768, 65536, None):
+            cuda._static_cuda(sm, sdk, tmp_path, toolkit, bits, ring_degree=n)
+        assert calls == expected
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 def test_tool_identity_even_with_identical_version(tmp_path, sdk, toolkit, monkeypatch, explicit):
     if explicit:

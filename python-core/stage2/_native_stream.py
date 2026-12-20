@@ -3,6 +3,7 @@ from math import prod
 
 from ..mlir import inspect_attr, inspect_type, ir
 from ._native_mlir import _block, _constant, _host, _integer, _op
+from ._native_fusion import basis_conv_auto
 from ._native_geometry import CRT_LIFTS, plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
@@ -172,8 +173,20 @@ def _canonical_pt(src, params, index):
     return all(int(row.max()) < q for row, q in zip(rows, pt['basis'], strict=True))
 
 
+def _basis_conv_shape(impl, ctx):
+    if impl.name == 'flow.executable':
+        # NTT-CRT has no logical scratch. The checked body removes exactly
+        # the suffix after the retained rows, even with a trailing add.
+        sig = ir.SymbolTable(impl)['entry'].attributes['function_type'].value
+        limbs = len(_info(sig.results[0])['basis'])
+        return len(_info(sig.inputs[0])['basis']) - limbs, limbs
+    # scratch_count uses the same _crt_indices as CUDA projection, including
+    # the active intersection of a global digit and the full ModRaise basis.
+    return scratch_count(impl, ctx), len(_info(impl.result.type)['basis'])
+
+
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
-              reusable_slots=False, externals=None, fusion_policy=None):
+              reusable_slots=False, externals=None, fusion_policy=None, cuda_sm=None):
     from . import _cpp_physical
 
     def oracle(planner, evidence=None):
@@ -188,7 +201,11 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     # builder. HAL clones these into both the v2 and ranked CUDA planners.
     # Never inherit a fusion request from the input artifact.
     if reusable_slots:
-        enabled = fusion_policy is not None and fusion_policy.basis_conv != 'off'
+        mode = fusion_policy.basis_conv if fusion_policy is not None else 'off'
+        if mode == 'auto':
+            # The image is specialized on the complete Q || P catalogue,
+            # not the subset of primes visible at one conversion.
+            prime_bits = max(ctx.working_prime_universe + ctx.ordered_P).bit_length()
         for view in stream.body.operations:
             exe = view.operation
             if exe.name != 'flow.executable':
@@ -199,7 +216,8 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 impl = exe
             else:
                 continue
-            if enabled:
+            if mode == 'on' or (mode == 'auto' and basis_conv_auto(
+                    cuda_sm, ctx.N, width, prime_bits, *_basis_conv_shape(impl, ctx))):
                 impl.attributes['hefra.basis_conv'] = ir.UnitAttr.get()
             elif 'hefra.basis_conv' in impl.attributes:
                 del impl.attributes['hefra.basis_conv']
