@@ -372,10 +372,7 @@ class _Fhe:
                 raise ValueError('raw data byte length does not match declared type')
             digest = _sha256(source).hexdigest()
             if store is not None:
-                if store.path(digest).exists():
-                    store.validate(digest, size)
-                else:
-                    store.put(BytesIO(source), expected_sha256=digest, expected_size=size)
+                store.put_bytes(source, expected_size=size, verified_sha256=digest)
         if sha256 is not None and digest != sha256:
             raise ValueError('raw content does not match declared sha256')
         if trace.digests.setdefault(name, digest) != digest:

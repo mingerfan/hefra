@@ -297,7 +297,7 @@ class ParamPlanner:
             if self._directory is not None:
                 self._directory.mkdir(parents=True, exist_ok=True)
             self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
-        return ContentStore(Path(self._slab_tmp.name))
+        return ContentStore(Path(self._slab_tmp.name), durable=False)
 
     def stage_qp_plaintexts(self):
         """Consume once into a private spool; never reopen a checked Stage 1 PT."""
@@ -319,7 +319,7 @@ class ParamPlanner:
             require(all(int(row.max()) < q for row, q in zip(rows, basis, strict=True)),
                     'noncanonical C2S QP residue')
             packed = data if self.word_bytes == 8 else rows.astype('<u4').tobytes()
-            key = store.put(BytesIO(packed), expected_sha256=digest if self.word_bytes == 8 else None)
+            key = store.put_bytes(packed, expected_sha256=digest if self.word_bytes == 8 else None)
             self._qp[name] = (basis, scale, digest, key, store.path(key))
         require(not pending, 'missing C2S QP plaintext')
 
@@ -602,7 +602,7 @@ class ParamPlanner:
                 if source is not None and self._directory is not None:
                     if spool:
                         tmp = self._spool()
-                        tmp.put(BytesIO(source), expected_sha256=rec['key'], expected_size=rec['byte_length'])
+                        tmp.put_bytes(source, expected_size=rec['byte_length'], verified_sha256=rec['key'])
                         source = tmp.path(rec['key'])
                     sources[ordinal] = source
             for i in items:
@@ -628,9 +628,12 @@ class ParamPlanner:
                 self._slab_tmp = None
             return
         self._directory.mkdir(parents=True, exist_ok=True)
+        synced_scopes = set()
         for i, source in self._sources.items():
             rec = self.parameters[i]
-            store = ContentStore(self._directory / rec['scope'])
+            scope = rec['scope']
+            store = ContentStore(self._directory / scope, durable=False)
+            synced_scopes.add(scope)
             key, nbytes = rec['key'], rec['byte_length']
             dest = store.path(key)
             if dest.exists() or dest.is_symlink():
@@ -638,7 +641,7 @@ class ParamPlanner:
                 if isinstance(source, _NarrowPT) or self._slab_tmp is not None:
                     _verified_bytes(rec, dest)
             elif isinstance(source, _NarrowPT):
-                store.put(BytesIO(_verified_bytes(rec, source)), expected_sha256=key, expected_size=nbytes)
+                store.put_bytes(_verified_bytes(rec, source), expected_size=nbytes, verified_sha256=key)
             elif isinstance(source, Path):
                 store.directory.mkdir(exist_ok=True)
                 try:
@@ -654,9 +657,12 @@ class ParamPlanner:
                         store.put(src, expected_sha256=key, expected_size=nbytes)
                 store.validate(key, nbytes)
             else:
-                store.put(BytesIO(source), expected_sha256=key, expected_size=nbytes)
+                store.put_bytes(source, expected_sha256=key, expected_size=nbytes)
             if self._slab_tmp is not None:
                 self._sources[i] = dest
+
+        for scope in sorted(synced_scopes):
+            ContentStore(self._directory / scope).sync()
 
         if self._slab_tmp is not None:
             self._slab_tmp.cleanup()

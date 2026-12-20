@@ -245,8 +245,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     with inspect_scope(), tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp:
         work = Path(temp) if cache_dir is None else cache_dir
         index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
-        store = ContentStore(work/'raw')
-        pt_store = ContentStore(work/'pt')
+        private = cache_dir is None
+        store = ContentStore(work/'raw', durable=not private)
+        pt_store = ContentStore(work/'pt', durable=not private)
         is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')

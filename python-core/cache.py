@@ -159,8 +159,21 @@ def _stream_digest(stream, destination=None, *, expected_size=None):
 class ContentStore:
     """A trusted immutable store of <sha256>.bin files in a single directory."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, durable: bool = True):
+        if type(durable) is not bool:
+            raise ValueError("durable must be a boolean")
         self.directory = Path(directory)
+        self.durable = durable
+
+    def sync(self) -> None:
+        """Flush directory metadata once at a publication boundary."""
+        if not self.directory.is_dir():
+            return
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
     def path(self, content_sha256: str) -> Path:
         return self.directory / f"{_digest(content_sha256, 'content_sha256')}.bin"
@@ -185,10 +198,61 @@ class ContentStore:
             raise CacheError(f"blob length mismatch: expected {expected_size}, got {info.st_size}: {path}")
         return path
 
+    def put_bytes(self, data: bytes, *, expected_sha256: str | None = None,
+                  expected_size: int | None = None, verified_sha256: str | None = None) -> str:
+        """Publish an immutable bytes payload in one write without BytesIO chunking."""
+        if not isinstance(data, bytes):
+            raise CacheError("expected immutable bytes")
+        if expected_sha256 is not None:
+            _digest(expected_sha256, "expected_sha256")
+        if expected_size is not None:
+            _uint(expected_size, "expected_size")
+        size = len(data)
+        if expected_size is not None and size != expected_size:
+            raise CacheError(f"blob length mismatch: expected {expected_size}, got {size}")
+        if verified_sha256 is not None:
+            digest = _digest(verified_sha256, "verified_sha256")
+        else:
+            digest = sha256(data).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise CacheError(f"blob digest mismatch: expected {expected_sha256}, got {digest}")
+        target = self.path(digest)
+        if target.exists() or target.is_symlink():
+            self.validate(digest, size)
+            return digest
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=self.directory, prefix='.blob-')
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                output.write(data)
+                output.flush()
+                os.fchmod(output.fileno(), 0o444)
+                if self.durable:
+                    os.fsync(output.fileno())
+            self._publish_temp(temporary, digest, size)
+            return digest
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def put(self, stream: BinaryIO, *, expected_sha256: str | None = None,
             expected_size: int | None = None) -> str:
         """Hash/copy stream once and publish only after verifying expectations."""
         return self._put(stream, expected_sha256, expected_size)
+
+    def _publish_temp(self, temporary: Path, digest: str, size: int) -> None:
+        # Serialize no-replace publication between cooperating writers.
+        # Lock the directory inode, so raw_blobs contains no lock file.
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            target = self.path(digest)
+            if target.exists() or target.is_symlink():
+                self.validate(digest, size)
+            else:
+                temporary.rename(target)
+        finally:
+            os.close(directory_fd)
 
     def _put(self, stream, expected_sha256, expected_size, check_source=None):
         if expected_sha256 is not None:
@@ -207,19 +271,9 @@ class ContentStore:
                     raise CacheError(f"blob digest mismatch: expected {expected_sha256}, got {digest}")
                 output.flush()
                 os.fchmod(output.fileno(), 0o444)
-                os.fsync(output.fileno())
-            # Serialize no-replace publication between cooperating writers.
-            # Lock the directory inode, so raw_blobs contains no lock file.
-            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_EX)
-                target = self.path(digest)
-                if target.exists() or target.is_symlink():
-                    self.validate(digest, size)
-                else:
-                    temporary.rename(target)
-            finally:
-                os.close(directory_fd)
+                if self.durable:
+                    os.fsync(output.fileno())
+            self._publish_temp(temporary, digest, size)
             return digest
         finally:
             temporary.unlink(missing_ok=True)
