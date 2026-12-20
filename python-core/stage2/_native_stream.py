@@ -3,7 +3,7 @@ from math import prod
 
 from ..mlir import inspect_attr, inspect_type, ir
 from ._native_mlir import _block, _constant, _host, _integer, _op
-from ._native_geometry import plan_geometry, read_launch_geometry
+from ._native_geometry import CRT_LIFTS, plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
 from ._native_schedule import _python_pack, pack, prefetch
@@ -180,11 +180,30 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         return _python_to_stream(flow, ctx, width, planner, num_slots, slot_bytes, hw, force_single_workgroup,
                                  reusable_slots, externals, fusion_policy, evidence)
 
-    if reusable_slots and not externals and not force_single_workgroup and slot_bytes is None:
-        mode = _cpp_physical.backend()
-        if mode != 'python':
-            return _cpp_physical.stream(flow, ctx, width, params, num_slots, hw, fusion_policy, mode, oracle)
-    return oracle(params)
+    native = reusable_slots and not externals and not force_single_workgroup and slot_bytes is None
+    mode = _cpp_physical.backend() if native else 'python'
+    stream = (oracle(params) if mode == 'python' else
+              _cpp_physical.stream(flow, ctx, width, params, num_slots, hw, fusion_policy, mode, oracle))
+    # Attach physical policy only to the outlined copies, after either Stream
+    # builder. HAL clones these into both the v2 and ranked CUDA planners.
+    # Never inherit a fusion request from the input artifact.
+    if reusable_slots:
+        enabled = fusion_policy is not None and fusion_policy.basis_conv != 'off'
+        for view in stream.body.operations:
+            exe = view.operation
+            if exe.name != 'flow.executable':
+                continue
+            if 'hefra.primitive' in exe.attributes and exe.attributes['hefra.primitive'].value in CRT_LIFTS:
+                impl = _block(ir.SymbolTable(exe)['entry']).operations[0].operation
+            elif 'hefra.ntt_crt' in exe.attributes:
+                impl = exe
+            else:
+                continue
+            if enabled:
+                impl.attributes['hefra.basis_conv'] = ir.UnitAttr.get()
+            elif 'hefra.basis_conv' in impl.attributes:
+                del impl.attributes['hefra.basis_conv']
+    return stream
 
 
 def _python_to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw, force_single_workgroup,

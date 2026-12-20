@@ -77,6 +77,14 @@ BatchResult expandCuda(StringRef schema, StringRef sites, uint64_t budget) {
         } else if (span.root != 1 && (span.root != persistent || b.write)) {
           return invalid("invalid fixed CUDA recipe binding");
         }
+        // C2C1 is symbol-independent. In particular a fused NTT-CRT
+        // basis_conv reads U and writes C in the same launch, whereas
+        // Garner -> ModUp could reuse U for C. Prove fixed scratch spans
+        // disjoint once per recipe, including a read after a write.
+        if (span.root == 1)
+          for (const auto &other : bindings)
+            if ((b.write || other.write) && span.overlaps(other.span))
+              return invalid("overlapping CUDA input/output or temporary");
         bindings.push_back(b);
       }
     }
@@ -124,7 +132,8 @@ BatchResult expandCuda(StringRef schema, StringRef sites, uint64_t budget) {
         }
         if (span.offset % b.align)
           return invalid("invalid CUDA binding extent or alignment");
-        if (b.write)
+        // Logical ports can never relocate into root 1.
+        if (b.write && span.root != 1)
           for (auto other : args)
             if (span.overlaps(other))
               return invalid("overlapping CUDA input/output or temporary");

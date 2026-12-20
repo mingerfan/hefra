@@ -300,6 +300,17 @@
       "in_place_pairs": []
     },
     {
+      "entry_name": "hefra_basis_conv_u32",
+      "binding_count": 7,
+      "constant_count": 3,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_embed_p_u32",
       "binding_count": 4,
       "constant_count": 2,
@@ -735,6 +746,17 @@
       "binding_access": ["RO", "RO", "RO", "RO", "RW"],
       "binding_format": ["canonical_u64_le", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes"],
       "binding_min_align": [8, 4, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_basis_conv_u64",
+      "binding_count": 7,
+      "constant_count": 3,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 4, 8, 8, 8, 8, 8],
       "fixed_block_dim": [256, 1, 1],
       "max_dynamic_shared_bytes": 0,
       "in_place_pairs": []

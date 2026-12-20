@@ -10,6 +10,7 @@ _ALLOWED = {
     'multi_mac': ('off', 'auto', '4', '8'),
     'ntt_mod_down': ('off', 'auto', 'plain', 'add'),
     'ntt_rescale': ('off', 'auto', 'last'),
+    'basis_conv': ('off', 'auto', 'on'),
 }
 
 
@@ -30,10 +31,12 @@ class FusionPolicy:
     - ``ntt_mod_down='auto'``: single-GPU suffix-only inverse NTT ModDown with
       legal trailing add fusion (use ``'plain'`` to skip trailing add);
     - ``ntt_rescale='auto'``: single-GPU suffix-only inverse NTT isolated
-      RescaleLast with legal trailing add fusion.
+      RescaleLast with legal trailing add fusion;
+    - ``basis_conv='off'``: opt in with ``'auto'`` or ``'on'`` to combine
+      Garner and ModUp for 2..12 selected radices on a single CUDA device.
 
     Numeric modes cap each dispatch width. Single-GPU static CUDA fusions
-    (``ks_digits``, ``multi_mac``, ``ntt_mod_down``, ``ntt_rescale``) resolve
+    (``ks_digits``, ``multi_mac``, ``ntt_mod_down``, ``ntt_rescale``, ``basis_conv``) resolve
     to ``'off'`` on CPU or multi-rank targets. Pass explicit ``'off'`` for any
     pass to disable it. ``madd=None`` preserves the legacy multi-GPU-only
     contraction behavior for callers that construct ``LEGACY_FUSION_POLICY``
@@ -47,6 +50,7 @@ class FusionPolicy:
     multi_mac: str = 'auto'
     ntt_mod_down: str = 'auto'
     ntt_rescale: str = 'auto'
+    basis_conv: str = 'off'
 
     @property
     def ntt_crt(self) -> bool:
@@ -74,6 +78,8 @@ class FusionPolicy:
             'multi_mac': self.multi_mac,
             'ntt_mod_down': self.ntt_mod_down,
             'ntt_rescale': self.ntt_rescale,
+            # Preserve both the legacy dictionary and its sorted cache key.
+            **({'basis_conv': self.basis_conv} if self.basis_conv != 'off' else {}),
         }
 
     def cache_key(self) -> tuple[tuple[str, str | None], ...]:
@@ -140,5 +146,6 @@ def resolve_fusions(spec, *, backend: str, ranks: int, parameter_residency: str 
     if ranks < 1:
         raise ValueError('ranks must be positive')
     if backend != 'cuda' or ranks != 1:
-        policy = replace(policy, ks_digits='off', multi_mac='off', ntt_mod_down='off', ntt_rescale='off')
+        policy = replace(policy, ks_digits='off', multi_mac='off', ntt_mod_down='off', ntt_rescale='off',
+                         basis_conv='off')
     return policy

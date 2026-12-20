@@ -57,6 +57,8 @@
  *   garner(A,X,Ms,Ps,W ; N,D)         grid(ceil(N/256),1), X[D] u32 source
  *     row indices, Ms[D] in selected order, Ps[D][D] where Ps[i][t] is
  *     the ordered radix pair for Ms[i],Ms[t]; W raw T[D+1][N], last row sign 0/1.
+ *   basis_conv(A,X,Ms,Ps,M,P,O ; N,D,L) grid(ceil(N/256),1), 2<=D<=12.
+ *     Same inputs and output as garner + mod_up, without the W span.
  *   embed_p(A,M,P,O ; N,D)           A[L-D][N], M[L], P[L-D][D] pairs
  *     with trailing D primes. Multiply prefix by their product, zero tail.
  *   mod_up(W,M,P,O ; N,D)             P[L][D]: radix pairs for M[l],Ms[t].
@@ -141,9 +143,12 @@ template <class T> DEVICE T add(T a, T b, T q) {
 }
 template <class T> DEVICE T sub(T a, T b, T q) { return a < b ? a - b + q : a - b; }
 // For u64 the verified q < 2^60 leaves room for the high-half sum.
-DEVICE u64 mont(u64 a, u64 b, Mod<u64> m) {
+DEVICE u64 mont_lazy(u64 a, u64 b, Mod<u64> m) {
   u64 lo = a * b, k = lo * m.neg_inv;
-  u64 r = __umul64hi(a, b) + __umul64hi(k, m.q) + (lo != 0);
+  return __umul64hi(a, b) + __umul64hi(k, m.q) + (lo != 0);
+}
+DEVICE u64 mont(u64 a, u64 b, Mod<u64> m) {
+  u64 r = mont_lazy(a, b, m);
   return r >= m.q ? r - m.q : r;
 }
 DEVICE u32 mont(u32 a, u32 b, Mod<u32> m) {
@@ -296,90 +301,279 @@ template <class T> DEVICE void from_coeff(R coeff, R mods, W out, u64 n) {
   rw<T>(out)[blockIdx.y*n+j] = x < 0 ? sub(T(0),r,q) : r;
 }
 
-// Same disjoint butterfly tiles as rns_cuda.cu. A whole block loads before
-// any store; columns select different coefficient lanes, so exact in-place
-// is safe even between blocks. Only the two kernel launches synchronize
-// across tiles. Neither the twiddle table nor scratch has a hidden offset.
-template <class T, bool inverse, bool columns>
-DEVICE void ntt_tile(R a, R tw, R mods, W out, u32 n) {
-  extern __shared__ __align__(8) unsigned char storage[];
+// A butterfly lane b owns the indices obtained by inserting a zero/one
+// at bit s. At the short-stride endpoint s=cols the next bank cycle
+// would collide. Fold it into that vacant bit, without padding. A 128B
+// shared transaction spans 32 u32 lanes or 16 u64 lanes.
+template <class T> DEVICE u32 bank(u32 i, u32 fold) {
+  return i ^ ((i & (128/sizeof(T))) ? fold : 0);
+}
+DEVICE u32 lower(u32 b, u32 s) { return b + ((b >> s) << s); }
+
+template <class T> struct Vector;
+template <> struct Vector<u32> { using Type = uint4; };
+template <> struct Vector<u64> { using Type = ulonglong2; };
+
+template <class T, bool store, bool inverse>
+DEVICE T boundary_word(T x, Mod<T> m, bool normalize) {
+  if (!store) {
+    require(x < m.q);
+    return x;
+  }
+  if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
+    if (!inverse && x >= 2*m.q) x -= 2*m.q;
+    if (x >= m.q) x -= m.q;
+  }
+  return inverse && normalize ? mont(x, m.inv_n, m) : x;
+}
+
+// Every column run has at least eight consecutive words. For rows the
+// XOR is inside a vector; apply the same involution on load and store.
+template <class T, bool store, bool inverse, bool columns>
+DEVICE void tile_io(const T *src, T *dst, u32 size, u32 cols, u32 fold, Mod<T> m, bool normalize) {
+  using V = typename Vector<T>::Type;
+  constexpr u32 width = 16/sizeof(T);
+  const u32 mask = (1u << cols)-1;
+  const bool aligned = !((uintptr_t(src) | uintptr_t(dst)) & 15);
+  const u32 end = aligned ? size & ~(width-1) : 0;
+  #pragma unroll 1
+  for (u32 i = threadIdx.x*width; i < end; i += 256*width) {
+    const u32 j = columns ? ((i >> cols) << 9) + (i & mask) : i;
+    const u32 k = columns ? bank<T>(i, fold) : i;
+    V v = *reinterpret_cast<const V *>(src+(store ? k : j));
+    if (!columns && (i & (128/sizeof(T)))) {
+      T t = v.x; v.x = v.y; v.y = t;
+      if constexpr (sizeof(T) == 4) { t = v.z; v.z = v.w; v.w = t; }
+    }
+    v.x = boundary_word<T,store,inverse>(v.x, m, normalize);
+    v.y = boundary_word<T,store,inverse>(v.y, m, normalize);
+    if constexpr (sizeof(T) == 4) {
+      v.z = boundary_word<T,store,inverse>(v.z, m, normalize);
+      v.w = boundary_word<T,store,inverse>(v.w, m, normalize);
+    }
+    *reinterpret_cast<V *>(dst+(store ? j : k)) = v;
+  }
+  // HCK guarantees only word alignment. Also covers N=2 with u32.
+  #pragma unroll 1
+  for (u32 i = end+threadIdx.x; i < size; i += 256) {
+    const u32 j = columns ? ((i >> cols) << 9) + (i & mask) : i;
+    const u32 k = bank<T>(i, fold);
+    dst[store ? j : k] = boundary_word<T,store,inverse>(src[store ? k : j], m, normalize);
+  }
+}
+
+DEVICE u32 mul_hi(u32 a, u32 b) { return __umulhi(a, b); }
+DEVICE u64 mul_hi(u64 a, u64 b) { return __umul64hi(a, b); }
+
+template <class T, bool shoup> DEVICE T tw_mul(T x, T w, T factor, Mod<T> m) {
+  constexpr bool lazy = sizeof(T) == 4 && HEFRA_U32_BITS == 30;
+  if (shoup) {
+    // x < R implies 0 <= r < 2q. Never use this single-word subtraction
+    // for full-range u32: the quotient may need a carry bit there.
+    T r = x*w - mul_hi(x, factor)*m.q;
+    return !lazy && r >= m.q ? r-m.q : r;
+  }
+  if (lazy) return hefra_u32::mont_lazy(x, w, m.q, m.neg_inv);
+  return mont(x, w, m);
+}
+
+template <class T, bool inverse, bool shoup>
+DEVICE void butterfly(T &u, T &v, T w, T factor, Mod<T> m) {
+  if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
+    // Forward keeps both outputs below 4q; inverse maintains [0,2q).
+    const T twice = 2*m.q;
+    if (inverse) {
+      T sum = u + v;
+      v = tw_mul<T,shoup>(u + twice - v, w, factor, m);
+      u = sum >= twice ? sum - twice : sum;
+    } else {
+      if (u >= twice) u -= twice;
+      v = tw_mul<T,shoup>(v, w, factor, m);
+      T sum = u + v;
+      v = u + twice - v;
+      u = sum;
+    }
+  } else if (inverse) {
+    T sum = add(u, v, m.q);
+    v = tw_mul<T,shoup>(sub(u, v, m.q), w, factor, m);
+    u = sum;
+  } else {
+    v = tw_mul<T,shoup>(v, w, factor, m);
+    T sum = add(u, v, m.q);
+    v = sub(u, v, m.q);
+    u = sum;
+  }
+}
+
+// One warp owns a disjoint group of 64 words (or the whole smaller ring).
+// Moving the omitted bit by one exchanges just one register per lane.
+template <class T, bool inverse>
+DEVICE void warp_layers(T *tile, const T *tw, Mod<T> m, u32 size, u32 cols, u32 fold, u32 base) {
+  const u32 top = min(5u, log2n(size)-1), first = inverse ? cols : top, last = inverse ? top : cols;
+  const u32 mask = size >= 64 ? ~0u : (1u << (size/2))-1;
+  for (u32 b = threadIdx.x; b < size/2; b += 256) {
+    u32 i = lower(b, first);
+    T u = tile[bank<T>(i, fold)], v = tile[bank<T>(i+(1u << first), fold)];
+    __syncwarp(mask); // finish all shared reads before changing ownership
+    for (u32 s = first;; inverse ? ++s : --s) {
+      T w = tw[(base >> (s+1)) + (b >> s)];
+      butterfly<T,inverse,false>(u, v, w, 0, m);
+      if (s == last) break;
+      u32 step = 1u << (inverse ? s : s-1);
+      T other = __shfl_xor_sync(mask, (b & step) ? u : v, step);
+      if (b & step) u = other; else v = other;
+    }
+    i = lower(b, last);
+    tile[bank<T>(i, fold)] = u;
+    tile[bank<T>(i+(1u << last), fold)] = v;
+  }
+}
+
+// Same disjoint rows/columns and dynamic shared extent as the original ABI.
+// Load the entire tile before any global store, including exact in-place.
+template <class T, bool inverse, bool columns, bool full>
+DEVICE void ntt_tile_impl(R a, R tw, R mods, W out, u32 n) {
+  extern __shared__ __align__(16) unsigned char storage[];
   T *tile = reinterpret_cast<T *>(storage);
   const u32 bits = log2n(n), low = min(bits, 9u), high = bits-low;
-  const u32 rows = columns ? high : low, cols = columns ? min(5u, 10u-high) : 0;
-  const u32 stride = columns ? low : 0, size = 1u << (rows+cols);
-  const u32 first = blockIdx.x << (columns ? cols : rows), mask = (1u << cols)-1;
-  const u64 limb = u64(blockIdx.y)*n;
-  Mod<T> m = ro<Mod<T>>(mods)[blockIdx.y];
-  for (u32 i = threadIdx.x; i < size; i += blockDim.x) {
-    u32 j = ((i >> cols) << stride) + (i & mask);
-    tile[i] = canonical(a, limb+first+j, m.q);
+  const u32 cols = columns ? min(5u, 10u-high) : 0;
+  const u32 depth = full ? (columns ? 10 : 9) : (columns ? high+cols : low);
+  const u32 size = 1u << depth;
+  const u32 first = blockIdx.x << (columns ? cols : low);
+  const u32 fold = (1u << cols) < 128/sizeof(T) ? 1u << cols : 0;
+  const u32 limb = blockIdx.y*n, base = columns ? size : n+first;
+  const T *roots = ro<T>(tw)+limb;
+  const Mod<T> m = ro<Mod<T>>(mods)[blockIdx.y];
+  tile_io<T,false,inverse,columns>(ro<T>(a)+limb+first, tile, size, cols, fold, m, false);
+
+  // Long strides use at most 15 distinct roots per tile. Cache this tree
+  // prefix across lanes. For W=wR mod q != 0, f=W*(-1/q) mod R is exactly
+  // floor(wR/q), and w=hi(f*q)+1. No second persistent Shoup table.
+  constexpr bool shoup = sizeof(T) == 8 || HEFRA_U32_BITS < 32;
+  const u32 node = (threadIdx.x & 31)+1;
+  T root = 0, factor = 0;
+  if (node < size/64) {
+    root = roots[node + (((base >> depth)-1) << log2n(node))];
+    if (shoup) {
+      factor = root*m.neg_inv;
+      root = mul_hi(factor, m.q)+1;
+    }
   }
   __syncthreads();
-  for (u32 s = 0; s < rows; ++s) {
-    u32 d = inverse ? s : rows-1-s, shift = d+cols, half = 1u << shift;
-    u32 tw_start = (n + (columns ? 0 : first)) >> (d+stride+1);
-    for (u32 b = threadIdx.x; b < size/2; b += blockDim.x) {
-      u32 group = b >> shift, j = b + (group << shift);
-      T w = ro<T>(tw)[limb+tw_start+group], u = tile[j], v = tile[j+half];
-      if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
-        // Forward keeps both outputs below 4q. Inverse maintains [0,2q)
-        // so its sum and biased difference are both below 4q. Twiddles
-        // are always canonical, including across the two tile launches.
-        const T twice = 2*m.q;
-        if (inverse) {
-          T sum = u + v;
-          tile[j] = sum >= twice ? sum - twice : sum;
-          tile[j+half] = hefra_u32::mont_lazy(u + twice - v, w, m.q, m.neg_inv);
-        } else {
-          if (u >= twice) u -= twice;
-          v = hefra_u32::mont_lazy(v, w, m.q, m.neg_inv);
-          tile[j] = u + v;
-          tile[j+half] = u + twice - v;
-        }
-      } else if (inverse) {
-        tile[j] = add(u, v, m.q);
-        tile[j+half] = mont(sub(u, v, m.q), w, m);
-      } else {
-        v = mont(v, w, m);
-        tile[j] = add(u, v, m.q);
-        tile[j+half] = sub(u, v, m.q);
-      }
+  if (inverse) warp_layers<T,true>(tile, roots, m, size, cols, fold, base);
+  for (u32 level = 6; level < depth; ++level) {
+    if (inverse) __syncthreads();
+    const u32 s = inverse ? level : depth+5-level, half = 1u << s;
+    #pragma unroll 2
+    for (u32 b = threadIdx.x; b < size/2; b += 256) {
+      const u32 index = (size >> (s+1)) + (b >> s) - 1;
+      const T w = __shfl_sync(~0u, root, index);
+      const T f = shoup ? __shfl_sync(~0u, factor, index) : 0;
+      const u32 i = bank<T>(lower(b, s), fold);
+      T u = tile[i], v = tile[i+half];
+      butterfly<T,inverse,shoup>(u, v, w, f, m);
+      tile[i] = u;
+      tile[i+half] = v;
     }
-    __syncthreads();
+    if (!inverse) __syncthreads();
   }
-  for (u32 i = threadIdx.x; i < size; i += blockDim.x) {
-    u32 j = ((i >> cols) << stride) + (i & mask);
-    T x = tile[i];
-    if (sizeof(T) == 4 && HEFRA_U32_BITS == 30) {
-      if (!inverse && x >= 2*m.q) x -= 2*m.q;
-      if (x >= m.q) x -= m.q;
-    }
-    rw<T>(out)[limb+first+j] = inverse && (columns || !high) ? mont(x,m.inv_n,m) : x;
-  }
+  if (!inverse) warp_layers<T,false>(tile, roots, m, size, cols, fold, base);
+  __syncthreads();
+  tile_io<T,true,inverse,columns>(tile, rw<T>(out)+limb+first, size, cols, fold, m, columns || !high);
+}
+
+// Constant tile extents let ptxas unroll the hot path and schedule the
+// two independent column butterflies per thread together. N remains dynamic.
+template <class T, bool inverse, bool columns>
+DEVICE void ntt_tile(R a, R tw, R mods, W out, u32 n) {
+  if (n >= (columns ? 16384 : 512))
+    ntt_tile_impl<T,inverse,columns,true>(a, tw, mods, out, n);
+  else
+    ntt_tile_impl<T,inverse,columns,false>(a, tw, mods, out, n);
+}
+
+// A mixed-radix digit can exceed the destination q many times. REDC still
+// returns a canonical residue for *any* x < R times a multiplier < q:
+// x*w < R*q. Apply it to the unsigned magnitude, then restore the sign.
+template <class T> DEVICE T solve_digit(T x, T digit, T inverse, Mod<T> m) {
+  T y = mont(x < digit ? digit-x : x-digit, inverse, m);
+  return x < digit && y ? m.q-y : y;
+}
+
+// Keep a word, not a canonical residue, between Horner steps. For 30/60
+// bits lazy REDC plus a source digit fits in a word. For 31 bits reduce
+// the product once. For 32 bits a carry implies q <= product+digit < q+R,
+// so a single wrapping subtraction restores the word bound.
+template <class T> DEVICE T horner(T x, T digit, T radix, Mod<T> m) {
+  if constexpr (sizeof(T) == 8) return mont_lazy(x, radix, m) + digit;
+  if (HEFRA_U32_BITS == 30) return hefra_u32::mont_lazy(x, radix, m.q, m.neg_inv) + digit;
+  T s = mont(x, radix, m) + digit;
+  return HEFRA_U32_BITS == 32 && s < digit ? s-m.q : s;
+}
+
+// Reduce only the final word. Derive floor(R/q) from the existing Mod
+// record (the Shoup identity with w=1). The quotient is at most one low.
+template <class T> DEVICE T reduce_word(T x, Mod<T> m) {
+  T mu = mont(T(1), m.r2, m)*m.neg_inv;
+  T r = x - mul_hi(x, mu)*m.q;
+  return r >= m.q ? r-m.q : r;
 }
 
 template <class T> DEVICE void garner(R a, R indices, R mods, R pairs, W work, u64 n, u64 count) {
   u32 j = coord();
   if (j >= n) return;
   const Pair<T> *base = ro<Pair<T>>(pairs);
-  T digits[64]; // private mixed-radix expansion; planner proves 1 <= count <= 64
+  // The fallback already materializes every digit. Reuse this thread's
+  // coalesced column instead of a second, dynamically indexed stack copy.
   T *projected_digits = rw<T>(work);
   bool neg = false;
   for (u64 i = 0; i < count; ++i) {
     Mod<T> m = ro<Mod<T>>(mods)[i];
     T d = canonical(a, ro<u32>(indices)[i]*n+j, m.q);
-    for (u64 t = 0; t < i; ++t) {
-      T prev = digits[t];
-      if (prev >= m.q) prev %= m.q;
-      d = mont(sub(d, prev, m.q), base[i*count+t].inverse, m);
-    }
-    digits[i] = d;
+    for (u64 t = 0; t < i; ++t)
+      d = solve_digit(d, projected_digits[t*n+j], base[i*count+t].inverse, m);
     projected_digits[i*n+j] = d;
     // Mixed-radix digits of floor(product/2) are (q_i-1)/2; the
     // highest differing digit decides, with equality non-negative.
     if (d != m.q/2) neg = d > m.q/2;
   }
   projected_digits[count*n+j] = neg;
+}
+
+constexpr int MAX_REG_GARNER = 12;
+
+template <class T>
+DEVICE void basis_conv(R a, R indices, R src, R inverse, R dst, R pairs, W out,
+                       u32 n, u32 count, u32 limbs) {
+  const u32 j = coord();
+  if (j >= n) return;
+  require(count >= 2 && count <= MAX_REG_GARNER);
+  // All digit subscripts are compile-time constants. Keep the triangular
+  // solve outside the output loop, including the joint centering decision.
+  T digits[MAX_REG_GARNER] = {};
+  bool neg = false;
+  for (u32 i = 0; i < count; ++i) {
+    const Mod<T> m = ro<Mod<T>>(src)[i];
+    T d = canonical(a, u64(ro<u32>(indices)[i])*n+j, m.q);
+    #pragma unroll
+    for (int t = 0; t < MAX_REG_GARNER; ++t) {
+      if (t < i) {
+        d = solve_digit(d, digits[t], ro<Pair<T>>(inverse)[i*count+t].inverse, m);
+      } else if (i == t) {
+        digits[t] = d;
+      }
+    }
+    if (d != m.q/2) neg = d > m.q/2;
+  }
+  for (u32 l = 0; l < limbs; ++l) {
+    const Mod<T> m = ro<Mod<T>>(dst)[l];
+    const Pair<T> *row = ro<Pair<T>>(pairs) + l*count;
+    T x = neg ? m.q-1 : 0;
+    #pragma unroll
+    for (int t = MAX_REG_GARNER-1; t >= 0; --t)
+      if (t < count) x = horner(x, digits[t], row[t].radix, m);
+    rw<T>(out)[l*n+j] = reduce_word(x, m);
+  }
 }
 
 template <class T, bool divide, bool plus>
@@ -390,11 +584,8 @@ DEVICE void project(R a, R keep, R work, R mods, R pairs, R b, W down, W out, u6
   const T *digits = ro<T>(work);
   const Pair<T> *p = ro<Pair<T>>(pairs) + l*count;
   T x = digits[count*n+j] ? m.q-1 : 0;
-  for (u64 i = count; i-- > 0;) {
-    T d = digits[i*n+j];
-    if (d >= m.q) d %= m.q;
-    x = add(mont(x, p[i].radix, m), d, m.q);
-  }
+  for (u64 i = count; i-- > 0;) x = horner(x, digits[i*n+j], p[i].radix, m);
+  x = reduce_word(x, m);
   if (divide) {
     x = sub(canonical(a, ro<u32>(keep)[l]*n+j, m.q), x, m.q);
     for (u64 i = 0; i < count; ++i) x = mont(x, p[i].inverse, m);
@@ -499,6 +690,123 @@ DEVICE Complex encode_root(u32 i, u32 n) {
   I128 real = swap ? sn : cs;
   return {i > n/2 ? -real : real, swap ? -cs : -sn};
 }
+
+// hefra_cert::slow's private 4096-bit arrays would impose a stack frame
+// even on the fast FFT path. Only real slots reach this entry. Use the
+// same directed integer operations with one reusable workspace per warp,
+// serializing only lanes whose fast certificate was inconclusive.
+namespace cert {
+using namespace hefra_cert::detail;
+struct Workspace {
+  Word lo[sum_words], hi[sum_words], weights[2][weight_words];
+  Word l[trig_words], h[trig_words], trial[trig_words];
+  // The radicand/remainder die before either multiplication or rounding.
+  static_assert(2*trig_words >= sum_words+2, "certificate product extent");
+  Word p[2*trig_words];
+};
+
+DEVICE void half_angle(Workspace &s, Word *x, int len, bool minus, bool up) {
+  const int prec = 32*(len-1);
+  Word *rad = s.p, *rem = s.p+trig_words;
+  for (int i = 0; i < len; ++i) rad[i] = rem[i] = 0;
+  rad[len-1] = 1;
+  accumulate(rad, len, x, len, minus);
+  for (int i = 0; i < len; ++i) x[i] = 0;
+  for (int d = prec; d >= 0; --d) {
+    int pos = 2*d-(prec-1), live = (prec-d+3)/32+1;
+    Word pair = (bit(rad,len,pos+1) << 1) | bit(rad,len,pos);
+    shift_in(rem, rem, live, 2, pair);
+    shift_in(s.trial, x, live, 2, 1);
+    bool take = compare(rem, s.trial, live) >= 0;
+    if (take) accumulate(rem, live, s.trial, live, true);
+    shift_in(x, x, live, 1, take);
+  }
+  if (up && used(rem, len)) {
+    s.trial[0] = 1;
+    accumulate(x, len, s.trial, 1, false);
+  }
+}
+
+DEVICE void enclose(Workspace &s, Word n, Word m, Word odd, const double *re, int len) {
+  const Word stride = max(1u, m/8), mask = 2*m-1;
+  Word step = 5;
+  for (Word i = 1; i < stride; i *= 2) step = step*step & mask;
+  for (int i = 0; i < weight_words+len; ++i) s.lo[i] = s.hi[i] = 0;
+  for (Word b = 0; b < stride; ++b, odd = 5*odd & mask) {
+    for (int i = 0; i < weight_words; ++i) s.weights[0][i] = s.weights[1][i] = 0;
+    bool sign;
+    Word k = fold(odd, m, sign), t = odd;
+    for (Word i = b; i < n/2; i += stride, t = t*step & mask) {
+      Word bin = fold(t, m, sign) != k;
+      add_slot(s.weights[bin], re[i], sign);
+    }
+    #pragma unroll 1
+    for (int bin = 0; bin < (m == 4 ? 1 : 2); ++bin) {
+      Word *w = s.weights[bin];
+      bool neg = take_abs(w, weight_words);
+      int nw = used(w, weight_words);
+      if (!nw) continue;
+      Word *l = s.l, *h = s.h;
+      for (int i = 0; i < len; ++i) l[i] = h[i] = 0;
+      for (Word d = 2; d != m; d *= 2) {
+        fold(bin ? m/2-k : k, d, sign);
+        half_angle(s, l, len, sign, sign);
+        half_angle(s, h, len, sign, !sign);
+        if (sign) { Word *tmp = l; l = h; h = tmp; }
+      }
+      product(s.p, w, nw, neg ? h : l, len);
+      accumulate(s.lo, weight_words+len, s.p, nw+len, neg);
+      product(s.p, w, nw, neg ? l : h, len);
+      accumulate(s.hi, weight_words+len, s.p, nw+len, neg);
+    }
+  }
+}
+
+DEVICE int round(Workspace &s, Word *a, int len, Wide mant, int shift, int64_t &out) {
+  bool neg = take_abs(a, len);
+  int na = used(a, len);
+  s.trial[0] = Word(mant);
+  s.trial[1] = Word(mant >> 32);
+  product(s.p, a, na, s.trial, 2);
+  int np = used(s.p, na+2), top = np*32-1;
+  while (top >= 0 && !bit(s.p, np, top)) --top;
+  if (top >= shift+64) return neg ? -1 : 1;
+  Wide q = 0;
+  for (int i = top; i >= shift; --i) q = (q << 1) | bit(s.p, np, i);
+  bool up = bit(s.p, np, shift-1) && ((q & 1) || any_below(s.p, np, shift-1));
+  Wide limit = Wide(INT64_MAX)+neg;
+  if (q > limit || (q == limit && up)) return neg ? -1 : 1;
+  q += up;
+  out = q == (Wide(1) << 63) ? INT64_MIN : neg ? -int64_t(q) : int64_t(q);
+  return 0;
+}
+
+DEVICE void slow_real(Workspace &s, Word n, Word j, const double *re, Wide scale, int64_t *out) {
+  Wide mant = hefra_cert::mantissa(scale);
+  int shift = 1074-hefra_cert::unit_exp(scale)+log2n(n)-1;
+  if (j == n/2) { *out = 0; return; } // imaginary slots are zero
+  if (!j) {
+    for (int i = 0; i < weight_words; ++i) s.lo[i] = 0;
+    for (Word i = 0; i < n/2; ++i) add_slot(s.lo, re[i], false);
+    require(!round(s, s.lo, weight_words, mant, shift, *out));
+    return;
+  }
+  Word m = n;
+  while (!(j & 1)) { j /= 2; m /= 2; }
+  #pragma unroll 1
+  for (int prec = 128; prec <= max_precision; prec *= 2) {
+    int len = prec/32+1;
+    enclose(s, n, m, j, re, len);
+    int64_t lo, hi;
+    int lr = round(s, s.lo, weight_words+len, mant, shift+prec, lo);
+    int hr = round(s, s.hi, weight_words+len, mant, shift+prec, hi);
+    if (lr != hr) continue;
+    if (lr) break; // interval wholly outside int64
+    if (lo == hi) { *out = lo; return; }
+  }
+  require(false); // overflow or precision budget exhausted
+}
+} // namespace cert
 } // namespace
 
 ENTRY void hefra_init_indices(W index, u64 r0, u64 r1, u64 r2, u64 r3) {
@@ -558,19 +866,24 @@ ENTRY void hefra_raw_fft(R root, W z, u64 n, u64 half) {
   u32 t = i & (half-1), j = 2*(i-t)+t;
   fft::butterfly(rw<Complex>(z)[j], rw<Complex>(z)[j+half], ro<Complex>(root)[t*(n/half)]);
 }
-ENTRY void hefra_online_encode(R z, R root, R pad, R top, W coeff, u64 n, u64 scale_bits) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void hefra_online_encode(R z, R root, R pad, R top, W coeff, u64 n, u64 scale_bits) {
   u32 i = coord();
   if (i >= n) return;
   require(hefra_cert::valid_scale(scale_bits));
   int64_t *out = rw<int64_t>(coeff)+i;
   int rc = fft::certify(ro<Complex>(z)[i], ro<Complex>(root)[i],
                         int(*ro<u32>(top))-1022, scale_bits, out);
-  if (rc == HEFRA_STATUS_UNSUPPORTED) {
-    // Includes exact ties. Use padded slots (NOT the compact param span)
-    // in the directed/cancellation-aware 128..4096-bit enclosure.
-    rc = hefra_cert::slow(n, i, ro<double>(pad), nullptr, __longlong_as_double(scale_bits), out);
+  require(rc == HEFRA_STATUS_OK || rc == HEFRA_STATUS_UNSUPPORTED);
+  __shared__ cert::Workspace scratch[8];
+  const u32 mask = n >= 32 ? ~0u : (1u << n)-1;
+  u32 pending = __ballot_sync(mask, rc == HEFRA_STATUS_UNSUPPORTED);
+  while (pending) {
+    if ((threadIdx.x & 31) == __ffs(pending)-1)
+      cert::slow_real(scratch[threadIdx.x/32], n, i, ro<double>(pad), scale_bits, out);
+    __syncwarp(mask);
+    pending &= pending-1;
   }
-  require(rc == HEFRA_STATUS_OK);
 }
 
 // Public ELF symbols: only per-word specialization is generated, never
@@ -613,6 +926,8 @@ WORD_KERNEL(intt_rows, (R a, R tw, R m, W o, u64 n), ntt_tile<T,true,false>(a,tw
 WORD_KERNEL(intt_cols, (R a, R tw, R m, W o, u64 n), ntt_tile<T,true,true>(a,tw,m,o,n))
 
 WORD_KERNEL(garner, (R a, R x, R m, R p, W w, u64 n, u64 d), garner<T>(a,x,m,p,w,n,d))
+WORD_KERNEL(basis_conv, (R a, R x, R ms, R ps, R m, R p, W o, u64 n, u64 d, u64 l),
+            basis_conv<T>(a,x,ms,ps,m,p,o,n,d,l))
 WORD_KERNEL(embed_p, (R a, R m, R p, W o, u64 n, u64 d), embed_p<T>(a,m,p,o,n,d))
 WORD_KERNEL(mod_up, (R w, R m, R p, W o, u64 n, u64 d), project<T,false,false>(nullptr,nullptr,w,m,p,nullptr,nullptr,o,n,d))
 #define DIVIDE_KERNEL(name) \

@@ -46,6 +46,7 @@ _ARITH = {'rns.poly_add': 'add', 'rns.poly_sub': 'sub', 'rns.poly_neg': 'neg',
 _REINDEX = {'rns.automorphism', 'rns.drop_limbs'}
 _THREADS = 256
 _NTT_ROW_BITS = 9  # ntt_tile in rns_dispatch_kernels.cu
+_MAX_REG_GARNER = 12  # basis_conv in the same static image
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,18 +301,23 @@ class _Planner:
         selection = _crt_indices(op, self.ctx)
         radices = tuple(src_qs[i] for i in selection)
         keep = None if op.name in CRT_LIFTS else tuple(map(src_qs.index, qs))
-        self.crt_rows(op.name, src, selection, radices, qs, out, src, keep)
+        self.crt_rows(op.name, src, selection, radices, qs, out, src, keep,
+                      basis_conv='hefra.basis_conv' in op.attributes)
 
-    def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None):
+    def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None, *, basis_conv=False):
         """Garner and project; digit and surviving rows need not share storage."""
         d, w = len(radices), self.width
         require(0 < d <= 64 and len(selection) == d and
                 all(0 <= i < digit_src[3]//self.row for i in selection), 'invalid CUDA Garner rows')
-        x = self.indices(selection)
-        work = self.scratch.alloc((d+1)*self.row, _RAW, w)
+        sources = (digit_src, self.indices(selection), self.mods(radices), self.pairs(radices, radices))
         constants = self.n, d
-        self.static('garner', (digit_src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
-                    aligns=(w, 4, w, w, w))
+        if basis_conv and name in CRT_LIFTS and 1 < d <= _MAX_REG_GARNER:
+            require(0 < len(qs) < 2**16 and out[3] == len(qs)*self.row, 'invalid CUDA basis conversion extent')
+            self.static('basis_conv', (*sources, self.mods(qs), self.pairs(qs, radices)), (out,),
+                        (*constants, len(qs)), aligns=(w, 4, w, w, w, w, w))
+            return
+        work = self.scratch.alloc((d+1)*self.row, _RAW, w)
+        self.static('garner', sources, (work,), constants, aligns=(w, 4, w, w, w))
         reads = (work, self.mods(qs), self.pairs(qs, radices))
         if name in CRT_LIFTS:
             self.static('mod_up', reads, (out,), constants, gy=len(qs))
@@ -322,7 +328,7 @@ class _Planner:
             self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
-    def ntt_crt(self, site, reads, out):
+    def ntt_crt(self, site, reads, out, *, basis_conv=False):
         """One logical read of A, split only after closed arena and slot placement."""
         qs = tuple(self.catalog[i] for i in site.dst_basis)
         radices = tuple(self.catalog[i] for i in site.removed_basis)
@@ -332,12 +338,18 @@ class _Planner:
         suffix = _sub(a, b*self.row, d*self.row)
         m, pairs = self.mods(qs), self.pairs(qs, radices)
         mark = self.scratch.end
-        # D>1: U and C alternate with W. Reserve max(B,D) rows below W
-        # so projection can overwrite dead U, never the live digits/sign.
-        # D=1: U is still live at center, so put it above C instead.
+        # Two launches can reuse dead U for C. A single center/basis_conv
+        # needs them disjoint; its inverse tile can instead borrow the lower
+        # max(B,D) rows before C is live, even when D > B.
+        fused = basis_conv and 1 < d <= _MAX_REG_GARNER
         lower = self.scratch.alloc(max(b, d)*self.row, self.fmt)
         c = _sub(lower, 0, b*self.row)
-        u = self.scratch.alloc(self.row, self.fmt) if d == 1 else _sub(lower, 0, d*self.row)
+        if fused or d == 1:
+            u = self.scratch.alloc(d*self.row, self.fmt)
+            if fused:
+                self.scratch.end = mark
+        else:
+            u = _sub(lower, 0, d*self.row)
         live = self.scratch.end
         first = len(self.group)
         self.ntt(suffix, u, radices, inverse=True)
@@ -345,7 +357,7 @@ class _Planner:
         if d == 1:
             self.static('ntt_crt_center', (u, m), (c,), (self.n, radices[0]), gy=b)
         else:
-            self.crt_rows('rns.mod_up', u, tuple(range(d)), radices, qs, c)
+            self.crt_rows('rns.mod_up', u, tuple(range(d)), radices, qs, c, basis_conv=fused)
         # Only C survives. Two-pass transforms ping-pong C -> tile -> R;
         # for a single pass R must instead live alongside C.
         self.scratch.end = c[2] + c[3]
@@ -467,7 +479,7 @@ class _Planner:
             from ._native_ntt_crt import checked_ntt_crt_body
             require(fused is None, 'NTT-CRT cannot use a pointwise image')
             site = checked_ntt_crt_body(op, inputs, outputs, self.ctx)
-            self.ntt_crt(site, reads, writes[0])
+            self.ntt_crt(site, reads, writes[0], basis_conv='hefra.basis_conv' in op.attributes)
             return
         args, body, result = _flow_body(op, inputs, outputs)
         env = dict(zip(args, reads, strict=True))
