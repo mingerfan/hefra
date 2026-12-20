@@ -160,6 +160,15 @@ def cancel_inverse_pairs(module, *, mode='off', stats=None):
         raise ValueError(f'unsupported cancel_ntt mode: {mode!r}')
     if mode == 'off':
         return 0
+    from ._cpp_fusion import local
+    pairs, bypasses = local(module, 'hefra-rns-cancel-inverse', mode, _cancel_inverse_pairs)
+    erased = pairs + bypasses
+    if stats is not None:
+        stats.update(pairs_deleted=pairs, bypasses_deleted=bypasses, intts_erased=erased, ntts_erased=pairs)
+    return erased
+
+
+def _cancel_inverse_pairs(module):
     pairs = bypasses = 0
     block = _block(_host(module))
     # Snapshot only consumers. In SSA order, each subsequent INTT sees the
@@ -185,10 +194,7 @@ def cancel_inverse_pairs(module, *, mode='off', stats=None):
             ntt.erase()
             pairs += 1
     module.operation.verify()
-    erased = pairs + bypasses
-    if stats is not None:
-        stats.update(pairs_deleted=pairs, bypasses_deleted=bypasses, intts_erased=erased, ntts_erased=pairs)
-    return erased
+    return pairs, bypasses
 
 
 def contract_multiply_add_rns(module, *, mode='auto', stats=None):
@@ -197,6 +203,14 @@ def contract_multiply_add_rns(module, *, mode='auto', stats=None):
         raise ValueError(f'unsupported madd mode: {mode!r}')
     if mode == 'off':
         return 0
+    from ._cpp_fusion import local
+    contracted, = local(module, 'hefra-rns-contract-madd', mode, _contract_multiply_add_rns)
+    if stats is not None:
+        stats['contracted'] = contracted
+    return contracted
+
+
+def _contract_multiply_add_rns(module):
     contracted = 0
     block = _block(_host(module))
     adds = [v.operation for v in block.operations if v.operation.name == 'rns.poly_add']
@@ -219,9 +233,7 @@ def contract_multiply_add_rns(module, *, mode='auto', stats=None):
             contracted += 1
             break  # mul + mul keeps the other product as the addend.
     module.operation.verify()
-    if stats is not None:
-        stats['contracted'] = contracted
-    return contracted
+    return contracted,
 
 
 def materialize_passthrough(module):

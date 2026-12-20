@@ -369,15 +369,24 @@ def outline_mac_trees(module, policy, *, blocked_pt=frozenset()):
     count once per reader group and every intermediate gets a closed arena
     interval through its successor. No physical offsets are guessed here.
     """
-    from ._native_mlir import _constant, _op
     if not policy.mac_width:
         return
+    from ._cpp_fusion import mac
+    return mac(module, policy, blocked_pt, _outline_mac_trees)
+
+
+def _placement(module):
+    affinity = module.operation.attributes['flow.affinity']
+    placement = _affinity(module.operation)
+    return affinity, (placement['device'], tuple(placement['queues']))
+
+
+def _outline_mac_trees(module, policy, *, blocked_pt):
+    from ._native_mlir import _constant, _op
     plan = match_mac_trees(module, min_terms=4, max_width=policy.mac_width)
     if not plan:
         return
-    affinity = module.operation.attributes['flow.affinity']
-    placement = _affinity(module.operation)
-    local = placement['device'], tuple(placement['queues'])
+    affinity, local = _placement(module)
     symbols, entries = ir.SymbolTable(module.operation), {}
     # Consumers first: replacing a producer then updates all newly outlined
     # captures too, without consulting a stale result in the borrowed plan.

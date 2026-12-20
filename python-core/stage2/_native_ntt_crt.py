@@ -346,14 +346,22 @@ def checked_ntt_crt_body(exe, inputs, outputs, ctx):
 
 def outline_ntt_crt(module, ctx, policy):
     """Reserve windows before MAC/pointwise fusion and before computing any lifetimes."""
-    from ..mlir import ir
-    from ._native_mlir import _constant, _op
+    from ._cpp_fusion import ntt_crt
     from ._native_simplify import _INVALID_AFFINITY, _affinity
 
     placement = _affinity(module.operation)
     if (not policy.ntt_crt or placement is _INVALID_AFFINITY or not placement
             or 'flow.affinity' not in module.operation.attributes):
         return
+    return ntt_crt(module, ctx, policy, _outline_ntt_crt)
+
+
+def _outline_ntt_crt(module, ctx, policy):
+    from ..mlir import ir
+    from ._native_mlir import _constant, _op
+    from ._native_simplify import _affinity
+
+    placement = _affinity(module.operation)
     plan = match_ntt_crt(module, ctx, match_mod_down=policy.ntt_mod_down != 'off',
                          match_rescale_last=policy.ntt_rescale != 'off',
                          match_mod_down_add=policy.ntt_mod_down in ('auto', 'add'))
