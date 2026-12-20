@@ -2,7 +2,9 @@
 
 > 记录自 Phase 2 / Phase 3 大环（`N=65536`）实测中暴露的编译速度与编译期内存瓶颈，用于 Phase 3 推理性能优化收官后的专项演进（或其中与主线零冲突项的并行推进）。
 
-## 现状基线（实测数据）
+最新进展见[编译加速实测索引](compiler-acceleration/README.md)和 [E1 / E4 整网结果](compiler-acceleration/e1_e4/README.md)。以下保留早期定位与设计，不代表当前性能。
+
+## 历史基线（实测数据）
 
 以 `main@36f30f2`（48 核 / 755 GiB RAM 编译机 `188Server`）编译完整 20 层原生 ResNet-20（D3，18 次刷新，148,352 个 MLIR Op，177,460 个 Stage 2 物理站点）为例：
 
