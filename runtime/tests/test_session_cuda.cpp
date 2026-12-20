@@ -1,4 +1,4 @@
-// Trusted test producer and consumer of an HDS1 v2 bundle. No host-side
+// Trusted test producer and consumer of HDS1 v2 and v4 bundles. No host-side
 // executable sidecar, nvcc invocation, or source-tree lookup at session open.
 #include "hefra_rt/bundle.h"
 #include "hefra_rt/vm.h"
@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -14,6 +15,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+extern "C" uint64_t hefra_test_cuda_graph_launches(HefraSession *);
 
 namespace {
 using Bytes = std::vector<uint8_t>;
@@ -76,24 +79,24 @@ Bytes hck1(uint32_t sm, bool extra_copy_arg) {
   kernel(2, extra_copy_arg ? 1 : 0, {0, 1});
   return b;
 }
+void site(Bytes &b, uint32_t k, uint32_t queue, uint32_t constants, uint32_t flags,
+          std::initializer_list<std::pair<uint32_t, uint32_t>> bindings) {
+  fields(b, {6, k, 0, queue, count/block, 1, 1, block, 1, 1, 0, constants, uint32_t(bindings.size()), flags});
+  for (auto [resource, offset] : bindings) {
+    fields(b, {resource, word_format});
+    le(b, offset, 8); le(b, nbytes, 8);
+    le(b, constants ? 0 : nbytes, 8); le(b, constants ? 8 : 0, 8);
+    fields(b, {0, 0});
+  }
+  name(b, kernel_names[k]);
+}
 Bytes hds2(bool init_only, bool extra_copy_arg) {
   auto b = text("HDS1");
   fields(b, {2, 0, 3});
   le(b, 0, 8); // CUDA has no CPU profile
-  auto site = [&](uint32_t k, uint32_t constants, uint32_t flags,
-                  std::initializer_list<std::pair<uint32_t, uint32_t>> bindings) {
-    fields(b, {6, k, 0, k % 2, count/block, 1, 1, block, 1, 1, 0, constants, uint32_t(bindings.size()), flags});
-    for (auto [resource, offset] : bindings) {
-      fields(b, {resource, word_format});
-      le(b, offset, 8); le(b, nbytes, 8);
-      le(b, constants ? 0 : nbytes, 8); le(b, constants ? 8 : 0, 8);
-      fields(b, {0, 0});
-    }
-    name(b, kernel_names[k]);
-  };
-  site(0, 2, init_only ? HEFRA_SITE_FLAG_INIT_ONLY : 0, {{HEFRA_RESOURCE_PERSISTENT, 0}});
-  site(1, 1, 0, {{0, 0}, {HEFRA_RESOURCE_PERSISTENT, 0}, {2, 0}, {0, nbytes}});
-  site(2, extra_copy_arg ? 1 : 0, 0, {{0, nbytes}, {0, 0}});
+  site(b, 0, 0, 2, init_only ? HEFRA_SITE_FLAG_INIT_ONLY : 0, {{HEFRA_RESOURCE_PERSISTENT, 0}});
+  site(b, 1, 1, 1, 0, {{0, 0}, {HEFRA_RESOURCE_PERSISTENT, 0}, {2, 0}, {0, nbytes}});
+  site(b, 2, 0, extra_copy_arg ? 1 : 0, 0, {{0, nbytes}, {0, 0}});
   return b;
 }
 Bytes imports() {
@@ -173,6 +176,121 @@ Bytes bundle(const Bytes &image, uint32_t sm, const Bytes &param, bool init_only
                 R"(,"workspace_bytes":"0"},"version":1,"vm_code_id":3})");
   return encode({section(1,1,index), section(2,2,p), section(3,3,code), section(4,4,im), section(5,10,hds),
                  section(5,11,hck), section(6,6,x), section(8,7,image), section(9,9,param)});
+}
+// Same shape as the resident export: initializer-only slot load, asynchronous
+// upload on queue 1, one indexed range on queue 0, then a dependent download.
+// The add/copy recurrence detects stale inputs, omissions and duplicate chunks.
+constexpr const char *graph_grants[]{"hal.dispatch_c2", "param.load_slot_async_on", "hal.upload_rank",
+                                    "hal.dispatch_range_async", "hal.download_like_rank"};
+Bytes graph_bundle(const Bytes &image, uint32_t sm, const Bytes &param, uint32_t steps, bool streaming) {
+  Bytes records;
+  site(records, 0, 0, 2, HEFRA_SITE_FLAG_INIT_ONLY, {{HEFRA_RESOURCE_PERSISTENT, 0}});
+  site(records, 1, 0, 1, HEFRA_SITE_FLAG_STATIC_CONSTANTS, {{0, 0}, {HEFRA_RESOURCE_PERSISTENT, 0}, {2, 0}, {1, 0}});
+  le(records, count, 8);
+  if (steps > 1) site(records, 2, 0, 0, 0, {{1, 0}, {0, 0}});
+  auto hds = text("HDS1");
+  fields(hds, {4, 0, steps + 1, 0, 0, steps > 1 ? 3u : 2u, uint32_t(records.size())});
+  hds.insert(hds.end(), records.begin(), records.end());
+  le(hds, 0, 4);
+  for (uint32_t i = 0; i < steps; ++i) le(hds, 1 + i % 2, 4);
+  auto im = text("HIM1");
+  im.push_back(std::size(graph_grants));
+  auto view = [&] { im.insert(im.end(), {HEFRA_DTYPE_U64, 1}); le(im, count, 8); };
+  name(im, graph_grants[0]); im.insert(im.end(), {3, 0, 0, 0});
+  name(im, graph_grants[1]); im.insert(im.end(), {6, 0, 0, 0});
+  name(im, graph_grants[2]); im.insert(im.end(), {5, 1, 0, 0, 8}); view();
+  name(im, graph_grants[3]); im.insert(im.end(), {4, 0, 0, 0});
+  name(im, graph_grants[4]); im.insert(im.end(), {4, 1, 0, 1, 8, 8}); view(); view();
+  Bytes init, run;
+  constant(init, 0, 0); constant(init, 1, 1); constant(init, 2, count); constant(init, 3, seed);
+  init.insert(init.end(), {HEFRA_VM_CALL_IMPORT, 0, 0, 2, 3, HEFRA_VM_CALL_IMPORT, 1, 0, 0, 0, 1, 0, 1,
+                           HEFRA_VM_RETURN});
+  constant(run, 0, 0); constant(run, 1, 1); constant(run, 2, steps);
+  run.insert(run.end(), {HEFRA_VM_CALL_IMPORT, 2, 0, 0, 0, 0, 1, 0});
+  if (streaming) run.insert(run.end(), {HEFRA_VM_CALL_IMPORT, 1, 0, 1, 0, 1, 1, 1});
+  run.insert(run.end(), {HEFRA_VM_CALL_IMPORT, 3, 1, 2, 1, 1,
+                         HEFRA_VM_CALL_IMPORT, 4, 0, uint8_t(steps % 2), 0, 1, 0, 1, HEFRA_VM_RETURN, 1});
+  auto vm = text("HVM1");
+  vm.insert(vm.end(), {2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0}); le(vm, init.size(), 4);
+  vm.insert(vm.end(), {1, 3, 2, 0, 1, 0, 1, 8, 8, 8, 8}); le(vm, run.size(), 4);
+  vm.insert(vm.end(), init.begin(), init.end()); vm.insert(vm.end(), run.begin(), run.end());
+  Bytes index{2, 0, 0, 0}, hck = hck1(sm, false);
+  auto x = text(R"({"cuda_meta_id":11,"feature_bits":"0","image_id":7,"residue_format":"canonical_u64_le","version":1})");
+  auto n = std::to_string(nbytes);
+  auto p = text(R"({"dispatch_table_id":10,"exec_meta_ids":[6],"feature_bits":"0","imports_id":4,"numerical_status":"Unknown","param_index_id":9,"residue_format":"canonical_u64_le","resources":{"arena_alignment":64,"arena_bytes":")" + n +
+                R"(","device_kind":"cuda","event_capacity":8,"persistent_bytes":")" + n +
+                R"(","queue_count":2,"slot_bytes":[")" + n + R"("],"staging_chunk_bytes":"256","staging_chunks":2,"target_sm":)" +
+                std::to_string(sm) + R"(,"workspace_bytes":")" + n + R"("},"version":1,"vm_code_id":3})");
+  return encode({section(1,1,index), section(2,2,p), section(3,3,vm), section(4,4,im), section(5,10,hds),
+                 section(5,11,hck), section(6,6,x), section(8,7,image), section(9,9,param)});
+}
+void test_graph(const Bytes &image, uint32_t sm, const CUuuid &uuid, uint32_t steps, bool streaming = false) {
+  Mounts m;
+  HefraPlanDeployment d{2, 0, nullptr, 0, {}, m.manifest.data(), m.manifest.size(), 9, 2, m.mounts};
+  std::memcpy(d.cuda_uuid, uuid.bytes, 16);
+  auto file = graph_bundle(image, sm, m.param, steps, streaming);
+  auto digest = sha(file);
+  HefraSessionOptions opts{};
+  opts.abi_version = HEFRA_RUNTIME_ABI_VERSION;
+  opts.struct_size = sizeof(opts);
+  opts.allowlist = graph_grants;
+  opts.allow_count = std::size(graph_grants);
+  opts.bundle_sha256 = digest.data();
+  opts.deployment_count = 1;
+  opts.deployments = &d;
+  if (steps < 8192) check(!setenv("HEFRA_CUDA_GRAPH_CHUNK", "2", 1), "setenv");
+  else unsetenv("HEFRA_CUDA_GRAPH_CHUNK");
+  HefraSession *s;
+  must(hefra_session_open(file.data(), file.size(), &opts, &s));
+  std::unique_ptr<HefraSession, decltype(&hefra_session_destroy)> session(s, hefra_session_destroy);
+  Bytes{}.swap(file);
+  HefraSessionInspection info{};
+  uint64_t launches = 0;
+  const uint32_t chunk = steps < 8192 ? 2 : 8192;
+  const char *modes[]{"auto", "auto", "on", "off", "on", "on"};
+  for (uint32_t pass = 0; pass < std::size(modes); ++pass) {
+    check(!setenv("HEFRA_CUDA_GRAPH", modes[pass], 1) && !setenv("HEFRA_TRACE_GPU", pass == 4 ? "1" : "0", 1), "setenv");
+    HefraHostBufferView input{}, output{};
+    int64_t extent = count;
+    auto *in = hefra_vm_alloc_host_view(HEFRA_DTYPE_U64, 1, &extent, &input);
+    check(in, "input allocation");
+    for (unsigned i = 0; i < count; ++i) static_cast<uint64_t *>(input.data)[i] = 31 * pass + i;
+    HefraVmRef *out = nullptr;
+    HefraHostCallArgs args{nullptr, 0, &in, 1, nullptr, 0, &out, 1};
+    must(hefra_session_invoke(s, 1, &args));
+    hefra_vm_ref_release(in);
+    check(hefra_vm_inspect_host_view(out, &output) && output.byte_length == nbytes, "missing graph result");
+    for (unsigned i = 0; i < count; ++i) {
+      auto expected = 31 * pass + i + ((steps + 1) / 2) * (seed + 7*i + weight(streaming, i));
+      check(static_cast<uint64_t *>(output.data)[i] == expected, "wrong graph result or duplicate execution");
+    }
+    hefra_vm_ref_release(out);
+    if (!streaming && steps >= 2 && pass && pass != 3 && pass != 4) launches += (steps + chunk - 1) / chunk;
+    check(hefra_test_cuda_graph_launches(s) == launches, "unexpected graph capture, replay or fallback");
+    const auto before = info.invocation_wall_ns;
+    must(hefra_session_inspect_full(s, &info));
+    check(info.stats.dispatch_submissions == 1 + steps * (pass + 1) && info.stats.invocations_completed == pass + 1 &&
+          info.stats.parameter_loads == 1 + streaming * (pass + 1) && info.stats.free_events == 8 &&
+          info.current_vram_bytes == 4*nbytes && !info.stats.quarantined, "incorrect graph accounting");
+    if (steps >= 8192) {
+      std::printf("%u sites pass %u: %.3f ms, %llu cumulative graph launches\n", steps, pass,
+                  (info.invocation_wall_ns - before) * 1e-6, static_cast<unsigned long long>(launches));
+      std::fflush(stdout);
+    }
+  }
+  unsetenv("HEFRA_CUDA_GRAPH"); unsetenv("HEFRA_CUDA_GRAPH_CHUNK"); unsetenv("HEFRA_TRACE_GPU");
+  // Fail a subsequent VM call with a *live* graph cache. The established
+  // inspection ABI retains genuine invocation failures even after close.
+  const bool fail = steps == 5 && !streaming;
+  if (fail) {
+    HefraHostCallArgs missing_input{};
+    check(hefra_session_invoke(s, 1, &missing_input).code, "accepted invalid invocation");
+  }
+  must(hefra_session_close(s));
+  must(hefra_session_close(s));
+  must(hefra_session_inspect_full(s, &info));
+  check(!info.stats.live_allocations && !info.current_vram_bytes && info.stats.quarantined == fail &&
+        !info.validation_bytes_read, "graph close leaked device storage or changed quarantine state");
 }
 // Exercise open (not just the serializer) on a malformed but integrity- and
 // digest-correct external HDS1. This test writer uses a TOC at byte 64.
@@ -321,7 +439,8 @@ void test(const Bytes &image, const Bytes &wrong, uint32_t sm, const CUuuid &uui
 
 int main(int argc, char **argv) {
   try {
-    check(argc == 5, "expected two CUBIN paths and SMs");
+    const bool graph = argc == 6 && !std::strcmp(argv[5], "--graph");
+    check(argc == 5 || graph, "expected two CUBIN paths and SMs, optionally --graph");
     int devices = 0;
     auto rc = cuInit(0);
     if (rc == CUDA_ERROR_NO_DEVICE) return 77;
@@ -338,7 +457,16 @@ int main(int argc, char **argv) {
     int sm = major*10 + minor, a = std::stoi(argv[2]), b = std::stoi(argv[4]);
     check(a != b && (sm == a || sm == b), "set HEFRA_TEST_CUDA_ARCH to visible device SM");
     // The default 70/80 pair serves both deployment hosts without a rebuild.
-    test(read_image(argv[sm == a ? 1 : 3]), read_image(argv[sm == a ? 3 : 1]), sm, uuid);
+    auto image = read_image(argv[sm == a ? 1 : 3]);
+    if (graph) {
+      test_graph(image, sm, uuid, 109425);
+      test_graph(image, sm, uuid, 5);
+      test_graph(image, sm, uuid, 5, true);
+      test_graph(image, sm, uuid, 1);
+    } else {
+      test(image, read_image(argv[sm == a ? 3 : 1]), sm, uuid);
+    }
+    check(!hefra_vm_live_refs(), "leaked CUDA session refs");
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());
