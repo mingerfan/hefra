@@ -164,7 +164,7 @@ def cpu_golden(root, info, mounts):
     return report
 
 
-def cuda(work, root, info, sm, budget, *, plan_only=False):
+def cuda(work, root, info, sm, budget, *, plan_only=False, stage1_sha256=None, cache_dir=None):
     from hefra.stage2 import compile_stage2_cuda
     target = Path(__file__).resolve().parents[2]/'targets'/(TARGET[sm]+'.toml')
     store = root/'cuda-params'
@@ -176,7 +176,8 @@ def cuda(work, root, info, sm, budget, *, plan_only=False):
     bundle = compile_stage2_cuda(work/'model.s1', root/f'sm{sm}.hefra', hw_query=target, residue_format=FMT,
                                  evk_content_ids=info['ids'], param_store_dir=store if publish else None,
                                  async_queues=True, pack_slabs=True, parameter_residency='resident',
-                                 parameter_budget_bytes=budget, allow_research=True, encode_route='coeff', cache_dir=work/'cubins')
+                                 parameter_budget_bytes=budget, allow_research=True, encode_route='coeff',
+                                 expected_stage1_sha256=stage1_sha256, cache_dir=cache_dir)
     elapsed = perf_counter()-start
     report = dict(compile_s=elapsed, target=TARGET[sm], budget_bytes=budget, published=publish, **vm_report(bundle))
     print('CUDA compiled', report, flush=True)
@@ -240,11 +241,15 @@ def main():
     parser.add_argument('--d3', action='store_true', help='stage1 only: use all three C2S Double Hoist regions')
     parser.add_argument('--parameter-budget-bytes', type=int, help='defaults to 12 GiB (A) or 16 GiB (D3)')
     parser.add_argument('--plan-only', action='store_true', help='another SM publishes identical slabs for this seed')
+    parser.add_argument('--stage1-sha256', help='cuda: pin an approved model.s1 root, verify payloads and skip retracing')
+    parser.add_argument('--cache-dir', type=Path, help='cuda: trusted coeff/CUBIN cache (default: XDG CUBIN only)')
     parser.add_argument('--pack', type=Path)
     parser.add_argument('--result', type=Path)
     args = parser.parse_args()
     if not __debug__ or args.samples < 1:
         parser.error('enable assertions and use at least one sample')
+    if args.step != 'cuda' and (args.stage1_sha256 is not None or args.cache_dir is not None):
+        parser.error('--stage1-sha256 and --cache-dir require cuda')
     if args.d3 and args.step != 'stage1':
         parser.error('--d3 is frozen at stage1; later steps read the artifact')
     work = args.work.resolve()
@@ -275,7 +280,8 @@ def main():
             budget = args.parameter_budget_bytes
             if budget is None:
                 budget = (16 if load(work/'stage1.json').get('c2s') == 'D3' else 12) << 30
-            save(root/f'sm{args.sm}.json', cuda(work, root, info, args.sm, budget, plan_only=args.plan_only))
+            save(root/f'sm{args.sm}.json', cuda(work, root, info, args.sm, budget, plan_only=args.plan_only,
+                                               stage1_sha256=args.stage1_sha256, cache_dir=args.cache_dir))
         elif args.step == 'export':
             if not args.pack:
                 parser.error('export needs --pack')

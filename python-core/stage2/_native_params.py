@@ -39,6 +39,7 @@ from .._native.compiler_abi import CompilerNativeError, CompilerStatus
 from ..cache import BlobRange, ContentStore, blob_reader, canonical_json
 from ..mlir import inspect_type
 from ..stage1._native_data import scale_bits
+from ._coeff_cache import CoeffCache, MAX_BATCH
 from ._native_math import encode_constant, require, validate_basis
 from ._native_wire import parameter_entry, parameter_identity, slot_size
 
@@ -358,25 +359,28 @@ class _CoeffEncoder:
         return bytes(self.coeff)
 
 
-def _native_coeffs(tasks, outputs, limits):
+def _native_coeffs(tasks, outputs, limits, *, ordinals=None):
     """Return None only when the exact integer encoder must adjudicate a numeric refusal."""
     try:
         # Stage 2 shadow uses _CoeffEncoder, not the Stage 1 WideEncoder oracle.
         return offline.run_batch(tasks, outputs=outputs, limits=limits, backend='native')
     except CompilerNativeError as exc:
+        diagnostic = exc.diagnostic
+        prefix, _, reason = diagnostic.partition(': ')
+        if ordinals is not None and prefix.startswith('Offline ordinal '):
+            diagnostic = f'Offline ordinal {ordinals[int(prefix.split()[-1])]}: {reason}'
         if exc.status == CompilerStatus.MEMORY_LIMIT:
-            raise MemoryError(exc.diagnostic) from exc
-        reason = exc.diagnostic.partition(': ')[2]
+            raise MemoryError(diagnostic) from exc
         if exc.status == CompilerStatus.DIAGNOSTIC and reason in (
                 'cannot certify CKKS rounding to signed i64',
                 'CPU ONLINE_ENCODE failed; expected finite CKKS slots and representable signed i64 coefficients'):
             return None
-        raise ValueError(exc.diagnostic) from exc
+        raise ValueError(diagnostic) from exc
 
 
 class ParamPlanner:
     def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None,
-                 prefer_coeff=False):
+                 prefer_coeff=False, cache_dir=None):
         if type(word_bytes) is not int or word_bytes not in (4, 8):
             raise ValueError('word_bytes must be 4 or 8')
         self.artifact = artifact
@@ -390,6 +394,9 @@ class ParamPlanner:
         self._finalized = False
         if slot_bytes is not None and (type(slot_bytes) is not int or slot_bytes <= 0):
             raise ValueError('slot byte capacity must be positive')
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self._cache_dir is not None and self._cache_dir.resolve().is_relative_to(artifact.root.resolve()):
+            raise ValueError('cache directory must be outside the immutable Stage 1 artifact')
         self._directory = Path(param_store_dir) if param_store_dir is not None else None
         if self._directory is not None and self._directory.resolve().is_relative_to(artifact.root.resolve()):
             raise ValueError('parameter store must be outside the immutable Stage 1 artifact')
@@ -437,6 +444,7 @@ class ParamPlanner:
         """Consume once into a private spool; never reopen a checked Stage 1 PT."""
         import numpy as np
         from ..stage1 import consume_qp_plaintexts
+        from ..stage1._native_c2s import qp_prefetch_workers
         # Use the verified static ports, not the expanded call count or a
         # prefix guessed from byte_len. P retains its global prime IDs.
         special = self.ctx.ordered_P
@@ -444,16 +452,18 @@ class ParamPlanner:
         pending = {r['pt_id']: (tuple(r['port']['basis']), r['port']['scale_bits'], r['sha256'])
                    for r in self.artifact.manifest['pt_blobs'] if tuple(r['port']['basis']) in bases}
         require(special and pending and not self._qp, 'expected unstaged C2S QP plaintexts')
-        # The serial Stage 1 consumer checks derivation, size and SHA, then
+        # The ordered Stage 1 consumer checks derivation, size and SHA, then
         # yields immutable bytes, NOT paths. Never queue the whole catalogue.
         n, width = self.ctx.N, self.word_bytes
         largest = max(len(basis) for basis, _, _ in pending.values()) * n * 8
         # Include the producer's previous snapshot during read_bytes(), and
         # one private destination for the narrowing cast.
         peak = largest + (largest // 2 if width == 4 else 0)
-        workers = self._limits.worker_budget(len(pending), peak, largest)
+        readers = qp_prefetch_workers(self._limits, largest)
+        fixed = (readers + 1) * largest
+        workers = min(self._limits.jobs - readers, self._limits.worker_budget(len(pending), peak, fixed))
         if not workers:
-            raise MemoryError(f'QP staging needs at least {peak + largest} working bytes')
+            raise MemoryError(f'QP staging needs at least {peak + fixed} working bytes')
         store = self._spool()
         # Keep the original concurrent loose path for tiny catalogues. Real
         # C2S layers (32/63 entries each) always share one private descriptor.
@@ -724,6 +734,19 @@ class ParamPlanner:
         per_task = 4096 + max(length for length, *_ in pending.values())
         if available < per_task:
             raise MemoryError(f'coefficient batch needs at least {scratch + 8192 + per_task} working bytes')
+        # An explicit trusted CUDA cache doubles as a bounded, immutable FD
+        # spool. Python and shadow always compute the reference independently.
+        if self._cache_dir is not None and backend == 'native':
+            count = min(MAX_BATCH, max(1, min(available, limits.memory_bytes // 4) // per_task))
+            overlap = len(pending) > count and limits.jobs >= 4 and limits.io_depth >= 2
+            ready = []
+            with CoeffCache(self._cache_dir, self.ctx, overlap=overlap) as cache:
+                for batch in batched(pending.items(), count):
+                    ready.extend(self._cached_coeff_batch(batch, cache, cache.batch_limits(limits)))
+            # A failed flush must not leave a zero or span visible to planning.
+            for row in ready:
+                self._remember_coeff(*row)
+            return
         spool = (self._directory is not None and total >= _CUDA_SPOOL_BYTES) or 3*total + per_task > available
         if not spool:
             limits = replace(limits, memory_bytes=limits.memory_bytes - total)
@@ -732,7 +755,7 @@ class ParamPlanner:
         # Don't spend the entire remaining budget on input snapshots: keep
         # most of it available for parallel FFT workers on large rings.
         window = min(available, max(per_task, limits.memory_bytes // 4))
-        count = min(256, window // per_task)
+        count = min(MAX_BATCH, window // per_task)
         if spool and backend != 'python':
             # One private fd per result, never one per model.
             soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -743,6 +766,54 @@ class ParamPlanner:
         store = self._spool() if spool else None
         for batch in batched(pending.items(), count):
             self._coeff_batch(batch, backend, store, limits)
+
+    def _cached_coeff_batch(self, batch, cache, limits):
+        # Read every source even on a hit. Validate the original encoding
+        # contract before a cached zero can participate in simplification.
+        n, width = self.ctx.N, self.word_bytes
+        reads = BoundedSemaphore(limits.io_depth)
+
+        def read_raw(path, length):
+            # Only the IO is depth-limited. Hash immutable snapshots across
+            # the full worker budget, just like verification of cache hits.
+            with reads, blob_reader() as read:
+                return read(path, length)
+
+        def snapshot(item):
+            (_, digest, bits, _), (length, path, scale, basis) = item
+            data = self._raw_bytes(digest, length, path, read_raw)
+            task = offline.OfflineTask('coeff', n, (basis[0],), scale, data, word_bytes=width)
+            return cache.derivation(digest, length, bits), task
+
+        fixed = 8192 + sum(4096 + spec[0] for _, spec in batch)
+        workers = limits.worker_budget(len(batch), cache.size, fixed)
+        if not workers:
+            raise MemoryError('insufficient working memory for coefficient snapshots')
+        keys, tasks = zip(*_ordered_map(snapshot, batch, workers), strict=True)
+
+        def encode(ordinals, outputs):
+            # The native admission check only sees misses. Hit snapshots
+            # remain alive until we return, including on a partial rebuild.
+            misses = set(ordinals)
+            retained = sum(4096 + len(t.data) for i, t in enumerate(tasks) if i not in misses)
+            budget = replace(limits, memory_bytes=limits.memory_bytes - retained)
+            rows = _native_coeffs([tasks[i] for i in ordinals], outputs, budget, ordinals=ordinals)
+            if rows is not None:
+                return [row.sha256 for row in rows]
+            # Re-adjudicate a numeric refusal with the exact encoder, replacing
+            # *every* partial native write before the batch is committed.
+            digests = []
+            for i, (fd, offset, size) in zip(ordinals, outputs, strict=True):
+                task = tasks[i]
+                data = self._serial_encoding(task.data, task.scale, batch[i][1][3], 'coeff', exact=True)
+                if os.pwrite(fd, data, offset) != size:
+                    raise OSError('short coefficient cache write')
+                digests.append(sha256(data).hexdigest())
+            return digests
+
+        results = cache.resolve(keys, encode, workers, limits.io_depth)
+        return [(key, scale, digest, digest == _zero_digest(cache.size), span)
+                for (key, (_, _, scale, _)), (digest, span) in zip(batch, results, strict=True)]
 
     def _coeff_batch(self, batch, backend, store, limits):
         n, size = self.ctx.N, self.ctx.N * 8
@@ -793,10 +864,14 @@ class ParamPlanner:
                 raise AssertionError('Stage 2 coefficient shadow: native batch rejected')
 
         # Do not expose a prefix of a failed replay or shadow comparison.
-        for cache_key, scale, digest, zero, data in ready:
-            payload = self._payloads.setdefault(('coeff', digest, size), data)
-            self._encodes[cache_key] = 'coeff', digest, size, self._encoding(scale), payload
-            self._coeff_zero[digest] = zero
+        for row in ready:
+            self._remember_coeff(*row)
+
+    def _remember_coeff(self, cache_key, scale, digest, zero, data):
+        size = self.ctx.N * 8
+        payload = self._payloads.setdefault(('coeff', digest, size), data)
+        self._encodes[cache_key] = 'coeff', digest, size, self._encoding(scale), payload
+        self._coeff_zero[digest] = zero
 
     def _constant(self, op):
         route, key, length, path, pt = self._constant_spec(op)

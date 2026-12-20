@@ -5,8 +5,11 @@ certified u64 NTT encodings. Never learn either root from a proposal or disk.
 The offline reproducer is benchmarks/ckks_bootstrap/q43_c2s_roots.py.
 """
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import batched
+from threading import BoundedSemaphore
 import math
 import re
 
@@ -206,24 +209,53 @@ def resolve_refs(ctx, spec, refs):
     return _handles(ctx, spec, map(handle, refs))
 
 
+def qp_prefetch_workers(limits, largest):
+    # The consumer concurrently narrows and spools completed snapshots. Leave
+    # it at least half the jobs and three quarters of the working-set budget.
+    if largest < 1 << 20:
+        return 0
+    readers = min(8, limits.jobs // 2, limits.memory_bytes // (4 * largest))
+    return readers if readers >= 2 else 0
+
+
 def consume_qp_plaintexts(artifact):
     """Snapshot controls first; stream checked immutable bytes once per definition."""
     ctx, m = artifact.context, artifact.manifest
     require('regions' in m, 'missing C2S QP PT derivation')
-    from ._cpp_stage1 import qp_handles
+    from ._cpp_stage1 import _limits, qp_handles
     handles = qp_handles(ctx, checked_layers(ctx, m['regions']), m['pt_blobs'])
     store = ContentStore(artifact.root/'pt')
-    with blob_reader() as read:
-        try:
-            ranges = store.packed_ranges()
-            for name, h, size in handles:
-                data = read(ranges.get(h) or store.validate(h, size), size)
-                require(len(data) == size and sha256(data).hexdigest() == h, 'noncanonical C2S QP PT payload')
-                yield name, data
-        except Stage1Error:
-            raise
-        except (OSError, ValueError) as exc:
-            raise Stage1Error(f'cannot read C2S QP PT: {exc}') from exc
+    limits = _limits()
+    workers = qp_prefetch_workers(limits, max((size for _, _, size in handles), default=0))
+    reads = BoundedSemaphore(limits.io_depth)
+
+    def snapshot(handle, read):
+        name, h, size = handle
+        with reads:
+            data = read(ranges.get(h) or store.validate(h, size), size)
+        require(len(data) == size and sha256(data).hexdigest() == h, 'noncanonical C2S QP PT payload')
+        return name, data
+
+    def prefetch(handle):
+        with blob_reader() as read:
+            return snapshot(handle, read)
+
+    try:
+        ranges = store.packed_ranges()
+        if not workers:
+            with blob_reader() as read:
+                for handle in handles:
+                    yield snapshot(handle, read)
+        else:
+            # Executor.map eagerly submits its input on Python 3.12. Never
+            # let a slow first item retain the complete catalogue in futures.
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-qp-read') as pool:
+                for chunk in batched(handles, workers):
+                    yield from pool.map(prefetch, chunk)
+    except Stage1Error:
+        raise
+    except (OSError, ValueError) as exc:
+        raise Stage1Error(f'cannot read C2S QP PT: {exc}') from exc
 
 
 def verify_qp_store(artifact):

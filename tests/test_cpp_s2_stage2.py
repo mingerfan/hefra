@@ -394,7 +394,9 @@ def test_cuda_bundle_and_every_slab(tmp_path, monkeypatch, signed):
             slabs = [path for path in files if path.suffix == '.bin']
             assert len(slabs) > 1 and all(sha256(files[path]).hexdigest() == path.stem for path in slabs)
             if not signed:
-                assert calls == ([41] if backend == 'native' else [])
+                # The first native run fills the shared coeff cache. Later
+                # processes/worker counts must not issue another encoder batch.
+                assert calls == ([41] if backend == 'native' and jobs == 1 else [])
                 assert sum(len(files[p]) for p in slabs) == 40*512*8
             if baseline is None:
                 baseline = files

@@ -1109,6 +1109,38 @@ def _check_files(root, m, *, program=_PROGRAM):
         store.check_inventory((ref['sha256'], ref['byte_len']) for ref in refs)
 
 
+def verify_pinned_payloads(artifact, expected):
+    """Additional opt-in evidence for a pinned handoff, including dead inputs.
+
+    The just-reopened artifact already bound the complete inventory, lengths
+    and ranges to its controls. Check actual bytes here, not just the files
+    ultimately consumed by this target. Ordinary Gate 1B stays metadata-only.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import file_digest
+    from .._native.compile_limits import read_compile_limits
+    from ..cache import _open_regular
+
+    require(type(expected) is str and artifact.root_digest == expected, 'Stage 1 root digest mismatch')
+    limits = read_compile_limits()
+    for directory, _, refs in _stores(artifact.manifest):
+        store = ContentStore(artifact.root / directory)
+        packed = store.packed_ranges()
+        workers = max(1, limits.worker_budget(len(refs), 2 << 20))
+        store.verify_all_shards(workers)
+        loose = {r['sha256']: r['byte_len'] for r in refs if r['sha256'] not in packed}
+
+        def check(item):
+            digest, size = item
+            with _open_regular(store.path(digest), size) as f:
+                require(file_digest(f, 'sha256').hexdigest() == digest, 'Stage 1 payload digest mismatch')
+
+        if loose:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(check, loose.items()):
+                    pass
+
+
 def verify_rns_artifact(root, *, allow_research=False):
     """Reopen an immutable directory in a fresh registered MLIR context."""
     root = Path(root)

@@ -1,19 +1,16 @@
 """Offline AOT compilation of verified Stage 1 RNS bytecode for CPU or CUDA."""
 from dataclasses import replace
-from hashlib import sha256
 from math import prod
 import os
 from pathlib import Path
 import platform
-import shutil
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 from ..mlir import inspect_scope, ir, passmanager
 from ..stage1.native import VerifiedNativeArtifact, verify_stage1_artifact
 from ._native_fhe import NATIVE, ckks, lower_planned
 from . import _native_wire as wire
+from ._cuda_cache import _static_cuda
 from ._external_cuda import CudaKernel
 from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
@@ -33,7 +30,6 @@ from ._native_vm import _resolve, build_vm, to_vm
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
            'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall',
            'SyncHostFunction', 'ckks', 'NATIVE']
-_FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
 
 
 def _static_fusions(policy, kernel_dir, width):
@@ -58,80 +54,6 @@ def _static_fusions(policy, kernel_dir, width):
                                   for op in ('center', 'correct', 'correct_add')):
         policy = replace(policy, ntt_mod_down='off', ntt_rescale='off')
     return policy
-
-
-def _static_cuda(sm, kernel_dir, cache_dir, nvcc, u32_bits):
-    """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
-    from ..cache import ContentStore
-    from .._native.cuda_image import audit_cuda_cubin, validate_cuda_sidecar
-    root = Path(kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR') or
-                Path(__file__).resolve().parents[2] / 'runtime/cuda')
-    source = root / 'rns_dispatch_kernels.cu'
-    if not source.is_file():
-        raise FileNotFoundError('provide kernel_dir or HEFRA_CUDA_KERNEL_DIR pointing to the static runtime/cuda SDK')
-    sidecar = source.with_suffix('.meta.json')
-    kernels = validate_cuda_sidecar(sidecar, expected_source=source.name)['kernels']
-    if any(k['constant_count'] > 4 for k in kernels):
-        raise ValueError('static CUDA entry exceeds the dispatch_c4 constant budget')
-    compiler = shutil.which(nvcc or os.getenv('HEFRA_NVCC', 'nvcc'))
-    if compiler is None:
-        raise FileNotFoundError('offline CUDA compilation requires nvcc (or HEFRA_NVCC)')
-    args = ['--cubin', f'-arch=sm_{sm}', '-O3']
-    tools = [compiler]
-    # Same explicit assembler override as S2c-1. This also permits a 12.2
-    # front-end with a ptxas which emits correct ELF section links. Never
-    # patch tool output or weaken the audit to accommodate a toolkit bug.
-    assembler = os.environ.get('HEFRA_PTXAS')
-    if assembler:
-        assembler = shutil.which(assembler)
-        if not assembler:
-            raise FileNotFoundError('HEFRA_PTXAS assembler not found')
-        tools.append(assembler)
-        args = ['--ptx', f'-arch=compute_{sm}', '-O3']
-    includes = root.parent / 'include/hefra_rt'
-    inputs = [source, sidecar, includes/'rns_kernels.h', includes/'runtime.h']
-    arithmetic = root / 'rns_u32.h'
-    if arithmetic.is_file():
-        inputs.append(arithmetic)
-        if u32_bits is not None:
-            args.append(f'-DHEFRA_U32_BITS={u32_bits}')
-    elif u32_bits is not None and u32_bits > 30:
-        raise ValueError('31/32-bit primes require an updated CUDA kernel_dir with rns_u32.h')
-    versions = [(str(Path(t).resolve()), subprocess.check_output([t, '--version']).decode()) for t in tools]
-    key = sha256(wire.canonical_json([versions, args,
-                                      *(sha256(p.read_bytes()).hexdigest() for p in inputs)])).hexdigest()
-    cache = Path(cache_dir or Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'hefra') / 'cuda-kernels'
-    cache.mkdir(parents=True, exist_ok=True)
-    ref = cache / (key + '.sha256')
-    store = ContentStore(cache / 'blobs')
-    with TemporaryDirectory(dir=cache) as tmp:
-        output = Path(tmp)/'kernels.cubin'
-        hit = ref.is_file()
-        if hit:
-            # Audit the exact snapshot that will enter the bundle.
-            digest = ref.read_text('ascii').strip()
-            image = store.path(digest).read_bytes()
-            if sha256(image).hexdigest() != digest:
-                raise ValueError('cached CUDA image digest mismatch')
-            output.write_bytes(image)
-        else:
-            intermediate = Path(tmp)/'kernels.ptx' if assembler else output
-            subprocess.run([compiler, *args, source, '-o', intermediate], check=True)
-            if assembler:
-                subprocess.run([assembler, f'-arch=sm_{sm}', '-O3', intermediate, '-o', output], check=True)
-        errors = audit_cuda_cubin(output, sm, sidecar, expected_source=source.name)
-        if errors:
-            raise ValueError('; '.join(errors))
-        image = output.read_bytes()
-        if not hit:
-            with output.open('rb') as f:
-                digest = store.put(f)
-            pointer = Path(tmp)/'ref'
-            pointer.write_text(digest, encoding='ascii')
-            pointer.replace(ref)
-    contracts = {k['entry_name']: dict(k, binding_access=[('RO', 'RW').index(a) for a in k['binding_access']],
-                                       binding_format=[_FORMATS.index(f) for f in k['binding_format']]) for k in kernels}
-    return image, contracts
 
 
 def _host_images(externals):
@@ -420,8 +342,14 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
                    parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
-                   stage2_fusions=None):
+                   stage2_fusions=None, expected_stage1_sha256=None):
     """Select the target offline; return a standalone HFR0 bundle path.
+
+    expected_stage1_sha256 pins an independently approved root. Reopen the
+    handoff and check its payloads before planning; never authorize based on
+    a digest supplied by the cache itself. An explicit cache_dir must be
+    trusted local storage. Native CUDA may reuse certified i64 coefficients
+    across targets, independently of the final parameter layout.
 
     Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
     retain v2 unless async queues or packing are requested. In auto mode
@@ -457,6 +385,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
     with inspect_scope():
         artifact = verify_stage1_artifact(directory, allow_research=allow_research)
+        if expected_stage1_sha256 is not None:
+            from ..stage1._native_artifact import verify_pinned_payloads
+            verify_pinned_payloads(artifact, expected_stage1_sha256)
     widths = {'canonical_u64_le': 8, 'canonical_u32_le': 4}
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
@@ -517,7 +448,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
-                              evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes)
+                              evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes,
+                              cache_dir=cache_dir if cuda else None)
         if segments:
             params.stage_qp_plaintexts()
         with cse_boundary(flow, segments):

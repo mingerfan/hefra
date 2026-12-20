@@ -163,6 +163,8 @@ Python 注册扩展只链接共享运行时，不单独链接 C++ 核心或静�
 `hefra.dsl` 直接追踪原生 MLIR。`hefra compile model.py --stage1-only -o model.s1` 生成 `program.rns.mlirbc`；
 `hefra compile model.s1 --target cpu --param-store params -o model.hefra` 生成内嵌 CPU ELF 的 HDS1/HVM1 包；
 传入 `--plan targets/<1x_a800_pcie|1x_v100_pcie|2x_v100_pcie|3x_v100_pcie>.toml` 可离线编译单卡或多卡自描述 CUDA `.hefra`。不会把 CUDA 或多设备请求静默回退到 CPU，也不将 `p2p` 降级为 `host_staged`。含 KeySwitch 的模型须用 `--evk-content-ids` 提供逻辑键名到已置备 EVK 内容 SHA-256 的 JSON 映射。
+固定上游反复编译时可给 `hefra compile model.s1 --target …` 加 `--stage1-sha256 <已批准的根摘要>`，独立重开并核对所有载荷。CUDA 另加 `--cache-dir <可信本机目录>` 可跨进程复用 i64 系数和同工具链的静态 CUBIN；一次性编译可省略以避免系数缓存写盘。根摘要取自可信的 Stage 1 发布记录，不是单个清单文件的哈希。见[复用边界与实测](docs/roadmap/compiler-acceleration/README.md)。
+
 异步 CUDA 计划内嵌 `HCK1` 和 `HDS1`，多卡按需带 `HCG1` 集合通信表。调度描述去重能节省空间或原表超过 v3 容量时，编译器会选择 HDS1 v4；部署 v4 包前须先更新 Runtime。`hefra inspect model.hefra --json` 无需加载 ELF / cubin，即可查看逻辑调度点数、存储的描述数及表大小等元数据。部署时向 `hefra.stage2.run_cpu_bundle` / `run_cuda_bundle` / `run_multigpu_bundle` 单独提供可信包摘要、import 白名单及所需的参数挂载，无需 `.s1`。
 CUDA 编译时按每个 Key 和 rank 实际使用的 Level、digit 裁剪 EVK 传输，挂载仍使用完整原文件和原摘要。多卡投影包需要支持 `rank_spans` 的新版 Runtime。`--parameter-residency streaming`（默认）在推理时预取；`resident` 在 Session 打开时加载全部静态参数，复用同一 Session 时不再传输这些参数；`auto` 在预算内优先常驻热点，其余流式预取。用 `--parameter-budget-bytes` 限制每卡参数槽总容量（不含计算缓冲区）。Python 对应 `compile_stage2_cuda(..., parameter_residency='auto', parameter_budget_bytes=768 << 20)`，预算在编译时确定，不探测部署机剩余显存。
 

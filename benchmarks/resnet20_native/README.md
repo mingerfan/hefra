@@ -57,6 +57,15 @@ full export --seed "$seed" --pack "$w/pack$seed"
 
 `stage1` 保存 `model.s1` 并独立重载；`audit` 在同一策略下重放应用 Gate 1A 和私有模板，核对重载后的每个 CT pack、应用 PT 及实际系数去重。`cpu` 只对该密钥的第一张图产生 Golden。两个 CUDA 目标共用一份已核实的参数库；第二次编译不重复发布权重。`--pack` 也可以指定已有的 `"$w/seed$seed"` 作原地发布；此时严格按 `deploy.txt` 打包（`tar -C "$w/seed$seed" -cf - -T "$w/seed$seed/deploy.txt"`），不发送本地参考或种子准备记录。
 
+**固定 `.s1` 重编译**：测 D3 时首次用 `full stage1 --d3`，按上例 `prepare` 后，首轮和后续轮都显式传入同一个私有 `--cache-dir`。后续轮使用独立保存并批准的 `stage1_sha256`，而不是把待验目录自己的清单当作授权：
+
+```bash
+full cuda --seed 17 --sm 80 --cache-dir "$w/cubins"
+full cuda --seed 17 --sm 80 --cache-dir "$w/cubins" --stage1-sha256 "$APPROVED_ROOT"
+```
+
+省略 `--cache-dir` 时改用默认 XDG 静态镜像缓存，不持久化系数。`--stage1-sha256` 不省略载荷验证。已有 `seed17/cuda-params/manifest.json` 时驱动只重做规划、生成 bundle；要对比**含发布**的编译时间，每轮用新的工作目录，带入同一 `model.s1/`、`stage1.json` 与 `seed17/prepare.json`，不带入 `cuda-params/`。跨 SM 可共用系数，不共用静态镜像。详见[编译加速记录](../../docs/roadmap/compiler-acceleration/README.md)。
+
 将包解在单卡临时目录，按下节的环境、Slurm 分配（本轮 `--time=00:20:00`）或健康 V100 完整 UUID 绑定运行。`sm` 为 80 或 70。另起进程采样，不能用 trace 计时替换常规中位数。加载对应 CUDA 12.2 模块后设置 `CUDA_HOME`（V100 可用 `/usr/local/cuda-12.2`）；若只拿到 host trace，检查 `libcupti.so.12` 的搜索路径并重采。
 
 ```bash

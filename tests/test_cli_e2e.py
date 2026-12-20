@@ -69,6 +69,7 @@ def test_artifact_paths_and_installed_cache(tmp_path, monkeypatch):
                                   ['--stage1-only', '--plain-encode', 'raw'], ['--stage1-only', '--inspect'],
                                   ['--stage1-only', '--parameter-residency', 'resident'],
                                   ['--stage1-only', '--parameter-budget-bytes', '1'],
+                                  ['--stage1-only', '--stage1-sha256', 'a'*64],
                                   ['--target', 'cpu', '--parameter-residency', 'bad'],
                                   ['--target', 'cpu', '--residue-format', 'bad']])
 def test_cli_rejects_invalid_flags(flags):
@@ -166,8 +167,13 @@ profile = "unprofiled"
 limits = { memory_bytes = 1073741824, compute_units = 4, queues = 1 }
 ''')
     fmt = 'canonical_u32_le'
+    pin = stage1.verify_stage1_artifact(s1).root_digest
+    assert 'root digest mismatch' in invoke(tmp_path, 'compile', s1, '--target', target,
+                                             '--stage1-sha256', '0'*64, '-o', bundle, ok=False)
+    assert not bundle.exists()
     log = invoke(tmp_path, 'compile', s1, '--target', target, '--residue-format', fmt,
-                 '--encode-route', 'pt', '--param-store', store, '--inspect', '-o', bundle)
+                 '--stage1-sha256', pin, '--cache-dir', cache, '--encode-route', 'pt',
+                 '--param-store', store, '--inspect', '-o', bundle)
     assert 'HDS1' in log and log.splitlines()[-1] == str(bundle)
     approved = sha256(bundle.read_bytes()).digest()
     target.write_text(target.read_text().replace('backend = "cpu"', 'backend = "cuda"')
