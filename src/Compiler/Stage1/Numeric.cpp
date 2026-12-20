@@ -1,9 +1,13 @@
 #include "Numeric.h"
+#include "../Common/CpuFeatures.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/bit.h"
 #include <algorithm>
 #include <cassert>
 #include <limits>
+#if HEFRA_X86_SIMD
+#include <immintrin.h>
+#endif
 
 using llvm::APInt;
 namespace hefra::compiler::stage1 {
@@ -209,6 +213,95 @@ Vector VectorPool::get(bool real) {
   return Vector(v.release(), [this](Slots *s) { free.emplace_back(s); });
 }
 
+#if HEFRA_X86_SIMD
+namespace {
+#define AVX2 __attribute__((target("avx2")))
+AVX2 inline __m256d load(const double *v, size_t i, double scalar) {
+  return v ? _mm256_loadu_pd(v + i) : _mm256_set1_pd(scalar);
+}
+AVX2 inline __m256d negate(__m256d x) { return _mm256_xor_pd(x, _mm256_set1_pd(-0.)); }
+
+// Classify by bits (including signaling NaNs). Reject both extreme normals
+// too, so a subsequent one-ULP step cannot cross into subnormals or infinity.
+AVX2 inline __m256i normal(__m256d x) {
+  auto mag = _mm256_and_si256(_mm256_castpd_si256(x), _mm256_set1_epi64x(INT64_MAX));
+  return _mm256_and_si256(_mm256_cmpgt_epi64(mag, _mm256_set1_epi64x(0x0010000000000000)),
+                          _mm256_cmpgt_epi64(_mm256_set1_epi64x(0x7fefffffffffffff), mag));
+}
+AVX2 inline bool all(__m256i mask) {
+  return _mm256_movemask_pd(_mm256_castsi256_pd(mask)) == 15;
+}
+AVX2 inline __m256d step(__m256d x, bool up) {
+  auto bits = _mm256_castpd_si256(x);
+  // Incrementing the encoding of a negative number moves it DOWN.
+  auto neg = _mm256_cmpgt_epi64(_mm256_setzero_si256(), bits);
+  auto delta = _mm256_or_si256(neg, _mm256_set1_epi64x(1));
+  return _mm256_castsi256_pd(up ? _mm256_add_epi64(bits, delta) : _mm256_sub_epi64(bits, delta));
+}
+
+// Stop *before* committing an exceptional group. The original scalar loop
+// owns that group, including signed-zero tie order, overflow and witnesses.
+AVX2 size_t normalRun(const Bound &a, const Slots *av, const Bound &b, const Slots *bv,
+                      Slots &result, bool add, bool subtract, bool square, size_t i,
+                      double &minLo, double &maxHi) {
+  const size_t start = i;
+  const bool ar = a.real(), br = b.real(), real = ar && br;
+  auto lows = _mm256_set1_pd(INFINITY), highs = _mm256_set1_pd(-INFINITY);
+  for (; i + 4 <= result.hi.size(); i += 4) {
+    auto ah = load(av ? av->hi.data() : nullptr, i, a.hi);
+    auto bh = load(bv ? bv->hi.data() : nullptr, i, b.hi);
+    auto al = ar ? load(av ? av->lo.data() : nullptr, i, a.lo) : ah;
+    auto bl = br ? load(bv ? bv->lo.data() : nullptr, i, b.lo) : bh;
+    if (!all(_mm256_and_si256(_mm256_and_si256(normal(al), normal(ah)),
+                              _mm256_and_si256(normal(bl), normal(bh)))))
+      break;
+    __m256d lo, hi;
+    if (!real) {
+      auto x = ar ? _mm256_max_pd(negate(al), ah) : ah;
+      auto y = br ? _mm256_max_pd(negate(bl), bh) : bh;
+      lo = hi = add ? _mm256_add_pd(x, y) : _mm256_mul_pd(x, y);
+    } else if (add) {
+      lo = _mm256_add_pd(al, subtract ? negate(bh) : bl);
+      hi = _mm256_add_pd(ah, subtract ? negate(bl) : bh);
+    } else if (square) {
+      auto near = _mm256_max_pd(_mm256_setzero_pd(), _mm256_max_pd(al, negate(ah)));
+      auto far = _mm256_max_pd(negate(al), ah);
+      lo = _mm256_mul_pd(near, near);
+      hi = _mm256_mul_pd(far, far);
+    } else {
+      auto p = _mm256_mul_pd(al, bl), q = _mm256_mul_pd(al, bh);
+      auto r = _mm256_mul_pd(ah, bl), s = _mm256_mul_pd(ah, bh);
+      if (!all(_mm256_and_si256(_mm256_and_si256(normal(p), normal(q)),
+                                _mm256_and_si256(normal(r), normal(s)))))
+        break;
+      // nextafter is monotone here: step only the two selected corners.
+      lo = _mm256_min_pd(_mm256_min_pd(p, q), _mm256_min_pd(r, s));
+      hi = _mm256_max_pd(_mm256_max_pd(p, q), _mm256_max_pd(r, s));
+    }
+    if (!all(_mm256_and_si256(normal(lo), normal(hi))))
+      break;
+    if (real) {
+      lo = step(lo, false);
+      _mm256_storeu_pd(result.lo.data() + i, lo);
+      lows = _mm256_min_pd(lows, lo);
+    }
+    hi = step(hi, true);
+    _mm256_storeu_pd(result.hi.data() + i, hi);
+    highs = _mm256_max_pd(highs, hi);
+  }
+  if (i == start)
+    return i;
+  double l[4], h[4];
+  _mm256_storeu_pd(l, lows);
+  _mm256_storeu_pd(h, highs);
+  minLo = std::min(minLo, *std::min_element(l, l + 4));
+  maxHi = std::max(maxHi, *std::max_element(h, h + 4));
+  return i;
+}
+#undef AVX2
+} // namespace
+#endif
+
 Vector VectorPool::binary(const Bound &a, const Vector &av, const Bound &b,
                           const Vector &bv, Bound &out, bool add, bool subtract,
                           bool square) {
@@ -232,7 +325,17 @@ Vector VectorPool::binary(const Bound &a, const Vector &av, const Bound &b,
     return z;
   };
   double minLo = INFINITY, maxHi = -INFINITY;
+#if HEFRA_X86_SIMD
+  const bool simd = CpuFeatures::hasAvx2();
+#endif
   for (size_t i = 0; i < count && !overflow; ++i) {
+#if HEFRA_X86_SIMD
+    if (simd && i % 4 == 0 && i + 4 <= count) {
+      i = normalRun(a, av.get(), b, bv.get(), *result, add, subtract, square, i, minLo, maxHi);
+      if (i == count)
+        break;
+    }
+#endif
     double ah = av ? av->hi[i] : a.hi, bh = bv ? bv->hi[i] : b.hi;
     double al = av && a.real() ? av->lo[i] : a.lo,
            bl = bv && b.real() ? bv->lo[i] : b.lo;

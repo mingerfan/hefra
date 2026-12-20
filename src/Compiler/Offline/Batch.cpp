@@ -1,6 +1,6 @@
 #include "Batch.h"
+#include "../Common/Sha256Simd.h"
 #include "llvm/Support/Endian.h"
-#include "llvm/Support/SHA256.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -131,10 +131,10 @@ public:
 
 bool inputDigest(const Buffer &b, Digest &digest) {
   if (b.kind == HEFRA_COMPILER_BYTES) {
-    digest = llvm::SHA256::hash({static_cast<const uint8_t *>(b.data), size_t(b.size)});
+    digest = Sha256Simd::hash({static_cast<const uint8_t *>(b.data), size_t(b.size)});
     return true;
   }
-  llvm::SHA256 hash;
+  Sha256Simd hash;
   uint8_t chunk[4096];
   for (uint64_t offset = 0; offset < b.size;) {
     size_t n = std::min<uint64_t>(sizeof(chunk), b.size - offset);
@@ -307,7 +307,7 @@ BatchResult run(const BatchInput &input) {
         if (t.error)
           continue;
         auto bytes = encoder.bytes();
-        t.digest = llvm::SHA256::hash(bytes);
+        t.digest = Sha256Simd::hash(bytes);
         t.zero = std::all_of(bytes.begin(), bytes.end(), [](uint8_t v) { return !v; });
         for (uint32_t j = i; j != UINT32_MAX; j = tasks[j].next) {
           const auto &dst = input.outputs[j];
