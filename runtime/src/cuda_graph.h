@@ -11,8 +11,8 @@ namespace hefra::rt::cuda_graph {
 constexpr uint32_t default_chunk = 8192;
 
 inline bool enabled(const char *mode, const char *trace_gpu) {
-  if (trace_gpu && !std::strcmp(trace_gpu, "1")) return false;
-  if (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "on") || !std::strcmp(mode, "1")) return true;
+  if (!mode || (trace_gpu && !std::strcmp(trace_gpu, "1"))) return false;
+  if (!std::strcmp(mode, "auto") || !std::strcmp(mode, "on") || !std::strcmp(mode, "1")) return true;
   if (std::strcmp(mode, "off") && std::strcmp(mode, "0"))
     std::fprintf(stderr, "hefra CUDA: invalid HEFRA_CUDA_GRAPH (expected auto/on/off); disabling graphs\n");
   return false;

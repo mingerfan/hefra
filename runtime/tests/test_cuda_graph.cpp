@@ -14,7 +14,8 @@ void policy() {
     check(enabled(mode, nullptr) && enabled(mode, "0"), "opt-in disabled");
     check(!enabled(mode, "1"), "CUPTI lost attribution");
   }
-  check(enabled(nullptr, nullptr) && !enabled(nullptr, "1"), "default policy");
+  check(!enabled(nullptr, nullptr) && !enabled(nullptr, "0") && !enabled(nullptr, "1"),
+        "unset mode must not opt into capture");
   for (auto mode : {"0", "off", "", "yes"}) check(!enabled(mode, "0"), "invalid opt-in");
   check(chunk_size(nullptr) == 8192 && chunk_size("1") == 1 && chunk_size("16384") == 16384, "chunk size");
   for (auto size : {"", "0", "-1", "8192x", "4294967296"})

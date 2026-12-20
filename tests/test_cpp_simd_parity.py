@@ -87,6 +87,7 @@ void numeric(bool bench) {
     auto run = [&](int op, bool broadcast = false) {
       Bound out;
       out.lo = a.real() && b.real() ? -INFINITY : NAN;
+      out.coeff = Rational::integer(5);
       Vector v;
       try {
         v = pool.binary(a, x, b, broadcast ? Vector{} : y, out, op < 2, op == 1, op == 3);
@@ -94,19 +95,24 @@ void numeric(bool bench) {
         putchar('Z');
         return;
       }
+      assert(out.coeff && out.coeff->integerString() == "5");
       putchar(v ? 'V' : 'X');
       emit(array<double, 3>{out.lo, out.hi, out.error});
       if (v) { emit(v->lo); emit(v->hi); }
     };
     if (bench) {
-      for (bool add : {false, true}) {
-        Bound out;
-        Vector last;
-        measure(add ? "add_outward" : "mul_outward", [&] {
-          for (int i = 0; i < 256; ++i)
-            last = pool.binary(a, x, b, y, out, add, false, false);
-        });
-        emit(last->lo); emit(last->hi);
+      for (bool sparse : {false, true}) {
+        if (sparse)
+          for (size_t i = 0; i < n; i += 4) x->lo[i] = x->hi[i] = i % 8 ? -0. : 0.;
+        for (bool add : {false, true}) {
+          Bound out;
+          Vector last;
+          measure(string(add ? "add_outward" : "mul_outward") + (sparse ? "_zeros" : ""), [&] {
+            for (int i = 0; i < 256; ++i)
+              last = pool.binary(a, x, b, y, out, add, false, false);
+          });
+          emit(last->lo); emit(last->hi);
+        }
       }
       return;
     }
@@ -134,6 +140,22 @@ void numeric(bool bench) {
       y->lo[i] = y->hi[i] = 1.;
     }
     run(2);
+    // Tie order across lanes, groups and the tail. Include exact zeros,
+    // cancellation, zero * nonzero and nonzero products rounded to zero.
+    const double values[] = {0., -0., 1., -1., .25, -.5, 0x1p-600, -0x1p-600};
+    for (int trial = 0; trial < 200; ++trial) {
+      for (size_t i = 0; i < n; ++i) {
+        auto endpoints = [&](Vector &v) {
+          double l = values[rng() % 8], h = values[rng() % 8];
+          if (l > h) swap(l, h);
+          v->lo[i] = l; v->hi[i] = h;
+        };
+        endpoints(x); endpoints(y);
+      }
+      a.lo = trial % 5 == 0 ? NAN : -10.;
+      b.lo = trial % 7 == 0 ? NAN : -0.; b.hi = 0.;
+      for (int op = 0; op < 4; ++op) { run(op); run(op, true); }
+    }
   }
 }
 

@@ -6,11 +6,12 @@ metadata are used by StatIndex only, not by the content key builders.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
 import io
+from itertools import batched
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from threading import BoundedSemaphore
 import time
 from typing import BinaryIO
 
@@ -261,11 +263,34 @@ def blob_reader():
             stream.close()
 
 
+def _copy_spool_shard(fd, target, whole, spans, chunk, io_slots):
+    """One writer per shard; never share a file cursor or a hash state."""
+    buffer = memoryview(bytearray(chunk))
+    for expected, offset, remaining in spans:
+        blob = sha256()
+        while remaining:
+            with io_slots:
+                n = os.preadv(fd, [buffer[:remaining]], offset)
+            if not n:
+                raise CacheError('truncated private PT spool')
+            data = buffer[:n]
+            blob.update(data)
+            whole.update(data)
+            with io_slots:
+                if target.write(data) != n:
+                    raise OSError('short private PT shard write')
+            offset += n
+            remaining -= n
+        if blob.hexdigest() != expected:
+            raise CacheError('private PT spool digest mismatch')
+    return whole
+
+
 class PackWriter:
     """Single producer for a fresh, private directory. Publish the index last.
 
-    Stream into one buffered file rather than allocating an entire shard. The
-    payload working set is bounded by a copy chunk even for oversized objects.
+    Ordinary puts stream into one file. For ordered private spool batches the
+    producer can delegate independent shards, with one chunk per active copy.
     The caller owns the staging directory and discards it on failure.
     """
 
@@ -278,7 +303,7 @@ class PackWriter:
         self._published = {}
         self._hashed_inputs = True
         self._file = None
-        self._closed = False
+        self._closed = self._aborted = False
         self._size = 0
 
     def __enter__(self):
@@ -290,11 +315,11 @@ class PackWriter:
         elif self._file is not None:
             self._file.close()
 
-    def _temporary(self):
+    def _temporary(self, *, buffering=_CHUNK_SIZE):
         self.directory.mkdir(parents=True, exist_ok=True)
         if not stat.S_ISDIR(self.directory.lstat().st_mode):
             raise CacheError('expected a regular pack directory')
-        return tempfile.NamedTemporaryFile(dir=self.directory, prefix='.pack-', buffering=_CHUNK_SIZE)
+        return tempfile.NamedTemporaryFile(dir=self.directory, prefix='.pack-', buffering=buffering)
 
     def _publish(self, f, name):
         f.flush()
@@ -310,6 +335,8 @@ class PackWriter:
     def link_into(self, destination):
         """Link only our own sealed files. Return whether we hashed every input."""
         self.close()
+        if self._aborted:
+            raise CacheError('private pack aborted')
         for name, stamp in self._published.items():
             if self._stamp(name) != stamp:
                 raise CacheError('private pack changed before publication')
@@ -320,6 +347,9 @@ class PackWriter:
         if self._file is not None:
             with self._file as f:
                 self._publish(f, self._name)
+                # Track our link even if closing the temporary name or
+                # obtaining its final stamp fails in a private batch.
+                self._published[self._name] = None
             self._published[self._name] = self._stamp(self._name)
             self.shards.append(dict(name=self._name, byte_len=self._size, sha256=self._hash.hexdigest()))
             self._size, self._file = 0, None
@@ -377,6 +407,83 @@ class PackWriter:
 
         return self._append(chunks(), _uint(expected_size, 'expected_size'), verified, expected_sha256)
 
+    def _put_spool(self, fd, rows, limits, *, fixed_bytes=0):
+        """Append ordered (digest, size) ranges of a private offline batch.
+
+        Plan before submitting work, including the partial shard carried from
+        the preceding batch. Only the producer assigns names or publishes. A
+        failed copy/publication invalidates the entire private staging writer.
+        """
+        if self._closed:
+            raise CacheError('pack writer is closed')
+        plans = [[]] if self._file is not None else []
+        entries, offset, used = {}, 0, self._size
+        for h, size in rows:
+            _digest(h, 'PT digest')
+            _uint(size, 'PT length')
+            previous = self.entries.get(h) or entries.get(h)
+            if previous is not None:
+                if previous['size'] != size:
+                    raise CacheError('blob length mismatch')
+            else:
+                if (not plans or used >= self.shard_bytes or used + size > self.shard_bytes
+                        or size >= self.shard_bytes):
+                    plans.append([])
+                    used = 0
+                name = f'shard-{len(self.shards) + len(plans) - 1:03d}.pack'
+                entries[h] = dict(shard=name, offset=used, size=size)
+                plans[-1].append((h, offset, size))
+                used += size
+            offset += size  # Duplicates still occupy their own spool extent.
+        if os.fstat(fd).st_size != offset:
+            raise CacheError('private PT spool length mismatch')
+        # Still require independent post-Gate-1B QP verification. In
+        # particular, deduplication did not read every producer extent.
+        self._hashed_inputs = False
+        if not entries:
+            return
+        chunk, workers = limits.stream_budget(len(plans), fixed_bytes)
+        io_slots = BoundedSemaphore(limits.io_depth)
+        pool = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-pack')
+                if workers > 1 else nullcontext())
+
+        def copy(job):
+            f, initial, spans = job
+            return _copy_spool_shard(fd, f, initial, spans, chunk, io_slots)
+
+        try:
+            # The executor joins before closing files on any failure. Windows
+            # bound both outstanding futures and open (even completed) files.
+            with ExitStack() as files, pool as executor:
+                for window in batched(plans, workers):
+                    jobs = []
+                    for spans in window:
+                        if self._file is not None and not jobs:
+                            f, initial = self._file, self._hash.copy()
+                        else:
+                            f = files.enter_context(self._temporary(buffering=0))
+                            initial = sha256()
+                        jobs.append((f, initial, spans))
+                    results = map(copy, jobs) if executor is None else executor.map(copy, jobs)
+                    for (f, _, spans), whole in zip(jobs, results, strict=True):
+                        self._file, self._hash = f, whole
+                        self._name = f'shard-{len(self.shards):03d}.pack'
+                        self._size += sum(size for _, _, size in spans)
+                        if spans is not plans[-1] or self._size >= self.shard_bytes:
+                            with io_slots:
+                                self._finish_shard()
+                    files.pop_all()  # sealed files closed; only the tail may remain open
+            self.entries.update(entries)
+        except BaseException:
+            self._closed = self._aborted = True
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+            self.entries.clear()
+            for name in self._published:
+                (self.directory / name).unlink(missing_ok=True)
+            raise
+
     def _append(self, chunks, size, verified, expected):
         if self._closed:
             raise CacheError('pack writer is closed')
@@ -404,7 +511,8 @@ class PackWriter:
                 if blob is not None:
                     blob.update(chunk)
                 shard.update(chunk)
-                self._file.write(chunk)
+                if self._file.write(chunk) != len(chunk):
+                    raise OSError('short pack shard write')
             h = verified or blob.hexdigest()
             if total != size:
                 raise CacheError('blob length mismatch')

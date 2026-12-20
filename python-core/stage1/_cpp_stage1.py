@@ -5,10 +5,12 @@ UNSUPPORTED for an entire phase that needs an oracle implementation.
 """
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from itertools import batched
 import math
 from operator import eq
 import os
 import struct
+from threading import BoundedSemaphore, Lock
 
 from .._native.compile_limits import read_compile_limits
 from .._native.compiler_abi import (CompilerNativeError, CompilerStatus, CompilerUnsupportedError,
@@ -274,17 +276,26 @@ def _verify_qp_files(artifact):
     handles = qp_handles(artifact.context, specs, artifact.manifest['pt_blobs'])
     store = ContentStore(artifact.root/'pt')
     limits = _limits()
-    chunk = min(1 << 20, limits.memory_bytes)
-    workers = min(limits.io_depth, limits.worker_budget(len(handles), chunk))
+    chunk, workers = limits.stream_budget(len(handles))
+    reads = BoundedSemaphore(limits.io_depth)
+    inventory = Lock()  # ContentStore lazily snapshots its pack index.
 
     def check(handle):
         _, expected, size = handle
         digest, total = sha256(), 0
         try:
-            with store.validate(expected, size).open('rb', buffering=0) as f:
-                buffer = memoryview(bytearray(chunk))
-                while count := f.readinto(buffer):
-                    digest.update(buffer[:count])  # CPython releases the GIL for large spans
+            with inventory, reads:
+                stream = store.validate(expected, size).open('rb', buffering=0)
+            with stream:
+                buffer = memoryview(bytearray(min(chunk, size)))
+                while True:
+                    with reads:
+                        count = stream.readinto(buffer)
+                    if not count:
+                        break
+                    # One cursor and a private buffer per ordinal. Only the
+                    # read is depth-limited; hash before reusing this buffer.
+                    digest.update(buffer[:count])
                     total += count
         except (OSError, ValueError) as exc:
             raise Stage1Error(f'cannot read C2S QP PT: {exc}') from exc
@@ -296,6 +307,7 @@ def _verify_qp_files(artifact):
     else:
         # map yields in original order and __exit__ joins even after an error.
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-qp') as pool:
-            for _ in pool.map(check, handles):
-                pass
+            for window in batched(handles, workers):
+                for _ in pool.map(check, window):
+                    pass
     return True

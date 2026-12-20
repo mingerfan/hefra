@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import resource
 
 _MIB = 1 << 20
 _GIB = 1 << 30
@@ -120,6 +121,21 @@ class CompileLimits:
             raise ValueError('peak_per_task_bytes must be a positive integer')
         remaining = max(0, self.memory_bytes - fixed_bytes - reserve_bytes)
         return min(self.jobs, task_count, remaining // peak_per_task_bytes)
+
+    def stream_budget(self, task_count: int, fixed_bytes: int = 0) -> tuple[int, int]:
+        """One reusable chunk and one open payload file per active stream.
+
+        Reserve most FDs for the caller, MLIR, staging and control files. IO
+        depth is enforced around transfers, independently of hashing workers.
+        """
+        chunk = min(_MIB, self.memory_bytes - fixed_bytes)
+        if chunk <= 0:
+            raise MemoryError('no working memory for streaming compiler payloads')
+        workers = self.worker_budget(task_count, chunk, fixed_bytes)
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY:
+            workers = min(workers, max(1, soft // 4))
+        return chunk, min(workers, 32)
 
 
 def read_compile_limits() -> CompileLimits:

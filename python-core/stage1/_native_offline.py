@@ -202,24 +202,26 @@ def stage_templates(ctx, store, tasks, *, recipe, expected=None):
             require(hashes.setdefault(key, result.sha256) == result.sha256, 'conflicting offline PT cache entry')
         if expected is not None:
             require(digest([hashes[k] for k in keys]) == expected, 'noncanonical C2S QP PT derivation')
-        for key, result in zip(pending, results, strict=True):
-            h, size = result.sha256, result.size
-            if isinstance(store, PackWriter):
-                if result.data is None:
-                    if h in store.entries:
-                        spool.seek(size, os.SEEK_CUR)
-                    else:
-                        store.put(_Slice(spool, size), expected_size=size, verified_sha256=h)
-                else:
-                    store.put_bytes(result.data, expected_size=size, verified_sha256=h)
-                index[key] = h
-                continue
-            src = BytesIO(result.data) if result.data is not None else _Slice(spool, size)
-            if not store.path(h).exists():
-                store.put(src, expected_sha256=h, expected_size=size)
-            elif result.data is None:
-                spool.seek(size, os.SEEK_CUR)
-            verify_blob(store, h, size)  # put() may also have lost a race
-            if key in misses:
-                _publish(index, key, h, size)
+        if isinstance(store, PackWriter):
+            # _encode requests either all FD outputs or all immutable bytes.
+            # Do not expose a recipe hit until the whole ordered batch succeeded.
+            if results and results[0].data is None:
+                fixed = sum(len(t.data) + 2048 for t in pending.values())
+                store._put_spool(spool.fileno(), ((r.sha256, r.size) for r in results), _limits(),
+                                 fixed_bytes=fixed)
+            else:
+                for result in results:
+                    store.put_bytes(result.data, expected_size=result.size, verified_sha256=result.sha256)
+            index.update((key, hashes[key]) for key in pending)
+        else:
+            for key, result in zip(pending, results, strict=True):
+                h, size = result.sha256, result.size
+                src = BytesIO(result.data) if result.data is not None else _Slice(spool, size)
+                if not store.path(h).exists():
+                    store.put(src, expected_sha256=h, expected_size=size)
+                elif result.data is None:
+                    spool.seek(size, os.SEEK_CUR)
+                verify_blob(store, h, size)  # put() may also have lost a race
+                if key in misses:
+                    _publish(index, key, h, size)
         return [(hashes[k], unique[k].size) for k in keys]

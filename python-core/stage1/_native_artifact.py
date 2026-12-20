@@ -284,12 +284,35 @@ def _rns_layout(module, regions):
     return main, private
 
 
+def _hash_function(digest, op, quoted):
+    # Keep the original generic printer. Escape by Unicode character chunks:
+    # canonical_json uses compact UTF-8 and escapes each character independently.
+    # Strip only the encoder's surrounding quotes, never an escape in the text.
+    text = op.get_asm(print_generic_op_form=True, enable_debug_info=False)
+    if quoted:
+        digest.update(b'"')
+    for start in range(0, len(text), 1 << 20):
+        part = text[start:start + (1 << 20)]
+        digest.update(memoryview(canonical_json(part))[1:-1] if quoted else part.encode())
+    if quoted:
+        digest.update(b'"')
+
+
 def _bootstrap_record(fn, plans):
-    # Fingerprint the entire ordered function set. Preserve the old single
-    # function digest exactly, without including circular module metadata.
+    # Hash one function at a time, without materializing all the assembly,
+    # escaped JSON and encoded bytes together. Single-function v1 is raw UTF-8.
     functions = fn.parent.regions[0].blocks[0].operations
-    asm = [v.operation.get_asm(print_generic_op_form=True, enable_debug_info=False) for v in functions]
-    return dict(plans=plans, expansion_sha256=_sha(asm[0].encode() if len(asm) == 1 else canonical_json(asm)))
+    array = len(functions) != 1
+    digest = sha256()
+    if array:
+        digest.update(b'[')
+    for i, view in enumerate(functions):
+        if i:
+            digest.update(b',')
+        _hash_function(digest, view.operation, array)
+    if array:
+        digest.update(b']')
+    return dict(plans=plans, expansion_sha256=digest.hexdigest())
 
 
 def _component_sources(parts, readers):

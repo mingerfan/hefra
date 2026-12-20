@@ -216,31 +216,56 @@ Vector VectorPool::get(bool real) {
 #if HEFRA_X86_SIMD
 namespace {
 #define AVX2 __attribute__((target("avx2")))
-AVX2 inline __m256d load(const double *v, size_t i, double scalar) {
+// Keep masks in registers even in size-optimized builds.
+#define AVX2_INLINE AVX2 inline __attribute__((always_inline))
+AVX2_INLINE __m256d load(const double *v, size_t i, double scalar) {
   return v ? _mm256_loadu_pd(v + i) : _mm256_set1_pd(scalar);
 }
-AVX2 inline __m256d negate(__m256d x) { return _mm256_xor_pd(x, _mm256_set1_pd(-0.)); }
+AVX2_INLINE __m256d negate(__m256d x) { return _mm256_xor_pd(x, _mm256_set1_pd(-0.)); }
 
 // Classify by bits (including signaling NaNs). Reject both extreme normals
 // too, so a subsequent one-ULP step cannot cross into subnormals or infinity.
-AVX2 inline __m256i normal(__m256d x) {
+AVX2_INLINE __m256i normal(__m256d x) {
   auto mag = _mm256_and_si256(_mm256_castpd_si256(x), _mm256_set1_epi64x(INT64_MAX));
   return _mm256_and_si256(_mm256_cmpgt_epi64(mag, _mm256_set1_epi64x(0x0010000000000000)),
                           _mm256_cmpgt_epi64(_mm256_set1_epi64x(0x7fefffffffffffff), mag));
 }
-AVX2 inline bool all(__m256i mask) {
+AVX2_INLINE __m256i zero(__m256d x) {
+  auto bits = _mm256_slli_epi64(_mm256_castpd_si256(x), 1);
+  return _mm256_cmpeq_epi64(bits, _mm256_setzero_si256());
+}
+AVX2_INLINE __m256i normalOrZero(__m256d x) {
+  return _mm256_or_si256(normal(x), zero(x));
+}
+AVX2_INLINE bool all(__m256i mask) {
   return _mm256_movemask_pd(_mm256_castsi256_pd(mask)) == 15;
 }
-AVX2 inline __m256d step(__m256d x, bool up) {
+AVX2_INLINE __m256d step(__m256d x, bool up, __m256i exact) {
   auto bits = _mm256_castpd_si256(x);
   // Incrementing the encoding of a negative number moves it DOWN.
   auto neg = _mm256_cmpgt_epi64(_mm256_setzero_si256(), bits);
-  auto delta = _mm256_or_si256(neg, _mm256_set1_epi64x(1));
+  auto delta = _mm256_andnot_si256(exact, _mm256_or_si256(neg, _mm256_set1_epi64x(1)));
   return _mm256_castsi256_pd(up ? _mm256_add_epi64(bits, delta) : _mm256_sub_epi64(bits, delta));
 }
 
+// Inputs are finite normals or signed zeros. A product rounded to zero
+// without a zero factor is underflow: let the scalar loop step it instead.
+AVX2_INLINE __m256i validProduct(__m256d x, __m256d y, __m256d z) {
+  return _mm256_or_si256(normal(z), _mm256_or_si256(zero(x), zero(y)));
+}
+AVX2_INLINE bool outward(__m256d x, __m256d y, bool add, bool up, __m256d &result) {
+  auto z = add ? _mm256_add_pd(x, y) : _mm256_mul_pd(x, y);
+  if (!all(add ? normalOrZero(z) : validProduct(x, y, z)))
+    return false;
+  // RN with gradual underflow: a zero sum can only be exact cancellation
+  // or a sum of zeros. Preserve the hardware result's sign in either case.
+  auto exact = _mm256_or_si256(zero(x), zero(y));
+  result = step(z, up, add ? _mm256_or_si256(exact, zero(z)) : exact);
+  return true;
+}
+
 // Stop *before* committing an exceptional group. The original scalar loop
-// owns that group, including signed-zero tie order, overflow and witnesses.
+// owns that group, including overflow and witnesses.
 AVX2 size_t normalRun(const Bound &a, const Slots *av, const Bound &b, const Slots *bv,
                       Slots &result, bool add, bool subtract, bool square, size_t i,
                       double &minLo, double &maxHi) {
@@ -252,40 +277,43 @@ AVX2 size_t normalRun(const Bound &a, const Slots *av, const Bound &b, const Slo
     auto bh = load(bv ? bv->hi.data() : nullptr, i, b.hi);
     auto al = ar ? load(av ? av->lo.data() : nullptr, i, a.lo) : ah;
     auto bl = br ? load(bv ? bv->lo.data() : nullptr, i, b.lo) : bh;
-    if (!all(_mm256_and_si256(_mm256_and_si256(normal(al), normal(ah)),
-                              _mm256_and_si256(normal(bl), normal(bh)))))
+    if (!all(_mm256_and_si256(_mm256_and_si256(normalOrZero(al), normalOrZero(ah)),
+                              _mm256_and_si256(normalOrZero(bl), normalOrZero(bh)))))
       break;
     __m256d lo, hi;
     if (!real) {
       auto x = ar ? _mm256_max_pd(negate(al), ah) : ah;
       auto y = br ? _mm256_max_pd(negate(bl), bh) : bh;
-      lo = hi = add ? _mm256_add_pd(x, y) : _mm256_mul_pd(x, y);
+      if (!outward(x, y, add, true, hi))
+        break;
     } else if (add) {
-      lo = _mm256_add_pd(al, subtract ? negate(bh) : bl);
-      hi = _mm256_add_pd(ah, subtract ? negate(bl) : bh);
+      if (!outward(al, subtract ? negate(bh) : bl, true, false, lo) ||
+          !outward(ah, subtract ? negate(bl) : bh, true, true, hi))
+        break;
     } else if (square) {
       auto near = _mm256_max_pd(_mm256_setzero_pd(), _mm256_max_pd(al, negate(ah)));
       auto far = _mm256_max_pd(negate(al), ah);
-      lo = _mm256_mul_pd(near, near);
-      hi = _mm256_mul_pd(far, far);
+      if (!outward(near, near, false, false, lo) || !outward(far, far, false, true, hi))
+        break;
     } else {
       auto p = _mm256_mul_pd(al, bl), q = _mm256_mul_pd(al, bh);
       auto r = _mm256_mul_pd(ah, bl), s = _mm256_mul_pd(ah, bh);
-      if (!all(_mm256_and_si256(_mm256_and_si256(normal(p), normal(q)),
-                                _mm256_and_si256(normal(r), normal(s)))))
+      if (!all(_mm256_and_si256(
+              _mm256_and_si256(validProduct(al, bl, p), validProduct(al, bh, q)),
+              _mm256_and_si256(validProduct(ah, bl, r), validProduct(ah, bh, s)))))
         break;
-      // nextafter is monotone here: step only the two selected corners.
+      // Every zero is exact; stepping the other corners is monotone and
+      // cannot reach zero. MINPD/MAXPD select the second operand on ties,
+      // so this tree retains the last equal corner in scalar order.
       lo = _mm256_min_pd(_mm256_min_pd(p, q), _mm256_min_pd(r, s));
       hi = _mm256_max_pd(_mm256_max_pd(p, q), _mm256_max_pd(r, s));
+      lo = step(lo, false, zero(lo));
+      hi = step(hi, true, zero(hi));
     }
-    if (!all(_mm256_and_si256(normal(lo), normal(hi))))
-      break;
     if (real) {
-      lo = step(lo, false);
       _mm256_storeu_pd(result.lo.data() + i, lo);
       lows = _mm256_min_pd(lows, lo);
     }
-    hi = step(hi, true);
     _mm256_storeu_pd(result.hi.data() + i, hi);
     highs = _mm256_max_pd(highs, hi);
   }
@@ -294,10 +322,21 @@ AVX2 size_t normalRun(const Bound &a, const Slots *av, const Bound &b, const Slo
   double l[4], h[4];
   _mm256_storeu_pd(l, lows);
   _mm256_storeu_pd(h, highs);
-  minLo = std::min(minLo, *std::min_element(l, l + 4));
-  maxHi = std::max(maxHi, *std::max_element(h, h + 4));
+  // Horizontal reduction loses slot order. Only a zero tie can change
+  // bits; recover its last sign before merging with earlier runs/tails.
+  auto lastZero = [&](const std::vector<double> &xs, double z) {
+    if (z == 0.)
+      for (size_t j = i; j > start; --j)
+        if (xs[j - 1] == 0.)
+          return xs[j - 1];
+    return z;
+  };
+  if (real)
+    minLo = std::min(lastZero(result.lo, *std::min_element(l, l + 4)), minLo);
+  maxHi = std::max(lastZero(result.hi, *std::max_element(h, h + 4)), maxHi);
   return i;
 }
+#undef AVX2_INLINE
 #undef AVX2
 } // namespace
 #endif
