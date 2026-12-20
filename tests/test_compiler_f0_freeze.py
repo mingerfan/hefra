@@ -137,7 +137,9 @@ def test_batch_stubs_and_lifetimes(tmp_path):
     from hefra import mlir
 
     reg = mlir._registration
-    expected_caps = (abi.CompilerCapability.OFFLINE_ENCODE
+    expected_caps = (abi.CompilerCapability.STAGE1_ANALYZE
+                     | abi.CompilerCapability.STAGE1_GATE1B
+                     | abi.CompilerCapability.OFFLINE_ENCODE
                      | abi.CompilerCapability.PHYSICAL_PLAN
                      | abi.CompilerCapability.MULTITHREAD)
     assert abi.compiler_capabilities() == reg._compiler_capabilities_v1() == expected_caps
@@ -147,10 +149,14 @@ def test_batch_stubs_and_lifetimes(tmp_path):
         with mlir.create_context() as context, (tmp_path / 'output').open('wb') as out:
             m = mlir.ir.Module.parse('module {}')
             ref = weakref.ref(context)
-            for phase in ('plan', 'expand', 'analyze', 'derive', 'replay'):
+            for phase in ('plan', 'expand', 'analyze'):
                 with pytest.raises(abi.CompilerUnsupportedError, match='Stage 1') as error:
                     reg._s1_run_v1(phase, m, b'{}', [b'\x00', memoryview(b'abc')], budget)
                 assert error.value.status is abi.CompilerStatus.UNSUPPORTED
+            for phase in ('derive', 'replay'):
+                with pytest.raises(abi.CompilerNativeError) as error:
+                    reg._s1_run_v1(phase, m, b'{}', [b'\x00', memoryview(b'abc')], budget)
+                assert error.value.status is abi.CompilerStatus.INVALID_ARGUMENT
             with pytest.raises(ValueError, match='phase'):
                 reg._s1_run_v1('unknown', m, b'', (), budget)
             with pytest.raises(abi.CompilerNativeError) as error:
@@ -249,7 +255,9 @@ static void invalid(HefraCompilerRequestV1 r) {
 int main(void) {
   assert(HEFRA_COMPILER_ABI_VERSION == 1 &&
          hefraCompilerCapabilitiesV1() ==
-             (HEFRA_COMPILER_CAP_OFFLINE_ENCODE | HEFRA_COMPILER_CAP_PHYSICAL_PLAN | HEFRA_COMPILER_CAP_MULTITHREAD));
+             (HEFRA_COMPILER_CAP_STAGE1_ANALYZE | HEFRA_COMPILER_CAP_STAGE1_GATE1B |
+              HEFRA_COMPILER_CAP_OFFLINE_ENCODE | HEFRA_COMPILER_CAP_PHYSICAL_PLAN |
+              HEFRA_COMPILER_CAP_MULTITHREAD));
   HefraCompilerResultHandle *out = NULL;
   HefraCompilerRequestV1 r = {1, sizeof(r), HEFRA_COMPILER_OFFLINE_ENCODE};
   r.limits = (HefraCompilerLimitsV1){1, sizeof(r.limits), 1, 1, 4096};

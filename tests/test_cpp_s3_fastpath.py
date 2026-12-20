@@ -340,6 +340,7 @@ def test_signed512_twice_exact_bytes_and_unique_encodes(tmp_path, monkeypatch):
             patch.setattr(s2c, '_constant', monomial)
             bind(*args)
 
+    monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'python')
     monkeypatch.setattr(s2c, 'bind_constants', counted_bind)
     monkeypatch.setattr(ContentStore, 'put', store)
     with monkeypatch.context() as patch:
