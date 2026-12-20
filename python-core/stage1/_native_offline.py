@@ -130,7 +130,7 @@ class _Slice:
         self.spool, self.remaining = spool, size
 
     def read(self, n):
-        data = self.spool.read(min(n, self.remaining, 65536))
+        data = self.spool.read(min(n, self.remaining, 4 << 20))
         self.remaining -= len(data)
         return data
 
@@ -187,9 +187,12 @@ def stage_templates(ctx, store, tasks, *, recipe, expected=None):
             h, size = result.sha256, result.size
             if isinstance(store, PackWriter):
                 if result.data is None:
-                    store.put(_Slice(spool, size), expected_sha256=h, expected_size=size)
+                    if h in store.entries:
+                        spool.seek(size, os.SEEK_CUR)
+                    else:
+                        store.put(_Slice(spool, size), expected_size=size, verified_sha256=h)
                 else:
-                    store.put_bytes(result.data, expected_sha256=h, expected_size=size)
+                    store.put_bytes(result.data, expected_size=size, verified_sha256=h)
                 index[key] = h
                 continue
             src = BytesIO(result.data) if result.data is not None else _Slice(spool, size)

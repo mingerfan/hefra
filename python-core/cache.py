@@ -352,9 +352,12 @@ class PackWriter:
             raise CacheError('blob digest mismatch')
         return self._append((data,), len(data), h, None)
 
-    def put(self, stream, *, expected_sha256=None, expected_size=None):
+    def put(self, stream, *, expected_sha256=None, expected_size=None, verified_sha256=None):
         if expected_sha256 is not None:
             _digest(expected_sha256, 'expected_sha256')
+        if verified_sha256 is not None:
+            _digest(verified_sha256, 'verified_sha256')
+            self._hashed_inputs = False
         if expected_size is None:
             # Non-seekable input of unknown size must be delimited before we
             # can choose the shard. Never accumulate it in an unbounded bytes.
@@ -364,15 +367,15 @@ class PackWriter:
                     raise CacheError('blob digest mismatch')
                 tmp.seek(0)
                 return self._append(iter(lambda: tmp.read(_CHUNK_SIZE), b''), size, h, None)
-        return self._put(stream, expected_sha256, expected_size)
+        return self._put(stream, expected_sha256, expected_size, verified=verified_sha256)
 
-    def _put(self, stream, expected_sha256, expected_size, check_source=None):
+    def _put(self, stream, expected_sha256, expected_size, check_source=None, *, verified=None):
         def chunks():
             yield from iter(lambda: stream.read(_CHUNK_SIZE), b'')
             if check_source is not None:
                 check_source()  # StatIndex requires this before committing even a single extent.
 
-        return self._append(chunks(), _uint(expected_size, 'expected_size'), None, expected_sha256)
+        return self._append(chunks(), _uint(expected_size, 'expected_size'), verified, expected_sha256)
 
     def _append(self, chunks, size, verified, expected):
         if self._closed:
