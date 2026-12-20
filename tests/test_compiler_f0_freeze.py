@@ -137,7 +137,9 @@ def test_batch_stubs_and_lifetimes(tmp_path):
     from hefra import mlir
 
     reg = mlir._registration
-    expected_caps = abi.CompilerCapability.OFFLINE_ENCODE | abi.CompilerCapability.MULTITHREAD
+    expected_caps = (abi.CompilerCapability.OFFLINE_ENCODE
+                     | abi.CompilerCapability.PHYSICAL_PLAN
+                     | abi.CompilerCapability.MULTITHREAD)
     assert abi.compiler_capabilities() == reg._compiler_capabilities_v1() == expected_caps
     budget = limits.CompileLimits(1, 1 << 20)
 
@@ -151,8 +153,9 @@ def test_batch_stubs_and_lifetimes(tmp_path):
                 assert error.value.status is abi.CompilerStatus.UNSUPPORTED
             with pytest.raises(ValueError, match='phase'):
                 reg._s1_run_v1('unknown', m, b'', (), budget)
-            with pytest.raises(abi.CompilerUnsupportedError, match='Physical'):
+            with pytest.raises(abi.CompilerNativeError) as error:
                 reg._physical_begin_v1(m, b'', (), budget)
+            assert error.value.status is abi.CompilerStatus.INVALID_ARGUMENT
             for func, args in ((reg._physical_bind_v1, (b'',)), (reg._physical_finish_v1, (b'', b'')),
                                (reg._physical_release_v1, ())):
                 with pytest.raises(TypeError):
@@ -245,7 +248,8 @@ static void invalid(HefraCompilerRequestV1 r) {
 
 int main(void) {
   assert(HEFRA_COMPILER_ABI_VERSION == 1 &&
-         hefraCompilerCapabilitiesV1() == (HEFRA_COMPILER_CAP_OFFLINE_ENCODE | HEFRA_COMPILER_CAP_MULTITHREAD));
+         hefraCompilerCapabilitiesV1() ==
+             (HEFRA_COMPILER_CAP_OFFLINE_ENCODE | HEFRA_COMPILER_CAP_PHYSICAL_PLAN | HEFRA_COMPILER_CAP_MULTITHREAD));
   HefraCompilerResultHandle *out = NULL;
   HefraCompilerRequestV1 r = {1, sizeof(r), HEFRA_COMPILER_OFFLINE_ENCODE};
   r.limits = (HefraCompilerLimitsV1){1, sizeof(r.limits), 1, 1, 4096};
@@ -272,8 +276,8 @@ int main(void) {
   r.phase = HEFRA_COMPILER_PHYSICAL_BEGIN;
   invalid(r); // wrong entry point
   HefraPhysicalPlanHandle *plan = NULL;
-  assert(hefraPhysicalBeginV1(&r, &plan, &out) == HEFRA_COMPILER_UNSUPPORTED && !plan);
-  check(out, HEFRA_COMPILER_UNSUPPORTED, "Physical");
+  assert(hefraPhysicalBeginV1(&r, &plan, &out) == HEFRA_COMPILER_INVALID_ARGUMENT && !plan);
+  check(out, HEFRA_COMPILER_INVALID_ARGUMENT, "");
   MlirStringRef empty = {0};
   assert(hefraPhysicalBindV1(plan, empty, &out) == HEFRA_COMPILER_INVALID_ARGUMENT);
   check(out, HEFRA_COMPILER_INVALID_ARGUMENT, "missing");
