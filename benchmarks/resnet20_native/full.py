@@ -253,6 +253,7 @@ def _regions(a, bodies, calls):
 
 
 def audit(a):
+    from hefra.cache import ContentStore
     from hefra.mlir import inspect_type
     m = a.manifest
     p.check(a.context.context_id == segments.context().context_id and not m['imports'] and not m['host_pipeline']
@@ -301,6 +302,7 @@ def audit(a):
     # Gate 1B counts CSE'd encodes, not calls. Confirm that even after
     # rounding there are no further aliases using the certified encoder.
     distinct = set()
+    raw_store = ContentStore(a.root/'raw')
     with a.module.context:
         for view in fn.regions[0].blocks[0].operations:
             op = view.operation
@@ -308,8 +310,7 @@ def audit(a):
                 continue
             raw = op.operands[0].owner.operation
             digest = raw.attributes['sha256'].value
-            data = (a.root/'raw'/(digest+'.bin')).read_bytes()
-            p.check(sha256(data).hexdigest() == digest, 'raw digest')
+            data = raw_store.read_bytes(digest, raw.attributes['byte_len'].value)
             t = inspect_type(op.result.type)
             item = (len(t['basis']), t['scale'], np.frombuffer(data, dtype='<f8'), 'app')
             distinct.add(next(capacity.identities([item])))

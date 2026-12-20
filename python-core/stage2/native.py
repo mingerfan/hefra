@@ -477,6 +477,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             outline_mac_trees(flow, fusion_policy, blocked_pt=_slot_plaintexts(flow, params) if may_stream else set())
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
+        params.stage_packed_plaintexts(flow)
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
         # CUDA checks the byte budget after EVK projection, not on logical source files.

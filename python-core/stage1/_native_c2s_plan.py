@@ -2,12 +2,17 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from inspect import getattr_static
 from io import BytesIO
+import os
+from types import MethodType
 
+from .._native.inspect_cache import active_scope
 from ..mlir import ir
+from . import _cpp_stage1 as cpp
 from ._native_c2s import BABY, POLICY, Layer, bind_qp, layers
 from ._native_c2s_verify import implementation_digest, validate
-from ._native_data import Stage1Error, feasible, require, scale_from_bits
+from ._native_data import CryptoContext, Stage1Error, feasible, require, scale_from_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type as fhe_pt, unpack
 from ._native_s2c_first import Q43, SIGNED512, SMALL
 from .nonlinear import digest
@@ -55,6 +60,38 @@ def _invoke(callback, *args, readonly=()):
         raise Stage1Error(f'C2S proposal failed: {exc}') from exc
 
 
+def template_only(self, main, template):
+    """Opt in with ``match = template_only`` and implement ``match_template(self, template)``.
+
+    Return boundaries in this site's read-only template, or None to decline.
+    Keep the two-argument adapter for direct callers and super().match(...).
+    Even the implicit insertion point belongs to the disposable template.
+    """
+    with ir.InsertionPoint(template.body):
+        return self.match_template(template)
+
+
+_TEMPLATE_ONLY_CODE = template_only.__code__
+
+
+def _match(candidate, original, body):
+    # Resolve afresh at every site. Don't probe legacy descriptors or dynamic
+    # attribute hooks outside their original graph insertion point. A wrapper
+    # (even functools.wraps), class override or instance replacement needs main.
+    cls = type(candidate)
+    if (os.environ.get('HEFRA_E1_REUSE') != '0' and type(cls) is type and
+            getattr_static(cls, 'match', None) is template_only and
+            getattr_static(cls, '__getattribute__') is object.__getattribute__):
+        callback = candidate.match
+        if (type(callback) is MethodType and callback.__self__ is candidate and callback.__func__ is template_only and
+                callback.__func__.__code__ is _TEMPLATE_ONLY_CODE):
+            template = ir.Module.parse(body)
+            return template, _invoke(callback, None, template, readonly=(template,))
+    graph, template = ir.Module.parse(original), ir.Module.parse(body)
+    with ir.InsertionPoint(graph.body):
+        return template, _invoke(candidate.match, graph, template, readonly=(graph, template))
+
+
 def _emit(callback, shell, *args, readonly=()):
     signature = _signature(shell)
     with ir.InsertionPoint(_block(shell)):
@@ -73,10 +110,16 @@ def _cut(block, start, spec):
     layer = ops[start:end]
     require(ops[end].name == 'fhe.rescale_next' and ops[end].operands[0] == layer[-1].result,
             'C2S Reference extent')
-    _, top = (v for v in block.arguments if info(v.type)['kind'] == 'fhe.ct')
+    cts, pts = [], []
+    for v in block.arguments:
+        kind = info(v.type)['kind']
+        if kind == 'fhe.ct':
+            cts.append(v)
+        elif kind == 'fhe.pt':
+            pts.append(v)
+    _, top = cts
     source = ops[start-1].result if spec.index else top
     selected = set(layer)
-    pts = [v for v in block.arguments if info(v.type)['kind'] == 'fhe.pt']
     used = {op.operands[1] for op in layer if op.name == 'fhe.mul_plain'}
     indices = tuple(i for i, v in enumerate(pts) if v in used)
     require(len(used) == len(indices) == spec.count, 'C2S original PT arguments')
@@ -118,6 +161,31 @@ def _linear(m, ctx, spec, *, witness):
     x, *pts = args
     require(len(pts) == spec.count and len(returns) == 1 and len(ops) == spec.extent and
             not _block(m).operations[-1].attributes, 'C2S FHE signature or coverage')
+    # The registered verifier, hard gate and signature checks above run even
+    # on hits. Reuse only the pure expansion of this exact isolated module,
+    # never an SSA value, mutable Counter, callback result or authorization.
+    scope = active_scope()
+    if (scope is None or os.environ.get('HEFRA_E1_REUSE') == '0' or cpp.backend() != 'native' or
+            type(ctx) is not CryptoContext or type(spec) is not Layer or type(witness) is not bool or
+            (scope.ctx is not None and scope.ctx is not m.context) or
+            not all(type(n) is int for n in (spec.index, spec.stride, spec.slots)) or spec.index not in (0, 1, 2)):
+        return _expand(x, pts, ops, returns[0], ctx, spec, witness)
+    # The bytecode includes the actual checked crypto context and all typed
+    # operands, scales and attributes. Only these Layer fields affect expansion;
+    # literal roots and the per-site control are independently checked outside.
+    slot = _expand, spec.index, witness
+    data = snapshot(m)
+    key = ctx.context_id, spec.stride, spec.slots, data
+    prior = scope.pt_refs.get(slot)
+    if prior is not None and prior[0] is m.context and prior[1] == key:
+        return Counter(prior[2])
+    result = _expand(x, pts, ops, returns[0], ctx, spec, witness)
+    if len(data) <= 64 << 10:  # at most one small snapshot per role and layer
+        scope.pt_refs[slot] = m.context, key, tuple(result.elements())
+    return result
+
+
+def _expand(x, pts, ops, output, ctx, spec, witness):
     slots, stride = spec.slots, spec.stride
     shifts, sums, switches = {x: 0}, {}, []
     buckets, rotations = list(spec.buckets.values()), spec.by_galois
@@ -157,10 +225,10 @@ def _linear(m, ctx, spec, *, witness):
             require(op.name == 'fhe.add' and all(v in sums for v in op.operands), 'unexpected C2S linear operator')
             sums[op.result] = sums[a] + sums[op.operands[1]]
             require(sums[op.result].total() <= spec.count, 'C2S excessive multiplicity')
-    require(returns[0] in sums, 'missing C2S linear output')
+    require(output in sums, 'missing C2S linear output')
     if witness:
         require(tuple(switches) == spec.anchors, 'C2S Witness switch source or step')
-    return sums[returns[0]]
+    return sums[output]
 
 
 @dataclass(frozen=True)
@@ -298,9 +366,7 @@ def propose(main, bindings, ctx, candidate):
     proposed = []
     for plan in bindings.plans:
         feasible(plan.contract.real_projection and plan.contract.profile.k == 17, 'C2S requires the K17 real profile')
-        graph, template = ir.Module.parse(original), ir.Module.parse(plan.body)
-        with ir.InsertionPoint(graph.body):
-            match = _invoke(candidate.match, graph, template, readonly=(graph, template))
+        template, match = _match(candidate, original, plan.body)
         feasible(match is not None, 'C2S candidate declined')
         require(type(match) is tuple, 'invalid C2S proposal')
         matches = (match,) if len(match) == 2 else match

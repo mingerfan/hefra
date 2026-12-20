@@ -45,7 +45,12 @@ class Map:
             value = ops.rotate(acc, last) if last else acc
             return value if result is None else result + value
 
-        for g, b, mask in self.masks():
+        masks = self.masks()
+        if ops is not Slots and (prepare := getattr(ops, '_prepare_literals', None)):
+            # Only mask construction is pure lookahead. Emit the actual DSL
+            # ops interleaved with rotations and reductions, as before.
+            masks = prepare(masks)
+        for g, b, mask in masks:
             if last is not None and g != last:
                 result, acc = collect(), None
             last = g

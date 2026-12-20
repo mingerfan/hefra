@@ -3,7 +3,7 @@
 The raw-source table travels alongside the module through expansion and scale
 planning; neither raw payloads nor their local filenames are IR attributes.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 import errno
 from functools import lru_cache
@@ -15,7 +15,7 @@ import os
 import shutil
 import tempfile
 
-from ..cache import ContentStore, StatIndex, canonical_json, stage1_key
+from ..cache import ContentStore, PackWriter, StatIndex, canonical_json, stage1_key
 from ..dsl.native import FheFunction, _snapshot_raw
 from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
@@ -280,7 +280,11 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
         is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')
-            module, raw = source.trace(stat_index=index, store=store)
+            from ._native_offline import _limits
+            # Only this trace owns a persistent source table. Host functions
+            # and all later planning/collection use the ordinary writer.
+            with store._stage_raw(_limits()) if isinstance(store, PackWriter) else nullcontext():
+                module, raw = source.trace(stat_index=index, store=store)
         else:
             original, raw = source if isinstance(source, tuple) else (source, {})
             require(isinstance(original, ir.Module), 'expected an @fhe_func or native MLIR trace')

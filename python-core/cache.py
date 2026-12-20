@@ -286,6 +286,23 @@ def _copy_spool_shard(fd, target, whole, spans, chunk, io_slots):
     return whole
 
 
+def _write_raw_shard(target, whole, spans, io_slots):
+    """Hash the already-owned, immutable DSL snapshots in shard order."""
+    for _, data, size in spans:
+        whole.update(data)
+        with io_slots:
+            if target.write(data) != size:
+                raise OSError('short private raw shard write')
+    return whole
+
+
+@dataclass
+class _RawBatch:
+    limits: object
+    executor: ThreadPoolExecutor
+    pending: dict[str, bytes]
+
+
 class PackWriter:
     """Single producer for a fresh, private directory. Publish the index last.
 
@@ -305,6 +322,7 @@ class PackWriter:
         self._file = None
         self._closed = self._aborted = False
         self._size = 0
+        self._raw_batch = None
 
     def __enter__(self):
         return self
@@ -357,6 +375,7 @@ class PackWriter:
     def close(self):
         if self._closed:
             return
+        self._flush_raw()
         self._finish_shard()
         if self.entries:
             data = canonical_json(dict(version=1, shards=self.shards, entries=self.entries))
@@ -407,8 +426,59 @@ class PackWriter:
 
         return self._append(chunks(), _uint(expected_size, 'expected_size'), verified, expected_sha256)
 
+    @contextmanager
+    def _stage_raw(self, limits):
+        """Only for the primary private DSL trace, which retains its own raw bytes.
+
+        Drain before returning to the compiler (host traces do not retain their
+        sources). Never buffer generic puts, file sources or planner literals.
+        """
+        if self._closed or self._raw_batch is not None:
+            raise CacheError('expected an open, idle private raw pack')
+        _, workers = limits.stream_budget(32)
+        if workers == 1:
+            yield
+            return
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-literal') as executor:
+                self._raw_batch = _RawBatch(limits, executor, {})
+                yield
+            self._flush_raw()
+        except BaseException:
+            self._abort_batch()
+            raise
+        finally:
+            self._raw_batch = None
+
+    def _stage_literal(self, data, digest):
+        # Only called after the DSL has validated and retained this snapshot.
+        # Bound extra planning metadata independently of the source table.
+        if self._closed or self._raw_batch is None:
+            raise CacheError('expected an active private raw batch')
+        if type(data) is not bytes:
+            raise CacheError('expected immutable bytes')
+        self._hashed_inputs = False
+        batch = self._raw_batch
+        previous = self.entries.get(digest)
+        size = previous['size'] if previous is not None else len(batch.pending.setdefault(digest, data))
+        if size != len(data):
+            raise CacheError('blob length mismatch')
+        if len(batch.pending) >= min(32768, batch.limits.memory_bytes // 1024):
+            self._flush_raw()
+
+    def _flush_raw(self):
+        batch = self._raw_batch
+        if batch is not None and batch.pending:
+            self._put_ordered(None, batch.pending.items(), batch.limits)
+            batch.pending.clear()
+
     def _put_spool(self, fd, rows, limits, *, fixed_bytes=0):
-        """Append ordered (digest, size) ranges of a private offline batch.
+        if fd is None:
+            raise CacheError('expected a private PT spool descriptor')
+        self._put_ordered(fd, rows, limits, fixed_bytes=fixed_bytes)
+
+    def _put_ordered(self, fd, rows, limits, *, fixed_bytes=0):
+        """Append ordered (digest, size) spool ranges or (digest, bytes) DSL snapshots.
 
         Plan before submitting work, including the partial shard carried from
         the preceding batch. Only the producer assigns names or publishes. A
@@ -418,9 +488,15 @@ class PackWriter:
             raise CacheError('pack writer is closed')
         plans = [[]] if self._file is not None else []
         entries, offset, used = {}, 0, self._size
-        for h, size in rows:
-            _digest(h, 'PT digest')
-            _uint(size, 'PT length')
+        for h, source in rows:
+            if fd is None:
+                _digest(h, 'raw digest')
+                if type(source) is not bytes:
+                    raise CacheError('expected immutable raw snapshots')
+                size = len(source)
+            else:
+                _digest(h, 'PT digest')
+                size = _uint(source, 'PT length')
             previous = self.entries.get(h) or entries.get(h)
             if previous is not None:
                 if previous['size'] != size:
@@ -432,13 +508,13 @@ class PackWriter:
                     used = 0
                 name = f'shard-{len(self.shards) + len(plans) - 1:03d}.pack'
                 entries[h] = dict(shard=name, offset=used, size=size)
-                plans[-1].append((h, offset, size))
+                plans[-1].append((h, source if fd is None else offset, size))
                 used += size
             offset += size  # Duplicates still occupy their own spool extent.
-        if os.fstat(fd).st_size != offset:
+        if fd is not None and os.fstat(fd).st_size != offset:
             raise CacheError('private PT spool length mismatch')
-        # Still require independent post-Gate-1B QP verification. In
-        # particular, deduplication did not read every producer extent.
+        # The DSL hashed its snapshots, not this writer. PT still requires
+        # independent verification: deduplication did not read every extent.
         self._hashed_inputs = False
         if not entries:
             return
@@ -449,6 +525,8 @@ class PackWriter:
 
         def copy(job):
             f, initial, spans = job
+            if fd is None:
+                return _write_raw_shard(f, initial, spans, io_slots)
             return _copy_spool_shard(fd, f, initial, spans, chunk, io_slots)
 
         try:
@@ -475,18 +553,24 @@ class PackWriter:
                     files.pop_all()  # sealed files closed; only the tail may remain open
             self.entries.update(entries)
         except BaseException:
-            self._closed = self._aborted = True
-            if self._file is not None:
-                self._file.close()
-                self._file = None
-            self.entries.clear()
-            for name in self._published:
-                (self.directory / name).unlink(missing_ok=True)
+            self._abort_batch()
             raise
+
+    def _abort_batch(self):
+        if self._aborted:
+            return
+        self._closed = self._aborted = True
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self.entries.clear()
+        for name in self._published:
+            (self.directory / name).unlink(missing_ok=True)
 
     def _append(self, chunks, size, verified, expected):
         if self._closed:
             raise CacheError('pack writer is closed')
+        self._flush_raw()  # preserve order across synchronous file snapshots
         if verified in self.entries:
             if self.entries[verified]['size'] != size:
                 raise CacheError('blob length mismatch')

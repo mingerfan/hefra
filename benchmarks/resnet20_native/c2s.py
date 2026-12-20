@@ -4,6 +4,7 @@
 from functools import reduce
 
 from hefra.mlir import ir, inspect_type
+from hefra.stage1._native_c2s_plan import template_only
 
 
 def _block(module):
@@ -29,8 +30,9 @@ def _buckets(count):
 
 class TripleDouble:
     policy = 'c2s.double-hybrid-c1-final-pair.v1'
+    match = template_only
 
-    def match(self, main, template):
+    def match_template(self, template):
         block = _block(template)
         start = [v for v in block.arguments if inspect_type(v.type)['kind'] == 'fhe.ct'][-1]
         intervals = []

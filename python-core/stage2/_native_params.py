@@ -18,7 +18,7 @@ v0 layout. Device projections never change the mounted source identity.
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import ctypes as ct
 import errno
@@ -207,28 +207,40 @@ def _rank_layout(record, ranks, row_bytes):
 
 @dataclass(frozen=True)
 class _NarrowPT:
-    """Replayable u64 source, not a cached array. Never reduce bad residues."""
+    """Fixed little-endian [ordered limb][N] u64 -> u32 conversion.
+
+    For packs the BlobRange binds the exact source extent. Scale and PT ID
+    belong to the logical reference, not this byte conversion.
+    """
     path: Path | BlobRange
     digest: str
     basis: tuple
     n: int
 
-    def read(self, dest=None):
+    def read(self, dest=None, *, io_slots=None):
+        from contextlib import nullcontext
         import numpy as np
+        transfer = nullcontext() if io_slots is None else io_slots
         h = sha256()
         shape = (len(self.basis), self.n)
         out = np.empty(shape, dtype='<u4') if dest is None else np.frombuffer(dest, dtype='<u4').reshape(shape)
         data = bytearray(8*self.n)
         words = np.frombuffer(data, dtype='<u8')
-        with self.path.open('rb') as src:
+        with transfer:
+            stream = self.path.open('rb')
+        with stream as src:
             for q, row in zip(self.basis, out, strict=True):
-                if src.readinto(data) != len(data):
+                with transfer:
+                    count = src.readinto(data)
+                if count != len(data):
                     raise ValueError('pt_ref: truncated u64 source')
                 h.update(data)
                 if int(words.max()) >= q:
                     raise ValueError('pt_ref: noncanonical u64 residue')
                 row[:] = words
-            if src.read(1) or h.hexdigest() != self.digest:
+            with transfer:
+                extra = src.read(1)
+            if extra or h.hexdigest() != self.digest:
                 raise ValueError('pt_ref: immutable u64 source length or digest mismatch')
         return out.tobytes() if dest is None else dest
 
@@ -290,8 +302,11 @@ def _verified_bytes(record, source, dest=None):
     if isinstance(source, _SpoolRange):
         if source.size != size or source.digest != record['key']:
             raise ValueError(error)
-        return source.read(dest)
-    if isinstance(source, _NarrowPT):
+        # The anonymous spool is still writable while planning. Its stamp
+        # catches truncation, not every same-length change. Authenticate the
+        # actual bytes consumed by this mount, before hashing an outer slab.
+        data = source.read(dest)
+    elif isinstance(source, _NarrowPT):
         data = source.read(dest)
     elif isinstance(source, (Path, BlobRange)):
         with source.open('rb') as f:
@@ -378,6 +393,22 @@ def _native_coeffs(tasks, outputs, limits, *, ordinals=None):
         raise ValueError(diagnostic) from exc
 
 
+@contextmanager
+def _coeff_pack(directory, length):
+    """Keep the closed, read-only shard in the planner's private temporary directory."""
+    file = tempfile.NamedTemporaryFile(dir=directory, prefix='.coeff-', buffering=0, delete=False)
+    try:
+        with file:
+            yield file
+            stat = os.fstat(file.fileno())
+            if stat.st_size != length or not os.path.samestat(stat, os.lstat(file.name)):
+                raise ValueError('private coefficient pack length or identity mismatch')
+            os.fchmod(file.fileno(), 0o400)
+    except BaseException:
+        Path(file.name).unlink(missing_ok=True)
+        raise
+
+
 class ParamPlanner:
     def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None,
                  prefer_coeff=False, cache_dir=None):
@@ -439,6 +470,76 @@ class ParamPlanner:
         if self._snapshots is None:
             self._snapshots = _SnapshotSpool(self._spool().directory)
         return self._snapshots.append(data, digest)
+
+    def stage_packed_plaintexts(self, flow):
+        """Prefetch ordinary PT conversions, never parameter identities or ordinals."""
+        from ._native_mlir import _block, _host
+        limits, ranges = self._limits, self._ranges['pt']
+        if self.word_bytes != 4 or limits.jobs < 2 or len(ranges) < 2:
+            return
+        # One open source per worker, plus the shared anonymous spool.
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        workers = min(limits.jobs, 32)
+        if soft != resource.RLIM_INFINITY:
+            workers = min(workers, soft // 4 - 1)
+        if workers < 2:
+            return
+
+        # Read the *final* host, not the Stage 1 catalogue or private bodies.
+        # Keep only plain values; neither workers nor the spool retain MLIR.
+        pending = {}
+        n = self.ctx.N
+        fixed = sum(len(b) for b in self._payloads.values() if isinstance(b, bytes))
+        for view in _block(_host(flow)).operations:
+            op = view.operation
+            if op.name != 'rns.pt_ref' or not any(op.result.uses):
+                continue
+            if self._qp and op.attributes['pt_id'].value in self._qp:
+                continue
+            key = op.attributes['sha256'].value
+            path = ranges.get(key)
+            if not isinstance(path, BlobRange) or path.size != op.attributes['byte_len'].value:
+                continue
+            port = inspect_type(op.result.type)
+            basis = tuple(port['basis'])
+            if (port['domain'] != 'ntt' or basis not in self.ctx.basis_at_level or
+                    path.size != 8*n*len(basis) or max(basis) >= 1 << 32):
+                continue
+            source = _NarrowPT(path, key, basis, n)
+            if source not in self._narrowed and source not in pending:
+                pending[source] = None
+                fixed += 1024 + 64*len(basis)
+                if fixed >= limits.memory_bytes:
+                    return
+        if len(pending) < 2:
+            return
+        # One u64 row, the u32 array and its immutable copy, plus buffered
+        # IO and task overhead. Completed results occupy the same window.
+        peak = 8*n + max(s.path.size for s in pending) + (64 << 10)
+        workers = min(workers, limits.worker_budget(len(pending), peak, fixed))
+        if workers < 2:
+            return
+        transfers = BoundedSemaphore(limits.io_depth)
+
+        def narrow(source):
+            data = source.read(io_slots=transfers)
+            return sha256(data).hexdigest(), data
+
+        results = _ordered_map(narrow, pending, workers)
+        try:
+            for source in pending:
+                try:
+                    digest, data = next(results)
+                    with transfers:
+                        self._narrowed[source] = digest, self._snapshot(data, digest)
+                    del data
+                except Exception as exc:
+                    # Earlier EVKs, encodes and reference metadata still take
+                    # precedence. Don't retain a worker's arrays via traceback.
+                    self._narrowed[source] = exc.with_traceback(None)
+                    break
+        finally:
+            results.close()
 
     def stage_qp_plaintexts(self):
         """Consume once into a private spool; never reopen a checked Stage 1 PT."""
@@ -600,7 +701,10 @@ class ParamPlanner:
                     # narrowed. Do not reopen and cast it again for each slab.
                     payload = self._snapshot(data, digest) if isinstance(path, BlobRange) else source
                     self._narrowed[source] = digest, payload
-                digest, payload = self._narrowed[source]
+                staged = self._narrowed[source]
+                if isinstance(staged, Exception):
+                    raise self._narrowed.pop(source)
+                digest, payload = staged
                 return self._add('pt', digest, size, descriptor, payload)
             if length != size:
                 raise ValueError('pt_ref byte length does not match the selected residue format')
@@ -756,8 +860,10 @@ class ParamPlanner:
         # most of it available for parallel FFT workers on large rings.
         window = min(available, max(per_task, limits.memory_bytes // 4))
         count = min(MAX_BATCH, window // per_task)
-        if spool and backend != 'python':
-            # One private fd per result, never one per model.
+        # Tiny batches can still be linked directly into a CPU store. Larger
+        # windows (including their final tail) borrow just one fd per batch.
+        packed = spool and backend != 'python' and min(count, len(pending)) > 8
+        if spool and backend != 'python' and not packed:
             soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
             if soft != resource.RLIM_INFINITY:
                 count = min(count, soft // 4)
@@ -765,31 +871,45 @@ class ParamPlanner:
                     raise OSError(errno.EMFILE, 'insufficient file descriptors for coefficient spool')
         store = self._spool() if spool else None
         for batch in batched(pending.items(), count):
-            self._coeff_batch(batch, backend, store, limits)
+            self._coeff_batch(batch, backend, store, limits, packed=packed)
 
-    def _cached_coeff_batch(self, batch, cache, limits):
-        # Read every source even on a hit. Validate the original encoding
-        # contract before a cached zero can participate in simplification.
+    def _coeff_snapshots(self, batch, limits, *, cache=None):
+        # Budget the entire input batch: even the earliest snapshots stay
+        # alive until the synchronous Offline call (and any replay) returns.
         n, width = self.ctx.N, self.word_bytes
-        reads = BoundedSemaphore(limits.io_depth)
-
-        def read_raw(path, length):
-            # Only the IO is depth-limited. Hash immutable snapshots across
-            # the full worker budget, just like verification of cache hits.
-            with reads, blob_reader() as read:
-                return read(path, length)
+        fixed = 8192 + sum(4096 + spec[0] for _, spec in batch)
+        workers = limits.worker_budget(len(batch), 8*n, fixed)
+        if not workers:
+            raise MemoryError('insufficient working memory for coefficient snapshots')
 
         def snapshot(item):
             (_, digest, bits, _), (length, path, scale, basis) = item
             data = self._raw_bytes(digest, length, path, read_raw)
             task = offline.OfflineTask('coeff', n, (basis[0],), scale, data, word_bytes=width)
-            return cache.derivation(digest, length, bits), task
+            key = cache.derivation(digest, length, bits) if cache is not None else None
+            return key, task
 
-        fixed = 8192 + sum(4096 + spec[0] for _, spec in batch)
-        workers = limits.worker_budget(len(batch), cache.size, fixed)
-        if not workers:
-            raise MemoryError('insufficient working memory for coefficient snapshots')
-        keys, tasks = zip(*_ordered_map(snapshot, batch, workers), strict=True)
+        if workers == 1 and cache is None:
+            # Preserve single-reader shard reuse on the serial uncached path.
+            with blob_reader() as read_raw:
+                keys, tasks = zip(*map(snapshot, batch), strict=True)
+        else:
+            # blob_reader has a mutable shard cursor. Open an independent
+            # reader per transfer and return the credit *before* hashing.
+            _, streams = limits.stream_budget(limits.io_depth)
+            reads = BoundedSemaphore(streams)
+
+            def read_raw(path, length):
+                with reads, blob_reader() as read:
+                    return read(path, length)
+
+            keys, tasks = zip(*_ordered_map(snapshot, batch, workers), strict=True)
+        return keys, tasks, workers
+
+    def _cached_coeff_batch(self, batch, cache, limits):
+        # Read every source even on a hit. Validate the original encoding
+        # contract before a cached zero can participate in simplification.
+        keys, tasks, workers = self._coeff_snapshots(batch, limits, cache=cache)
 
         def encode(ordinals, outputs):
             # The native admission check only sees misses. Hit snapshots
@@ -815,18 +935,23 @@ class ParamPlanner:
         return [(key, scale, digest, digest == _zero_digest(cache.size), span)
                 for (key, (_, _, scale, _)), (digest, span) in zip(batch, results, strict=True)]
 
-    def _coeff_batch(self, batch, backend, store, limits):
-        n, size = self.ctx.N, self.ctx.N * 8
-        with blob_reader() as read:
-            tasks = [offline.OfflineTask('coeff', n, (basis[0],), scale,
-                                         self._raw_bytes(cache_key[1], length, path, read), word_bytes=self.word_bytes)
-                     for cache_key, (length, path, scale, basis) in batch]
+    def _coeff_batch(self, batch, backend, store, limits, *, packed):
+        size = self.ctx.N * 8
+        # Keep the Python and shadow oracles serial and independent of the cache.
+        read_limits = limits if backend == 'native' else replace(limits, jobs=1)
+        _, tasks, _ = self._coeff_snapshots(batch, read_limits)
         with ExitStack() as stack:
             files = []
-            if store is not None and backend != 'python':
+            outputs = None
+            if packed:
+                length = len(tasks) * size
+                pack = stack.enter_context(_coeff_pack(store.directory, length))
+                path = Path(pack.name)
+                outputs = [(pack.fileno(), i*size, size) for i in range(len(tasks))]
+            elif store is not None and backend != 'python':
                 files = [stack.enter_context(tempfile.NamedTemporaryFile(dir=store.directory, buffering=0))
                          for _ in tasks]
-            outputs = [(f.fileno(), 0, size) for f in files] or None
+                outputs = [(f.fileno(), 0, size) for f in files]
             rows = None if backend == 'python' else _native_coeffs(tasks, outputs, limits)
             ready = []
             for i, task in enumerate(tasks):
@@ -839,7 +964,11 @@ class ParamPlanner:
                         continue  # replay through the first rejection before declaring a mismatch
                     digest = sha256(data).hexdigest()
                     zero = digest == _zero_digest(size)
-                    if store is not None:
+                    if packed:
+                        # Replace *all* ranges, including successful native writes.
+                        if os.pwrite(pack.fileno(), data, i*size) != size:
+                            raise OSError('short coefficient pack write')
+                    elif store is not None:
                         store.put_bytes(data, verified_sha256=digest)
                         data = store.path(digest)
                 else:
@@ -847,7 +976,7 @@ class ParamPlanner:
                     digest, zero, data = row.sha256, row.is_zero, row.data
                     if backend == 'shadow':
                         ref = self._certified_coeff(task.data, scale, basis[0])
-                        actual = os.pread(files[i].fileno(), size, 0) if files else data
+                        actual = os.pread(outputs[i][0], size, outputs[i][1]) if outputs else data
                         if (actual != ref or zero != (not any(ref)) or digest != sha256(ref).hexdigest()):
                             raise AssertionError(f'Stage 2 coefficient shadow mismatch at ordinal {i}')
                     if files:
@@ -859,6 +988,8 @@ class ParamPlanner:
                         except FileExistsError:
                             pass  # Identical coefficients can have distinct scales.
                         store.validate(digest, size)
+                if packed:
+                    data = BlobRange(path, i*size, size, length)
                 ready.append((cache_key, scale, digest, zero, data))
             if rows is None and backend == 'shadow':
                 raise AssertionError('Stage 2 coefficient shadow: native batch rejected')

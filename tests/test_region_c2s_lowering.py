@@ -158,29 +158,15 @@ def test_small(small, monkeypatch):
 
 
 @pytest.mark.skipif(os.environ.get('HEFRA_TEST_Q43') != '1', reason='remote-only N=65536')
-def test_q43_full_diagonals_real_qp(tmp_path, monkeypatch):
-    # Only unrelated STANDARD assets get stat-only sparse stand-ins. Real
-    # C2S0 vectors, all 32 QP encodings and their independent replay run.
-    from test_s2c_structure import _bind_test_refs
+def test_q43_full_diagonals_real_qp(tmp_path):
+    # Exercise the real ordinary PT producer too. Its old sparse, loose-only
+    # stand-ins had no valid payload digest and could not enter a Pack.
     from hefra.stage1 import NumericWarning, consume_qp_plaintexts
-    from hefra.stage1 import _native_s2c_first as s2c
-    def bind(args, literals, ctx, staged):
-        from hefra.mlir import ir
-        staged.directory.mkdir(exist_ok=True)
-        _bind_test_refs(args, literals, ctx, staged)
-        for arg in args:
-            assert not list(arg.uses)
-        for op in ir.InsertionPoint.current.block.operations:
-            if op.operation.name == 'rns.pt_ref':
-                path = staged.path(op.attributes['sha256'].value)
-                with path.open('wb') as f:
-                    f.truncate(int(op.attributes['byte_len']))
-    monkeypatch.setattr(s2c, 'bind_constants', bind)
     with pytest.warns(NumericWarning, match='Unknown'):
         a = _compile(tmp_path/'q43', small=False)
     _check(a)
     assert sum(len(data) for _, data in consume_qp_plaintexts(a)) == 32*54*65536*8
-    shutil.rmtree(a.root)  # don't retain 864 MiB per pytest session
+    shutil.rmtree(a.root)  # don't retain the multi-GiB library for the pytest session
 
 
 def test_limb_oracle_qp_plaintexts(small):
