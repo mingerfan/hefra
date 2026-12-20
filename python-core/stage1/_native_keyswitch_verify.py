@@ -86,7 +86,9 @@ def _choices(record, fixed, manifest, allow_research):
     return {s['scheme_id']: (variant(fixed, p, w), w) for s, (p, w) in zip(record['schemes'], pairs, strict=True)}
 
 
-def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked=None, private_ops=()):
+def _expected(ctx, manifest, allow_research, checked, cts, ports):
+    # Policy is shared; the Python oracle supplies real Values, the batch
+    # supplies stable CT ordinals and an interned, independently scanned ABI.
     record = manifest['keyswitch']
     fixed = KeySwitchScheme.fixed(ctx)
     schemes = _choices(record, fixed, manifest, allow_research)
@@ -96,15 +98,8 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
     require({s.get('scheme_id') for s in sites} == schemes.keys(), 'KeySwitch missing or unused scheme')
     contracts = {r['contract']['semantic_id']: (r['fingerprint']['route'], CustomContract.from_manifest(r['contract']))
                  for r in manifest['custom_contracts']}
-    cts = [v for v in fn.regions[0].blocks[0].arguments if ports[v]['kind'] == 'rns.ct']
-    cts.extend(v for op in ops for v in op.results if ports[v]['kind'] == 'rns.ct')
     expected, opaque, ordered = [], [], []
-    owned = set() if checked else None
     if checked:
-        # Only main CTs participate in the global source numbering. The
-        # private inners follow them in static definition order.
-        ops = [*ops, *private_ops]
-        scopes.update(checked.scopes)
         require(record['version'] == 2 and inner == list(range(len(sites))), 'invalid C2S static KS mapping')
     for i, site in enumerate(sites):
         require(type(site) is dict and type(site.get('requirement')) is dict, 'invalid KeySwitch record')
@@ -139,6 +134,19 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
                 opaque.append(i)
                 ordered.append(i)
         expected.append((req, source, (site['evk_id'], req.working_basis + scheme.ordered_P)))
+    return expected, ordered, opaque, inner, contracts
+
+
+def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked=None, private_ops=()):
+    cts = [v for v in fn.regions[0].blocks[0].arguments if ports[v]['kind'] == 'rns.ct']
+    cts.extend(v for op in ops for v in op.results if ports[v]['kind'] == 'rns.ct')
+    expected, ordered, opaque, inner, contracts = _expected(ctx, manifest, allow_research, checked, cts, ports)
+    owned = set() if checked else None
+    if checked:
+        # Only main CTs participate in the global source numbering. The
+        # private inners follow them in static definition order.
+        ops = [*ops, *private_ops]
+        scopes.update(checked.scopes)
 
     def signature(v):
         t = ports[v]
@@ -148,7 +156,7 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
     # of every reference. A custom call may share one with another consumer.
     refs = [op.result for op in ops if op.name == 'rns.evk_ref']
     require({signature(v) for v in refs} == {s for _, _, s in expected} and
-            (contracts or len(refs) == len(sites)), 'KeySwitch EVK inventory mismatch')
+            (contracts or len(refs) == len(expected)), 'KeySwitch EVK inventory mismatch')
     used, consumed, n = [], 0, 0
     for pos, op in enumerate(ops):
         if op.name == 'rns.key_switch_inner':
@@ -187,3 +195,80 @@ def verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_rese
         require(owned.isdisjoint(checked.operations) and sensitive == owned | (sensitive & checked.operations),
                 'unowned or overlapping KeySwitch/CRT operation')
         require(all(len(list(v.uses)) == 1 for v in refs), 'unowned or shared EVK ref')
+
+
+def inner_sources(record, ctx):
+    """Projection requests, not proofs: C++ must match each against real SSA."""
+    require(type(record) is dict and type(record.get('sites')) is list and
+            type(record.get('inner_sites')) is list, 'invalid KeySwitch site mapping')
+    sites = record['sites']
+    levels = {q: level for level, q in enumerate(ctx.basis_at_level)}
+    sources = []
+    for i in record['inner_sites']:
+        require(type(i) is int and 0 <= i < len(sites) and type(sites[i]) is dict and
+                type(sites[i].get('requirement')) is dict, 'invalid KeySwitch site mapping')
+        req = sites[i]['requirement']
+        j = req.get('source_value_id')
+        require(type(j) is int and 0 <= j < 2**63, 'invalid KeySwitch site or source')
+        if req.get('contract_id') is not None:
+            sources.append(None)
+            continue
+        level = levels.get(tuple(req['working_basis']))
+        require(level is not None and type(req['source_keyset']) is str, 'KeySwitch plan mismatch')
+        sources.append([j, level, req['source_keyset']])
+    return sources
+
+
+def verify_switch_events(ctx, manifest, allow_research, checked, specs, report, imports):
+    """Replay the policy against actual, program-order switch/opaque events.
+
+    Native replay has checked both switch-first projections, all CRT ownership
+    and each source ordinal, not just its type. RegionEvidence and the layer
+    policy have checked each private body's SSA against its ordered anchors.
+    """
+    ports = [report['ports'][i] for i in report['cts']]
+    expected, ordered, opaque, inner, contracts = _expected(
+        ctx, manifest, allow_research, checked, range(len(ports)), ports)
+    keys = report['evks']
+    signatures = [(k['key_name'], tuple(k['basis'])) for k in keys]
+    require(set(signatures) == {s for _, _, s in expected} and
+            (contracts or len(keys) == len(expected)), 'KeySwitch EVK inventory mismatch')
+    plans = manifest.get('bootstrap', {}).get('plans', ())
+    definitions = manifest.get('regions', {}).get('definitions', ())
+    anchors = [iter(s.anchors) for s in specs]
+    used, consumed, n = [], 0, 0
+    for ref, scope, private in report['events']:
+        if ref is None:
+            # Opaque event: actual import ordinal, then argument ordinals in
+            # their own CT/EVK namespaces (the provider contract checks kinds).
+            callee, args = imports[scope]['callee'], private
+            c = contracts[callee][1]
+            for k, e in enumerate(c.required_evks):
+                require(consumed < len(opaque), 'missing opaque KeySwitch plan')
+                used.append(opaque[consumed])
+                req, source, key = expected[opaque[consumed]]
+                consumed += 1
+                require((req.contract_id, req.contract_port) == (callee, k) and source == args[e.input_index]
+                        and key == signatures[args[len(c.inputs)+k]], 'opaque KeySwitch source or key mismatch')
+            continue
+        require(n < len(inner), 'unplanned KeySwitch inner product')
+        i = inner[n]
+        n += 1
+        req, source, key = expected[i]
+        actual = (definitions[private-1]['definition_id'] if private else
+                  plans[scope-1]['site_id'] if scope else None)
+        evk = keys[ref]
+        require(key == signatures[ref] and req.scope == actual and evk['kind'] == req.kind and
+                evk['keyset'] == req.source_keyset and (req.kind != 'cross' or evk['dst'] == req.destination_keyset),
+                'KeySwitch site binding mismatch')
+        if req.contract_id is None:
+            used.append(i)
+            if private:
+                require(source is None and next(anchors[private-1], None) == (req.source_value_id, req.galois_elt),
+                        'C2S Witness logical switch anchor mismatch')
+            else:
+                require(source is not None, 'missing ordinary KeySwitch source')
+        else:
+            require(contracts[req.contract_id][0] == 'A', 'opaque EVK cannot implement a template switch')
+    require(n == len(inner) and used == ordered and consumed == len(opaque), 'KeySwitch count or order mismatch')
+    require(all(next(a, None) is None for a in anchors), 'C2S Witness logical switch anchor mismatch')

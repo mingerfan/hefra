@@ -2,10 +2,14 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from io import BytesIO
+import json
+from operator import eq
 import struct
 from types import MappingProxyType
 
+from .._native.inspect_cache import active_scope
 from ..mlir import ir
+from . import _cpp_stage1 as cpp
 from ._native_bootstrap import BootstrapSite, _body
 from ._native_bootstrap_strategy import BootstrapContract
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
@@ -21,8 +25,20 @@ def _state(t):
     return t['level'], scale_bits(t['scale']), t['ncomp']
 
 
-def input_origins(block):
+def input_origins(block, *, module=None):
     """Bind a private refresh to its actual incoming DAG, not only a port type."""
+    if module is None:
+        return _input_origins_python(block)
+
+    def native():
+        report = cpp.run('analyze', module, b'HFT1origins')
+        if report is not None:
+            return [(k, args) for k, args in json.loads(report)]
+
+    return cpp.dispatch(cpp.backend(), native, lambda: _input_origins_python(block), eq, 'bootstrap origin')
+
+
+def _input_origins_python(block):
     values = {v: digest(['input', i, str(v.type)]) for i, v in enumerate(block.arguments)}
     calls = []
     for view in block.operations:
@@ -37,6 +53,17 @@ def input_origins(block):
 
 
 def _inspect(module, ctx, split=False):
+    def native():
+        report = cpp.run('analyze', module, b'HFT1split' if split else b'HFT1single')
+        if report is not None:
+            ideal, schedule, keys, boundary = json.loads(report)
+            return (tuple(map(tuple, ideal)) if split else tuple(ideal), tuple(map(tuple, schedule)),
+                    tuple(map(tuple, keys)), boundary)
+
+    return cpp.dispatch(cpp.backend(), native, lambda: _inspect_python(module, ctx, split), eq, 'bootstrap inspection')
+
+
+def _inspect_python(module, ctx, split=False):
     """Separate ideal semantics from the exact (rounding-sensitive) schedule.
 
     Label each value by (expression, pending cyclic shift). Sharing and
@@ -89,6 +116,25 @@ def _inspect(module, ctx, split=False):
 
 
 def _constants(literals):
+    # One exact immutable template per compilation, never a digest keyed by
+    # object address, symbol, shape or float equality (+0 and -0 differ).
+    scope = active_scope()
+    mode = cpp.backend()
+    if (scope is None or mode == 'python' or type(literals) not in (tuple, list) or
+            not all(type(z) in (bytes, float, complex) for z in literals)):
+        return _constants_python(literals)
+    key = tuple((0, z) if type(z) is bytes else (1, struct.pack('<dd', z.real, z.imag)) for z in literals)
+    cached = scope.pt_refs.get(_constants)
+    if cached is not None and cached[0] == key:
+        if mode == 'shadow':
+            require(cached[1] == _constants_python(literals), 'bootstrap constants shadow mismatch')
+        return cached[1]
+    result = _constants_python(literals)
+    scope.pt_refs[_constants] = key, result
+    return result
+
+
+def _constants_python(literals):
     h = sha256()
     for row in literals:
         if isinstance(row, bytes):  # immutable little-endian complex128 diagonal
@@ -149,7 +195,8 @@ class BootstrapPlan:
         require(ctx.context_id == self.context_id and port['keyset'] == self.keyset and
                 scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
         module = ir.Module.parse(self.body)
-        _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
+        _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES,
+                   validate_only=True)
         frozen = self.ideal, self.schedule, self.keys, self.pre_steps
         require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
@@ -206,8 +253,8 @@ class BootstrapBindings:
         if definitions:
             return dict(version=1, definitions=definitions)
 
-    def origins(self, block):
-        return digest([(k, args) for k, args in input_origins(block) if k in self._by_symbol])
+    def origins(self, block, *, module=None):
+        return digest([(k, args) for k, args in input_origins(block, module=module) if k in self._by_symbol])
 
     def resolve(self, symbol):
         plan = self._by_symbol.get(symbol)
