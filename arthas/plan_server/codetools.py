@@ -269,15 +269,23 @@ def _write_source(server, args):
         raise _tool_error(exc) from exc
 
 
+def _slot_workload(server, ident):
+    from .tools import ToolError, _load_workload
+    workload = _load_workload(server, ident)
+    if workload.benchmark == "resnet20_native":
+        raise ToolError("arguments", "native P1 uses fixed compile and measure without code slots", field="workload")
+    return workload
+
+
 def _build(server, args):
-    from .tools import ToolError, _int_arg, _load_workload
+    from .tools import ToolError, _int_arg
     ws = _ws(server, args["name"])
     try:
         if ws.kind in CUDA_KINDS:
             sm = _int_arg(args, "sm", 80, 50, 120)
             context = None
             if args.get("workload"):
-                context = _load_workload(server, args["workload"]).context
+                context = _slot_workload(server, args["workload"]).context
             elif ws.config().get("primes_header"):
                 raise SlotError("build", "this kernel needs a workload for its prime catalogue", "workload")
             return build_cuda(ws, sm, context)
@@ -378,9 +386,9 @@ def _verify_unit(server, ws, workload, target, devices) -> dict:
 
 
 def _verify(server, args):
-    from .tools import ToolError, _load_workload, _measure
+    from .tools import ToolError, _measure
     ws = _ws(server, args["name"])
-    workload = _load_workload(server, args["workload"])
+    workload = _slot_workload(server, args["workload"])
     target = args["target"]
     devices = args.get("devices")
     tolerance = args.get("tolerance", 1e-7)
@@ -418,8 +426,8 @@ def _verify(server, args):
 
 
 def _compare_tool(server, args):
-    from .tools import _check_workload, _load_workload
-    workload = _load_workload(server, args["workload"])
+    from .tools import _check_workload
+    workload = _slot_workload(server, args["workload"])
     for key in ("base", "candidate"):
         _check_workload(server.prepared(args[key])[0], workload)
     return compare_decisions(server, workload, args["base"], args["candidate"], args.get("devices"),

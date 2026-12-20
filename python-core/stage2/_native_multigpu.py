@@ -543,7 +543,7 @@ def _buffer_call(s, ranks, external, commands):
 
 
 def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, result_spans, fused_names=None,
-                    *, evks, tile_mappings=None, external_images=None, transport=None):
+                    *, evks, tile_mappings=None, external_images=None, transport=None, schedule_policy=None, report=None):
     """Return (groups, init, workspace_bytes, persistent_bytes, groups_hcg).
 
     groups[i] replaces logical site i. Commands are ('launch', rank, Launch),
@@ -589,7 +589,18 @@ def plan_rank_sites(kernels, sites, ctx, width, G, param_views, input_spans, res
     require(images.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)},
             'invalid ranked external CUDA image mapping')
     nodes, external = _analyze(logical, kernels, sites, input_spans, result_spans, G)
-    gathers, reserved = _pair_gathers(nodes, logical) if G == 2 and transport == 'p2p' else ({}, 0)
+    # Both transports support AllGather. The existing heuristic only
+    # amortizes two-way P2P exchanges. The policy can also group paired
+    # staged transfers without changing any digit's owner or live range.
+    default_pairs = transport == 'p2p'
+    use_pairs = (schedule_policy or {}).get('pair_gathers', default_pairs)
+    gathers, reserved = _pair_gathers(nodes, logical) if G == 2 and (default_pairs or use_pairs) else ({}, 0)
+    if report is not None:
+        report.update(paired_sources=len(gathers) if use_pairs else 0,
+                      regrouped_sources=len(gathers) if use_pairs != default_pairs else 0,
+                      ungrouped_sources=len(gathers) if not use_pairs else 0)
+    if not use_pairs:
+        gathers, reserved = {}, 0
     tiles, skip, exports = {}, set(), {}
     if tile_mappings is not None:
         tiles, skip, exports, reserved = _plaintext_tiles(nodes, logical, G, param_views, tile_mappings, reserved)

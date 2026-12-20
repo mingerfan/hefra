@@ -15,7 +15,10 @@ from pathlib import Path
 import re
 
 SCHEMA = "arthas-hefra-decision/1"
-SCHEMAS = ("arthas-hefra-decision/0", SCHEMA)  # /1 adds code slots: kernel_overrides, stage2_passes
+SEARCH_SCHEMA = "arthas-hefra-decision/2"
+SCHEDULE_SCHEMA = "arthas-hefra-decision/3"
+SCHEMAS = ("arthas-hefra-decision/0", SCHEMA, SEARCH_SCHEMA, SCHEDULE_SCHEMA)
+RESIDENCY_KEYS = ("parameter_residency", "parameter_budget_bytes", "param_copy_queue")
 HEFRA_ROOT = Path(__file__).resolve().parents[2]
 
 # Same names and aliases as `hefra compile --encode-route` (python-core/cli.py).
@@ -35,7 +38,7 @@ DEFAULT_OPTIONS = {
     "backend": None,
     "device": None,
 }
-TOP_KEYS = ("schema", "hefra_commit", "s1", "target", "collective_domain", "placement", "profile",
+TOP_KEYS = ("schema", "hefra_commit", "workload", "s1", "target", "collective_domain", "placement", "profile",
             "evk_content_ids", "options", "kernel_bindings", "kernel_overrides", "stage2_passes", "provenance")
 _SLOT_NAME = re.compile(r"[a-z][a-z0-9_]{0,40}")
 _SEMANTIC = re.compile(r"[A-Za-z0-9_.@:-]+")
@@ -96,10 +99,11 @@ class Decision:
     kernel_bindings: tuple = ()   # ({"workspace", "semantic_id"?, "contract_sha256"?}, ...)
     kernel_overrides: tuple = ()  # ({"workspace", "replaces"?}, ...)
     stage2_passes: tuple = ()     # ({"pipeline"} | {"workspace", "pass"?}, ...)
+    native_workload: str | None = None  # set only after server-side binding
 
     @property
     def research(self) -> bool:
-        return bool(self.kernel_bindings or self.kernel_overrides)
+        return bool(self.native_workload or self.kernel_bindings or self.kernel_overrides)
 
 
 def materialize_inline(spec: dict, workspace: Path) -> Path:
@@ -163,6 +167,8 @@ def _check(root: Path, raw: dict) -> Decision:
         bad("schema", f"expected one of {SCHEMAS}")
     if raw.get("hefra_commit") is not None and not isinstance(raw["hefra_commit"], str):
         bad("hefra_commit", "expected a commit id string")
+    if "workload" in raw and (not isinstance(raw["workload"], str) or not re.fullmatch("[0-9a-f]{20}", raw["workload"])):
+        bad("workload", "expected a native workload id from prepare_workload")
 
     def existing(field, value, *, directory=False):
         if value is None:
@@ -182,6 +188,8 @@ def _check(root: Path, raw: dict) -> Decision:
         bad("s1", 'expected {"path": ..., "sha256": optional}')
     else:
         s1 = existing("s1.path", s1_spec.get("path"), directory=True)
+        if s1_spec.get("path") is None:
+            bad("s1.path", "expected a path string")
         if s1 is not None:
             missing = [n for n in ("manifest.json", "program.rns.mlirbc") if not (s1 / n).is_file()]
             if missing:
@@ -204,19 +212,31 @@ def _check(root: Path, raw: dict) -> Decision:
         bad("target", "placement, profile and collective_domain require a target TOML (as for `hefra compile`)")
 
     options = dict(DEFAULT_OPTIONS)
-    given = raw.get("options") or {}
+    allowed = set(DEFAULT_OPTIONS)
+    if raw.get("schema") in (SEARCH_SCHEMA, SCHEDULE_SCHEMA):
+        allowed.update(RESIDENCY_KEYS)
+    if raw.get("schema") == SCHEDULE_SCHEMA:
+        allowed.add("schedule_policy")
+    given = raw.get("options", {})
+    if given is None and raw.get("schema") in SCHEMAS[:2]:
+        given = {}
     if not isinstance(given, dict):
         bad("options", "expected an object")
         given = {}
     for key, value in given.items():
-        if key not in DEFAULT_OPTIONS:
-            bad(f"options.{key}", f"unknown option; allowed: {', '.join(DEFAULT_OPTIONS)}")
+        if key not in allowed:
+            bad(f"options.{key}", f"unknown option for this schema; allowed: {', '.join(sorted(allowed))}")
             continue
         message = _option_problem(key, value)
         if message:
             bad(f"options.{key}", message)
         else:
             options[key] = value
+
+    if options.get("param_copy_queue") is not None and (
+            target == "cpu" or options["async_queues"] is False or
+            isinstance(target, dict) and len(target["gpus"]) != 1):
+        bad("options.param_copy_queue", "requires a single async CUDA device")
 
     bindings, overrides, passes = [], [], []
     if raw.get("schema") == SCHEMAS[0]:
@@ -322,7 +342,20 @@ def _option_problem(key, value):
         return None if value in RESIDUE_FORMATS else f"expected one of {RESIDUE_FORMATS}"
     if key == "encode_route":
         return None if value in ENCODE_ROUTES else f"expected one of {ENCODE_ROUTES}"
-    if key in ("num_slots", "slot_bytes"):
+    if key == "schedule_policy":
+        from hefra.stage2._schedule_policy import validate_policy
+        if value is None:
+            return "omit schedule_policy to use the default scheduler"
+        try:
+            validate_policy(value)
+        except ValueError as exc:
+            return str(exc)
+        return None
+    if key == "parameter_residency":
+        return None if value in ("resident", "auto", "streaming") else "expected resident, auto or streaming"
+    if key == "param_copy_queue":
+        return None if value is None or type(value) is int and 0 <= value < 3 else "expected queue 0..2 or null"
+    if key in ("num_slots", "slot_bytes", "parameter_budget_bytes"):
         ok = value is None or (type(value) is int and value >= 1)
         return None if ok else "expected a positive integer or null"
     if key in ("async_queues", "pack_slabs"):

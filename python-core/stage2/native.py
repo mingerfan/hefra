@@ -175,7 +175,7 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                 parameter_residency, parameter_budget_bytes, overrides=None, report=None):
+                 parameter_residency, parameter_budget_bytes, overrides=None, report=None, schedule_policy=None):
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -207,6 +207,9 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             if contracts.setdefault(k.entry, k.contract) != k.contract:
                 raise ValueError(f'conflicting CUDA ABI for {k.entry} within one image')
     plain = sum(p['scope'] != 'evk' for p in params.parameters)
+    if report is not None:
+        from collections import Counter
+        report['logical_parameter_scopes'] = dict(Counter(p['scope'] for p in params.parameters))
     use_async = (ranks > 1 or async_queues is True or pack_slabs is True
                  or (async_queues is None and plain > 8))
     plan = None
@@ -235,7 +238,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             raise ValueError('arena, workspace and persistent tables exceed GPU memory capacity')
         return remaining if parameter_budget_bytes is None else min(parameter_budget_bytes, remaining)
 
+    packed = False
+    if schedule_policy and not use_async:
+        raise ValueError('schedule_policy requires the async CUDA path')
     if use_async:
+        schedule_report = {} if report is not None or dump_dir is not None else None
         packed = plain > 8 if pack_slabs is None else pack_slabs
         views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed, dedicated=dedicated)
         fn = _block(_host(flow))
@@ -243,7 +250,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
             results, names, evks=evks, tile_mappings=mappings if packed and plain > 32 else None,
-            external_images=external_indices, transport=target.transport)
+            external_images=external_indices, transport=target.transport,
+            schedule_policy=schedule_policy, report=schedule_report)
         if ranks > 1:
             results, roots[0] = gather_results(groups, hcg, ranks, results,
                                                [v.type for v in fn.operations[-1].operands], roots[0], ctx.N, width)
@@ -266,7 +274,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         check_slots(caps, num_slots, budget)
         initialized = initialized_slots(groups, mappings, permanent) if permanent else {}
         scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
-                                                     caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized)
+                                                     caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized,
+                                                     schedule_policy=schedule_policy, report=schedule_report,
+                                                     dump_dir=dump_dir)
+        if report is not None:
+            report['schedule'] = schedule_report
         if dump_dir is not None:
             (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
         physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target),
@@ -319,6 +331,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                     init.append(command)
             else:
                 infer.append(command)
+    if report is not None:
+        from ._schedule_policy import cuda_report
+        report['cuda_plan'] = cuda_report(target, params.parameters, caps, init, infer, use_async=use_async,
+                                          packed=packed, launches=launches, roots=roots,
+                                          workspace=workspace, persistent=persistent)
     vm, output_spans = build_vm(hal, width, results, infer, pipeline, summary, host_views, init_order=init, **vm_options)
     # Specialize once per image, never per thread. Include P even when
     # only a short working prefix appears at the model's public ports.
@@ -398,7 +415,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
                    parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
-                   extra_passes=(), kernel_overrides=None, report=None):
+                   extra_passes=(), kernel_overrides=None, report=None, schedule_policy=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
@@ -440,8 +457,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     ``kernel_overrides`` maps static CUDA export names (e.g. ``hefra_ntt_rows_u64``)
     to KernelOverride author exports with an identical ABI. Research only: it
     needs ``allow_research=True`` and yields an ``Unknown`` research plan.
-    ``report``, if a dict, receives per-override launch counts.
+    ``schedule_policy`` optionally bounds inference prefetch, collective
+    lookahead, paired gathers and dispatch batches on async CUDA. Omit it
+    for the original scheduler. ``report`` receives physical plan statistics.
     """
+    from ._schedule_policy import validate_policy
+    validate_policy(schedule_policy)
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
     extra_passes = tuple(extra_passes)
     if any(not isinstance(p, str) or not p for p in extra_passes):
@@ -464,6 +485,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     if report is not None:
         report.update(device=target.device, devices=list(target.devices), replicas=list(target.replicas))
     cuda = target.backend == 'cuda'
+    if schedule_policy and (not cuda or target.replicas):
+        raise ValueError('schedule_policy requires CUDA without batch replicas')
     if kernel_overrides and not cuda:
         raise ValueError('kernel overrides replace static CUDA exports; this plan targets the CPU')
     if parameter_residency not in ('streaming', 'resident', 'auto'):
@@ -565,7 +588,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                                  parameter_residency, parameter_budget_bytes, kernel_overrides, report)
+                                  parameter_residency, parameter_budget_bytes, kernel_overrides, report, schedule_policy)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:

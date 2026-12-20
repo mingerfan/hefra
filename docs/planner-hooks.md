@@ -6,6 +6,48 @@ limits, in the machine-readable slot list `hefra.slots` (`python-core/slots.py`,
 schema `hefra-slots/1`). `hefra.slots.check_hooks()` returns the slots whose hook
 this build lacks.
 
+<a id="schedule-policy"></a>
+
+## Bounded CUDA inference scheduling
+
+The `schedule_policy` argument of `compile_stage2` and `compile_stage2_cuda` controls
+the asynchronous CUDA scheduler directly. This argument does not require a code slot.
+Omit it to use the original planner. A policy must contain integer `version=1`,
+`scope="inference"` and at least one control. Unknown controls, non-integer bounds,
+CPU execution, synchronous scheduling and batch replicas are rejected.
+
+```python
+report = {}
+compile_stage2_cuda(s1, bundle, hw_query=target, async_queues=True, report=report,
+                    ir_dump_dir=directory, parameter_residency="auto",
+                    parameter_budget_bytes=8 << 30,
+                    schedule_policy={"version": 1, "scope": "inference",
+                                     "prefetch_distance": 0, "batch_limit": 256})
+```
+
+| Control | Values | Effect |
+|---|---|---|
+| `prefetch_distance` | 0–64 | Limit how many unbatched tasks a load may precede its first reader. Zero submits just before that reader. The default uses the earliest safe position after the previous version's last reader, with separate first-use staging. |
+| `collective_lookahead` | 0–64 | Bound the search for independent work following a collective. Default 32. Zero keeps both sides in program order. |
+| `collective_index` | 0–16383 | Apply the requested lookahead to one collective by HCG ordinal. The ordinal must exist and denote a collective. |
+| `pair_gathers` | boolean | Pair eligible two-rank gathers without changing cyclic limb ownership. Defaults on for P2P and off for host staging. |
+| `batch_limit` | 1–262144 | Bound inference sites per HDS dispatch range. All descriptor, byte and dependency limits still apply. |
+
+HEFRA rebuilds transfer and parameter dependencies, validates slot versions,
+collective order, rank intervals, alias hazards, queue capacity, memory and VM limits.
+The wire format and Runtime ABI are unchanged. Clients cannot supply arbitrary edges
+or change limb ownership via this interface.
+
+`report["cuda_plan"]` records projected per-rank load bytes, launch counts, actual residency,
+queues, post-packing slots and reserved device memory. `logical_parameter_scopes` records
+the parameter representation before packing. `report["schedule"]` includes changed tasks,
+inactive controls, wait counts, a sample and a SHA-256 digest of the complete task list.
+With `ir_dump_dir`, the compiler emits `logical.flow.mlir`, `logical.stream.mlir`,
+`scheduled.stream.mlir`, `scheduled.hal.mlir` and `tasks.jsonl`. Each JSON line names a
+submission, its rank and direct waits. Wait ID -1 denotes the input frontier.
+Dispatch ranges reference the HDS table. Communication tasks reference HCG ordinals.
+These counts describe the emitted plan. Latency and overlap require separate measurements.
+
 ## Stage 2 passes: `compile_stage2(extra_passes=...)`
 
 MLIR pipelines, as registered names (`cse`) or full `builtin.module(...)` pipelines,

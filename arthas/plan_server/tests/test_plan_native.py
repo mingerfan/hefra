@@ -110,3 +110,25 @@ def test_two_gpu_compile_is_deterministic(server, s1, tmp_path):
     assert a["result"]["hefra"]["commit"]
     plan, = a["result"]["inspect"]["plans"].values()
     assert plan["logical_ranks"] == [0, 1] and plan["transport"] == "p2p"
+
+
+@pytest.mark.skipif(not CUDA, reason="needs nvcc and HEFRA_TEST_PLAN_CUDA=1")
+def test_versioned_search_compiles_through_plan_server(server, s1, tmp_path):
+    options = dict(parameter_residency="streaming", parameter_budget_bytes=1 << 30,
+                   async_queues=True, param_copy_queue=2)
+    results = []
+    for version in (2, 3):
+        if version == 3:
+            options["schedule_policy"] = dict(version=1, scope="inference", batch_limit=1)
+        root = write_decision(tmp_path / f"d{version}", schema=f"arthas-hefra-decision/{version}",
+                              s1={"path": str(s1)}, target="hefra:targets/1x_a800_pcie.toml", options=options)
+        response = server.call("compile", {"decision": str(root)})
+        assert response["ok"], response
+        result = response["result"]
+        report = result["stage2_report"]
+        assert report["cuda_plan"]["param_copy_queues"] == [2]
+        assert report["cuda_plan"]["parameter_residency"] == "streaming"
+        assert report["schedule"]["policy"] == options.get("schedule_policy", {})
+        results.append(result)
+    assert results[0]["decision_digest"] != results[1]["decision_digest"]
+    assert results[0]["model_sha256"] != results[1]["model_sha256"]

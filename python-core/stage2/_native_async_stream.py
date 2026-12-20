@@ -132,7 +132,8 @@ def placed_transfer_stream(flow, placements, target):
     return stream, records
 
 
-def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=(), initialized=None):
+def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_queue=None, hcg=(), initialized=None,
+                     schedule_policy=None, report=None, dump_dir=None):
     """Emit the actual, post-packing inference program, plus HDS and initializer."""
     require(target.backend == 'cuda' and target.devices and target.devices[0] == target.device, 'expected CUDA ranks')
     queues = cuda_queue_count(target)
@@ -140,7 +141,8 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
         copy_queue = int(queues > 1)
     require(type(copy_queue) is int and 0 <= copy_queue < queues, 'unavailable CUDA copy queue')
     batches, terminal, sites, sizes = schedule(groups, init, mappings, target, parameters, caps, hcg,
-                                               initialized=initialized)
+                                               initialized=initialized, schedule_policy=schedule_policy,
+                                               report=report, dump_dir=dump_dir)
     require(len(sites) <= _hds.MAX_SCHEDULE_SITES, 'too many HDS1 schedule sites')
     init_order = list(_init_ranges(init))
     # Reuse the initializer's one signal, including when there are no table

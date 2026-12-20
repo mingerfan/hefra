@@ -12,6 +12,7 @@ from ._native_cuda_kernels import _PERSISTENT, _overlap
 from ._native_math import require
 from ._native_wire import slot_size
 from ._native_communication import Transfer, TransferHazards, check_links, collective
+from ._schedule_policy import record_schedule, validate_order, validate_policy
 
 
 @dataclass(eq=False, slots=True)
@@ -65,8 +66,10 @@ def _crosses(task, accesses, blocked_slots):
                    for other, other_write in accesses)
 
 
-def _partition(before, after, group, rank):
+def _partition(before, after, group, rank, lookahead=32):
     """Separate A (must precede C), U (independent), B (must follow C)."""
+    if not lookahead:
+        return before, [], after
     blocked = list(group.accesses(rank))
     split = len(before)
     while split and _crosses(before[split-1], blocked, {}):
@@ -77,7 +80,7 @@ def _partition(before, after, group, rank):
     # Bound lookahead to keep scans linear even for long compute-only runs.
     keep, slots = [], {}
     for i, task in enumerate(after):
-        if i >= 32 or task.kind != 'launch':
+        if i >= lookahead or task.kind != 'launch':
             keep.extend(after[i:])
             break
         if _crosses(task, blocked, slots):
@@ -94,7 +97,7 @@ def _partition(before, after, group, rank):
     return before[:split], independent, keep
 
 
-def _order(windows, boundaries, staged):
+def _order(windows, boundaries, staged, policy, report):
     """Fork at collectives and join all rank tails at each synchronous call."""
     ranks = len(windows[0])
     tails = [(None,)] * ranks
@@ -133,9 +136,21 @@ def _order(windows, boundaries, staged):
             continue
         comm = boundary
         group, = comm.args
+        limit = (policy.get('collective_lookahead', 32)
+                 if policy.get('collective_index', group.index) == group.index else 32)
         independent = []
         for r in range(ranks):
-            prior, overlap, windows[i+1][r] = _partition(windows[i][r], windows[i+1][r], group, r)
+            before, after = windows[i][r], windows[i+1][r]
+            prior, overlap, windows[i+1][r] = _partition(before, after, group, r, limit)
+            if report is not None and limit != 32:
+                _, default, _ = _partition(before, after, group, r)
+                if default != overlap:
+                    report['changed_forks'] += 1
+                    if len(report['changes']) < 12:
+                        delta = set(default) ^ set(overlap)
+                        report['changes'].append(dict(hcg=group.index, rank=r,
+                            overlap_before=len(default), overlap_after=len(overlap),
+                            changed_kernels=[t.args[0].name for t in default + overlap if t in delta][:6]))
             issue(r, prior)
             independent.append(overlap)
         comm.waits = frontier()
@@ -232,7 +247,7 @@ def _minimal_waits(order, terminal):
     return reduce(terminal)[0]
 
 
-def _prefetch(order, initialized):
+def _prefetch(order, initialized, distance=None, report=None):
     """Prefetch immediately after the old version's actual last reader.
 
     First-use staging can block on the pinned ring: admit preceding compute
@@ -253,6 +268,14 @@ def _prefetch(order, initialized):
                         pos -= 1
                 else:
                     pos = prev[1] + 1
+                if distance is not None and pos < i - distance:
+                    if report is not None:
+                        report['moved_loads'] += 1
+                        if len(report['changes']) < 12:
+                            report['changes'].append(dict(rank=task.rank, slot=slot, parameter=param,
+                                before=pos, after=i-distance, reader=i,
+                                last_reader=prev[1] if prev is not None else None))
+                    pos = i - distance
                 load = Task('load', task.rank, (slot, param), waits=() if prev is None else (order[prev[1]],))
                 loads[pos].append(load)
                 task.waits += (load,)
@@ -260,16 +283,24 @@ def _prefetch(order, initialized):
     return [node for i, task in enumerate(order) for node in (*loads[i], task)]
 
 
-def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initialized=None):
+def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initialized=None,
+             schedule_policy=None, report=None, dump_dir=None):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
     ranks = len(target.devices)
+    policy = validate_policy(schedule_policy)
+    if 'collective_index' in policy:
+        idx = policy['collective_index']
+        require(idx < len(hcg) and not isinstance(hcg[idx], Transfer),
+                f'schedule_policy.collective_index {idx} is not a collective')
+    if report is not None:
+        report.update(policy=policy, moved_loads=0, changed_forks=0, split_batches=0, changes=[])
     check_links(target, hcg)
     sizes = [{s+2: size for s, size in enumerate(caps)} for _ in range(ranks)]
     sites, windows, boundaries = [], [[[] for _ in range(ranks)]], []
     collectives = calls = 0
 
     def check(rank, site):
-        require(0 <= rank < ranks, f'expected CUDA rank 0..{ranks-1}')
+        require(type(rank) is int and 0 <= rank < ranks, f'expected CUDA rank 0..{ranks-1}, got {rank}')
         require(site.shared <= target.limits.shared_mem_per_block, 'CUDA launch exceeds shared memory capacity')
 
     def extent(rank, binding):
@@ -337,9 +368,11 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
                         extent(rank, binding)
             windows[-1][rank].append(task)
     require(collectives == len(hcg), 'unsubmitted HCG groups')
-    order, terminal = _order(windows, boundaries, bool(hcg) and target.transport == 'host_staged')
+    order, terminal = _order(windows, boundaries, bool(hcg) and target.transport == 'host_staged', policy, report)
     terminal = _transfer_edges(order, terminal, hcg)
-    order = _prefetch(order, initialized or {})
+    order = _prefetch(order, initialized or {}, policy.get('prefetch_distance'), report)
+    if policy:
+        validate_order(order, terminal, ranks, initialized or {})
 
     # A batch can consume a single-use FIFO edge, never an exported signal
     # or a new wait. Assign immutable site numbers only in this final order.
@@ -359,12 +392,24 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
                 if (prev.kind == 'dispatch' and task.rank == prev.rank and task.waits == (prev,)
                         and uses[prev] == 1 and prev.args[1] < _hds.MAX_ASYNC_RANGE
                         and batch_bytes + size <= _hds.MAX_BYTES):
-                    first = prev.args[0]
-                    size += batch_bytes
-                    task.waits = prev.waits
-                    task.slots.update(prev.slots)
-                    batches.pop()
+                    if prev.args[1] < policy.get('batch_limit', _hds.MAX_ASYNC_RANGE):
+                        first = prev.args[0]
+                        size += batch_bytes
+                        task.waits = prev.waits
+                        task.slots.update(prev.slots)
+                        batches.pop()
+                    elif report is not None:
+                        report['split_batches'] += 1
+                        if len(report['changes']) < 12:
+                            report['changes'].append(dict(rank=task.rank, new_dispatch=first,
+                                                         waits_for=prev.args[0], kernel=task.args[0].name))
             batch_bytes = size
             task.kind, task.args = 'dispatch', (first, len(sites)-first)
         batches.append(task)
+    if report is not None:
+        record_schedule(batches, terminal, sites, report, dump_dir)
+        effects = {'prefetch_distance': 'moved_loads', 'batch_limit': 'split_batches',
+                   'collective_lookahead': 'changed_forks', 'pair_gathers': 'regrouped_sources'}
+        report['inactive'] = {k: 'no eligible change to this plan' for k, count in effects.items()
+                              if k in policy and not report.get(count)}
     return batches, terminal, sites, sizes

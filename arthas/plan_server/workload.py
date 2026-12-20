@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 import json
 from math import isqrt
 from pathlib import Path
+import re
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ BENCHMARKS = {
     "bsgs_conv_block": ({"shape": ("small", "full"), "degree": (3, 7)}, {"shape": "full", "degree": 7}),
     "resnet20_stage": ({"blocks": (1, 2), "degree": (3, 7), "small": (False, True)},
                        {"blocks": 2, "degree": 3, "small": False}),
+    "resnet20_native": ({}, {}),
     # plan_server's own: rescale(x*w1) -> arthas.double@1 (external kernel slot) -> rescale(*w2)
     "custom_double": ({"small": (False, True)}, {"small": False}),
 }
@@ -67,6 +69,8 @@ class Workload:
 
 
 def _variant(benchmark: str, given: dict | None) -> dict:
+    if given is not None and not isinstance(given, dict):
+        raise WorkloadError("variant must be an object")
     if benchmark not in BENCHMARKS:
         raise WorkloadError(f"unknown benchmark {benchmark!r}; available: {list(BENCHMARKS)}")
     allowed, defaults = BENCHMARKS[benchmark]
@@ -97,11 +101,18 @@ def _fixture(benchmark: str, variant: dict):
     return "b2", stage, slots, stage.layout.pack(x), stage.layout.pack(stage.direct(x))
 
 
-def prepare(workspace: Path, benchmark: str, variant: dict | None = None, *, catalog: str = "single",
-            seed: int = 0, workers: int | None = None) -> Workload:
+def prepare(workspace: Path, benchmark: str, variant: dict | None = None, *, catalog: str | None = None,
+            seed: int | None = None, workers: int | None = None):
+    variant = _variant(benchmark, variant)  # checked before any native import
+    if benchmark == "resnet20_native":
+        from .resnet20_native import prepare_native
+        if catalog not in (None, "rational") or seed not in (None, 17, 23):
+            raise WorkloadError("resnet20_native requires the rational Q43/P11 catalog and seed 17 or 23")
+        return prepare_native(workspace, 17 if seed is None else seed, workers or 3)
+    catalog = "single" if catalog is None else catalog
+    seed = 0 if seed is None else seed
     if catalog not in FORMATS:
         raise WorkloadError(f"catalog must be one of {list(FORMATS)}")
-    variant = _variant(benchmark, variant)  # checked before any native import
 
     import numpy as np
     from benchmarks._ckks_client import CkksClient, context_spec_dict
@@ -188,8 +199,14 @@ def _context(ctx) -> dict:
     return context_record(ctx)
 
 
-def load(workspace: Path, ident: str) -> Workload:
+def load(workspace: Path, ident: str):
+    if not isinstance(ident, str) or not re.fullmatch("[0-9a-f]{20}", ident):
+        raise WorkloadError(f"unknown workload {ident!r}; call prepare_workload first")
     record = workspace / "workloads" / ident / "workload.json"
     if not record.is_file():
         raise WorkloadError(f"unknown workload {ident!r}; call prepare_workload first")
-    return Workload(**json.loads(record.read_text(encoding="utf-8")))
+    data = json.loads(record.read_text(encoding="utf-8"))
+    if data.get("benchmark") == "resnet20_native":
+        from .resnet20_native import NativeWorkload
+        return NativeWorkload.load(workspace, ident, data)
+    return Workload(**data)

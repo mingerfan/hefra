@@ -71,7 +71,7 @@ JSON 结果，成功退出码 0、被拒绝 1；hefra 调用的 nvcc 等工具�
   - 一个 target TOML 的路径。
   - 派生写法 `{"base", "gpus", "transport", "domain"}`：从整机 target 里挑出 GPU（按 rank 顺序），加一个集合通信域。
     卡数和通信方式就用这个表达。派生出的 TOML 写到工作目录，按内容寻址。
-- `options` 只认这些键，字段名与 `compile_stage2` 参数一致，`null` 表示用 hefra 默认值：
+- 决策 `/0` 和 `/1` 的 `options` 支持以下字段。可空选项的 `null` 表示使用默认值。
   `residue_format`、`encode_route`（同 `--encode-route` 的七个值和别名）、`num_slots`、`slot_bytes`、
   `async_queues`、`pack_slabs`、`fuse_pointwise_nvptx`、`backend`、`device`。
 - `kernel_bindings`、`kernel_overrides`、`stage2_passes` 见下一节（P3，schema /1）。
@@ -89,9 +89,74 @@ JSON 结果，成功退出码 0、被拒绝 1；hefra 调用的 nvcc 等工具�
 | `describe_target` | `target`（三种写法），可选 `profile` | hefra 校验后的设备、链路、通信域；有 profile 时给出每 MiB 的拷贝和集合通信估计 | 不需要 |
 | `validate` | `decision` | 决策摘要，或被拒绝的原因。第一版用完整编译到临时目录代替 dry-run | 需要，且 Stage 2 只能在 Linux |
 | `compile` | `decision`，可选 `out`、`force` | `.hefra`、参数库、`inspect.json` 和摘要（rank、传输方式、调度点数、集合通信组数）；按决策摘要和 hefra 版本缓存 | 同上；CUDA 还要 nvcc |
-| `prepare_workload` | `benchmark`（`bsgs_conv_block`、`resnet20_stage`），可选 `variant`、`catalog`、`seed` | 按 `benchmarks/<name>/run.py` 的方式生成测试数据和参考输出，编 Stage 1，用公开种子生成测试密钥；返回 workload id、`.s1` 路径和决策要引用的 `evk_content_ids` 路径 | 需要 |
+| `prepare_workload` | `benchmark`（`bsgs_conv_block`、`resnet20_stage`、`resnet20_native`、`custom_double`），可选 `variant`、`catalog`、`seed` | 生成测试数据、参考输出、Stage 1 和测试密钥，返回 workload id、`.s1` 路径和决策要引用的 `evk_content_ids` 路径 | 需要 |
 | `measure` | `decision`、`workload`，可选 `devices`、`repeats`、`warmup`、`tolerance`、`runtime_lib` | 编译（走缓存）、加密、在指定物理卡（默认是决策里的 `gpus`，按 nvidia-smi 编号；批量放置时是全部副本）上运行、解密并比对；返回每次调用的耗时、中位数、误差、是否通过、显存、传输字节和吞吐 | 需要，且要独立的 CUDA 运行库（`HEFRA_RUNTIME_LIB`） |
 | `estimate` | `decision`（要带 profile） | 用 hefra 的代价表给 NTT 和基转换定价，并列出定不了价的算子。很粗：不含通信、拷贝和主机时间 | 需要 |
+
+<a id="native-p1"></a>
+
+## B4.7.3 原生 ResNet-20 单卡基线
+
+使用 [整网复现环境](../../benchmarks/resnet20_native/README.md)，为两套密钥及独立对照预留充足的节点本地空间。
+启动前加载 CUDA、编译器和 HEFRA 的 Python 环境，设置 `HEFRA_RUNTIME_LIB`。可用
+`bash arthas/plan_server/serve_native.sh` 启动标准服务。它为每次运行在 `ARTHAS_NATIVE_WORK_ROOT`
+（默认检出目录同级的 `work/`）下创建独立的 `ARTHAS_PLAN_WORKSPACE` 和 `TMPDIR`。
+`HEFRA_PYTHON` 默认使用检出目录的 `.venv/bin/python`。无 Git 的部署包需设置 `HEFRA_COMMIT` 为完整提交号。
+
+1. 用 `describe_target` 传入 `{"target":"hefra:targets/1x_a800_pcie.toml","benchmark":"resnet20_native"}`。
+   该预检加载原生扩展和 CUDA Runtime，核对唯一可见的 SM80 A800 PCIe 与驱动 UUID。逻辑设备为 `gpu0`。
+   环境和工作负载中的 `cpu_golden=false` 表示本流程仅执行 GPU 推理，保留独立明文参考。
+2. 每次 `prepare_workload` 指定 `benchmark="resnet20_native"` 和 `seed=17`（默认）或 `23`。
+   只接受空变体和 `rational` 目录。两套密钥共用审计后的 Q25→Q2 整网。返回的 `stage1_root_digest`
+   使用 HEFRA 的控制文件和原始数据引用，`s1_sha256` 使用 MCP 的 manifest 与字节码摘要。
+3. 在决策顶层加 `workload`，填返回的 ID，固定 `s1.path`、`s1.sha256`、`evk_content_ids` 和上面的目标。
+   可以传 `hefra_commit`。直接调用 `compile`，无需先 `validate`。服务端固定 u32、coeff、异步队列、
+   slab 打包、全驻留及 12 GiB 参数槽预算，在绑定后的编译和执行中启用研究模式。工作负载、
+   实际选项和版本都进入摘要。复用时重验包、参数清单、明文参数和求值密钥的文件内容。
+4. `measure` 传相同决策和 `workload`。每张图独立打开 Session，记录首调和三次稳态。可设
+   `primary_only=true` 只执行 17/0，或 `compare_direct=true` 用上游 CUDA 入口独立重编并同机复测。
+   验证进程仅接收执行包，客户端解密时核对首十槽复误差及尾槽最大模均小于 `1e-3`。同机对照时
+   逐字核对两条 GPU 路径每张图的 262,144 个 u32。检查结果以 `passed` 为准，编译器 `numerical_status` 保留 `Unknown`。
+
+<a id="native-p23"></a>
+
+## B4.7.3 配置搜索与调度对照
+
+`arthas-hefra-decision/2` 允许 `parameter_residency` 取 `resident`、`auto`、`streaming`，
+`parameter_budget_bytes` 指定每卡参数槽的字节预算。`param_copy_queue` 接受单卡异步执行的队列 0、1、2。
+`arthas-hefra-decision/3` 额外接受 [`schedule_policy`](../../docs/planner-hooks.md#schedule-policy)。
+省略策略字段即可重建对照。原生工作负载默认沿用 P1 参数，固定 u32、CUDA 后端和研究模式，
+预算为正且不超过 80 GiB，禁止代码插槽、手写 placement 和批次复制。
+
+1. `describe_target` 传 `benchmark="resnet20_native"` 与整机路径
+   `hefra:arthas/plan_server/machines/scnet_gpu9_8x_a800_pcie.toml`。服务记录可见设备的实际 UUID、
+   物理编号、双向 CUDA peer 能力、拓扑和每次测量前的时钟、温度及功耗。仅描述 TOML 时省略 `benchmark`。
+2. 沿用 P1 的 `prepare_workload`，将返回的 ID、Stage 1 身份和 EVK 路径填入决策。
+   下列片段以单卡部分驻留预取对照为例。双卡按 rank 顺序提供两个可见的物理 GPU 编号，
+   加 `target.transport` 为 `p2p` 或 `host_staged`。单卡不传该项。
+
+```json
+{
+  "schema": "arthas-hefra-decision/3",
+  "target": {"base":"hefra:arthas/plan_server/machines/scnet_gpu9_8x_a800_pcie.toml","gpus":["gpu0"]},
+  "options": {
+    "parameter_residency":"auto",
+    "parameter_budget_bytes":8589934592,
+    "schedule_policy":{"version":1,"scope":"inference","prefetch_distance":0}
+  }
+}
+```
+
+3. `compile` 返回 `stage2_report.cuda_plan` 和异步路径的 `schedule`。原生 `/3` 对照和候选均将四份 IR、
+   `tasks.jsonl` 留在编译包同级的 `schedule/`，报告包含路径、长度和 SHA-256。策略和版本进入编译缓存键。
+4. 先测并验证单卡对照。双卡计划的 `measure.reference_digest` 必须引用同一工作负载、相同样本覆盖的单卡结果。
+   调度候选引用同一组有序 UUID、相同选项和参数的默认调度结果。服务重新核验文件摘要，在客户端解密前逐字比较
+   完整输出，失败时记录首个差异位置。`primary_only=true, screen=true` 在同一会话自适应采集两或三次稳态。
+   正式复测关闭二者，每套密钥采集九次稳态。保留 `warmup=1, repeats=3, tolerance=0.001`。
+5. `primary_only=true, trace=true` 单独跟踪第二次调用，不允许同时开启 `screen`。检查 `trace.status` 和
+   `passed` 两个字段。单卡轨迹按物理 dispatch 归因，双卡轨迹列出每个 rank 的忙时和未归因时间。
+   推理期间参数加载量与通信量分别来自 VM、HCG 和 Runtime 计数器的交叉核对。显存为每卡静态预留及运行时总量，
+   不包含驱动上下文开销。
 
 ## 代码插槽（P3）与 hefra 新挂接点（P4）
 
@@ -152,7 +217,7 @@ CUDA 12.2 的 ptxas 写出的 cubin 过不了 hefra 的审计，要用 hefra 的
 
 ## 在 Slurm 集群的 GPU 节点上作为远端服务
 
-Arthas 的 `--remote` 先 ssh 到集群登录节点，再用 `srun` 独占申请一个 GPU 作业步，运行集群上的启动脚本。
+Arthas 的 `--remote` 先 ssh 到集群登录节点，再用 `srun` 申请 GPU 作业步，运行集群上的启动脚本。
 这个脚本同步源码、设好环境（gcc 12.2、CUDA 12.2、`HEFRA_PTXAS`、`HEFRA_RUNTIME_LIB`），然后
 `exec python -m arthas.plan_server serve`。stdout 只走 MCP，其余输出都进 stderr。服务端的
-`measure` 每次计时都是一个新的运行时会话：打开、调用一次、关闭；只统计调用本身的耗时。
+通用 `measure` 每次计时新建运行时会话，只统计调用本身的耗时。原生整网按上面的协议复用会话。

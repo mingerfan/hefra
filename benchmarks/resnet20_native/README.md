@@ -2,6 +2,16 @@
 
 ## B4.7.3 — 单次 Invoke 整网
 
+### Arthas 调度实验
+
+[原生 MCP 工作流](../../arthas/plan_server/README.md#native-p23)复用整网和客户端，
+可用同一密文比较单卡与双卡循环分片。导出清单记录实际 rank、传输方式和初始化及稳态的计划加载量。
+`verify_gpu.py --uuids` 按传入顺序绑定物理设备，逐次检查运行计数器和输出。
+`--adaptive` 只用于单图筛选，`--trace` 只用于单图诊断，两者互斥。
+原来的单卡全驻留清单沿用零稳态加载检查。下文独立复现步骤继续适用。
+
+### 独立复现
+
 [整网实测](b473-full-results.md) · [机器可读记录](b473-full-results.json)。`full.py` 把同一套 BSGS map 串成一个 Q25→Q2 函数；独立 CHW 参考不用槽布局。固定权重 seed 20，图像 seed 0/1/2，主秘密 seed 17/23。下列各步在仓库根运行，`HEFRA_NVCC`、`HEFRA_PTXAS` 与下文相同。建议预留 48 GiB 临时盘；若空间紧张，每套密钥验收后可先删除部署包、EVK 和 CPU/CUDA 参数目录，保留小型 JSON、模型 bundle 及输出密文供汇总。部署端不需要秘密，返回的仅是最终密文和性能记录。
 
 ```bash

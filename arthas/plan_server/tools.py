@@ -22,7 +22,7 @@ from typing import Callable
 
 from . import __version__
 from .artifact import census_ir, describe_controls
-from .decision import (DecisionError, GPU_ONLY_ROUTES, HEFRA_ROOT, ROUTE_ALIASES, canonical_json, file_sha256,
+from .decision import (DecisionError, GPU_ONLY_ROUTES, HEFRA_ROOT, ROUTE_ALIASES, SCHEDULE_SCHEMA, canonical_json, file_sha256,
                        load_decision, resolve_path, target_spec_problems, text_sha256)
 from .codetools import CODE_TOOLS
 from .targets import TargetError, materialize
@@ -69,6 +69,8 @@ def classify(exc: BaseException) -> str:
 
 
 def hefra_revision() -> dict:
+    if not (HEFRA_ROOT / ".git").exists() and os.environ.get("HEFRA_COMMIT"):
+        return {"commit": os.environ["HEFRA_COMMIT"], "dirty_files": None}
     def git(*args):  # cwd= rather than `git -C`: CentOS 7 ships git 1.8.3
         return subprocess.run(["git", *args], cwd=HEFRA_ROOT, capture_output=True, text=True, check=True).stdout
     try:
@@ -110,7 +112,13 @@ class PlanServer:
                                           f"missing {missing}" if missing else ""]))
             return _envelope(name, errors=[ToolError("arguments", msg)])
         try:
-            return _envelope(name, result=tool.handler(self, args))
+            started = time.monotonic()
+            result = tool.handler(self, args)
+            envelope = _envelope(name, result=result)
+            if (args.get("benchmark") == "resnet20_native" or "stage1_root_digest" in result.get("identity", {})
+                    or "environment" in result and "compile_cached" in result):
+                envelope["server_seconds"] = time.monotonic() - started
+            return envelope
         except DecisionError as exc:
             return _envelope(name, errors=[ToolError("decision", i["message"], "DecisionError", i["field"])
                                            for i in exc.issues])
@@ -138,6 +146,13 @@ class PlanServer:
     def prepared(self, source):
         """Decision, materialized target and the compile identity."""
         decision = self.decision(source)
+        native = None
+        if "workload" in decision.raw:
+            from .resnet20_native import bind
+            native = _load_workload(self, decision.raw["workload"])
+            decision = bind(decision, native)
+        elif decision.s1.is_relative_to(self.workspace / "resnet20_native"):
+            raise ToolError("decision", "resnet20_native requires its prepared workload id", field="workload")
         try:
             target_path, target_text = materialize(decision.target, self.workspace)
         except TargetError as exc:
@@ -148,6 +163,11 @@ class PlanServer:
             files[role] = None if path is None else file_sha256(path)
         identity = {"s1": decision.s1_sha256, "files": files, "collective_domain": decision.collective_domain,
                     "options": decision.options}
+        if native:
+            identity.update(workload=native.id, stage1_root_digest=native.stage1_root_digest,
+                            allow_research=True, hefra=native.hefra)
+            if decision.raw["schema"] == SCHEDULE_SCHEMA:
+                identity["schedule_schema"] = SCHEDULE_SCHEMA
         slots = self.slot_identity(decision)
         if slots:
             identity["slots"] = slots
@@ -174,8 +194,11 @@ class PlanServer:
                 out[role] = refs
         return out
 
-    def compile_into(self, decision, target_path, out: Path, report: dict | None = None) -> Path:
+    def compile_into(self, decision, target_path, out: Path, report: dict | None = None, *, native_child=False) -> Path:
         from .codetools import cpp_pass_workspaces, run_child_compile, slot_arguments
+        if decision.native_workload and not native_child:
+            from .resnet20_native import compile_native
+            return compile_native(self, decision, out, report)
         if cpp_pass_workspaces(decision) and os.environ.get("ARTHAS_PLAN_CHILD") != "1":
             # C++ slot passes live in another native profile: compile in a child built with --extra-ext.
             return run_child_compile(self, decision, target_path, out, report)
@@ -194,6 +217,10 @@ class PlanServer:
         except Exception as exc:
             raise ToolError("environment", f"hefra Stage 2 is unavailable here: {exc}", type(exc).__name__) from exc
         extra = slot_arguments(self, decision, query)
+        if decision.native_workload:
+            extra["cache_dir"] = decision.s1.parent / "cubins"
+            if decision.raw["schema"] == SCHEDULE_SCHEMA:
+                extra["ir_dump_dir"] = out / "schedule"
         if report is None:
             report = {}
         out.mkdir(parents=True, exist_ok=True)
@@ -273,6 +300,10 @@ def _describe_artifact(server: PlanServer, args: dict) -> dict:
 
 def _describe_target(server: PlanServer, args: dict) -> dict:
     spec = args["target"]
+    if "benchmark" in args:
+        from .resnet20_native import NAME, TARGET, MACHINE
+        if args["benchmark"] != NAME or not isinstance(spec, str) or resolve_path(spec, HEFRA_ROOT) not in (TARGET, MACHINE):
+            raise ToolError("target", "native preflight requires the P1 target or the SCNet GPU9 machine")
     if spec == "cpu":
         return {"target": "cpu", "note": "hefra's default single-CPU query; profile and placement do not apply"}
     if isinstance(spec, dict):
@@ -299,6 +330,9 @@ def _describe_target(server: PlanServer, args: dict) -> dict:
     normalized = query.normalized
     out = {"path": str(path), "sha256": text_sha256(text), "fingerprint": query.fingerprint,
            "target": normalized["target"]}
+    if "benchmark" in args:
+        from .resnet20_native import preflight
+        out["environment"] = preflight(server.workspace, search=True) if spec == MACHINE else preflight(server.workspace)
     if profile is not None:
         mib = 1 << 20
         gpus = [d.id for d in query.devices() if d.backend == "cuda"]
@@ -323,15 +357,22 @@ def _validate(server: PlanServer, args: dict) -> dict:
     return {"digest": digest, "seconds": round(time.monotonic() - started, 3), "hefra": hefra_revision()}
 
 
-def _compile(server: PlanServer, args: dict) -> dict:
-    decision, target_path, digest, identity = server.prepared(args["decision"])
-    revision = hefra_revision()
+def _compile(server: PlanServer, args: dict, *, prepared=None) -> dict:
+    decision, target_path, digest, identity = prepared or server.prepared(args["decision"])
+    revision = identity.get("hefra") or hefra_revision()
+    if decision.native_workload:
+        from .resnet20_native import parameter_digest
+        seed_root = decision.evk_content_ids.parent
     key = text_sha256(canonical_json({"decision": digest, "hefra": revision}))[:20]
     out = resolve_path(args["out"], Path.cwd()) if args.get("out") else server.workspace / "bundles" / key
     record_path = out / "compile.json"
     if not args.get("force") and record_path.is_file() and (out / "model.hefra").is_file():
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        if record.get("model_sha256") == file_sha256(out / "model.hefra") and record.get("decision_digest") == digest:
+        if (record.get("model_sha256") == file_sha256(out / "model.hefra") and record.get("decision_digest") == digest
+                and record.get("hefra") == revision and record.get("identity") == identity
+                and record.get("model") == str(out / "model.hefra") and record.get("params") == str(out / "params")):
+            if decision.native_workload and record.get("params_sha256") != parameter_digest(out / "params", seed_root):
+                raise ToolError("artifact", "cached parameter manifest changed", field="params")
             return dict(record, cached=True)
     started = time.monotonic()
     stage2_report = {}
@@ -352,6 +393,8 @@ def _compile(server: PlanServer, args: dict) -> dict:
         "research": decision.research or bool(_s1_imports(decision.s1)),
         "stage2_report": stage2_report,
     }
+    if decision.native_workload:
+        record.update(params_sha256=parameter_digest(out / "params", seed_root), workload=decision.native_workload)
     record_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return dict(record, cached=False)
 
@@ -427,10 +470,10 @@ def _int_arg(args, key, default, low, high):
 
 def _prepare_workload(server: PlanServer, args: dict) -> dict:
     from .workload import WorkloadError, prepare
-    seed = _int_arg(args, "seed", 0, 0, 2**31)
+    seed = _int_arg(args, "seed", 17 if args["benchmark"] == "resnet20_native" else 0, 0, 2**31)
     try:
         workload = prepare(server.workspace, args["benchmark"], args.get("variant"),
-                           catalog=args.get("catalog", "single"), seed=seed)
+                           catalog=args.get("catalog"), seed=seed)
     except WorkloadError as exc:
         raise ToolError("arguments", str(exc), "WorkloadError") from exc
     except ToolError:
@@ -570,6 +613,8 @@ def _load_workload(server, ident):
         return load(server.workspace, ident)
     except WorkloadError as exc:
         raise ToolError("arguments", str(exc), "WorkloadError", "workload") from exc
+    except (OSError, KeyError, ValueError) as exc:
+        raise ToolError("artifact", f"unreadable workload: {exc}", field="workload") from exc
 
 
 def _check_workload(decision, workload):
@@ -596,6 +641,11 @@ def _measure(server: PlanServer, args: dict) -> dict:
     """Compile (cached), encrypt the fixture, run on the chosen GPUs, decrypt and compare."""
     import numpy as np
     workload = _load_workload(server, args["workload"])
+    if workload.benchmark == "resnet20_native":
+        from .resnet20_native import measure_native
+        return measure_native(server, workload, args)
+    if {"primary_only", "compare_direct", "screen", "reference_digest", "trace"} & args.keys():
+        raise ToolError("arguments", "native measurement controls require resnet20_native")
     repeats = _int_arg(args, "repeats", 5, 1, 100)
     warmup = _int_arg(args, "warmup", 1, 0, 10)
     tolerance = args.get("tolerance", 1e-7)
@@ -691,7 +741,9 @@ TOOLS = (
          "Validate a target with hefra and return its devices, links and collective domains. A derivation "
          "object picks GPUs and a transport from a full-machine target (card count + communication). With a "
          "profile, also return move and collective estimates per MiB.",
-         {"type": "object", "properties": {"target": _TARGET, "profile": {"type": ["string", "null"]}},
+         {"type": "object", "properties": {"target": _TARGET, "profile": {"type": ["string", "null"]},
+                                          "benchmark": {"enum": ["resnet20_native"],
+                                                        "description": "Check B4.7.3 native build and CUDA allocation"}},
           "required": ["target"], "additionalProperties": False},
          _describe_target),
     Tool("validate",
@@ -714,17 +766,17 @@ TOOLS = (
           "additionalProperties": False},
          _estimate),
     Tool("prepare_workload",
-         "Build one of hefra's benchmark fixtures (bsgs_conv_block, resnet20_stage), or plan_server's "
+         "Build one of hefra's benchmark fixtures (bsgs_conv_block, resnet20_stage, resnet20_native), or plan_server's "
          "custom_double (which imports the external kernel arthas.double@1), with its Stage 1 artifact and "
          "deterministic test keys. Returns the workload id, the .s1 path and the evk_content_ids path that a "
          "decision for it must reference. Cached by benchmark, variant, catalog and seed.",
          {"type": "object",
           "properties": {"benchmark": {"type": "string",
-                                       "enum": ["bsgs_conv_block", "resnet20_stage", "custom_double"]},
+                                       "enum": ["bsgs_conv_block", "resnet20_stage", "resnet20_native", "custom_double"]},
                          "variant": {"type": "object", "description": "bsgs_conv_block: shape small|full, degree 3|7; "
                                      "resnet20_stage: blocks 1|2, degree 3|7, small true|false; "
-                                     "custom_double: small true|false"},
-                         "catalog": {"type": "string", "enum": ["single", "dual"]},
+                                     "resnet20_native: fixed {}, rational catalog, seed 17 or 23; custom_double: small true|false"},
+                         "catalog": {"type": "string", "enum": ["single", "dual", "rational"]},
                          "seed": {"type": "integer"}},
           "required": ["benchmark"], "additionalProperties": False},
          _prepare_workload),
@@ -736,6 +788,11 @@ TOOLS = (
           "properties": {"decision": _DECISION, "workload": {"type": "string"},
                          "devices": {"type": ["array", "null"], "items": {"type": "string"}},
                          "repeats": {"type": "integer"}, "warmup": {"type": "integer"},
+                         "primary_only": {"type": "boolean", "description": "Native diagnostic: seed 17, image 0"},
+                         "compare_direct": {"type": "boolean", "description": "Also run the independent native CUDA entry"},
+                         "screen": {"type": "boolean", "description": "Adaptive 2 or 3 steady calls on the primary input"},
+                         "reference_digest": {"type": "string", "description": "Compare all words to a verified native decision"},
+                         "trace": {"type": "boolean", "description": "Separate diagnostic Invoke with CUPTI tracing"},
                          "tolerance": {"type": "number"}, "runtime_lib": {"type": "string"}},
           "required": ["decision", "workload"], "additionalProperties": False},
          _measure),
