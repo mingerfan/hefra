@@ -352,23 +352,41 @@ def _stage_constant(staged, encoder, ctx, q, scale, z):
 
 
 def bind_constants(args, literals, ctx, staged):
-    """Stream ordinary portable u64 NTT assets; never memoize the QP proof path."""
-    from ._native_wide_encoding import WideEncoder
+    """Resolve the entire ordinary batch before mutating any MLIR use."""
+    from .._native.offline import offline_backend
+    from ._native_offline import stage_templates, template_task
     require(staged is not None, 'S2C-first requires the Stage 1 staging store')
+    pairs = list(zip(args, literals, strict=True))
+    if offline_backend() == 'python' or any(type(z) not in (bytes, float, complex) for _, z in pairs):
+        # Do not silently narrow arbitrary exact numeric objects to binary64.
+        handles = list(_python_constants(pairs, ctx, staged))
+    else:
+        tasks = []
+        for arg, z in pairs:
+            t = info(arg.type)
+            tasks.append(template_task(ctx, tuple(t['basis']), t['scale'], z))
+        handles = stage_templates(ctx, staged, tasks, recipe='s2c-first/pre-rotated-or-monomial@1')
+    for (arg, _), (h, size) in zip(pairs, handles, strict=True):
+        attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(size))
+        v = ir.Operation.create('rns.pt_ref', results=[arg.type], attributes=attrs).result
+        arg.replace_all_uses_with(v)
+
+
+def _python_constants(pairs, ctx, staged):
+    from ._native_offline import verify_blob
+    from ._native_wide_encoding import WideEncoder
     scope = active_scope()
     refs = scope.pt_refs.setdefault(staged, {}) if scope is not None else None
     with WideEncoder(ctx) as encoder:
-        for arg, z in zip(args, literals, strict=True):
+        for arg, z in pairs:
             t = info(arg.type)
             q, scale = tuple(t['basis']), t['scale']
             key = _template_key(ctx.context_id, q, scale, 8, z) if refs is not None else None
             if key is not None and key in refs:
                 h, size = refs[key]
-                staged.validate(h, size)
+                verify_blob(staged, h, size)
             else:
                 h, size = _stage_constant(staged, encoder, ctx, q, scale, z)
                 if key is not None:
                     refs[key] = h, size
-            attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(size))
-            v = ir.Operation.create('rns.pt_ref', results=[arg.type], attributes=attrs).result
-            arg.replace_all_uses_with(v)
+            yield h, size

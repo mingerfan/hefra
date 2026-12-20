@@ -1,11 +1,12 @@
 """Offline full-slot bootstrap PTs, using the installed CPU RNS runtime."""
 from collections import OrderedDict
 import ctypes as ct
-from itertools import islice
+from itertools import groupby, islice
 from math import prod
 from numbers import Complex
 from operator import index
 from threading import Lock
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -131,7 +132,7 @@ class WideEncoder:
         require(self._p and prod(q) >= 1 << 64, 'insufficient QP plaintext capacity')
         return self._encode(q + self._p, scale, values, joint=True)
 
-    def _encode(self, primes, scale, values, *, joint=False):
+    def _encode(self, primes, scale, values, *, joint=False, coefficients=False, replay=False):
         scale = positive(float(scale) if isinstance(scale, (np.integer, np.floating)) else scale)
         re, im = _components(values, self._n//2)
         # ONLINE_ENCODE certifies nearest-even rounding of the exact binary64
@@ -140,7 +141,7 @@ class WideEncoder:
         # products. Only request the signed coefficients if i64 alone does
         # not already imply the Stage 1 centered-capacity check.
         modulus = prod(primes)
-        coeff = np.empty(self._n, dtype=np.int64) if joint or modulus < 1 << 64 else None
+        coeff = np.empty(self._n, dtype=np.int64) if coefficients or joint or replay or modulus < 1 << 64 else None
         out = np.empty((len(primes), self._n), dtype=np.uint64)
         call = _Call(abi=1, size=ct.sizeof(_Call), op=_ONLINE_ENCODE, scale=scale,
                      a=re.ctypes.data, b=im.ctypes.data, out=out.ctypes.data,
@@ -152,6 +153,8 @@ class WideEncoder:
         if rc == _UNSUPPORTED:
             raise Stage1Error('cannot certify CKKS rounding to signed i64')
         require(not rc, f'CPU ONLINE_ENCODE failed ({rc}); expected representable signed i64 coefficients')
+        if coefficients:
+            return coeff.tobytes()
         if coeff is not None:
             # Widen to Python int before negation (abs(INT64_MIN) overflows).
             require(2*max(int(coeff.max()), -int(coeff.min())) < modulus,
@@ -160,6 +163,7 @@ class WideEncoder:
             # Each approved five-butterfly layer has gain at most one.
             # A factor two covers binary64 twiddle and rounding error.
             require(max(int(coeff.max()), -int(coeff.min())) <= 2*scale, 'QP PT coefficient bound')
+        if joint or replay:
             replay = np.empty_like(out)
             call = _Call(abi=1, size=ct.sizeof(_Call), op=_COEFF_TO_NTT,
                          a=coeff.ctypes.data, out=replay.ctypes.data)
@@ -167,3 +171,35 @@ class WideEncoder:
                 rc = self._run(self._plan(primes), ct.byref(call))
             require(not rc and np.array_equal(out, replay), 'not a single bounded QP PT')
         return out.tobytes()
+
+
+def reference_encodings(tasks, read):
+    """Serial oracle for shadow mode; never used by native workers."""
+    from ._native_s2c_first import _constant
+    for (n, q, p), group in groupby(tasks, key=lambda t: (t.n, t.q, t.p)):
+        # The caller authorized these ordered bases; reuse the original
+        # public Q and joint QP paths at the single selected level.
+        with WideEncoder(SimpleNamespace(N=n, basis_at_level=(q,), ordered_P=p)) as encoder:
+            for t in group:
+                raw = read(t.data)
+                primes = t.q + t.p
+                if t.kind == 'scalar':
+                    z = complex(np.frombuffer(raw, dtype='<c16')[0])
+                    require(np.isfinite(z), 'expected finite CKKS slots')
+                    data = _constant(primes, n, t.scale, z)
+                elif t.kind == 'coeff':
+                    slots = np.frombuffer(raw.ljust(n*4, b'\0'), dtype='<f8')
+                    yield encoder._encode(primes, t.scale, slots, coefficients=True)
+                    continue
+                else:
+                    slots = np.frombuffer(raw, dtype='<c16' if t.complex_slots else '<f8')
+                    if p:
+                        data = encoder._encode_qp(t.scale, slots, 0)
+                    elif t.replay:
+                        data = encoder._encode(q, t.scale, slots, replay=True)
+                    else:
+                        data = encoder.encode(q, t.scale, slots)
+                rows = np.frombuffer(data, dtype='<u8').reshape(len(primes), n)
+                require(all(int(row.max()) < q for row, q in zip(rows, primes, strict=True)),
+                        'noncanonical NTT residue')
+                yield data if t.word_bytes == 8 else rows.astype('<u4').tobytes()

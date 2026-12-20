@@ -161,22 +161,31 @@ def checked_layers(ctx, regions):
 
 def bind_qp(ctx, spec, literals, staged):
     """The extension never receives a path, store, payload or a writable ref."""
-    import numpy as np
-    from ._native_wide_encoding import WideEncoder
+    from .._native.offline import offline_backend
+    from ._native_offline import stage_templates, template_task
     source, target = spec.roots
     require(staged is not None and len(literals) == spec.count and
             all(type(z) is bytes and len(z) == ctx.N*8 for z in literals) and
             digest([sha256(z).hexdigest() for z in literals]) == source, 'C2S PT literal provenance')
     ty = spec.pt_type(ctx)
-    refs, hashes = [], []
-    with WideEncoder(ctx) as encoder:
-        for i, z in enumerate(literals):
-            data = encoder._encode_qp(spec.scales[1], np.frombuffer(z, dtype='<c16'), spec.level)
-            h = staged.put(BytesIO(data))
-            hashes.append(h)
-            fields = dict(pt_id=attr(spec.pt_id(i, h)), sha256=attr(h), byte_len=attr(len(data)))
-            refs.append(ir.Operation.create('rns.pt_ref', results=[ty], attributes=fields).result)
-    require(digest(hashes) == target, 'noncanonical C2S QP PT derivation')
+    if offline_backend() == 'python':
+        import numpy as np
+        from ._native_wide_encoding import WideEncoder
+        handles = []
+        with WideEncoder(ctx) as encoder:
+            for z in literals:
+                data = encoder._encode_qp(spec.scales[1], np.frombuffer(z, dtype='<c16'), spec.level)
+                handles.append((staged.put(BytesIO(data)), len(data)))
+        require(digest([h for h, _ in handles]) == target, 'noncanonical C2S QP PT derivation')
+    else:
+        q = ctx.basis_at_level[spec.level]
+        tasks = [template_task(ctx, q, spec.scales[1], z, joint=True) for z in literals]
+        handles = stage_templates(ctx, staged, tasks, recipe=(POLICY, spec.region_id, spec.stride, spec.roots),
+                                  expected=target)
+    refs = []
+    for i, (h, size) in enumerate(handles):
+        fields = dict(pt_id=attr(spec.pt_id(i, h)), sha256=attr(h), byte_len=attr(size))
+        refs.append(ir.Operation.create('rns.pt_ref', results=[ty], attributes=fields).result)
     return refs
 
 

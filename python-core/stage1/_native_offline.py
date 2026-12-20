@@ -1,0 +1,179 @@
+"""Stage 1 authority, private spool and trusted-local derived PT index.
+
+Nothing in the derived index is serialized in the artifact. Only the ordinary
+ContentStore blob (named by actual content SHA-256) can be linked into .s1.
+"""
+from contextlib import ExitStack, contextmanager
+import fcntl
+from hashlib import file_digest, sha256
+from io import BytesIO
+import os
+import stat
+import struct
+import tempfile
+
+from .._native import offline
+from .._native.compile_limits import read_compile_limits
+from .._native.compiler_abi import CompilerNativeError, CompilerStatus
+from .._native.inspect_cache import active_scope
+from ..cache import canonical_json
+from ._native_data import Stage1Error, positive, require, scale_bits
+from .nonlinear import digest
+
+
+def template_task(ctx, q, scale, value, *, joint=False):
+    require(q in ctx.basis_at_level, 'expected an ordered working basis at a catalog level')
+    require(not joint or (ctx.ordered_P and type(value) is bytes), 'invalid QP plaintext')
+    require(type(value) in (bytes, complex, float), 'expected a frozen template literal')
+    slots = type(value) is bytes
+    data = value if slots else struct.pack('<dd', value.real, value.imag)
+    try:
+        return offline.OfflineTask('wide' if slots else 'scalar', ctx.N, q, positive(scale), data,
+                                   ctx.ordered_P if joint else (), complex_slots=slots)
+    except ValueError as exc:
+        raise Stage1Error(str(exc)) from exc
+
+
+def _key(ctx, task, recipe):
+    # Not an i64 coeff_key: monomials may exceed i64, and QP is a joint
+    # centered proof with replay, not a Q plaintext lifted to another basis.
+    return sha256(canonical_json([
+        'hefra:offline-template:pow5-rne-certified-v1', ctx.context_id, task.n,
+        recipe, task.kind, task.q, task.p, scale_bits(task.scale), task.word_bytes,
+        'ntt/bitrev/limb-major/le', task.complex_slots, task.replay or bool(task.p),
+        sha256(task.data).hexdigest(),
+    ])).hexdigest()
+
+
+def _trusted(path, *, directory=False):
+    if directory:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = path.lstat()
+    check = stat.S_ISDIR if directory else stat.S_ISREG
+    require(check(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & (0o022 if directory else 0o222),
+            f'untrusted offline cache path: {path}')
+    return st.st_size
+
+
+def verify_blob(store, h, size):
+    path = store.validate(h, size)
+    _trusted(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
+        require(file_digest(src, 'sha256').hexdigest() == h, 'offline PT blob digest mismatch')
+
+
+@contextmanager
+def _locked_index(store, keys):
+    _trusted(store.directory, directory=True)
+    index = store.directory / '.offline-v1'
+    _trusted(index, directory=True)
+    # Fixed lock stripes, acquired in global order even for reversed batches.
+    # At most 16 descriptors, independent of the number of sites or literals.
+    with ExitStack() as stack:
+        for stripe in sorted({k[0] for k in keys}):
+            directory = index / stripe
+            _trusted(directory, directory=True)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield index
+
+
+def _record(key, h, size):
+    body = bytes.fromhex(key) + bytes.fromhex(h) + struct.pack('<Q', size)
+    return body + sha256(body).digest()
+
+
+def _lookup(index, store, key, size):
+    path = index / key
+    try:
+        length = _trusted(path)
+    except FileNotFoundError:
+        return None
+    require(length == 104, 'offline PT index length mismatch')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
+        raw = src.read(105)
+    h = raw[32:64].hex()
+    require(raw == _record(key, h, size), 'offline PT index binding mismatch')
+    verify_blob(store, h, size)
+    return h
+
+
+def _publish(index, key, h, size):
+    with tempfile.NamedTemporaryFile(dir=index) as tmp:
+        tmp.write(_record(key, h, size))
+        tmp.flush()
+        os.fchmod(tmp.fileno(), 0o444)
+        os.fsync(tmp.fileno())
+        os.link(tmp.name, index / key)  # no replace, only after CAS validation
+
+
+class _Slice:
+    def __init__(self, spool, size):
+        self.spool, self.remaining = spool, size
+
+    def read(self, n):
+        data = self.spool.read(min(n, self.remaining, 65536))
+        self.remaining -= len(data)
+        return data
+
+
+def _limits():
+    # The Stage 1 entry owns a per-compilation inspection scope. Snapshot
+    # once for all sites/definitions; never retain the caller's MLIR context.
+    scope = active_scope()
+    if scope is None:
+        return read_compile_limits()
+    if _limits not in scope.pt_refs:
+        scope.pt_refs[_limits] = read_compile_limits()
+    return scope.pt_refs[_limits]
+
+
+def _encode(tasks, spool, backend):
+    limits = _limits()
+    retained = sum(t.size for t in tasks)
+    outputs = None
+    if retained > min(32 << 20, limits.memory_bytes // 8) or not offline.fits_in_memory(tasks, limits, backend):
+        offset, outputs = 0, []
+        for task in tasks:
+            outputs.append((spool.fileno(), offset, task.size))
+            offset += task.size
+    try:
+        return offline.run_batch(tasks, outputs=outputs, limits=limits, backend=backend)
+    except CompilerNativeError as exc:
+        if exc.status == CompilerStatus.MEMORY_LIMIT:
+            raise MemoryError(exc.diagnostic) from exc
+        raise Stage1Error(exc.diagnostic) from exc
+
+
+def stage_templates(ctx, store, tasks, *, recipe, expected=None):
+    """Submit misses once; verify the ordered QP root before any publication."""
+    backend = offline.offline_backend()
+    keys = [_key(ctx, task, recipe) for task in tasks]
+    unique = dict(zip(keys, tasks, strict=True))
+    with _locked_index(store, unique) as index, tempfile.TemporaryFile(dir=store.directory) as spool:
+        hashes, pending, misses = {}, {}, set()
+        for key, task in unique.items():
+            h = _lookup(index, store, key, task.size)
+            if h is None:
+                misses.add(key)
+            else:
+                hashes[key] = h
+            if h is None or backend == 'shadow':
+                pending[key] = task
+        results = _encode(tuple(pending.values()), spool, backend) if pending else ()
+        for key, result in zip(pending, results, strict=True):
+            require(hashes.setdefault(key, result.sha256) == result.sha256, 'conflicting offline PT cache entry')
+        if expected is not None:
+            require(digest([hashes[k] for k in keys]) == expected, 'noncanonical C2S QP PT derivation')
+        for key, result in zip(pending, results, strict=True):
+            h, size = result.sha256, result.size
+            src = BytesIO(result.data) if result.data is not None else _Slice(spool, size)
+            if not store.path(h).exists():
+                store.put(src, expected_sha256=h, expected_size=size)
+            elif result.data is None:
+                spool.seek(size, os.SEEK_CUR)
+            verify_blob(store, h, size)  # put() may also have lost a race
+            if key in misses:
+                _publish(index, key, h, size)
+        return [(hashes[k], unique[k].size) for k in keys]
