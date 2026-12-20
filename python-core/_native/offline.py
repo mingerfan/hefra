@@ -109,6 +109,14 @@ def _control(tasks):
     return bytes(table)
 
 
+def worker_scratch(n, limbs, word_bytes, *, reference=False):
+    """Per-worker bound, also usable before reading a batch of input snapshots."""
+    peak = 32768 + 32*limbs + n*(128 + limbs*(16 + 2*word_bytes))
+    if reference:  # serial NumPy u64 oracle, optional replay + conversion
+        peak = max(peak, 65536 + n*(192 + 64*limbs))
+    return peak
+
+
 def _workers(tasks, limits, retained, *, reference=False):
     # Same upper bounds as Batch.cpp. Include Python rows and marshalling;
     # native code independently enforces admission even for raw CAPI users.
@@ -117,9 +125,7 @@ def _workers(tasks, limits, retained, *, reference=False):
     for t in tasks:
         limbs = len(t.q) + len(t.p)
         fixed += 128 + 32*limbs + (len(t.data) if type(t.data) is bytes else 0)
-        peak = max(peak, 32768 + 32*limbs + t.n*(128 + limbs*(16 + 2*t.word_bytes)))
-        if reference:  # serial NumPy u64 oracle, optional replay + conversion
-            peak = max(peak, 65536 + t.n*(192 + 64*limbs))
+        peak = max(peak, worker_scratch(t.n, limbs, t.word_bytes, reference=reference))
     workers = limits.worker_budget(len(tasks), peak, fixed)
     if not workers:
         raise MemoryError(f'offline batch needs at least {fixed+peak} working bytes')

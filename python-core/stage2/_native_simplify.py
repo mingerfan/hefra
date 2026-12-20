@@ -96,6 +96,7 @@ def simplify_rns(module, params):
         pm = passmanager.PassManager.parse(f"builtin.module({','.join(pipeline)})")
         pm.run(module.operation)
     block = _block(_host(module))
+    params.preencode_coeffs(view for view in block.operations if view.operation.name == 'rns.encode_ckks')
     _fold_zeros(block, params)
     if pipeline:
         pm.run(module.operation)

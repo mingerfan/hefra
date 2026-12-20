@@ -13,22 +13,31 @@ not once per use/level. The EVK file order is [stored digit][stored Q||P
 limb][component=b,a][N]. Without explicit storage metadata it is the full
 v0 layout. Device projections never change the mounted source identity.
 """
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import ctypes as ct
 import errno
 from functools import lru_cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from io import BytesIO
+from itertools import batched
 import os
 from pathlib import Path
+import resource
 import tempfile
+from threading import BoundedSemaphore
 from weakref import finalize
 
+from .._native import offline
+from .._native.compile_limits import read_compile_limits
+from .._native.compiler_abi import CompilerNativeError, CompilerStatus
 from ..cache import ContentStore, canonical_json
 from ..mlir import inspect_type
 from ..stage1._native_data import scale_bits
-from ._native_math import require
+from ._native_math import encode_constant, require, validate_basis
 from ._native_wire import parameter_entry, parameter_identity, slot_size
 
 
@@ -51,6 +60,32 @@ def _zero_digest(length):
 
 def _align64(n):
     return (n + 63) & ~63
+
+
+def _ordered_map(fn, inputs, workers):
+    """Bound both pending snapshots and futures; observe failures in source order."""
+    if workers == 1:
+        yield from map(fn, inputs)
+        return
+    pending = deque()
+    inputs = iter(inputs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            try:
+                item = next(inputs)
+            except StopIteration:
+                break
+            except Exception:
+                # A later read/validation error must not mask an earlier worker.
+                for future in pending:
+                    future.result()
+                raise
+            pending.append(pool.submit(fn, item))
+            del item
+            if len(pending) == workers:
+                yield pending.popleft().result()
+        for future in pending:
+            yield future.result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,36 +210,52 @@ class _NarrowPT:
     basis: tuple
     n: int
 
-    def read(self):
+    def read(self, dest=None):
         import numpy as np
         h = sha256()
-        out = np.empty((len(self.basis), self.n), dtype='<u4')
+        shape = (len(self.basis), self.n)
+        out = np.empty(shape, dtype='<u4') if dest is None else np.frombuffer(dest, dtype='<u4').reshape(shape)
+        data = bytearray(8*self.n)
+        words = np.frombuffer(data, dtype='<u8')
         with self.path.open('rb') as src:
             for q, row in zip(self.basis, out, strict=True):
-                data = src.read(8*self.n)
-                if len(data) != 8*self.n:
+                if src.readinto(data) != len(data):
                     raise ValueError('pt_ref: truncated u64 source')
                 h.update(data)
-                words = np.frombuffer(data, dtype='<u8')
-                if words.max() >= q:
+                if int(words.max()) >= q:
                     raise ValueError('pt_ref: noncanonical u64 residue')
                 row[:] = words
             if src.read(1) or h.hexdigest() != self.digest:
                 raise ValueError('pt_ref: immutable u64 source length or digest mismatch')
-        return out.tobytes()
+        return out.tobytes() if dest is None else dest
 
 
-def _verified_bytes(record, source):
+def _verified_bytes(record, source, dest=None):
+    """Read directly into a contiguous slab slice. Even private files can be damaged."""
     size = record['byte_length']
+    error = f"{record['scope']}: immutable parameter payload length or digest mismatch"
+    if dest is not None and len(dest) != size:
+        raise ValueError(error)
     if isinstance(source, _NarrowPT):
-        data = source.read()
+        data = source.read(dest)
     elif isinstance(source, Path):
         with source.open('rb') as f:
-            data = f.read(size + 1)
-    else:
+            if dest is None:
+                data = f.read(size)
+            else:
+                if f.readinto(dest) != size:
+                    raise ValueError(error)
+                data = dest
+            if f.read(1):
+                raise ValueError(error)
+    elif isinstance(source, bytes):
         data = source
-    if not isinstance(data, bytes) or len(data) != size or sha256(data).hexdigest() != record['key']:
-        raise ValueError(f"{record['scope']}: immutable parameter payload length or digest mismatch")
+    else:
+        raise ValueError(error)
+    if len(data) != size or sha256(data).hexdigest() != record['key']:
+        raise ValueError(error)
+    if dest is not None and data is not dest:
+        dest[:] = data
     return data
 
 
@@ -253,6 +304,22 @@ class _CoeffEncoder:
         return bytes(self.coeff)
 
 
+def _native_coeffs(tasks, outputs, limits):
+    """Return None only when the exact integer encoder must adjudicate a numeric refusal."""
+    try:
+        # Stage 2 shadow uses _CoeffEncoder, not the Stage 1 WideEncoder oracle.
+        return offline.run_batch(tasks, outputs=outputs, limits=limits, backend='native')
+    except CompilerNativeError as exc:
+        if exc.status == CompilerStatus.MEMORY_LIMIT:
+            raise MemoryError(exc.diagnostic) from exc
+        reason = exc.diagnostic.partition(': ')[2]
+        if exc.status == CompilerStatus.DIAGNOSTIC and reason in (
+                'cannot certify CKKS rounding to signed i64',
+                'CPU ONLINE_ENCODE failed; expected finite CKKS slots and representable signed i64 coefficients'):
+            return None
+        raise ValueError(exc.diagnostic) from exc
+
+
 class ParamPlanner:
     def __init__(self, artifact, word_bytes, encode_route, param_store_dir, *, evk_content_ids=None, slot_bytes=None,
                  prefer_coeff=False):
@@ -290,7 +357,9 @@ class ParamPlanner:
         self._narrowed = {}
         self._slab_tmp = None
         self._encodes = {}
+        self._coeff_zero = {}
         self._qp = {}
+        self._limits = read_compile_limits()
 
     def _spool(self):
         if self._slab_tmp is None:
@@ -310,18 +379,45 @@ class ParamPlanner:
         pending = {r['pt_id']: (tuple(r['port']['basis']), r['port']['scale_bits'], r['sha256'])
                    for r in self.artifact.manifest['pt_blobs'] if tuple(r['port']['basis']) in bases}
         require(special and pending and not self._qp, 'expected unstaged C2S QP plaintexts')
+        # The serial Stage 1 consumer checks derivation, size and SHA, then
+        # yields immutable bytes, NOT paths. Never queue the whole catalogue.
+        n, width = self.ctx.N, self.word_bytes
+        largest = max(len(basis) for basis, _, _ in pending.values()) * n * 8
+        # Include the producer's previous snapshot during read_bytes(), and
+        # one private destination for the narrowing cast.
+        peak = largest + (largest // 2 if width == 4 else 0)
+        workers = self._limits.worker_budget(len(pending), peak, largest)
+        if not workers:
+            raise MemoryError(f'QP staging needs at least {peak + largest} working bytes')
         store = self._spool()
-        for name, data in consume_qp_plaintexts(self.artifact):
-            require(name in pending, 'unexpected or repeated C2S QP plaintext')
-            basis, scale, digest = pending.pop(name)
-            require(max(basis) < 1 << (8*self.word_bytes), 'QP basis exceeds target residue width')
-            rows = np.frombuffer(data, dtype='<u8').reshape(len(basis), self.ctx.N)
-            require(all(int(row.max()) < q for row, q in zip(rows, basis, strict=True)),
+        writes = BoundedSemaphore(self._limits.io_depth)
+
+        def snapshots():
+            for name, data in consume_qp_plaintexts(self.artifact):
+                require(name in pending, 'unexpected or repeated C2S QP plaintext')
+                basis, scale, digest = pending.pop(name)
+                require(max(basis) < 1 << (8*width), 'QP basis exceeds target residue width')
+                yield name, data, basis, scale, digest
+            require(not pending, 'missing C2S QP plaintext')
+
+        def stage(item):
+            name, data, basis, scale, digest = item
+            rows = np.frombuffer(data, dtype='<u8').reshape(len(basis), n)
+            require(all(int(x) < q for x, q in zip(rows.max(axis=1), basis, strict=True)),
                     'noncanonical C2S QP residue')
-            packed = data if self.word_bytes == 8 else rows.astype('<u4').tobytes()
-            key = store.put_bytes(packed, expected_sha256=digest if self.word_bytes == 8 else None)
-            self._qp[name] = (basis, scale, digest, key, store.path(key))
-        require(not pending, 'missing C2S QP plaintext')
+            if width == 8:
+                packed = data
+            else:
+                buf = BytesIO(bytes(len(data) // 2))
+                with buf.getbuffer() as view:
+                    np.frombuffer(view, dtype='<u4').reshape(rows.shape)[:] = rows
+                packed = buf.getvalue()
+            key = sha256(packed).hexdigest()
+            with writes:
+                store.put_bytes(packed, expected_sha256=digest if width == 8 else None, verified_sha256=key)
+            return name, (basis, scale, digest, key, store.path(key))
+
+        self._qp = dict(_ordered_map(stage, snapshots(), workers))
 
     def bind_evks(self, content_ids):
         if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
@@ -443,10 +539,12 @@ class ParamPlanner:
 
     def encodes_zero(self, op):
         """Check the chosen representation exactly, without reading raw-route data."""
-        _, key, length, _, _ = self._constant(op)
+        route, key, length, _, _ = self._constant(op)
+        if route == 'coeff' and key in self._coeff_zero:
+            return self._coeff_zero[key]
         return key == _zero_digest(length)
 
-    def _constant(self, op):
+    def _constant_spec(self, op):
         op = op.operation
         if op.name != 'rns.encode_ckks':
             raise ValueError(f'not an rns.encode_ckks: {op.name}')
@@ -469,12 +567,144 @@ class ParamPlanner:
                 raise ValueError('no encoding route fits slot byte capacity')
         else:
             route = requested
+        return route, key, length, path, pt
+
+    @staticmethod
+    def _raw_bytes(key, length, path):
+        with path.open('rb') as f:
+            data = f.read(length + 1)
+        if len(data) != length or sha256(data).hexdigest() != key:
+            raise ValueError('immutable raw payload differs from Stage 1 digest')
+        return data
+
+    def _certified_coeff(self, data, scale, q):
+        if self._coeff_encoder is None:
+            self._coeff_encoder = _CoeffEncoder(self.ctx.N, q, self.word_bytes)
+        return self._coeff_encoder(data, scale)
+
+    def _serial_encoding(self, raw, scale, basis, route, *, exact=False):
+        if not exact and route == 'coeff' and self._prefer_coeff and self.ctx.N >= 1024:
+            data = self._certified_coeff(raw, scale, basis[0])
+        else:
+            data = encode_constant(raw, scale, basis, self.ctx, self.word_bytes, route)
+        expected = self.ctx.N * (8 if route == 'coeff' else len(basis)*self.word_bytes)
+        if type(data) is not bytes or len(data) != expected:
+            raise ValueError('constant encoder produced an invalid parameter blob')
+        return data
+
+    def preencode_coeffs(self, ops):
+        """Precompute values, not mounts: only live encodes receive ordinals."""
+        n = self.ctx.N
+        if self._route in ('raw', 'pt') or n > 65536:
+            return
+        if self._route == 'auto' and not self._prefer_coeff and self._capacity is None:
+            return  # every auto route is PT; leave the original exact path alone
+        pending = {}
+        for op in ops:
+            route, key, length, path, pt = self._constant_spec(op)
+            if route != 'coeff':
+                continue
+            # Gate 1B binds each raw_id to one digest. Sharing by digest also
+            # covers distinct IDs for the same bytes, after route selection.
+            cache_key = route, key, scale_bits(pt['scale']), None
+            if cache_key not in self._encodes and cache_key not in pending:
+                basis = tuple(pt['basis'])
+                validate_basis(n, basis, self.word_bytes)
+                pending[cache_key] = length, path, pt['scale'], basis
+        if not pending:
+            return
+
+        backend, limits = offline.offline_backend(), self._limits
+        size = n * 8
+        total = len(pending) * size
+        # Leave room for at least one FFT before reading any snapshots. Bound
+        # Python metadata + raw bytes per task, and reserve retained results
+        # separately from the two transient copies in the in-memory ABI.
+        scratch = offline.worker_scratch(n, 1, self.word_bytes, reference=backend == 'shadow')
+        available = limits.memory_bytes - scratch - 8192
+        per_task = 4096 + max(length for length, *_ in pending.values())
+        if available < per_task:
+            raise MemoryError(f'coefficient batch needs at least {scratch + 8192 + per_task} working bytes')
+        spool = (self._directory is not None and total >= _CUDA_SPOOL_BYTES) or 3*total + per_task > available
+        if not spool:
+            limits = replace(limits, memory_bytes=limits.memory_bytes - total)
+            available -= total
+            per_task += 2*size
+        # Don't spend the entire remaining budget on input snapshots: keep
+        # most of it available for parallel FFT workers on large rings.
+        window = min(available, max(per_task, limits.memory_bytes // 4))
+        count = min(256, window // per_task)
+        if spool and backend != 'python':
+            # One private fd per result, never one per model.
+            soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft != resource.RLIM_INFINITY:
+                count = min(count, soft // 4)
+                if not count:
+                    raise OSError(errno.EMFILE, 'insufficient file descriptors for coefficient spool')
+        store = self._spool() if spool else None
+        for batch in batched(pending.items(), count):
+            self._coeff_batch(batch, backend, store, limits)
+
+    def _coeff_batch(self, batch, backend, store, limits):
+        n, size = self.ctx.N, self.ctx.N * 8
+        tasks = [offline.OfflineTask('coeff', n, (basis[0],), scale,
+                                     self._raw_bytes(cache_key[1], length, path), word_bytes=self.word_bytes)
+                 for cache_key, (length, path, scale, basis) in batch]
+        with ExitStack() as stack:
+            files = []
+            if store is not None and backend != 'python':
+                files = [stack.enter_context(tempfile.NamedTemporaryFile(dir=store.directory, buffering=0))
+                         for _ in tasks]
+            outputs = [(f.fileno(), 0, size) for f in files] or None
+            rows = None if backend == 'python' else _native_coeffs(tasks, outputs, limits)
+            ready = []
+            for i, task in enumerate(tasks):
+                cache_key, (_, _, scale, basis) = batch[i]
+                if rows is None:
+                    # Discard partial FD writes. Exact replay of the bounded
+                    # batch still rejects non-finite or non-i64 coefficients.
+                    data = self._serial_encoding(task.data, scale, basis, 'coeff', exact=backend != 'python')
+                    if backend == 'shadow':
+                        continue  # replay through the first rejection before declaring a mismatch
+                    digest = sha256(data).hexdigest()
+                    zero = digest == _zero_digest(size)
+                    if store is not None:
+                        store.put_bytes(data, verified_sha256=digest)
+                        data = store.path(digest)
+                else:
+                    row = rows[i]
+                    digest, zero, data = row.sha256, row.is_zero, row.data
+                    if backend == 'shadow':
+                        ref = self._certified_coeff(task.data, scale, basis[0])
+                        actual = os.pread(files[i].fileno(), size, 0) if files else data
+                        if (actual != ref or zero != (not any(ref)) or digest != sha256(ref).hexdigest()):
+                            raise AssertionError(f'Stage 2 coefficient shadow mismatch at ordinal {i}')
+                    if files:
+                        f = files[i]
+                        os.fchmod(f.fileno(), 0o444)
+                        data = store.path(digest)
+                        try:
+                            os.link(f.name, data)
+                        except FileExistsError:
+                            pass  # Identical coefficients can have distinct scales.
+                        store.validate(digest, size)
+                ready.append((cache_key, scale, digest, zero, data))
+            if rows is None and backend == 'shadow':
+                raise AssertionError('Stage 2 coefficient shadow: native batch rejected')
+
+        # Do not expose a prefix of a failed replay or shadow comparison.
+        for cache_key, scale, digest, zero, data in ready:
+            payload = self._payloads.setdefault(('coeff', digest, size), data)
+            self._encodes[cache_key] = 'coeff', digest, size, self._encoding(scale), payload
+            self._coeff_zero[digest] = zero
+
+    def _constant(self, op):
+        route, key, length, path, pt = self._constant_spec(op)
         if route == 'raw':
             # No read, round-trip, or padding here: compact f64 is itself the
             # operand. The encoder kernel zero-extends absent slots.
             return route, key, length, dict(dtype='f64_le', shape=[length // 8]), path
 
-        from ._native_kernels import encode_constant
         scale, basis = pt['scale'], tuple(pt['basis'])
         desc = self._encoding(scale)
         if route == 'pt':
@@ -482,18 +712,9 @@ class ParamPlanner:
         # Coefficients do not depend on which level will receive mod-q/NTT.
         cache_key = route, key, desc['scale_bits'], basis if route == 'pt' else None
         if cache_key not in self._encodes:
-            raw_bytes = path.read_bytes()
-            if len(raw_bytes) != length or sha256(raw_bytes).hexdigest() != key:
-                raise ValueError('immutable raw payload differs from Stage 1 digest')
-            if route == 'coeff' and self._prefer_coeff and self.ctx.N >= 1024:
-                if self._coeff_encoder is None:
-                    self._coeff_encoder = _CoeffEncoder(self.ctx.N, basis[0], self.word_bytes)
-                data = self._coeff_encoder(raw_bytes, scale)
-            else:
-                data = encode_constant(raw_bytes, scale, basis, self.ctx, self.word_bytes, route)
-            expected = self.ctx.N * (8 if route == 'coeff' else len(basis)*self.word_bytes)
-            if type(data) is not bytes or len(data) != expected:
-                raise ValueError('constant encoder produced an invalid parameter blob')
+            raw_bytes = self._raw_bytes(key, length, path)
+            data = self._serial_encoding(raw_bytes, scale, basis, route)
+            expected = len(data)
             digest = sha256(data).hexdigest()
             payload = self._payloads.setdefault((route, digest, expected), data)
             self._encodes[cache_key] = route, digest, expected, desc, payload
@@ -555,40 +776,79 @@ class ParamPlanner:
         # Decide before materializing the first mount. Count actual packed
         # extents (including alignment), not logical aliases or external EVKs.
         # Many small same-width slabs can also add up to a multi-GiB library.
-        spool = bool(self._narrowed) or sum(
-            mount_size(items) for items in groups if self.parameters[items[0]]['scope'] != 'evk'
-        ) >= _CUDA_SPOOL_BYTES
+        work = [(items, mount_size(items)) for items in groups if self.parameters[items[0]]['scope'] != 'evk']
+        total = sum(size for _, size in work)
+        limits = self._limits
+        spool = bool(self._narrowed) or total >= min(_CUDA_SPOOL_BYTES, limits.memory_bytes // 4)
+        workers = 1
+        if total:
+            # Rank striping needs a canonical source alongside the output;
+            # narrowing can also hold an intermediate u32 array. Contiguous
+            # paths go straight into the slab, needing no second slab buffer.
+            def scratch(i):
+                item = self.parameters[i]
+                striped = item['scope'] == 'pt' and rank_count > 1
+                if isinstance(self._sources[i], _NarrowPT):
+                    # One u64 input row, plus the temporary canonical array
+                    # and its bytes if we cannot narrow directly into a slab.
+                    return 8*self.ctx.N + (2*item['byte_length'] if striped or not pack_slabs else 0)
+                return item['byte_length'] if striped else 0
 
-        parameters, sources, indices, index_map = [], {}, {}, {}
-        for items in groups:
+            peak = max(size + max(map(scratch, items)) for items, size in work)
+            fixed = sum(len(data) for data in self._payloads.values() if isinstance(data, bytes))
+            if self._directory is not None and not spool:
+                fixed += total
+            workers = limits.worker_budget(len(work), peak, fixed)
+            if not workers:
+                raise MemoryError(f'CUDA parameter packing needs at least {fixed + peak} working bytes')
+        tmp = self._spool() if total and spool and self._directory is not None else None
+        writes = BoundedSemaphore(limits.io_depth)
+
+        def copy_item(i, slab):
+            item = self.parameters[i]
+            spans = rank_slices[i]
+            if item['scope'] == 'pt' and rank_count > 1:
+                data = memoryview(_verified_bytes(item, self._sources[i]))
+                for rank, (dst, length) in enumerate(spans):
+                    for j in range(length // row_bytes):
+                        src = (rank + j * rank_count) * row_bytes
+                        slab[dst:dst + row_bytes] = data[src:src + row_bytes]
+                        dst += row_bytes
+            else:
+                dst, length = spans[0]
+                _verified_bytes(item, self._sources[i], slab[dst:dst + length])
+
+        def assemble(group):
+            items, size = group
             first = items[0]
             rec = self.parameters[first]
-            scope = rec['scope']
-            if scope == 'evk':
-                source = None  # independently provisioned; never read or pack it
-            elif not pack_slabs and (rank_count == 1 or scope != 'pt'):
+            if not pack_slabs and (rank_count == 1 or rec['scope'] != 'pt'):
                 source = _verified_bytes(rec, self._sources[first])
             else:
-                # Typed PT metadata describes canonical limb order, so even an
-                # unpacked rank-grouped PT must be mounted as untyped bytes.
-                size = mount_size(items)
-                slab = bytearray(size)
-                for i in items:
-                    item = self.parameters[i]
-                    data = memoryview(_verified_bytes(item, self._sources[i]))
-                    spans = rank_slices[i]
-                    if item['scope'] == 'pt' and rank_count > 1:
-                        for rank, (dst, length) in enumerate(spans):
-                            for j in range(length // row_bytes):
-                                src = (rank + j * rank_count) * row_bytes
-                                slab[dst:dst + row_bytes] = data[src:src + row_bytes]
-                                dst += row_bytes
-                    else:
-                        dst, length = spans[0]
-                        slab[dst:dst + length] = data
-                source = bytes(slab)
+                # A rank-grouped PT must be mounted as untyped bytes. Release
+                # every view before getvalue(): CPython can then return the
+                # immutable backing bytes without copying a 64 MiB bytearray.
+                buf = BytesIO(bytes(size))
+                with buf.getbuffer() as slab:
+                    for i in items:
+                        copy_item(i, slab)
+                source = buf.getvalue()
                 rec = dict(scope='raw', key=sha256(source).hexdigest(), byte_length=size, descriptor={})
+            if self._directory is None:
+                return rec, None  # pure planning still checks every payload
+            if tmp is not None:
+                with writes:
+                    tmp.put_bytes(source, expected_size=size, verified_sha256=rec['key'])
+                source = tmp.path(rec['key'])
+            return rec, source
 
+        # Join before interning. EVKs never occupy worker/queue slots even if
+        # they are interleaved with every slab in first-use order.
+        mounts = deque(_ordered_map(assemble, work, workers))
+        parameters, sources, indices, index_map = [], {}, {}, {}
+        for items in groups:
+            rec = self.parameters[items[0]]
+            rec, source = (rec, None) if rec['scope'] == 'evk' else mounts.popleft()
             ident = parameter_identity(parameter_entry(rec, slot_size(rec)))
             if ident in indices:
                 ordinal = indices[ident]
@@ -597,13 +857,7 @@ class ParamPlanner:
             else:
                 ordinal = indices[ident] = len(parameters)
                 parameters.append(rec)
-                # Pure planning still verifies and hashes the payload above,
-                # but needs neither retained bytes nor a temporary store.
-                if source is not None and self._directory is not None:
-                    if spool:
-                        tmp = self._spool()
-                        tmp.put_bytes(source, expected_size=rec['byte_length'], verified_sha256=rec['key'])
-                        source = tmp.path(rec['key'])
+                if source is not None:
                     sources[ordinal] = source
             for i in items:
                 index_map[i] = ordinal
@@ -612,6 +866,7 @@ class ParamPlanner:
         self._payloads.clear()
         self.parameters, self._sources, self._indices = parameters, sources, indices
         self._encodes.clear()
+        self._coeff_zero.clear()
         self._finalized = True
         return index_map, rank_slices
 
@@ -638,18 +893,24 @@ class ParamPlanner:
             dest = store.path(key)
             if dest.exists() or dest.is_symlink():
                 store.validate(key, nbytes)
-                if isinstance(source, _NarrowPT) or self._slab_tmp is not None:
-                    _verified_bytes(rec, dest)
+                with dest.open('rb') as f:
+                    require(file_digest(f, 'sha256').hexdigest() == key,
+                            f'{scope}: immutable parameter payload length or digest mismatch')
             elif isinstance(source, _NarrowPT):
                 store.put_bytes(_verified_bytes(rec, source), expected_size=nbytes, verified_sha256=key)
             elif isinstance(source, Path):
+                if scope == 'coeff' and not self._finalized:
+                    # CPU plans do not pass through the CUDA slab verifier.
+                    _verified_bytes(rec, source)
                 store.directory.mkdir(exist_ok=True)
                 try:
                     # The verified Stage 1 content store is immutable. A link
                     # onto its inode avoids reading multi-GB weights a second time.
                     os.link(source, dest, follow_symlinks=False)
                 except FileExistsError:
-                    pass  # A concurrent publisher won. Validate its file below.
+                    # A concurrent publisher won. Length alone is not proof.
+                    store.validate(key, nbytes)
+                    _verified_bytes(rec, dest)
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
