@@ -1,0 +1,252 @@
+{
+  "label": "B8",
+  "step": "80",
+  "jobs": 8,
+  "simd": "auto",
+  "backend": "native",
+  "capabilities": "STAGE1_ANALYZE|STAGE1_GATE1B|OFFLINE_ENCODE|PHYSICAL_PLAN|MULTITHREAD",
+  "phase_timers": true,
+  "pid": 3894681,
+  "extension": "benchmarks/resnet20_native",
+  "registration": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/_hefraRegistration.cpython-312-x86_64-linux-gnu.so",
+  "limits": {
+    "jobs": 8,
+    "memory_bytes": 8589934592,
+    "io_depth": 2
+  },
+  "affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47
+  ],
+  "expected_root": "37dd63a9c67d6ea235c84561df2fbed5a367c9c52074a97060f5d4417cbc84ca",
+  "sm": 80,
+  "publish": true,
+  "target": "1x_a800_pcie.toml",
+  "options": {
+    "residue_format": "canonical_u32_le",
+    "allow_research": true,
+    "async_queues": true,
+    "pack_slabs": true,
+    "stage2_fusions": null,
+    "parameter_residency": "resident",
+    "parameter_budget_bytes": 17179869184,
+    "encode_route": "coeff"
+  },
+  "evk_count": 225,
+  "evk_map_sha256": "ddf574ad1b4e70d5a1c39dcfb01c470de2a13cbc15ea1eb53f36d3b17ea21750",
+  "fusion_policy": {
+    "cancel_ntt": "auto",
+    "madd": "auto",
+    "pt_view": "auto",
+    "ks_digits": "auto",
+    "multi_mac": "auto",
+    "ntt_mod_down": "auto",
+    "ntt_rescale": "auto"
+  },
+  "evk_source": "sha256(UTF8(hefra:P0:placeholder:17:<key_name>))",
+  "start_utc": "2026-12-20T09:44:24.511501+00:00",
+  "start_load": [
+    2.490234375,
+    2.2578125,
+    1.60205078125
+  ],
+  "vmhwm_before_kib": 56332,
+  "start_ns": 4126233756964842,
+  "end_ns": 4126339103905696,
+  "end_utc": "2026-12-20T09:46:09.859128+00:00",
+  "end_load": [
+    4.640625,
+    3.1083984375,
+    1.98193359375
+  ],
+  "wall_s": 105.346940854,
+  "cpu_s": 380.810071985,
+  "vmhwm_kib": 1564912,
+  "vmhwm_mib": 1533.50390625,
+  "ru_maxrss_kib": 1564912,
+  "phases": [
+    {
+      "phase": "verify_stage1_artifact",
+      "start_s": 2.827e-05,
+      "s": 6.508755361,
+      "sampled_rss_peak_mib": 469.72265625
+    },
+    {
+      "phase": "stage_qp_plaintexts",
+      "start_s": 7.653574689,
+      "s": 14.664496202,
+      "sampled_rss_peak_mib": 348.45703125
+    },
+    {
+      "phase": "preencode_coeffs",
+      "start_s": 23.277208898,
+      "s": 40.047134977,
+      "sampled_rss_peak_mib": 327.640625
+    },
+    {
+      "phase": "simplify_rns",
+      "start_s": 22.393563869,
+      "s": 42.448334867,
+      "sampled_rss_peak_mib": 347.328125
+    },
+    {
+      "phase": "cancel_inverse_pairs",
+      "start_s": 65.475571917,
+      "s": 0.131166467,
+      "sampled_rss_peak_mib": 328.8046875
+    },
+    {
+      "phase": "contract_multiply_add_rns",
+      "start_s": 65.608790624,
+      "s": 0.145398494,
+      "sampled_rss_peak_mib": 328.8046875
+    },
+    {
+      "phase": "outline_ntt_crt",
+      "start_s": 65.754217779,
+      "s": 0.255918807,
+      "sampled_rss_peak_mib": 329.09765625
+    },
+    {
+      "phase": "outline_mac_trees",
+      "start_s": 66.010159738,
+      "s": 0.270543408,
+      "sampled_rss_peak_mib": 329.171875
+    },
+    {
+      "phase": "to_stream",
+      "start_s": 66.742736354,
+      "s": 9.662367356,
+      "sampled_rss_peak_mib": 439.5703125
+    },
+    {
+      "phase": "to_hal",
+      "start_s": 76.405133575,
+      "s": 2.366695559,
+      "sampled_rss_peak_mib": 458.33203125
+    },
+    {
+      "phase": "_resolve",
+      "start_s": 78.774940204,
+      "s": 0.89908246,
+      "sampled_rss_peak_mib": 500.17578125
+    },
+    {
+      "phase": "finalize_cuda",
+      "start_s": 79.88898692,
+      "s": 7.282941784,
+      "sampled_rss_peak_mib": 1533.50390625
+    },
+    {
+      "phase": "plan_rank_sites",
+      "start_s": 87.387571696,
+      "s": 1.982181653,
+      "sampled_rss_peak_mib": 621.2265625
+    },
+    {
+      "phase": "scheduled_stream",
+      "start_s": 89.412125905,
+      "s": 4.188666538,
+      "sampled_rss_peak_mib": 1393.6875
+    },
+    {
+      "phase": "lower_schedule",
+      "start_s": 93.600815823,
+      "s": 1.04809419,
+      "sampled_rss_peak_mib": 1393.69140625
+    },
+    {
+      "phase": "_static_cuda",
+      "start_s": 94.999442389,
+      "s": 7.804911079,
+      "sampled_rss_peak_mib": 1390.76953125
+    },
+    {
+      "phase": "emit_cuda_bundle",
+      "start_s": 102.804854151,
+      "s": 0.648222107,
+      "sampled_rss_peak_mib": 1390.83203125
+    },
+    {
+      "phase": "_cuda_bundle",
+      "start_s": 78.771871551,
+      "s": 24.846604172,
+      "sampled_rss_peak_mib": 1533.50390625
+    },
+    {
+      "phase": "publish",
+      "start_s": 103.619262625,
+      "s": 1.428698521,
+      "sampled_rss_peak_mib": 1362.9375
+    }
+  ],
+  "compile_s": 105.346940854,
+  "dispatch": [
+    {
+      "dso": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/libHefraPythonCAPI.so.23.1",
+      "initialized": true,
+      "sha_ni": false,
+      "avx2": true
+    },
+    {
+      "dso": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/libhefra_runtime.so",
+      "initialized": true,
+      "avx2": true
+    }
+  ],
+  "bundle_sha256": "09f76d615efce16ea57bf4e9552a1bbcc5a36df6aae641f4417938aa57144c87",
+  "bundle_bytes": 8241706,
+  "static_cache_key": "217d0852ff0dac329708f0953dded701eafc8fe87e8302bcab0a42cc9eeaa891",
+  "static_image": "214378aa0ff6bad1d42c90faf035e269a42f836f8d5ff3ef525a8c4c17450a17",
+  "cold_cubin": true,
+  "vmhwm_exit_mib": 1528.234375,
+  "samples": 2090,
+  "sampled_rss_peak_mib": 1533.50390625,
+  "sampled_rss_peak_at_s": 85.767315132
+}
