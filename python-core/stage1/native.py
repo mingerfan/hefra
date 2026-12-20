@@ -19,6 +19,7 @@ from ..cache import ContentStore, StatIndex, canonical_json, stage1_key
 from ..dsl.native import FheFunction, _snapshot_raw
 from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
+from . import _gate_reuse
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
 from ._native_artifact import (VerifiedNativeArtifact, _collect, _pack_threshold, _pack_writer, _stores,
@@ -139,7 +140,7 @@ def _check_cached(artifact, key, storage, switches, plans, regions=None):
 
 
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
-                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,)):
+                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if candidates[0] is not None or len(contexts) > 1:
@@ -186,19 +187,22 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                         switches = plan_keyswitches(scratch, ctx, calls, bindings, profile, passes=ks_passes,
                                                    implementation=implementation, allow_research=allow_research)
                         if trial:
-                            verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
-                                                       raw_sources=sources, allow_research=allow_research, recipes=recipes,
-                                                       bootstrap_profile=bindings, keyswitches=switches, warn=False)
+                            with _gate_reuse.gate(reuse, scratch, capture=True):
+                                verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
+                                                           raw_sources=sources, allow_research=allow_research, recipes=recipes,
+                                                           bootstrap_profile=bindings, keyswitches=switches, warn=False)
                             if region is not None:
                                 from ._native_c2s_plan import implement
                                 bindings, switches = implement(scratch, bindings, ctx, switches, region)
                         return ctx, scratch, sources, bindings, switches
                     except PlanningUnsat:
+                        reuse = None  # candidate fallback takes the full final path
                         choices = trial.next_choices() if trial else None
                         if choices is None:
                             raise
                 raise Stage1Error('bootstrap automatic target search limit reached; specify target_level')
             except PlanningUnsat as exc:
+                reuse = None
                 if proposal is None:
                     if index+1 == len(contexts):
                         raise
@@ -222,6 +226,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     HEFRA_PACK_SHARD_MIB accepts 64..128 (default 128).
     Bootstrap requires either a test-only BootstrapProfile or an ordered
     bootstrap_passes candidate list. External strategies require allow_research.
+    HEFRA_E1_REUSE=0 disables reuse of the winning native trial's numerical
+    report. The final Gate 1A still checks the graph and bindings on a miss.
     The default is the original fixed KeySwitch with full EVKs. Select
     evk_storage='compact' for lossless source projection, or give an ordered
     keyswitch_passes list (compact by default) to plan a scheme at each site.
@@ -344,11 +350,12 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 candidates = (BootstrapProposal(C2S_BASE, template, 1., implementation, input_level=3),)
             else:
                 candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
+            reuse = _gate_reuse.Trial() if boot_count and not calls and not extra_passes else None
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
                                                                 recipes, custom_calls, allow_research,
                                                                 ks_passes, implementation, preserve_fhe,
                                                                 has_opaque=any(c.route == 'B' for c in calls),
-                                                                region_candidates=region_candidates or (None,))
+                                                                region_candidates=region_candidates or (None,), reuse=reuse)
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -398,9 +405,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     cached = verify(dest, allow_research=allow_research)
                     _check_cached(cached, key, storage, switch_plan, plans, regions)
                     return _publish(cached, root, allow_research, hit=True)
-            analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
-                                                  raw_sources=raw, allow_research=allow_research, recipes=recipes,
-                                                  bootstrap_profile=bindings, keyswitches=switches)
+            with _gate_reuse.gate(reuse, module):
+                analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
+                                                      raw_sources=raw, allow_research=allow_research, recipes=recipes,
+                                                      bootstrap_profile=bindings, keyswitches=switches)
             if preserve_fhe:
                 serialize = serialize_planned_artifact
                 options = dict(prelower_neg=prelower_neg)

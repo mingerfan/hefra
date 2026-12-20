@@ -315,7 +315,7 @@ def test_signed512_twice_exact_bytes_and_unique_encodes(tmp_path, monkeypatch):
     from test_region_c2s_lowering import build_signed
 
     calls = Counter()
-    encode, scalar, put = WideEncoder.encode, s2c._constant, ContentStore.put
+    encode, scalar, put = WideEncoder.encode, s2c._constant, ContentStore.put_bytes
 
     def diagonal(self, q, scale, slots):
         calls['slots', q, scale.hex(), slots.tobytes()] += 1
@@ -342,7 +342,9 @@ def test_signed512_twice_exact_bytes_and_unique_encodes(tmp_path, monkeypatch):
 
     monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'python')
     monkeypatch.setattr(s2c, 'bind_constants', counted_bind)
-    monkeypatch.setattr(ContentStore, 'put', store)
+    # Count PT staging, not the serializer's later pack → loose file copies.
+    monkeypatch.setenv('HEFRA_PACK_THRESHOLD', 'off')
+    monkeypatch.setattr(ContentStore, 'put_bytes', store)
     with monkeypatch.context() as patch:
         patch.setattr(native, 'inspect_scope', nullcontext)
         before = build_signed(tmp_path, twice=True)

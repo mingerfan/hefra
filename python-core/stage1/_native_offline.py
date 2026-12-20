@@ -45,6 +45,25 @@ def _key(ctx, task, recipe):
     ])).hexdigest()
 
 
+def _template_keys(ctx, tasks, recipe, backend):
+    # Only the last ordinary batch. OfflineTask is frozen, its scale is a
+    # positive finite float, and literal bytes compare exactly (including
+    # signed scalar zero). Shared S2C rows need no second scan or SHA pass.
+    scope = active_scope()
+    request = None
+    if (scope is not None and backend == 'native' and os.environ.get('HEFRA_E1_REUSE') != '0' and
+            type(recipe) is str and len(tasks) <= 512 and
+            all(type(t) is offline.OfflineTask and not t.p and type(t.data) is bytes for t in tasks)):
+        request = ctx.context_id, recipe, tuple(tasks)
+        cached = scope.pt_refs.get(_template_keys)
+        if cached is not None and cached[0] == request:
+            return cached[1]
+    keys = tuple(_key(ctx, task, recipe) for task in tasks)
+    if request is not None:
+        scope.pt_refs[_template_keys] = request, keys
+    return keys
+
+
 def _trusted(path, *, directory=False):
     if directory:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -166,7 +185,7 @@ def _encode(tasks, spool, backend):
 def stage_templates(ctx, store, tasks, *, recipe, expected=None):
     """Submit misses once; verify the ordered QP root before any publication."""
     backend = offline.offline_backend()
-    keys = [_key(ctx, task, recipe) for task in tasks]
+    keys = _template_keys(ctx, tasks, recipe, backend)
     unique = dict(zip(keys, tasks, strict=True))
     with _locked_index(store, unique) as index, tempfile.TemporaryFile(dir=store.directory) as spool:
         hashes, pending, misses = {}, {}, set()

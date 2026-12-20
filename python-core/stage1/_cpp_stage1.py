@@ -163,14 +163,32 @@ def analyze(module, context, profile, custom_calls, allow_research, recipes, boo
         args = [[_bits(b.lo), _bits(b.hi), _bits(b.error)] for b in inputs.values()]
     control = dict(profile=list(map(_bits, fields)), args=args, hard=hard,
                    raw=None if raw_sources is None else list(inline), sites=sites, anchors=anchors, changes=changes)
-    report = run('analyze', module, b'HFA1' + canonical_json(control), tuple(inline.values()))
+    request = b'HFA1' + canonical_json(control)
+    data = tuple(inline.values())
+    capture = cached = None
+    if sites and not hard and len(inline) == len(sources):  # no external or mutable raw sources
+        from . import _gate_reuse
+        capture, cached = _gate_reuse.prepare(module, block, context, profile, allow_research, bootstrap, keyswitches,
+                                             request, data, input_bounds, custom_calls, recipes)
+    if cached is not None:
+        # Unlike the public hard-only adapter above, this is a complete HFA1
+        # request with freshly replayed sites, anchors, switches and arguments.
+        # Keep hardGate and the FP environment checks, skip only the numeric walk.
+        request = b'HFA1' + canonical_json(control | {'hard': True})
+    report = run('analyze', module, request, data)
     if report is None:
         return None
+    if cached is not None:
+        require(report == b'HAB1', 'unexpected numerical result at the structural gate')
+        report = cached
     require(report.startswith(b'HAB1'), 'invalid native analysis report')
     if hard:
         require(len(report) == 4, 'unexpected numerical result at the structural gate')
         return block
-    return _decode(report, block, context.N)
+    analysis = _decode(report, block, context.N)
+    if capture is not None:
+        capture(report)
+    return analysis
 
 
 _BOUND = struct.Struct('<dddI')

@@ -513,6 +513,8 @@ def test_poisoned_producer_not_published(tmp_path, monkeypatch):
     def corrupted(*args, **kwargs):
         data = encode(*args, **kwargs)
         return data[:-1]+bytes([data[-1] ^ 1])
+    # This fault is injected into the Python oracle, not the native batch.
+    monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'python')
     monkeypatch.setattr(WideEncoder, '_encode_qp', corrupted)
     with pytest.warns(NumericWarning), pytest.raises(Stage1Error, match='QP PT derivation'):
         _compile(tmp_path/'bad')

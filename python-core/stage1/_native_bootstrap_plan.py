@@ -4,18 +4,22 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from operator import eq
+import os
 import struct
 from types import MappingProxyType
 
 from .._native.inspect_cache import active_scope
+from ..cache import canonical_json
 from ..mlir import ir
 from . import _cpp_stage1 as cpp
 from ._native_bootstrap import BootstrapSite, _body
-from ._native_bootstrap_strategy import BootstrapContract
+from ._native_bootstrap_strategy import BootstrapContract, BootstrapProposal
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
-from ._native_data import feasible, require, scale_bits
+from ._native_data import CryptoContext, Profile, feasible, require, scale_bits
 from ._native_keyswitch_plan import primitive
 from ._native_mlir import crypto_attr, info, unpack
+from ._native_s2c_first import S2CFirst
+from ._native_sse import SparseLift
 from .nonlinear import DEFAULT_RECIPES, digest
 
 PLAN_BINDING = 'hefra.bootstrap_plan_sha256'
@@ -149,6 +153,46 @@ def _constants_python(literals):
     return h.hexdigest()
 
 
+def _snapshot(module):
+    data = BytesIO()
+    module.operation.write_bytecode(data)
+    return data.getvalue()
+
+
+def _s2c_template(contract, ctx, internal, port, target):
+    """Reuse only L0 construction. Never hand a strategy another site's IR."""
+    scope = active_scope()
+    profile = contract.profile
+    args = ctx, internal, port, target, contract.lift
+    if (scope is None or os.environ.get('HEFRA_E1_REUSE') == '0' or cpp.backend() != 'native' or
+            type(contract) is not BootstrapContract or type(contract.proposal) is not BootstrapProposal or
+            type(profile) is not S2CFirst or type(contract.lift) is not SparseLift or
+            type(ctx) is not CryptoContext or type(internal) is not Profile or type(target) is not int or
+            (scope.ctx is not None and scope.ctx is not ir.Context.current) or ir.Location.current != ir.Location.unknown()):
+        return profile.build(*args)
+
+    # Bind the entire ordered catalogue, port (including scale bits), internal
+    # policy, proposal/build identity, lift and L0 recipe. No caller SSA, site
+    # symbol, strategy output, region binding or switch scope belongs here.
+    key = canonical_json(['s2c-first/pre-rewrite@1', ctx.to_dict(), port, target, internal.manifest(),
+                          asdict(contract), profile.fingerprint()])
+    cached = scope.pt_refs.get(_s2c_template)
+    if cached is not None and cached[0] == key:
+        from ._native_analysis import _hard_gate
+        profile.check(ctx, port, target, contract.lift)
+        module = ir.Module.parse(cached[1])
+        _hard_gate(module, ctx, internal, DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
+        return module, cached[2]
+
+    module, literals = profile.build(*args)
+    literals = tuple(literals)
+    # One entry, even during automatic-target search. Snapshot before rewrite
+    # and keep only immutable payloads shared with the plans themselves.
+    if all(type(z) in (bytes, float, complex) for z in literals):
+        scope.pt_refs[_s2c_template] = key, _snapshot(module), literals
+    return module, literals
+
+
 @dataclass(frozen=True)
 class BootstrapPlan:
     symbol: str
@@ -171,7 +215,7 @@ class BootstrapPlan:
         port = info(x.type)
         internal = contract.internal_profile(numeric)
         if contract.pre_transform:
-            module, literals = contract.profile.build(ctx, internal, port, target, contract.lift)
+            module, literals = _s2c_template(contract, ctx, internal, port, target)
         else:
             module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
         signature = dict(module.body.operations[0].attributes.items())
@@ -184,10 +228,8 @@ class BootstrapPlan:
                 len(module.body.operations[0].regions[0].blocks) == 1, 'bootstrap strategy changed signature or context')
         actual, schedule, keys, pre_steps = _inspect(module, ctx, contract.pre_transform)
         require(actual == ideal, 'bootstrap strategy changed the ideal template expression')
-        snapshot = BytesIO()
-        module.operation.write_bytecode(snapshot)
         return cls(symbol, contract, ctx.context_id, port['keyset'], scale_bits(port['scale']), target,
-                   snapshot.getvalue(), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
+                   _snapshot(module), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
 
     def materialize(self, port, ctx, numeric):
         from ._native_analysis import _hard_gate
