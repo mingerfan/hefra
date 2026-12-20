@@ -137,7 +137,8 @@ def test_batch_stubs_and_lifetimes(tmp_path):
     from hefra import mlir
 
     reg = mlir._registration
-    assert abi.compiler_capabilities() == reg._compiler_capabilities_v1() == 0
+    expected_caps = abi.CompilerCapability.OFFLINE_ENCODE | abi.CompilerCapability.MULTITHREAD
+    assert abi.compiler_capabilities() == reg._compiler_capabilities_v1() == expected_caps
     budget = limits.CompileLimits(1, 1 << 20)
 
     def run():
@@ -243,7 +244,8 @@ static void invalid(HefraCompilerRequestV1 r) {
 }
 
 int main(void) {
-  assert(HEFRA_COMPILER_ABI_VERSION == 1 && hefraCompilerCapabilitiesV1() == 0);
+  assert(HEFRA_COMPILER_ABI_VERSION == 1 &&
+         hefraCompilerCapabilitiesV1() == (HEFRA_COMPILER_CAP_OFFLINE_ENCODE | HEFRA_COMPILER_CAP_MULTITHREAD));
   HefraCompilerResultHandle *out = NULL;
   HefraCompilerRequestV1 r = {1, sizeof(r), HEFRA_COMPILER_OFFLINE_ENCODE};
   r.limits = (HefraCompilerLimitsV1){1, sizeof(r.limits), 1, 1, 4096};
