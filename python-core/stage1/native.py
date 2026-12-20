@@ -3,6 +3,7 @@
 The raw-source table travels alongside the module through expansion and scale
 planning; neither raw payloads nor their local filenames are IR attributes.
 """
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 import errno
 from functools import lru_cache
@@ -15,12 +16,13 @@ import shutil
 import tempfile
 
 from ..cache import ContentStore, StatIndex, canonical_json, stage1_key
-from ..dsl.native import FheFunction
+from ..dsl.native import FheFunction, _snapshot_raw
 from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
-from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
+from ._native_artifact import (VerifiedNativeArtifact, _collect, _pack_threshold, _pack_writer, _stores,
+                               _use_pack, serialize_stage1_artifact, verify_rns_artifact)
 from ._native_bootstrap import BootstrapProfile
 from ._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
 from ._native_bootstrap_strategy import BootstrapProposal, C2S_BASE, proposals
@@ -77,15 +79,23 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
 
 
 def _publish(artifact, root, allow_research, hit):
-    # Payloads stay immutable and are only ever hard-linked. Copy small controls
-    # so edits to a published manifest cannot mutate the cache object.
+    # Layout is not in the cache key. Honor an explicit change even on a
+    # hit, without modifying the cached artifact or its shared CAS.
+    repack = 'HEFRA_PACK_THRESHOLD' in os.environ and any(
+        _use_pack(scope, {r['sha256']: r for r in refs}) != (artifact.root/scope/'pack-index.json').exists()
+        for scope, _, refs in _stores(artifact.manifest))
     if hit:
         verify_qp_store(artifact)  # freshly serialized candidates already checked their staged bytes
     with tempfile.TemporaryDirectory(prefix='.publish-', dir=root.parent) as tmp:
         dest = Path(tmp) / 's1'
         dest.mkdir()
+        if repack:
+            _collect(dest, artifact.manifest, {}, ContentStore(artifact.root/'raw', durable=False),
+                     ContentStore(artifact.root/'pt', durable=False))
         for path in artifact.root.iterdir():
             if path.is_dir():
+                if repack:
+                    continue
                 (dest/path.name).mkdir()
                 for blob in path.iterdir():
                     os.link(blob, dest/path.name/blob.name)
@@ -205,7 +215,11 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
-    must be on the same filesystem for zero-payload-read publication.
+    must be on the same filesystem for zero-copy publication. The physical
+    layout does not affect the cache key. HEFRA_PACK_THRESHOLD sets a distinct
+    blob count (0 forces packing, off disables it); by default use 64, keeping
+    PT catalogues under 64 MiB loose for legacy per-key readers. Stage 1
+    HEFRA_PACK_SHARD_MIB accepts 64..128 (default 128).
     Bootstrap requires either a test-only BootstrapProfile or an ordered
     bootstrap_passes candidate list. External strategies require allow_research.
     The default is the original fixed KeySwitch with full EVKs. Select
@@ -242,12 +256,21 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         require(cache_dir.stat().st_dev == root.parent.stat().st_dev, 'cache must share artifact filesystem')
-    with inspect_scope(), tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp:
-        work = Path(temp) if cache_dir is None else cache_dir
-        index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
+    with inspect_scope(), tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp, ExitStack() as stack:
         private = cache_dir is None
-        store = ContentStore(work/'raw', durable=not private)
-        pt_store = ContentStore(work/'pt', durable=not private)
+        work = Path(temp) if private else cache_dir
+        # A private trace has no future stat hits. Do not rewrite a growing
+        # on-disk StatIndex per file or create a CAS inode per literal.
+        index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
+        if private:  # validate the public racy_window_ns option, but never persist this memo
+            index = None
+
+        def staging(scope):
+            if private and _pack_threshold() is not None:
+                return stack.enter_context(_pack_writer(work / scope))
+            return ContentStore(work / scope, durable=not private)
+
+        store, pt_store = staging('raw'), staging('pt')
         is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')
@@ -292,8 +315,9 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                             require(sha256(raw[key]).hexdigest() == digest and len(raw[key]) == shape[0]*8,
                                     'raw content mismatch')
                         else:
-                            require(index.digest(raw[key], store=store, expected_size=shape[0]*8) == digest,
-                                    'raw source changed since trace')
+                            actual = (_snapshot_raw(raw[key], shape[0]*8, store) if private else
+                                      index.digest(raw[key], store=store, expected_size=shape[0]*8))
+                            require(actual == digest, 'raw source changed since trace')
                     if isinstance(raw[key], bytes):
                         inline_constants.append(key)  # analysis knows the inline interval, not a file's range
                     weights.append(dict(sha256=digest, shape=shape, dtype='f64'))
@@ -405,6 +429,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     raise
                 result = verify(dest, allow_research=allow_research)
                 _check_cached(result, key, storage, switch_plan, plans, regions)
+                verify_qp_store(result)  # a concurrent publisher supplied these files
             else:
                 result = replace(result, root=dest)
         return _publish(result, root, allow_research, hit=False)

@@ -1,7 +1,7 @@
 """Stage 1 authority, private spool and trusted-local derived PT index.
 
-Nothing in the derived index is serialized in the artifact. Only the ordinary
-ContentStore blob (named by actual content SHA-256) can be linked into .s1.
+Nothing in the derived index is serialized in the artifact. Private compiles
+append to a pack; shared caches still use a locked, immutable per-blob CAS.
 """
 from contextlib import ExitStack, contextmanager
 import fcntl
@@ -16,7 +16,7 @@ from .._native import offline
 from .._native.compile_limits import read_compile_limits
 from .._native.compiler_abi import CompilerNativeError, CompilerStatus
 from .._native.inspect_cache import active_scope
-from ..cache import canonical_json
+from ..cache import BlobRange, PackWriter, canonical_json
 from ._native_data import Stage1Error, positive, require, scale_bits
 from .nonlinear import digest
 
@@ -56,14 +56,29 @@ def _trusted(path, *, directory=False):
 
 
 def verify_blob(store, h, size):
+    if isinstance(store, PackWriter):
+        require(store.entries[h]['size'] == size, 'offline PT blob length mismatch')
+        return
     path = store.validate(h, size)
-    _trusted(path)
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
-        require(file_digest(src, 'sha256').hexdigest() == h, 'offline PT blob digest mismatch')
+    if isinstance(path, BlobRange):
+        _trusted(path.path)
+        stream = path.open()
+    else:
+        _trusted(path)
+        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+    with stream:
+        require(file_digest(stream, 'sha256').hexdigest() == h, 'offline PT blob digest mismatch')
 
 
 @contextmanager
 def _locked_index(store, keys):
+    if isinstance(store, PackWriter):
+        # Private to the compilation: no cross-process stripes, fsyncs or
+        # one-file-per-recipe index. Only memoize completed batch handles.
+        store.directory.mkdir(parents=True, exist_ok=True)
+        scope = active_scope()
+        yield scope.pt_refs.setdefault(store, {}) if scope is not None else {}
+        return
     _trusted(store.directory, directory=True)
     index = store.directory / '.offline-v1'
     _trusted(index, directory=True)
@@ -85,6 +100,8 @@ def _record(key, h, size):
 
 
 def _lookup(index, store, key, size):
+    if isinstance(index, dict):
+        return index.get(key)
     path = index / key
     try:
         length = _trusted(path)
@@ -168,6 +185,13 @@ def stage_templates(ctx, store, tasks, *, recipe, expected=None):
             require(digest([hashes[k] for k in keys]) == expected, 'noncanonical C2S QP PT derivation')
         for key, result in zip(pending, results, strict=True):
             h, size = result.sha256, result.size
+            if isinstance(store, PackWriter):
+                if result.data is None:
+                    store.put(_Slice(spool, size), expected_sha256=h, expected_size=size)
+                else:
+                    store.put_bytes(result.data, expected_sha256=h, expected_size=size)
+                index[key] = h
+                continue
             src = BytesIO(result.data) if result.data is not None else _Slice(spool, size)
             if not store.path(h).exists():
                 store.put(src, expected_sha256=h, expected_size=size)

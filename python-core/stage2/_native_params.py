@@ -4,6 +4,8 @@ Immutable data lives at ``<store>/<scope>/<key>.bin``; PARAM_INDEX and the
 ordered ``manifest.json`` contain no payloads or Stage 1 paths. The runtime
 mounts a regular file of exactly ``byte_length`` bytes. CUDA EVK slots may
 be smaller: transfer spans gather the required rows from that same file.
+HEFRA_SLAB_MAX_MIB overrides the default 128 MiB CUDA slab ceiling; a
+smaller physical slot budget always takes precedence.
 
 All keys, including EVKs, are the SHA-256 of the actual file. Distinct typed
 parameters may reference the same immutable file. Stage 1 does
@@ -32,9 +34,9 @@ from threading import BoundedSemaphore
 from weakref import finalize
 
 from .._native import offline
-from .._native.compile_limits import read_compile_limits
+from .._native.compile_limits import _positive_env, read_compile_limits
 from .._native.compiler_abi import CompilerNativeError, CompilerStatus
-from ..cache import ContentStore, canonical_json
+from ..cache import BlobRange, ContentStore, blob_reader, canonical_json
 from ..mlir import inspect_type
 from ..stage1._native_data import scale_bits
 from ._native_math import encode_constant, require, validate_basis
@@ -42,7 +44,7 @@ from ._native_wire import parameter_entry, parameter_identity, slot_size
 
 
 _ROUTES = ('raw', 'coeff', 'pt', 'auto')
-SLAB_MAX_BYTES = 64 << 20
+SLAB_MAX_BYTES = 128 << 20
 _CUDA_SPOOL_BYTES = 32 << 20  # Host-side catalogue threshold, independent of device slot capacity.
 
 
@@ -205,7 +207,7 @@ def _rank_layout(record, ranks, row_bytes):
 @dataclass(frozen=True)
 class _NarrowPT:
     """Replayable u64 source, not a cached array. Never reduce bad residues."""
-    path: Path
+    path: Path | BlobRange
     digest: str
     basis: tuple
     n: int
@@ -230,15 +232,67 @@ class _NarrowPT:
         return out.tobytes() if dest is None else dest
 
 
+class _SnapshotSpool:
+    """Single compiler-owned append cursor. Workers only pread completed extents."""
+    def __init__(self, directory):
+        self.file = tempfile.TemporaryFile(dir=directory, buffering=0)
+        self.stamp = self.snapshot()
+
+    def snapshot(self):
+        st = os.fstat(self.file.fileno())
+        return st.st_size, st.st_ctime_ns, st.st_mtime_ns
+
+    def check(self):
+        if self.snapshot() != self.stamp:
+            raise ValueError('private parameter spool changed or truncated')
+
+    def append(self, data, digest):
+        self.check()
+        offset = self.stamp[0]
+        if os.pwrite(self.file.fileno(), data, offset) != len(data):
+            raise OSError('short parameter spool write')
+        self.stamp = self.snapshot()
+        return _SpoolRange(self, offset, len(data), digest)
+
+
+@dataclass(frozen=True, slots=True)
+class _SpoolRange:
+    """One immutable extent of our anonymous snapshot, never a caller path."""
+    spool: _SnapshotSpool
+    offset: int
+    size: int
+    digest: str
+
+    def read(self, dest=None):
+        fd = self.spool.file.fileno()
+        if dest is None:
+            data = os.pread(fd, self.size, self.offset)
+            count = len(data)
+        else:
+            data = dest
+            count = os.preadv(fd, [dest], self.offset)
+        self.spool.check()
+        if count != self.size:
+            raise ValueError('truncated private parameter range')
+        return data
+
+    def read_bytes(self):
+        return self.read()
+
+
 def _verified_bytes(record, source, dest=None):
     """Read directly into a contiguous slab slice. Even private files can be damaged."""
     size = record['byte_length']
     error = f"{record['scope']}: immutable parameter payload length or digest mismatch"
     if dest is not None and len(dest) != size:
         raise ValueError(error)
+    if isinstance(source, _SpoolRange):
+        if source.size != size or source.digest != record['key']:
+            raise ValueError(error)
+        return source.read(dest)
     if isinstance(source, _NarrowPT):
         data = source.read(dest)
-    elif isinstance(source, Path):
+    elif isinstance(source, (Path, BlobRange)):
         with source.open('rb') as f:
             if dest is None:
                 data = f.read(size)
@@ -359,6 +413,12 @@ class ParamPlanner:
         self._encodes = {}
         self._coeff_zero = {}
         self._qp = {}
+        self._snapshots = None
+        self._retained = 0
+        self._stores = {scope: ContentStore(artifact.root / scope) for scope in ('raw', 'pt')}
+        # Snapshot the packed inventory once per immutable handoff. Avoid
+        # negative lookups of thousands of nonexistent loose filenames.
+        self._ranges = {scope: store.packed_ranges() for scope, store in self._stores.items()}
         self._limits = read_compile_limits()
 
     def _spool(self):
@@ -367,6 +427,11 @@ class ParamPlanner:
                 self._directory.mkdir(parents=True, exist_ok=True)
             self._slab_tmp = tempfile.TemporaryDirectory(dir=self._directory, prefix='.pt-')
         return ContentStore(Path(self._slab_tmp.name), durable=False)
+
+    def _snapshot(self, data, digest):
+        if self._snapshots is None:
+            self._snapshots = _SnapshotSpool(self._spool().directory)
+        return self._snapshots.append(data, digest)
 
     def stage_qp_plaintexts(self):
         """Consume once into a private spool; never reopen a checked Stage 1 PT."""
@@ -390,6 +455,9 @@ class ParamPlanner:
         if not workers:
             raise MemoryError(f'QP staging needs at least {peak + largest} working bytes')
         store = self._spool()
+        # Keep the original concurrent loose path for tiny catalogues. Real
+        # C2S layers (32/63 entries each) always share one private descriptor.
+        stream = len(pending) > 8
         writes = BoundedSemaphore(self._limits.io_depth)
 
         def snapshots():
@@ -412,12 +480,29 @@ class ParamPlanner:
                 with buf.getbuffer() as view:
                     np.frombuffer(view, dtype='<u4').reshape(rows.shape)[:] = rows
                 packed = buf.getvalue()
-            key = sha256(packed).hexdigest()
+            # consume_qp_plaintexts already checked the immutable u64 bytes.
+            key = digest if width == 8 else sha256(packed).hexdigest()
+            if stream:
+                return name, (basis, scale, digest, key, packed)
             with writes:
-                store.put_bytes(packed, expected_sha256=digest if width == 8 else None, verified_sha256=key)
+                store.put_bytes(packed, verified_sha256=key)
             return name, (basis, scale, digest, key, store.path(key))
 
-        self._qp = dict(_ordered_map(stage, snapshots(), workers))
+        results = _ordered_map(stage, snapshots(), workers)
+        if not stream:
+            self._qp = dict(results)
+            return
+        # Materialization order is independent of completion order. Keep no
+        # named temporary keys and no per-item second hashing pass. preadv
+        # below can fill concurrent, disjoint final slab views directly.
+        staged = {}
+        try:
+            for name, (basis, scale, digest, key, payload) in results:
+                staged[name] = basis, scale, digest, key, self._snapshot(payload, key)
+                del payload
+        finally:
+            results.close()  # join workers even if the sequential writer failed
+        self._qp = staged
 
     def bind_evks(self, content_ids):
         if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
@@ -464,7 +549,12 @@ class ParamPlanner:
 
     def _reference(self, op, scope):
         key, length = op.attributes['sha256'].value, op.attributes['byte_len'].value
-        return key, length, ContentStore(self.artifact.root / scope).validate(key, length)
+        source = self._ranges[scope].get(key)
+        if source is None:
+            source = self._stores[scope].validate(key, length)
+        elif source.size != length:
+            raise ValueError('packed parameter length mismatch')
+        return key, length, source
 
     def external(self, op):
         """Return a stable slot index for an rns.pt_ref or an rns.evk_ref."""
@@ -494,8 +584,14 @@ class ParamPlanner:
                     raise ValueError('pt_ref: basis is not representable in u32')
                 source = _NarrowPT(path, key, tuple(basis), self.ctx.N)
                 if source not in self._narrowed:
-                    self._narrowed[source] = sha256(source.read()).hexdigest()
-                return self._add('pt', self._narrowed[source], size, descriptor, source)
+                    data = source.read()
+                    digest = sha256(data).hexdigest()
+                    # Packed u64 input has already been authenticated and
+                    # narrowed. Do not reopen and cast it again for each slab.
+                    payload = self._snapshot(data, digest) if isinstance(path, BlobRange) else source
+                    self._narrowed[source] = digest, payload
+                digest, payload = self._narrowed[source]
+                return self._add('pt', digest, size, descriptor, payload)
             if length != size:
                 raise ValueError('pt_ref byte length does not match the selected residue format')
             return self._add('pt', key, length, descriptor, path)
@@ -570,9 +666,12 @@ class ParamPlanner:
         return route, key, length, path, pt
 
     @staticmethod
-    def _raw_bytes(key, length, path):
-        with path.open('rb') as f:
-            data = f.read(length + 1)
+    def _raw_bytes(key, length, path, read=None):
+        if read is None:
+            with blob_reader() as single:
+                data = single(path, length)
+        else:
+            data = read(path, length)
         if len(data) != length or sha256(data).hexdigest() != key:
             raise ValueError('immutable raw payload differs from Stage 1 digest')
         return data
@@ -647,9 +746,10 @@ class ParamPlanner:
 
     def _coeff_batch(self, batch, backend, store, limits):
         n, size = self.ctx.N, self.ctx.N * 8
-        tasks = [offline.OfflineTask('coeff', n, (basis[0],), scale,
-                                     self._raw_bytes(cache_key[1], length, path), word_bytes=self.word_bytes)
-                 for cache_key, (length, path, scale, basis) in batch]
+        with blob_reader() as read:
+            tasks = [offline.OfflineTask('coeff', n, (basis[0],), scale,
+                                         self._raw_bytes(cache_key[1], length, path, read), word_bytes=self.word_bytes)
+                     for cache_key, (length, path, scale, basis) in batch]
         with ExitStack() as stack:
             files = []
             if store is not None and backend != 'python':
@@ -716,7 +816,15 @@ class ParamPlanner:
             data = self._serial_encoding(raw_bytes, scale, basis, route)
             expected = len(data)
             digest = sha256(data).hexdigest()
-            payload = self._payloads.setdefault((route, digest, expected), data)
+            identity = route, digest, expected
+            if identity not in self._payloads:
+                # Explicit PT routes can expand a small raw library manyfold.
+                if self._retained + expected > min(_CUDA_SPOOL_BYTES, self._limits.memory_bytes // 4):
+                    self._payloads[identity] = self._snapshot(data, digest)
+                else:
+                    self._retained += expected
+                    self._payloads[identity] = data
+            payload = self._payloads[identity]
             self._encodes[cache_key] = route, digest, expected, desc, payload
         return self._encodes[cache_key]
 
@@ -735,7 +843,9 @@ class ParamPlanner:
             raise ValueError('parameter planning is already finalized')
         if type(rank_count) is not int or not 1 <= rank_count <= 64:
             raise ValueError('expected 1..64 CUDA ranks')
-        limit = min(SLAB_MAX_BYTES, self._capacity or SLAB_MAX_BYTES)
+        mib = _positive_env('HEFRA_SLAB_MAX_MIB')
+        limit = SLAB_MAX_BYTES if mib is None else mib << 20
+        limit = min(limit, self._capacity or limit)
         row_bytes = self.ctx.N * self.word_bytes
         rank_slices, packed, aliases = {}, {}, {}
         groups = []  # first-use ordered mounts, each with its logical items
@@ -827,7 +937,7 @@ class ParamPlanner:
             else:
                 # A rank-grouped PT must be mounted as untyped bytes. Release
                 # every view before getvalue(): CPython can then return the
-                # immutable backing bytes without copying a 64 MiB bytearray.
+                # immutable backing bytes without copying an entire slab.
                 buf = BytesIO(bytes(size))
                 with buf.getbuffer() as slab:
                     for i in items:
@@ -871,6 +981,14 @@ class ParamPlanner:
         return index_map, rank_slices
 
     def publish(self):
+        try:
+            self._publish()
+        finally:
+            if self._snapshots is not None:
+                self._snapshots.file.close()
+                self._snapshots = None
+
+    def _publish(self):
         """Publish immutable blobs first, then atomically replace the manifest.
 
         EVKs are mount requirements only. For a planning-only invocation with
@@ -896,7 +1014,9 @@ class ParamPlanner:
                 with dest.open('rb') as f:
                     require(file_digest(f, 'sha256').hexdigest() == key,
                             f'{scope}: immutable parameter payload length or digest mismatch')
-            elif isinstance(source, _NarrowPT):
+            elif isinstance(source, (BlobRange, _SpoolRange, _NarrowPT)):
+                # CPU ABI v1 mounts one exact regular file per key. Never link
+                # a shard in place of one of its individual extents.
                 store.put_bytes(_verified_bytes(rec, source), expected_size=nbytes, verified_sha256=key)
             elif isinstance(source, Path):
                 if scope == 'coeff' and not self._finalized:
@@ -918,7 +1038,9 @@ class ParamPlanner:
                         store.put(src, expected_sha256=key, expected_size=nbytes)
                 store.validate(key, nbytes)
             else:
-                store.put_bytes(source, expected_sha256=key, expected_size=nbytes)
+                # finalize_cuda just verified or hashed these immutable bytes.
+                store.put_bytes(source, expected_sha256=key, expected_size=nbytes,
+                                verified_sha256=key if self._finalized else None)
             if self._slab_tmp is not None:
                 self._sources[i] = dest
 

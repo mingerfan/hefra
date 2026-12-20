@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from functools import lru_cache
 from hashlib import sha256
-from io import BytesIO
 import math
 import struct
 
@@ -348,7 +347,7 @@ def _stage_constant(staged, encoder, ctx, q, scale, z):
         data = encoder.encode(q, scale, np.frombuffer(z, dtype='<c16'))
     else:
         data = _constant(q, ctx.N, scale, z)
-    return staged.put(BytesIO(data)), len(data)
+    return staged.put_bytes(data), len(data)
 
 
 def bind_constants(args, literals, ctx, staged):

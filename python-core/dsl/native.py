@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from functools import update_wrapper
 from hashlib import file_digest, sha256 as _sha256
 from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, isgeneratorfunction, signature
-from io import BytesIO
 import json
 import math
 from operator import index
@@ -121,14 +120,17 @@ def _file_digest(path, size, trace):
     if trace.stat_index is not None:
         return trace.stat_index.digest(path, store=trace.store, expected_size=size)
 
+    return _snapshot_raw(path, size, trace.store)
+
+
+def _snapshot_raw(path, size, store):
     # No persistent index: one pass on one regular-file descriptor. Do not
     # pair a digest from one observation with the size of a different file.
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
         before = os.fstat(f.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != size:
             raise ValueError('raw source must be a regular file matching the declared byte length')
-        digest = (file_digest(f, 'sha256').hexdigest() if trace.store is None
-                  else trace.store.put(f, expected_size=size))
+        digest = file_digest(f, 'sha256').hexdigest() if store is None else store.put(f, expected_size=size)
         after = os.fstat(f.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError('raw source changed while tracing')

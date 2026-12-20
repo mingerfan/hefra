@@ -7,11 +7,10 @@ The offline reproducer is benchmarks/ckks_bootstrap/q43_c2s_roots.py.
 from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
-from io import BytesIO
 import math
 import re
 
-from ..cache import ContentStore, canonical_json
+from ..cache import ContentStore, blob_reader, canonical_json
 from ..mlir import ir
 from ._native_contracts import _basis_attr
 from ._native_data import Stage1Error, require, scale_bits
@@ -175,7 +174,7 @@ def bind_qp(ctx, spec, literals, staged):
         with WideEncoder(ctx) as encoder:
             for z in literals:
                 data = encoder._encode_qp(spec.scales[1], np.frombuffer(z, dtype='<c16'), spec.level)
-                handles.append((staged.put(BytesIO(data)), len(data)))
+                handles.append((staged.put_bytes(data), len(data)))
         require(digest([h for h, _ in handles]) == target, 'noncanonical C2S QP PT derivation')
     else:
         q = ctx.basis_at_level[spec.level]
@@ -211,31 +210,20 @@ def consume_qp_plaintexts(artifact):
     """Snapshot controls first; stream checked immutable bytes once per definition."""
     ctx, m = artifact.context, artifact.manifest
     require('regions' in m, 'missing C2S QP PT derivation')
-    specs = checked_layers(ctx, m['regions'])
-    groups = {s.qp(ctx): [] for s in specs}
-    for r in m['pt_blobs']:
-        basis = tuple(r['port']['basis'])
-        if basis not in ctx.basis_at_level:
-            require(basis in groups, 'C2S QP PT consumption basis')
-            groups[basis].append(r)
-    handles = []
-    for spec in specs:
-        qp = spec.qp(ctx)
-        expected = dict(kind='rns.pt', basis=qp, domain='ntt', ctx='ctx0', scale_bits=scale_bits(spec.scales[1]))
-        entries = []
-        for r in groups[qp]:
-            require(canonical_json(r['port']) == canonical_json(expected), 'C2S QP PT consumption port')
-            handle = r['pt_id'], r['sha256'], r['byte_len']
-            entries.append((*handle, handle))
-        handles.extend(_handles(ctx, spec, entries))
+    from ._cpp_stage1 import qp_handles
+    handles = qp_handles(ctx, checked_layers(ctx, m['regions']), m['pt_blobs'])
     store = ContentStore(artifact.root/'pt')
-    for name, h, size in handles:
+    with blob_reader() as read:
         try:
-            data = store.validate(h, size).read_bytes()
+            ranges = store.packed_ranges()
+            for name, h, size in handles:
+                data = read(ranges.get(h) or store.validate(h, size), size)
+                require(len(data) == size and sha256(data).hexdigest() == h, 'noncanonical C2S QP PT payload')
+                yield name, data
+        except Stage1Error:
+            raise
         except (OSError, ValueError) as exc:
             raise Stage1Error(f'cannot read C2S QP PT: {exc}') from exc
-        require(len(data) == size and sha256(data).hexdigest() == h, 'noncanonical C2S QP PT payload')
-        yield name, data
 
 
 def verify_qp_store(artifact):

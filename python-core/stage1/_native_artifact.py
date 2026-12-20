@@ -6,9 +6,9 @@ which cannot be recovered from RNS SSA. These are content identities, not a
 signature from a trusted compiler. Payloads belong to an immutable content
 store; mutable source files and their filesystem StatIndex stay on the producer.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from io import BytesIO
 import json
 import math
 import os
@@ -17,7 +17,7 @@ import re
 import stat
 import tempfile
 
-from ..cache import ContentStore, canonical_json, stage1_root_digest
+from ..cache import ContentStore, PackWriter, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
@@ -1106,8 +1106,7 @@ def _check_files(root, m, *, program=_PROGRAM):
     for directory, _, refs in _stores(m):
         store = ContentStore(root / directory)
         require(stat.S_ISDIR(store.directory.lstat().st_mode), f'{directory} is not a blob directory')
-        paths = {store.validate(ref['sha256'], ref['byte_len']) for ref in refs}
-        require(set(store.directory.iterdir()) == paths, f'unexpected {directory} blobs')
+        store.check_inventory((ref['sha256'], ref['byte_len']) for ref in refs)
 
 
 def verify_rns_artifact(root, *, allow_research=False):
@@ -1145,22 +1144,79 @@ def verify_rns_artifact(root, *, allow_research=False):
         raise Stage1Error(f'Gate 1B: {exc}') from exc
 
 
+def _pack_threshold():
+    value = os.environ.get('HEFRA_PACK_THRESHOLD', '64')
+    if value.lower() == 'off':
+        return None
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError('HEFRA_PACK_THRESHOLD must be off or a nonnegative integer')
+    return int(value)
+
+
+def _pack_writer(directory, *, durable=False):
+    value = os.environ.get('HEFRA_PACK_SHARD_MIB', '128')
+    if not value.isascii() or not value.isdecimal() or int(value) not in range(64, 129):
+        raise ValueError('HEFRA_PACK_SHARD_MIB must be 64..128')
+    return PackWriter(directory, int(value) << 20, durable=durable)
+
+
+def _use_pack(scope, unique):
+    threshold = _pack_threshold()
+    if not unique or threshold is None or len(unique) < threshold:
+        return False
+    # Existing small PT libraries are also standalone per-key oracle inputs.
+    # In auto mode keep sub-shard PT libraries loose; an explicit count
+    # always wins, independently of ring size or the selected backend.
+    return (scope != 'pt' or 'HEFRA_PACK_THRESHOLD' in os.environ or
+            sum(r['byte_len'] for r in unique.values()) >= 64 << 20)
+
+
 def _collect(directory, m, sources, staged, staged_pt=None):
+    checked_pt = False
     for subdir, id_key, refs in _stores(m):
-        store = ContentStore(directory / subdir)
+        dest = directory / subdir
+        dest.mkdir()
+        if not refs:
+            continue
         pool = staged_pt if subdir == 'pt' and staged_pt is not None else staged
-        store.directory.mkdir()
-        for ref in refs:
-            h, size = ref['sha256'], ref['byte_len']
-            if store.path(h).exists():
-                store.validate(h, size)
-            elif pool is not None and pool.path(h).exists():
-                # Only a private immutable staged copy may be hard-linked.
-                os.link(pool.validate(h, size), store.path(h))
-            else:
-                src = sources[ref[id_key]]
-                with (BytesIO(src) if isinstance(src, bytes) else Path(src).open('rb')) as stream:
-                    store.put(stream, expected_sha256=h, expected_size=size)
+        unique = {r['sha256']: r for r in refs}
+        pack = _use_pack(subdir, unique)
+        if isinstance(pool, PackWriter):
+            if pack and pool.entries.keys() <= unique.keys():
+                # Planning may introduce literals after the DSL trace. Append
+                # those before sealing; never export dead or host-only weights.
+                for h, ref in unique.items():
+                    if h not in pool.entries:
+                        _ingest(pool, sources[ref[id_key]], h, ref['byte_len'])
+                hashed = pool.link_into(dest)
+                if subdir == 'pt':
+                    checked_pt = hashed
+                continue
+            pool.close()
+            pool = ContentStore(pool.directory, durable=False)
+        target = (_pack_writer(dest, durable=pool is None or pool.durable) if pack else
+                  nullcontext(ContentStore(dest, durable=pool is None or pool.durable)))
+        with target as store:
+            for h, ref in unique.items():
+                size = ref['byte_len']
+                if pool is not None and h in pool:
+                    src = pool.validate(h, size)
+                    if not pack and isinstance(src, Path):
+                        os.link(src, store.path(h))
+                    else:
+                        with src.open('rb') as f:
+                            store.put(f, expected_sha256=h, expected_size=size)
+                else:
+                    _ingest(store, sources[ref[id_key]], h, size)
+    return checked_pt
+
+
+def _ingest(store, source, digest, size):
+    if isinstance(source, bytes):
+        store.put_bytes(source, expected_sha256=digest, expected_size=size)
+    else:
+        with Path(source).open('rb') as f:
+            store.put(f, expected_sha256=digest, expected_size=size)
 
 
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
@@ -1220,10 +1276,14 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
             attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
             with (dest / _PROGRAM).open('wb') as f:
                 module.operation.write_bytecode(f)
-        _collect(dest, m, raw_sources, staged, staged_pt)
+        checked_pt = _collect(dest, m, raw_sources, staged, staged_pt)
         (dest / _INDEX).write_bytes(index)
         (dest / _MANIFEST).write_bytes(canonical_json(dict(m, program_sha256=_sha((dest / _PROGRAM).read_bytes()))))
         artifact = verify_rns_artifact(dest, allow_research=allow_research)
-        verify_qp_store(artifact)
+        # Replay above bound the ordered QP handles to the certified roots.
+        # Only the just-hashed, sealed private pack has already checked every
+        # payload. Shared CAS hits and external stores still require a read.
+        if not checked_pt:
+            verify_qp_store(artifact)
         dest.rename(root)
         return replace(artifact, root=root)
