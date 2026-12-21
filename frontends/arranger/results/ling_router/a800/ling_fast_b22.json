@@ -1,0 +1,132 @@
+{
+  "export_dir": "ling_fast_b22",
+  "ring_degree": 65536,
+  "backend": "cuda",
+  "residue_format": "canonical_u64_le",
+  "catalog": "single",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "ling_fast_b22": {
+      "depth": 35,
+      "stage1_s": 3.857049507787451,
+      "stage2_s": 27.052843154175207,
+      "evk_count": 35,
+      "lazy_rescale": {
+        "enabled": true,
+        "mode": "linear_only",
+        "rescale_roots": 4,
+        "deferred_mul_plain_count": 77,
+        "skipped_poly_trees": 0
+      },
+      "rns_rescale_components": 1232,
+      "bootstrap_count": 0,
+      "allow_research": false,
+      "evk_storage": null,
+      "parameter_residency": "resident",
+      "pack_slabs": true,
+      "async_queues": true,
+      "source_ops": 1286,
+      "live_allocations": 0,
+      "current_vram_bytes": 0,
+      "validation_bytes_read": 0,
+      "exec_ms_runs": [
+        1949.298683,
+        1950.566585,
+        1950.590745,
+        1950.143784,
+        1947.757288
+      ],
+      "exec_ms_median": 1950.143784,
+      "steady_exec_ms_runs": [
+        1946.945207,
+        1948.178919,
+        1948.22211,
+        1947.766598,
+        1945.380792
+      ],
+      "steady_exec_ms_median": 1947.766598,
+      "steady_end_to_end_ms_runs": [
+        1949.298683,
+        1950.566585,
+        1950.590745,
+        1950.143784,
+        1947.757288
+      ],
+      "steady_end_to_end_ms_median": 1950.143784,
+      "reserved_vram_bytes": 18139110736,
+      "h2d_bytes": 1698693120,
+      "d2h_bytes": 10485760,
+      "h2d_bytes_runs": [
+        1698693120,
+        1698693120,
+        1698693120,
+        1698693120,
+        1698693120
+      ],
+      "d2h_bytes_runs": [
+        10485760,
+        10485760,
+        10485760,
+        10485760,
+        10485760
+      ],
+      "per_output": [
+        {
+          "output_index": 0,
+          "words": 1048576,
+          "max_abs_err": 2.4847250171461223e-07,
+          "max_imag": 1.517353693063977e-07,
+          "rel_l2_err": 8.108765932406927e-08,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 1,
+          "words": 262144,
+          "max_abs_err": 3.517648250461747e-08,
+          "max_imag": 3.683810570463124e-08,
+          "rel_l2_err": 3.022769491558697e-08,
+          "original_ckks_tol_pass": true
+        }
+      ],
+      "max_abs_err": 2.4847250171461223e-07,
+      "max_imag": 1.517353693063977e-07,
+      "rel_l2_err": 7.598803608285088e-08,
+      "original_ckks_tol_pass": true
+    }
+  },
+  "encode_route": "auto",
+  "extra_depth": 1,
+  "seed": 0,
+  "bootstrap_mode": null,
+  "allow_research": false,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary",
+  "target_toml": "1x_a800_pcie.toml",
+  "session_mode": "persistent",
+  "warmup": 2,
+  "runs": 5,
+  "parameter_residency": "resident",
+  "pack_slabs": true,
+  "async_queues": true,
+  "total_exec_ms_median": 1950.143784,
+  "max_reserved_vram_bytes": 18139110736,
+  "tensor_check": {
+    "tensor_max_abs_err_vs_approx": 1.918103922360359e-07,
+    "tensor_rel_l2_vs_exact": 7.372396537416733e-08,
+    "tensor_original_ckks_tol_pass_vs_approx": true
+  },
+  "tensor_rel_l2_vs_exact": 7.372396537416733e-08,
+  "job": "6947064",
+  "node": "gpu9",
+  "gpu": "NVIDIA A800 80GB PCIe LC, 81920 MiB, 535.154.05",
+  "process_gpu_memory": {
+    "period_ms": 50,
+    "samples": 388,
+    "peak_mib": 17726
+  },
+  "graph": "off",
+  "wall_s": 119.54629888315685,
+  "warnings": [
+    "Unknown: %80: coefficient capacity cannot be proven"
+  ]
+}

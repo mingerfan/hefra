@@ -10,6 +10,7 @@ Self-contained integration of `arranger` (PT-DSL frontend, layouts, kernels, pol
 - `scripts/export_p1b_bert_base_l0.py`: Deterministically generates the two full-size BERT-base Layer 0 (`T=128, D=768, N=65536, 128-bit-ternary`) bundles with `inputs.npz` and `reference_tensor.npz`.
 - `scripts/export_p2a_multi_output_bert_l0.py` generates the five unsplit fixtures listed below.
 - `scripts/export_p2b_real_bert_l0.py` exports six configurations of four real BERT Layer 0 blocks.
+- [Ling-3.0-tiny routing](docs/hard-architectures/ling/README.md) covers the logit and bit-plane inputs, the three selection steps, zero-bootstrap A800 runs and [measured results](results/ling_router/).
 - `tests/` covers the live DSL contract, export parity, the CUDA driver, multi-output bundles, real BERT calibration and cost estimates.
 - `docs/`: Integration checklist (`integration-spec.md`) and Tier-1B A800 evaluation spec (`P1B-hefra-a800-single-gpu-eval.md`).
 - `results/tier1_dzeshell_cpu/`: Verified Tier-1 real `hefra` Stage 1 + Stage 2 CPU ELF JSON evidence (8/8 functions passing original slot-wise CKKS tolerance).
