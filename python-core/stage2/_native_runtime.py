@@ -1,18 +1,22 @@
 """Invoke scheduled HDS1 bundles using caller-approved paths and policy."""
 
 from array import array
+from contextlib import contextmanager, ExitStack
 import ctypes as ct
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
 import json
+import mmap
 import os
 from pathlib import Path
+import resource
+import stat
 from struct import unpack_from
 import sys
 from uuid import UUID
 
-from ..cache import ContentStore
+from ..cache import BlobRange, ContentStore
 from .._native.ffi import (
     HefraSessionStats, _Args, _Bytes, _F64, _Handle, _I64, _Options, _P, _RESIDUES,
     _Section, _Status, _U32, _U64, _View, _byte_ptr, _check, _check_view,
@@ -40,6 +44,16 @@ class _DomainDeployment(ct.Structure):
 
 class _Mount(ct.Structure):
     _fields_ = [('immutable_path', ct.c_char_p), ('manifest_entry', _U32), ('binding_format', _U32)]
+
+
+_Lease = ct.CFUNCTYPE(None, ct.c_void_p)
+
+
+class _PinnedMount(ct.Structure):
+    # ABI v1 memory sidecar. Only CPU accepts ordinary read-only mappings;
+    # CUDA requires portable page-locked memory and always keeps file mounts.
+    _fields_ = [('plan_id', _U32), ('mount_index', _U32), ('data', ct.c_void_p),
+                ('byte_length', _U64), ('owner', ct.c_void_p), ('retain', _Lease), ('release', _Lease)]
 
 
 class _Deployment(ct.Structure):
@@ -268,7 +282,23 @@ def _attach_mounts(options, lib, bundle, digest, residue_format, mounts, directo
         slots = r['slot_bytes'] if 'slot_bytes' in r else [e['slot_bytes'] for e in entries]
         roots = tuple(map(int, (r['arena_bytes'], r['workspace_bytes'], r.get('persistent_bytes', 0), *slots)))
     if entries:
-        _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, plan['param_index_id'], entries)
+        spans = _mount_entries(deployment, lib, bundle, residue_format, mounts, directory,
+                               plan['param_index_id'], entries)
+        if backend == 'cpu':
+            soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            # Native file mounts retain a descriptor per inode until close.
+            # Bound that cost without changing process-wide resource limits.
+            mapped = bool(spans) or len(entries) >= 512
+            if not mapped and soft != resource.RLIM_INFINITY:
+                try:
+                    used = len(os.listdir('/proc/self/fd'))
+                except OSError:
+                    used = 0
+                mapped = used + len(entries) + 32 >= soft
+            if mapped:
+                options._cpu_sources = spans, [int(e['byte_length']) for e in entries]
+        elif spans:
+            raise ValueError('CUDA requires whole-file parameter mounts')
     elif mounts:
         raise ValueError('unused parameter mounts (plan has no parameters)')
     if entries or backend == 'cuda':
@@ -283,6 +313,7 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
     manifest, ordinals = _catalog(lib, directory, bundle, entries, index, residue_format)
     records = (_Mount * len(entries))()
     unused = set(explicit)
+    stores, spans = {}, {}
     for i, e in enumerate(entries):
         # Paths identify physical files; multiple logical entries may share one.
         identity = (e['scope'], e['content_id'])
@@ -292,7 +323,13 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
         elif directory is not None:
             # Scope and lowercase SHA are schema-validated. ContentStore only
             # stats the file: it never hashes/faults parameter payloads here.
-            path = ContentStore(Path(directory) / e['scope']).validate(e['content_id'], int(e['byte_length']))
+            scope = e['scope']
+            if scope not in stores:
+                stores[scope] = ContentStore(Path(directory) / scope)
+            path = stores[scope].validate(e['content_id'], int(e['byte_length']))
+            if isinstance(path, BlobRange):
+                spans[i] = path
+                path = path.path
         else:
             raise ValueError(f'missing parameter mount: {identity}')
         path = os.fsencode(path)
@@ -303,6 +340,64 @@ def _mount_entries(deployment, lib, bundle, residue_format, mounts, directory, i
         raise ValueError(f'unused parameter mounts: {tuple(unused)!r}')
     deployment.manifest_bytes, deployment.manifest_size = _byte_ptr(manifest), len(manifest)
     deployment.manifest_id, deployment.mount_count, deployment.mounts = index, len(records), records
+    return spans
+
+
+@contextmanager
+def _mapped_cpu_session(lib, bundle, options):
+    """Borrow file-backed CPU ranges, closing each source fd immediately.
+
+    POSIX mmap keeps the inode alive without an fd (Python 3.12 mmap would
+    dup it). No MAP_POPULATE: startup validation still faults no payloads.
+    CPU invocation and destruction are synchronous; retain the independent
+    owner for the whole session, including failed opens and invoke errors.
+    """
+    libc = ct.CDLL(None, use_errno=True)
+    libc.mmap.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_int, ct.c_int, ct.c_int64]
+    libc.mmap.restype = ct.c_void_p
+    libc.munmap.argtypes = [ct.c_void_p, ct.c_size_t]
+    open_session = lib['hefra_session_open_with_pinned']
+    open_session.argtypes = [_Bytes, ct.c_size_t, _P(_Options), _P(_PinnedMount), _U32, _P(_Handle)]
+    open_session.restype = _Status
+    deployment = ct.cast(options.deployments, _P(_Deployment)).contents
+    spans, sizes = options._cpu_sources
+    pins = (_PinnedMount * len(sizes))()
+    mappings = {}
+    # An independent lease outlives every native lease for this synchronous
+    # CPU-only session. The runtime can retain/release without Python I/O.
+    lease = _Lease(lambda _: None)
+    with ExitStack() as stack:
+        for i, size in enumerate(sizes):
+            mount = deployment.mounts[i]
+            path = mount.immutable_path
+            span = spans.get(i)
+            extent = span.shard_size if span else size
+            if (path, extent) not in mappings:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != extent or not extent:
+                        raise ValueError('CPU parameter mount length or type mismatch')
+                    base = libc.mmap(None, extent, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+                    if base == ct.c_void_p(-1).value:
+                        raise OSError(ct.get_errno(), 'cannot map CPU parameter')
+                    stack.callback(libc.munmap, base, extent)
+                    mappings[path, extent] = base
+                finally:
+                    os.close(fd)
+            data = mappings[path, extent] + (span.offset if span else 0)
+            pins[i] = _PinnedMount(wire.PLAN, i, data, size, None, lease, lease)
+            mount.immutable_path = None
+        handle = _Handle()
+        try:
+            _check(open_session(_byte_ptr(bundle), len(bundle), ct.byref(options), pins, len(pins), ct.byref(handle)),
+                   'hefra_session_open_with_pinned')
+            if not handle:
+                raise RuntimeError('hefra_session_open_with_pinned returned no session')
+            yield handle
+        finally:
+            if handle:
+                lib.hefra_session_destroy(handle)
 
 
 def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_format, allowlist,
@@ -319,7 +414,9 @@ def run_cpu_bundle(path, *ciphertexts, summary=None, bundle_sha256, residue_form
     Research plans additionally require allow_research=True; this does not
     replace digest, import or parameter approvals. Mounts
     maps (scope, key) to immutable paths; param_store_dir optionally resolves
-    remaining identities as <scope>/<key>.bin. If present its manifest.json
+    remaining identities as <scope>/<key>.bin or a trusted pack in that
+    scope. Large catalogues and packed ranges use CPU-only file mappings
+    rather than retaining one descriptor per key. If present manifest.json
     supplies independently trusted descriptors. Callers attest these mounts,
     including the full EVK content ID (validation checks size and metadata, not the
     payload hash). Native executable images and host extensions are trusted.
@@ -577,7 +674,8 @@ def _run_bundle(path, ciphertexts, summary, bundle_sha256, residue_format, allow
         vectors.append((_F64, array('d', iter(summary))))
     inputs = (_Handle * len(vectors))()
     outputs = (_Handle * (nrets + (summary is not None)))()  # +1 ref result slots must start NULL
-    with _session(lib, bundle, opts) as session:
+    open_session = _mapped_cpu_session if hasattr(opts, '_cpu_sources') else _session
+    with open_session(lib, bundle, opts) as session:
         if backend == 'cuda':
             _check_reservations(_inspect(lib, session), roots, ranks, transport)
         try:

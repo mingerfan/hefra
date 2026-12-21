@@ -4,9 +4,11 @@ The inverse embedding uses the pow5 slot order, zero extension, and a single
 nearest-even rounding of the exact binary64 inputs/scale. Both encoders first
 certify normalized, block-fixed FFT results; neither uses libm twiddles.
 """
-from functools import lru_cache
-from math import isfinite, isqrt
+from math import isfinite
 import struct
+
+from ..stage1._native_encoding import _encode_binary64, cos_table
+from ..stage1._native_ntt import ntt as _ntt, ntt_tables, root
 
 
 def require(condition, message):
@@ -20,151 +22,17 @@ def degree(context):
     return n
 
 
-@lru_cache(maxsize=2048)
-def root(n, q):
-    """Least quadratic non-residue convention; reject composites before root search."""
-    require(type(q) is int and 2 < q < 2**60 and q % (2*n) == 1, 'invalid NTT modulus')
-    odd = q-1
-    while not odd & 1:
-        odd >>= 1
-    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
-        if a % q == 0:
-            continue
-        x, d = pow(a, odd, q), odd
-        if x == 1:
-            continue
-        while x != q-1 and d < (q-1)//2:
-            x, d = x*x % q, 2*d
-        require(x == q-1, 'composite NTT modulus')
-    g = 2
-    while pow(g, (q-1)//2, q) != q-1:
-        g += 1
-    return pow(g, (q-1)//(2*n), q)
+def modulus_limit(word_bytes):
+    require(type(word_bytes) is int and word_bytes in (4, 8), 'expected u32 or u64 residues')
+    return 1 << (32 if word_bytes == 4 else 60)
 
 
 def validate_basis(n, basis, word_bytes):
-    require(type(word_bytes) is int and word_bytes in (4, 8), 'expected u32 or u64 residues')
+    limit = modulus_limit(word_bytes)
     require(basis and len(set(basis)) == len(basis), 'expected distinct ordered primes')
     for q in basis:
-        limit = 1 << (30 if word_bytes == 4 else 60)
         require(type(q) is int and 2 < q < limit, 'modulus outside physical profile')
         root(n, q)
-
-
-@lru_cache(maxsize=2048)
-def ntt_tables(n, q, inverse):
-    """Compressed bit-reversed twiddles shared by embedded and offline NTT."""
-    psi = root(n, q)
-    if inverse:
-        psi = pow(psi, -1, q)
-    powers = [n >> (k+1) for k in range(n.bit_length()-1)]
-    return tuple(pow(psi, k, q) for k in powers), tuple(pow(psi, 3*k-n, q) for k in powers)
-
-
-def _ntt(row, q):
-    n = len(row)
-    first, delta = ntt_tables(n, q, False)
-    for h, w in enumerate(first):
-        groups = 1 << h
-        step = n//(2*groups)
-        for i in range(groups):
-            for j in range(i*2*step, (i*2+1)*step):
-                a, b = row[j], row[j+step]*w
-                row[j], row[j+step] = (a+b) % q, (a-b) % q
-            j = i+1
-            w = w * delta[(j & -j).bit_length()-1] % q
-    return row
-
-
-@lru_cache(maxsize=8)
-def cos_table(n, p):
-    """Qp approximations of cos(pi*k/N), k=0..N/2, absolute error <= 1 ulp.
-
-    Compute directed integer half-angle intervals with guard bits. Taking a
-    square root on the negative-cosine branch reverses the input endpoints.
-    Check the final certificate rather than relying on error propagation.
-    """
-    guard = 2*n.bit_length()+8
-    while True:
-        unit = 1 << (p+guard)
-        bounds = [(unit, unit), (0, 0)]
-        m = 2
-        while m < n:
-            newer = [None]*(m+1)
-            newer[::2] = bounds
-            for k in range(1, m, 2):
-                lo, hi = bounds[k] if k <= m//2 else (-bounds[m-k][1], -bounds[m-k][0])
-                newer[k] = (isqrt((unit+lo)*unit//2), isqrt((unit+hi)*unit//2)+1)
-            bounds, m = newer, 2*m
-        nearest = tuple((lo+hi+(1 << guard)) >> (guard+1) for lo, hi in bounds)
-        if all(max((v << guard)-lo, hi-(v << guard)) <= 1 << guard
-               for v, (lo, hi) in zip(nearest, bounds)):
-            return nearest
-        guard *= 2
-
-
-def _rn(x, shift):
-    if shift <= 0:
-        return x << -shift
-    q, r = divmod(x, 1 << shift)
-    return q + (r > 1 << (shift-1) or r == 1 << (shift-1) and q & 1)
-
-
-def _encode_reals(slots, scale, n):
-    # Exactly represent input reals by integers with one binary exponent.
-    pairs = [x.as_integer_ratio() for x in slots]
-    den = max(b.bit_length()-1 for _, b in pairs)
-    weights = [a << (den-b.bit_length()+1) for a, b in pairs]
-    mant, d = scale.as_integer_ratio()
-    scale_shift = den + d.bit_length()-1
-    logn = n.bit_length()-1
-    dc = _rn(sum(weights)*mant, scale_shift+logn-1)
-    if len(weights) == n//2 and min(weights) == max(weights):
-        return [dc] + [0]*(n-1)
-    top = max(abs(w).bit_length() for w in weights)
-    rev = [0]*n
-    for k in range(1, n):
-        rev[k] = (rev[k//2] >> 1) | ((k & 1)*(n//2))
-    # Powers of the same primitive root fill conjugate pairs. The normalized
-    # butterflies followed by exp(-i*pi*j/N) give the real coefficients.
-    for p in (112, 224, 448, 896, 1792, 3584, 4096):
-        cs = cos_table(n, p)
-        roots = [(cs[k] if k <= n//2 else -cs[n-k], -cs[abs(n//2-k)]) for k in range(n)]
-        work = [(0, 0)]*n
-        e = 1
-        for w in weights:
-            k = rev[e//2]
-            work[k] = work[n-1-k] = (_rn(w, top-p), 0)
-            e = (5*e) % (2*n)
-        half = 1
-        while half < n:
-            for base in range(0, n, 2*half):
-                for j in range(half):
-                    i = base+j
-                    u, v = work[i]
-                    x, y = work[i+half]
-                    a, b = roots[j*(n//half)]
-                    t, s = (x*a-y*b) >> p, (x*b+y*a) >> p
-                    work[i] = ((u+t)//2, (v+s)//2)
-                    work[i+half] = ((u-t)//2, (v-s)//2)
-            half *= 2
-        coeff = [dc]
-        radius = 2 + 260*logn + 515  # see block-fixed error proof below
-        for j in range(1, n):
-            if j == n//2:  # all slots are real
-                coeff.append(0)
-                continue
-            x, y = work[j]
-            a, b = roots[j]
-            v = (x*a-y*b) >> p
-            shift = scale_shift + p - top
-            lo, hi = (_rn((v+err)*mant, shift) for err in (-radius, radius))
-            if lo != hi:
-                break
-            coeff.append(lo)
-        else:
-            return coeff
-    raise ValueError('CKKS rounding is uncertified at 4096 bits')
 
 
 def encode_constant(data, scale, basis, context, word_bytes, route):
@@ -181,7 +49,7 @@ def encode_constant(data, scale, basis, context, word_bytes, route):
     require(route in ('coeff', 'pt'), 'expected coeff or pt materialization')
     basis = tuple(basis)
     validate_basis(n, basis, word_bytes)
-    coeff = _encode_reals(values, float(scale), n)
+    coeff = _encode_binary64(values, float(scale), n)
     if route == 'coeff':
         require(all(-2**63 <= x < 2**63 for x in coeff), 'encoded coefficient exceeds signed i64')
         return struct.pack(f'<{n}q', *coeff)

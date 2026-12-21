@@ -5,8 +5,13 @@ Object order is immaterial; array order is preserved. Paths and filesystem
 metadata are used by StatIndex only, not by the content key builders.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
+import io
+from itertools import batched
 import json
 import math
 import os
@@ -14,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from threading import BoundedSemaphore
 import time
 from typing import BinaryIO
 
@@ -156,39 +162,713 @@ def _stream_digest(stream, destination=None, *, expected_size=None):
     return digest.hexdigest(), size
 
 
-class ContentStore:
-    """A trusted immutable store of <sha256>.bin files in a single directory."""
+_PACK_INDEX = 'pack-index.json'
 
-    def __init__(self, directory):
+
+def _regular(path, size=None):
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise CacheError(f'missing blob: {path}') from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise CacheError(f'not a regular blob: {path}')
+    if size is not None and info.st_size != size:
+        raise CacheError(f'blob length mismatch: expected {size}, got {info.st_size}: {path}')
+    return info
+
+
+def _open_regular(path, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise CacheError(f'blob type or length mismatch: {path}')
+        return os.fdopen(fd, 'rb', buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class _RangeReader(io.RawIOBase):
+    """An independent cursor with EOF at the blob boundary, not the shard's."""
+
+    def __init__(self, span):
+        self.remaining = span.size
+        self.file = _open_regular(span.path, span.shard_size)
+        self.file.seek(span.offset)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        count = self.file.readinto(memoryview(buf).cast('B')[:self.remaining])
+        self.remaining -= count
+        return count
+
+    def close(self):
+        if hasattr(self, 'file'):
+            self.file.close()
+        super().close()
+
+
+@dataclass(frozen=True, slots=True)
+class BlobRange:
+    """A bounded read-only source. Deliberately not PathLike: never mount the whole shard."""
+    path: Path
+    offset: int
+    size: int
+    shard_size: int
+
+    def open(self, mode='rb', buffering=-1):
+        if mode != 'rb':
+            raise ValueError('pack ranges are read-only binary streams')
+        raw = _RangeReader(self)
+        return raw if not buffering else io.BufferedReader(raw)
+
+    def read_bytes(self):
+        with self.open(buffering=0) as f:
+            data = f.read(self.size)
+        if len(data) != self.size:
+            raise CacheError('truncated pack range')
+        return data
+
+
+@contextmanager
+def blob_reader():
+    """Bound a serial snapshot producer to one open shard, even across a huge batch.
+
+    Return raw bytes, not a proof: the consumer checks its own expected digest.
+    The returned snapshots do not borrow the file or depend on its cursor.
+    """
+    current = stream = None
+
+    def read(source, size):
+        nonlocal current, stream
+        if not isinstance(source, BlobRange):
+            with _open_regular(source, size) as f:
+                return f.read(size)
+        if source.size != size:
+            raise CacheError('pack range length mismatch')
+        if current != source.path:
+            if stream is not None:
+                stream.close()
+            stream = _open_regular(source.path, source.shard_size)
+            current = source.path
+        return os.pread(stream.fileno(), size, source.offset)
+
+    try:
+        yield read
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+def _copy_spool_shard(fd, target, whole, spans, chunk, io_slots):
+    """One writer per shard; never share a file cursor or a hash state."""
+    buffer = memoryview(bytearray(chunk))
+    for expected, offset, remaining in spans:
+        blob = sha256()
+        while remaining:
+            with io_slots:
+                n = os.preadv(fd, [buffer[:remaining]], offset)
+            if not n:
+                raise CacheError('truncated private PT spool')
+            data = buffer[:n]
+            blob.update(data)
+            whole.update(data)
+            with io_slots:
+                if target.write(data) != n:
+                    raise OSError('short private PT shard write')
+            offset += n
+            remaining -= n
+        if blob.hexdigest() != expected:
+            raise CacheError('private PT spool digest mismatch')
+    return whole
+
+
+def _write_raw_shard(target, whole, spans, io_slots):
+    """Hash the already-owned, immutable DSL snapshots in shard order."""
+    for _, data, size in spans:
+        whole.update(data)
+        with io_slots:
+            if target.write(data) != size:
+                raise OSError('short private raw shard write')
+    return whole
+
+
+@dataclass
+class _RawBatch:
+    limits: object
+    executor: ThreadPoolExecutor
+    pending: dict[str, bytes]
+
+
+class PackWriter:
+    """Single producer for a fresh, private directory. Publish the index last.
+
+    Ordinary puts stream into one file. For ordered private spool batches the
+    producer can delegate independent shards, with one chunk per active copy.
+    The caller owns the staging directory and discards it on failure.
+    """
+
+    def __init__(self, directory, shard_bytes=64 << 20, durable=False):
         self.directory = Path(directory)
+        if not _uint(shard_bytes, 'shard_bytes') or type(durable) is not bool:
+            raise ValueError('expected positive shard_bytes and boolean durable')
+        self.shard_bytes, self.durable = shard_bytes, durable
+        self.entries, self.shards = {}, []
+        self._published = {}
+        self._hashed_inputs = True
+        self._file = None
+        self._closed = self._aborted = False
+        self._size = 0
+        self._raw_batch = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *args):
+        if exc_type is None:
+            self.close()
+        elif self._file is not None:
+            self._file.close()
+
+    def _temporary(self, *, buffering=_CHUNK_SIZE):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if not stat.S_ISDIR(self.directory.lstat().st_mode):
+            raise CacheError('expected a regular pack directory')
+        return tempfile.NamedTemporaryFile(dir=self.directory, prefix='.pack-', buffering=buffering)
+
+    def _publish(self, f, name):
+        f.flush()
+        os.fchmod(f.fileno(), 0o444)
+        if self.durable:
+            os.fsync(f.fileno())
+        os.link(f.name, self.directory / name)
+
+    def _stamp(self, name):
+        st = _regular(self.directory / name)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def link_into(self, destination):
+        """Link only our own sealed files. Return whether we hashed every input."""
+        self.close()
+        if self._aborted:
+            raise CacheError('private pack aborted')
+        for name, stamp in self._published.items():
+            if self._stamp(name) != stamp:
+                raise CacheError('private pack changed before publication')
+            os.link(self.directory / name, destination / name, follow_symlinks=False)
+        return self._hashed_inputs
+
+    def _finish_shard(self):
+        if self._file is not None:
+            with self._file as f:
+                self._publish(f, self._name)
+                # Track our link even if closing the temporary name or
+                # obtaining its final stamp fails in a private batch.
+                self._published[self._name] = None
+            self._published[self._name] = self._stamp(self._name)
+            self.shards.append(dict(name=self._name, byte_len=self._size, sha256=self._hash.hexdigest()))
+            self._size, self._file = 0, None
+
+    def close(self):
+        if self._closed:
+            return
+        self._flush_raw()
+        self._finish_shard()
+        if self.entries:
+            data = canonical_json(dict(version=1, shards=self.shards, entries=self.entries))
+            with self._temporary() as f:
+                f.write(data)
+                self._publish(f, _PACK_INDEX)
+            self._published[_PACK_INDEX] = self._stamp(_PACK_INDEX)
+            if self.durable:
+                ContentStore(self.directory).sync()
+        self._closed = True
+
+    def put_bytes(self, data, *, expected_sha256=None, expected_size=None, verified_sha256=None):
+        if type(data) is not bytes:
+            raise CacheError('expected immutable bytes')
+        if expected_size is not None and _uint(expected_size, 'expected_size') != len(data):
+            raise CacheError('blob length mismatch')
+        if verified_sha256 is None:
+            h = sha256(data).hexdigest()
+        else:
+            self._hashed_inputs = False
+            h = _digest(verified_sha256, 'verified_sha256')
+        if expected_sha256 is not None and h != _digest(expected_sha256, 'expected_sha256'):
+            raise CacheError('blob digest mismatch')
+        return self._append((data,), len(data), h, None)
+
+    def put(self, stream, *, expected_sha256=None, expected_size=None, verified_sha256=None):
+        if expected_sha256 is not None:
+            _digest(expected_sha256, 'expected_sha256')
+        if verified_sha256 is not None:
+            _digest(verified_sha256, 'verified_sha256')
+            self._hashed_inputs = False
+        if expected_size is None:
+            # Non-seekable input of unknown size must be delimited before we
+            # can choose the shard. Never accumulate it in an unbounded bytes.
+            with self._temporary() as tmp:
+                h, size = _stream_digest(stream, tmp)
+                if expected_sha256 is not None and h != expected_sha256:
+                    raise CacheError('blob digest mismatch')
+                tmp.seek(0)
+                return self._append(iter(lambda: tmp.read(_CHUNK_SIZE), b''), size, h, None)
+        return self._put(stream, expected_sha256, expected_size, verified=verified_sha256)
+
+    def _put(self, stream, expected_sha256, expected_size, check_source=None, *, verified=None):
+        def chunks():
+            yield from iter(lambda: stream.read(_CHUNK_SIZE), b'')
+            if check_source is not None:
+                check_source()  # StatIndex requires this before committing even a single extent.
+
+        return self._append(chunks(), _uint(expected_size, 'expected_size'), verified, expected_sha256)
+
+    @contextmanager
+    def _stage_raw(self, limits):
+        """Only for the primary private DSL trace, which retains its own raw bytes.
+
+        Drain before returning to the compiler (host traces do not retain their
+        sources). Never buffer generic puts, file sources or planner literals.
+        """
+        if self._closed or self._raw_batch is not None:
+            raise CacheError('expected an open, idle private raw pack')
+        _, workers = limits.stream_budget(32)
+        if workers == 1:
+            yield
+            return
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-literal') as executor:
+                self._raw_batch = _RawBatch(limits, executor, {})
+                yield
+            self._flush_raw()
+        except BaseException:
+            self._abort_batch()
+            raise
+        finally:
+            self._raw_batch = None
+
+    def _stage_literal(self, data, digest):
+        # Only called after the DSL has validated and retained this snapshot.
+        # Bound extra planning metadata independently of the source table.
+        if self._closed or self._raw_batch is None:
+            raise CacheError('expected an active private raw batch')
+        if type(data) is not bytes:
+            raise CacheError('expected immutable bytes')
+        self._hashed_inputs = False
+        batch = self._raw_batch
+        previous = self.entries.get(digest)
+        size = previous['size'] if previous is not None else len(batch.pending.setdefault(digest, data))
+        if size != len(data):
+            raise CacheError('blob length mismatch')
+        if len(batch.pending) >= min(32768, batch.limits.memory_bytes // 1024):
+            self._flush_raw()
+
+    def _flush_raw(self):
+        batch = self._raw_batch
+        if batch is not None and batch.pending:
+            self._put_ordered(None, batch.pending.items(), batch.limits)
+            batch.pending.clear()
+
+    def _put_spool(self, fd, rows, limits, *, fixed_bytes=0):
+        if fd is None:
+            raise CacheError('expected a private PT spool descriptor')
+        self._put_ordered(fd, rows, limits, fixed_bytes=fixed_bytes)
+
+    def _put_ordered(self, fd, rows, limits, *, fixed_bytes=0):
+        """Append ordered (digest, size) spool ranges or (digest, bytes) DSL snapshots.
+
+        Plan before submitting work, including the partial shard carried from
+        the preceding batch. Only the producer assigns names or publishes. A
+        failed copy/publication invalidates the entire private staging writer.
+        """
+        if self._closed:
+            raise CacheError('pack writer is closed')
+        plans = [[]] if self._file is not None else []
+        entries, offset, used = {}, 0, self._size
+        for h, source in rows:
+            if fd is None:
+                _digest(h, 'raw digest')
+                if type(source) is not bytes:
+                    raise CacheError('expected immutable raw snapshots')
+                size = len(source)
+            else:
+                _digest(h, 'PT digest')
+                size = _uint(source, 'PT length')
+            previous = self.entries.get(h) or entries.get(h)
+            if previous is not None:
+                if previous['size'] != size:
+                    raise CacheError('blob length mismatch')
+            else:
+                if (not plans or used >= self.shard_bytes or used + size > self.shard_bytes
+                        or size >= self.shard_bytes):
+                    plans.append([])
+                    used = 0
+                name = f'shard-{len(self.shards) + len(plans) - 1:03d}.pack'
+                entries[h] = dict(shard=name, offset=used, size=size)
+                plans[-1].append((h, source if fd is None else offset, size))
+                used += size
+            offset += size  # Duplicates still occupy their own spool extent.
+        if fd is not None and os.fstat(fd).st_size != offset:
+            raise CacheError('private PT spool length mismatch')
+        # The DSL hashed its snapshots, not this writer. PT still requires
+        # independent verification: deduplication did not read every extent.
+        self._hashed_inputs = False
+        if not entries:
+            return
+        chunk, workers = limits.stream_budget(len(plans), fixed_bytes)
+        io_slots = BoundedSemaphore(limits.io_depth)
+        pool = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hefra-pack')
+                if workers > 1 else nullcontext())
+
+        def copy(job):
+            f, initial, spans = job
+            if fd is None:
+                return _write_raw_shard(f, initial, spans, io_slots)
+            return _copy_spool_shard(fd, f, initial, spans, chunk, io_slots)
+
+        try:
+            # The executor joins before closing files on any failure. Windows
+            # bound both outstanding futures and open (even completed) files.
+            with ExitStack() as files, pool as executor:
+                for window in batched(plans, workers):
+                    jobs = []
+                    for spans in window:
+                        if self._file is not None and not jobs:
+                            f, initial = self._file, self._hash.copy()
+                        else:
+                            f = files.enter_context(self._temporary(buffering=0))
+                            initial = sha256()
+                        jobs.append((f, initial, spans))
+                    results = map(copy, jobs) if executor is None else executor.map(copy, jobs)
+                    for (f, _, spans), whole in zip(jobs, results, strict=True):
+                        self._file, self._hash = f, whole
+                        self._name = f'shard-{len(self.shards):03d}.pack'
+                        self._size += sum(size for _, _, size in spans)
+                        if spans is not plans[-1] or self._size >= self.shard_bytes:
+                            with io_slots:
+                                self._finish_shard()
+                    files.pop_all()  # sealed files closed; only the tail may remain open
+            self.entries.update(entries)
+        except BaseException:
+            self._abort_batch()
+            raise
+
+    def _abort_batch(self):
+        if self._aborted:
+            return
+        self._closed = self._aborted = True
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self.entries.clear()
+        for name in self._published:
+            (self.directory / name).unlink(missing_ok=True)
+
+    def _append(self, chunks, size, verified, expected):
+        if self._closed:
+            raise CacheError('pack writer is closed')
+        self._flush_raw()  # preserve order across synchronous file snapshots
+        if verified in self.entries:
+            if self.entries[verified]['size'] != size:
+                raise CacheError('blob length mismatch')
+            return verified
+        if self._size + size > self.shard_bytes or size >= self.shard_bytes:
+            self._finish_shard()
+        new_shard = self._file is None
+        if new_shard:
+            self._file = self._temporary()
+            self._name = f'shard-{len(self.shards):03d}.pack'
+            self._hash = sha256()
+        blob = None if verified else sha256()
+        shard = self._hash.copy()
+        total = 0
+        try:
+            for chunk in chunks:
+                if not isinstance(chunk, bytes):
+                    raise CacheError('expected a binary stream')
+                total += len(chunk)
+                if total > size:
+                    raise CacheError('blob length mismatch')
+                if blob is not None:
+                    blob.update(chunk)
+                shard.update(chunk)
+                if self._file.write(chunk) != len(chunk):
+                    raise OSError('short pack shard write')
+            h = verified or blob.hexdigest()
+            if total != size:
+                raise CacheError('blob length mismatch')
+            if expected is not None and expected != h:
+                raise CacheError('blob digest mismatch')
+            if h in self.entries:
+                return h
+            self.entries[h] = dict(shard=self._name, offset=self._size, size=size)
+            self._hash, self._size = shard, self._size + size
+        finally:
+            if self._hash is not shard:  # duplicate stream or failed expectation
+                if new_shard:
+                    self._file.close()
+                    self._file = None
+                else:
+                    self._file.truncate(self._size)
+                    self._file.seek(self._size)
+        if self._size >= self.shard_bytes:
+            self._finish_shard()
+        return h
+
+
+def _parse_pack(data):
+    index = json.loads(data)
+    _record(index, 'pack index', ('version', 'shards', 'entries'))
+    if canonical_json(index) != data or type(index['version']) is not int or index['version'] != 1:
+        raise CacheError('expected canonical pack index version 1')
+    shards, groups = {}, {}
+    for i, shard in enumerate(_array(index['shards'], 'shards')):
+        _record(shard, 'shard', ('name', 'byte_len', 'sha256'))
+        name = shard['name']
+        if name != f'shard-{i:03d}.pack':
+            raise CacheError('invalid shard name or order')
+        _digest(shard['sha256'], 'shard SHA-256')
+        _uint(shard['byte_len'], 'shard byte_len')
+        shards[name], groups[name] = shard, []
+    entries = _object(index['entries'], 'entries')
+    for h, entry in entries.items():
+        _digest(h, 'blob SHA-256')
+        _record(entry, 'pack entry', ('shard', 'offset', 'size'))
+        name = _text(entry['shard'], 'shard')
+        off, size = _uint(entry['offset'], 'offset'), _uint(entry['size'], 'size')
+        if name not in shards or off + size > shards[name]['byte_len']:
+            raise CacheError('pack entry out of bounds')
+        groups[name].append((off, size, h))
+    for name, spans in groups.items():
+        spans.sort()
+        end = 0
+        for off, size, _ in spans:
+            if off != end:
+                raise CacheError('overlapping or discontiguous pack entries')
+            end += size
+        if not spans or end != shards[name]['byte_len']:
+            raise CacheError('incomplete pack shard')
+    return shards, entries, groups
+
+
+class ContentStore:
+    """Immutable loose blobs and/or a v1 pack; loose files take precedence."""
+
+    def __init__(self, directory, *, durable: bool = True):
+        if type(durable) is not bool:
+            raise ValueError("durable must be a boolean")
+        self.directory = Path(directory)
+        self.durable = durable
+        self._pack = self._index_stamp = None
+
+    def sync(self) -> None:
+        """Flush directory metadata once at a publication boundary."""
+        if not self.directory.is_dir():
+            return
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
     def path(self, content_sha256: str) -> Path:
         return self.directory / f"{_digest(content_sha256, 'content_sha256')}.bin"
 
-    def validate(self, content_sha256: str, expected_size: int, *,
-                 offset: int = 0, length: int | None = None) -> Path:
-        """Check a manifest reference and optional span without opening the blob."""
-        path = self.path(content_sha256)
-        _uint(expected_size, "expected_size")
-        _uint(offset, "offset")
-        if length is not None:
-            _uint(length, "length")
-        if offset > expected_size or (length is not None and length > expected_size - offset):
-            raise CacheError("blob span out of bounds")
+    def _index(self):
+        path = self.directory / _PACK_INDEX
         try:
-            info = path.lstat()
-        except FileNotFoundError as exc:
-            raise CacheError(f"missing blob: {path}") from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise CacheError(f"not a regular blob: {path}")
-        if info.st_size != expected_size:
-            raise CacheError(f"blob length mismatch: expected {expected_size}, got {info.st_size}: {path}")
-        return path
+            st = path.lstat()
+        except FileNotFoundError:
+            if self._pack is not None:
+                raise CacheError('missing pack index') from None
+            return {}, {}, {}
+        if not stat.S_ISDIR(self.directory.lstat().st_mode) or not stat.S_ISREG(st.st_mode):
+            raise CacheError('expected a regular pack index and directory')
+        stamp = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        if stamp != self._index_stamp:
+            with _open_regular(path, st.st_size) as f:
+                try:
+                    pack = _parse_pack(f.read())
+                except (ValueError, RecursionError) as exc:
+                    raise CacheError(f'invalid pack index: {exc}') from exc
+            # A hard-link publication can change ctime but never the index.
+            if self._pack is not None and pack != self._pack:
+                raise CacheError('immutable pack index changed')
+            self._pack, self._index_stamp = pack, stamp
+        return self._pack
+
+    def packed_ranges(self):
+        """Snapshot packed sources for batch readers of an immutable store."""
+        shards, entries, _ = self._index()
+        if not entries:
+            return {}
+        for name, shard in shards.items():
+            _regular(self.directory / name, shard['byte_len'])
+        loose = set(os.listdir(self.directory))
+        return {h: BlobRange(self.directory / e['shard'], e['offset'], e['size'], shards[e['shard']]['byte_len'])
+                for h, e in entries.items() if f'{h}.bin' not in loose}
+
+    def __contains__(self, digest):
+        path = self.path(digest)
+        return path.exists() or path.is_symlink() or digest in self._index()[1]
+
+    def validate(self, content_sha256: str, expected_size: int, *,
+                 offset: int = 0, length: int | None = None) -> Path | BlobRange:
+        """Check a manifest reference and optional span without opening the payload."""
+        path = self.path(content_sha256)
+        _uint(expected_size, 'expected_size')
+        _uint(offset, 'offset')
+        if length is not None:
+            _uint(length, 'length')
+        if offset > expected_size or (length is not None and length > expected_size - offset):
+            raise CacheError('blob span out of bounds')
+        if self.directory.is_symlink():
+            raise CacheError('expected a regular blob directory')
+        if path.exists() or path.is_symlink():
+            _regular(path, expected_size)
+            return path
+        try:
+            shards, entries, _ = self._index()
+            entry = entries[content_sha256]
+        except (FileNotFoundError, KeyError) as exc:
+            raise CacheError(f'missing blob: {path}') from exc
+        if entry['size'] != expected_size:
+            raise CacheError('blob length mismatch in pack index')
+        name = entry['shard']
+        size = shards[name]['byte_len']
+        _regular(self.directory / name, size)
+        return BlobRange(self.directory / name, entry['offset'], expected_size, size)
+
+    def open_range(self, content_sha256, expected_size):
+        """Return the physical (path, base offset, byte count) for a borrowed FD range."""
+        source = self.validate(content_sha256, expected_size)
+        if isinstance(source, BlobRange):
+            return source.path, source.offset, source.size
+        return source, 0, expected_size
+
+    def read_bytes(self, content_sha256, expected_size):
+        source = self.validate(content_sha256, expected_size)
+        with blob_reader() as read:
+            data = read(source, expected_size)
+        if len(data) != expected_size or sha256(data).hexdigest() != content_sha256:
+            raise CacheError('blob length or digest mismatch')
+        return data
+
+    def check_inventory(self, references):
+        """Gate 1B: exact inventory, one stat per physical file, no payload reads."""
+        shards, entries, _ = self._index()
+        files = set(shards)
+        if shards:
+            files.add(_PACK_INDEX)
+        for name, shard in shards.items():
+            _regular(self.directory / name, shard['byte_len'])
+        seen = {}
+        for h, size in references:
+            _uint(size, 'blob length')
+            if h in seen and seen[h] != size:
+                raise CacheError('conflicting blob lengths')
+            seen[h] = size
+        if entries.keys() - seen.keys():
+            raise CacheError('unexpected packed blobs')
+        for h, size in seen.items():
+            if h in entries:
+                if entries[h]['size'] != size:
+                    raise CacheError('blob length mismatch in pack index')
+            else:
+                path = self.path(h)
+                _regular(path, size)
+                files.add(path.name)
+        if set(os.listdir(self.directory)) != files:
+            raise CacheError(f'unexpected {self.directory.name} blobs')
+
+    def verify_all_shards(self, workers=None):
+        """One sequential read per shard; bind both the shard and every indexed range."""
+        shards, _, groups = self._index()
+        if {p.name for p in self.directory.glob('*.pack')} != shards.keys():
+            raise CacheError('unexpected or missing pack shard')
+
+        def check(name):
+            shard = shards[name]
+            path = self.directory / name
+            _regular(path, shard['byte_len'])
+            whole = sha256()
+            with _open_regular(path, shard['byte_len']) as f:
+                for _, remaining, expected in groups[name]:
+                    blob = sha256()
+                    while remaining:
+                        chunk = f.read(min(_CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise CacheError('truncated pack shard')
+                        blob.update(chunk)
+                        whole.update(chunk)
+                        remaining -= len(chunk)
+                    if blob.hexdigest() != expected:
+                        raise CacheError('packed blob digest mismatch')
+                if f.read(1) or whole.hexdigest() != shard['sha256']:
+                    raise CacheError('shard length or digest mismatch')
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(check, shards):
+                pass
+
+    def put_bytes(self, data: bytes, *, expected_sha256: str | None = None,
+                  expected_size: int | None = None, verified_sha256: str | None = None) -> str:
+        """Publish an immutable bytes payload in one write without BytesIO chunking."""
+        if not isinstance(data, bytes):
+            raise CacheError("expected immutable bytes")
+        if expected_sha256 is not None:
+            _digest(expected_sha256, "expected_sha256")
+        if expected_size is not None:
+            _uint(expected_size, "expected_size")
+        size = len(data)
+        if expected_size is not None and size != expected_size:
+            raise CacheError(f"blob length mismatch: expected {expected_size}, got {size}")
+        if verified_sha256 is not None:
+            digest = _digest(verified_sha256, "verified_sha256")
+        else:
+            digest = sha256(data).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise CacheError(f"blob digest mismatch: expected {expected_sha256}, got {digest}")
+        target = self.path(digest)
+        if target.exists() or target.is_symlink():
+            self.validate(digest, size)
+            return digest
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=self.directory, prefix='.blob-')
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                output.write(data)
+                output.flush()
+                os.fchmod(output.fileno(), 0o444)
+                if self.durable:
+                    os.fsync(output.fileno())
+            self._publish_temp(temporary, digest, size)
+            return digest
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def put(self, stream: BinaryIO, *, expected_sha256: str | None = None,
             expected_size: int | None = None) -> str:
         """Hash/copy stream once and publish only after verifying expectations."""
         return self._put(stream, expected_sha256, expected_size)
+
+    def _publish_temp(self, temporary: Path, digest: str, size: int) -> None:
+        # Serialize no-replace publication between cooperating writers.
+        # Lock the directory inode, so raw_blobs contains no lock file.
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            target = self.path(digest)
+            if target.exists() or target.is_symlink():
+                self.validate(digest, size)
+            else:
+                temporary.rename(target)
+        finally:
+            os.close(directory_fd)
 
     def _put(self, stream, expected_sha256, expected_size, check_source=None):
         if expected_sha256 is not None:
@@ -207,19 +887,9 @@ class ContentStore:
                     raise CacheError(f"blob digest mismatch: expected {expected_sha256}, got {digest}")
                 output.flush()
                 os.fchmod(output.fileno(), 0o444)
-                os.fsync(output.fileno())
-            # Serialize no-replace publication between cooperating writers.
-            # Lock the directory inode, so raw_blobs contains no lock file.
-            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_EX)
-                target = self.path(digest)
-                if target.exists() or target.is_symlink():
-                    self.validate(digest, size)
-                else:
-                    temporary.rename(target)
-            finally:
-                os.close(directory_fd)
+                if self.durable:
+                    os.fsync(output.fileno())
+            self._publish_temp(temporary, digest, size)
             return digest
         finally:
             temporary.unlink(missing_ok=True)
@@ -309,7 +979,7 @@ class StatIndex:
                 finally:
                     temporary.unlink(missing_ok=True)
 
-    def digest(self, path, *, store: ContentStore | None = None, expected_size: int | None = None) -> str:
+    def digest(self, path, *, store: ContentStore | PackWriter | None = None, expected_size: int | None = None) -> str:
         """Return a raw file's SHA-256, optionally copying it into an immutable store.
 
         With store supplied, the copy's bytes determine the identity and are
@@ -335,7 +1005,10 @@ class StatIndex:
                 else:
                     if store is None:
                         return known
-                    if store.path(known).exists():
+                    if isinstance(store, PackWriter):
+                        if known in store.entries and store.entries[known]['size'] == before['size']:
+                            return known
+                    elif known in store:
                         store.validate(known, before['size'])
                         return known
 

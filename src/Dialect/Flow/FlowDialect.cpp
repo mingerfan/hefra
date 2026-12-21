@@ -1,4 +1,5 @@
 #include "hefra/Dialect/Flow/FlowDialect.h"
+#include "hefra/Dialect/RNS/RNSDialect.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -399,6 +400,41 @@ LogicalResult EncodePlainOp::verify() {
   auto layout = layoutOf(getResult().getType());
   if (layout && getDistLayoutAttr() && layout != getDistLayoutAttr())
     return emitOpError("dist_layout conflicts with result tensor encoding");
+  return success();
+}
+
+LogicalResult BufferCallOp::verify() {
+  if (getBinding().empty() || getSemanticId().empty() ||
+      getContractSha256().size() != 64 ||
+      !llvm::all_of(getContractSha256(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      }))
+    return emitOpError("requires a binding and a logical contract digest");
+  if (getInputs().empty() || getInputs().size() > 256 ||
+      getOutputs().empty() || getOutputs().size() > 256)
+    return emitOpError("requires 1..256 inputs and 1..256 outputs");
+  FlatSymbolRefAttr ctx, keyset;
+  auto valid = [&](Type type) {
+    FlatSymbolRefAttr id;
+    if (auto ct = dyn_cast<rns::CtType>(type)) {
+      if (ct.getDomain() != "ntt" || (keyset && keyset != ct.getKeyset()))
+        return false;
+      keyset = ct.getKeyset();
+      id = ct.getCtx();
+    } else if (auto pt = dyn_cast<rns::PtType>(type)) {
+      if (pt.getDomain() != "ntt")
+        return false;
+      id = pt.getCtx();
+    } else {
+      return false;
+    }
+    if (ctx && ctx != id)
+      return false;
+    ctx = id;
+    return true;
+  };
+  if (!llvm::all_of(getOperandTypes(), valid) || !llvm::all_of(getResultTypes(), valid))
+    return emitOpError("requires NTT CT/PT ports with common context and keyset");
   return success();
 }
 

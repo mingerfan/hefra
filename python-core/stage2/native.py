@@ -1,28 +1,27 @@
 """Offline AOT compilation of verified Stage 1 RNS bytecode for CPU or CUDA."""
 from dataclasses import replace
-from hashlib import sha256
 from math import prod
 import os
 from pathlib import Path
 import platform
-import shutil
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
-from ..mlir import ir, passmanager
-from ..stage1.native import VerifiedNativeArtifact, verify_rns_artifact
+from ..mlir import inspect_scope, ir, passmanager
+from ..stage1.native import VerifiedNativeArtifact, verify_stage1_artifact
+from ._native_fhe import NATIVE, ckks, lower_planned
 from . import _native_wire as wire
+from ._cuda_cache import _static_cuda
 from ._external_cuda import CudaKernel
 from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
+from ._native_fusion import FusionPolicy, resolve_fusions
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
 from ._native_hw import cuda_queue_count, select_target
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
-from ._native_simplify import materialize_passthrough, simplify_rns
+from ._native_simplify import cancel_inverse_pairs, contract_multiply_add_rns, materialize_passthrough, simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
 from ._sync_host import LinkedHostEntry, SyncHostFunction
@@ -30,75 +29,33 @@ from ._native_vm import _resolve, build_vm, to_vm
 
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
            'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall',
-           'SyncHostFunction']
-_FORMATS = ('raw_bytes', 'canonical_u32_le', 'canonical_u64_le', 'i64_le', 'f64_le', 'f32_le')
+           'SyncHostFunction', 'ckks', 'NATIVE']
 
 
-def _static_cuda(sm, kernel_dir, cache_dir, nvcc):
-    """Build only checked-in device source. Re-audit cache hits; atomically publish misses."""
-    from ..cache import ContentStore
-    from .._native.cuda_image import audit_cuda_cubin, validate_cuda_sidecar
-    root = Path(kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR') or
-                Path(__file__).resolve().parents[2] / 'runtime/cuda')
-    source = root / 'rns_dispatch_kernels.cu'
-    if not source.is_file():
-        raise FileNotFoundError('provide kernel_dir or HEFRA_CUDA_KERNEL_DIR pointing to the static runtime/cuda SDK')
-    sidecar = source.with_suffix('.meta.json')
-    kernels = validate_cuda_sidecar(sidecar, expected_source=source.name)['kernels']
-    if any(k['constant_count'] > 4 for k in kernels):
-        raise ValueError('static CUDA entry exceeds the dispatch_c4 constant budget')
-    compiler = shutil.which(nvcc or os.getenv('HEFRA_NVCC', 'nvcc'))
-    if compiler is None:
-        raise FileNotFoundError('offline CUDA compilation requires nvcc (or HEFRA_NVCC)')
-    args = ['--cubin', f'-arch=sm_{sm}', '-O3']
-    tools = [compiler]
-    # Same explicit assembler override as S2c-1. This also permits a 12.2
-    # front-end with a ptxas which emits correct ELF section links. Never
-    # patch tool output or weaken the audit to accommodate a toolkit bug.
-    assembler = os.environ.get('HEFRA_PTXAS')
-    if assembler:
-        assembler = shutil.which(assembler)
-        if not assembler:
-            raise FileNotFoundError('HEFRA_PTXAS assembler not found')
-        tools.append(assembler)
-        args = ['--ptx', f'-arch=compute_{sm}', '-O3']
-    versions = [(str(Path(t).resolve()), subprocess.check_output([t, '--version']).decode()) for t in tools]
-    includes = root.parent / 'include/hefra_rt'
-    inputs = [source, sidecar, includes/'rns_kernels.h', includes/'runtime.h']
-    key = sha256(wire.canonical_json([versions, args,
-                                      *(sha256(p.read_bytes()).hexdigest() for p in inputs)])).hexdigest()
-    cache = Path(cache_dir or Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'hefra') / 'cuda-kernels'
-    cache.mkdir(parents=True, exist_ok=True)
-    ref = cache / (key + '.sha256')
-    store = ContentStore(cache / 'blobs')
-    with TemporaryDirectory(dir=cache) as tmp:
-        output = Path(tmp)/'kernels.cubin'
-        hit = ref.is_file()
-        if hit:
-            # Audit the exact snapshot that will enter the bundle.
-            digest = ref.read_text('ascii').strip()
-            image = store.path(digest).read_bytes()
-            if sha256(image).hexdigest() != digest:
-                raise ValueError('cached CUDA image digest mismatch')
-            output.write_bytes(image)
-        else:
-            intermediate = Path(tmp)/'kernels.ptx' if assembler else output
-            subprocess.run([compiler, *args, source, '-o', intermediate], check=True)
-            if assembler:
-                subprocess.run([assembler, f'-arch=sm_{sm}', '-O3', intermediate, '-o', output], check=True)
-        errors = audit_cuda_cubin(output, sm, sidecar, expected_source=source.name)
-        if errors:
-            raise ValueError('; '.join(errors))
-        image = output.read_bytes()
-        if not hit:
-            with output.open('rb') as f:
-                digest = store.put(f)
-            pointer = Path(tmp)/'ref'
-            pointer.write_text(digest, encoding='ascii')
-            pointer.replace(ref)
-    contracts = {k['entry_name']: dict(k, binding_access=[('RO', 'RW').index(a) for a in k['binding_access']],
-                                       binding_format=[_FORMATS.index(f) for f in k['binding_format']]) for k in kernels}
-    return image, contracts
+def _static_fusions(policy, kernel_dir, width):
+    """An explicitly supplied, older CUDA SDK may lack optional exports."""
+    root = kernel_dir or os.environ.get('HEFRA_CUDA_KERNEL_DIR')
+    if not root or not (policy.mac_width or policy.ks_width > 1 or policy.ntt_crt or policy.basis_conv != 'off'):
+        return policy
+    from .._native.cuda_image import validate_cuda_sidecar
+    source = Path(root) / 'rns_dispatch_kernels.cu'
+    meta = validate_cuda_sidecar(source.with_suffix('.meta.json'), expected_source=source.name)
+    names = {k['entry_name'] for k in meta['kernels']}
+    # Greedy chunking needs every smaller width as a possible remainder.
+    for d in range(2, policy.ks_width+1):
+        if f'hefra_key_switch_inner_d{d}_u{8*width}' not in names:
+            policy = replace(policy, ks_digits='off' if d == 2 else str(d-1))
+            break
+    for k in (4, 8):
+        if k <= policy.mac_width and f'hefra_poly_mac{k}_u{8*width}' not in names:
+            policy = replace(policy, multi_mac='off' if k == 4 else '4')
+            break
+    if policy.ntt_crt and not all(f'hefra_ntt_crt_{op}_u{8*width}' in names
+                                  for op in ('center', 'correct', 'correct_add')):
+        policy = replace(policy, ntt_mod_down='off', ntt_rescale='off')
+    if policy.basis_conv != 'off' and f'hefra_basis_conv_u{8*width}' not in names:
+        policy = replace(policy, basis_conv='off')
+    return policy
 
 
 def _host_images(externals):
@@ -124,14 +81,22 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
             site = buffer_sites[calls]
             # Recheck every physical operand against the cyclic descriptor
             # serialized in PLAN_META, not just the host import name.
-            ncomp, limbs, _ = site.impl.shape
-            row = site.size // (ncomp * limbs)
+            from ._native_kernels import _info
             ranks = len(devices)
-            for r, device in enumerate(devices):
-                local = len(range(r, limbs, ranks))
-                for idx, off, pad in ((r, site.src, site.src_padded), (r+ranks, site.dst, site.dst_padded)):
+            if site.impl.v3:
+                n, m = len(site.inputs), len(site.outputs)
+                ports = [(p.offset, p.size, p.padded, len(_info(p.type)['basis']))
+                         for p in (*site.inputs, *site.outputs)]
+            else:
+                n = m = 1
+                ports = [(off, site.size, pad, len(site.impl.basis))
+                         for off, pad in ((site.src, site.src_padded), (site.dst, site.dst_padded))]
+            require(tuple(a['operandSegmentSizes']) == (n*ranks, m*ranks, 1), 'invalid ranked buffer segments')
+            for i, (off, size, pad, limbs) in enumerate(ports):
+                for r, device in enumerate(devices):
+                    local = len(range(r, limbs, ranks))
                     rows = (limbs + ranks - 1) // ranks if pad and local else local
-                    require(_span(op.operands[idx], device) == (0, 0, off, rows * row * ncomp),
+                    require(_span(op.operands[i*ranks+r], device) == (0, 0, off, rows * (size // limbs)),
                             'physical buffer call disagrees with host site layout')
             calls += 1
         elif op.name == 'hal.device_queue_param_load':
@@ -157,7 +122,7 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                 parameter_residency, parameter_budget_bytes):
+                 parameter_residency, parameter_budget_bytes, fusion_policy=None):
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -177,7 +142,9 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
     names = {i: k[0].attributes['hefra.flow_symbol'].value for i, k in enumerate(kernels)
-             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and k[0].name == 'flow.executable'}
+             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and
+             k[0].name == 'flow.executable' and 'hefra.mac_width' not in k[0].attributes and
+             'hefra.ntt_crt' not in k[0].attributes}
     # Logical image slots 0/1 are reserved for static/fused kernels. Compact
     # only the images actually referenced by physical dispatches at emission.
     provider_slots, provider_images, external_indices = {}, {}, {}
@@ -305,7 +272,10 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     used = sorted({row[1].image for row in launches})
     sources = dict(provider_images)
     if 0 in used:
-        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc)
+        # Specialize once per image, never per thread. Include P even when
+        # only a short working prefix appears at the model's public ports.
+        bits = max(30, max(ctx.working_prime_universe + ctx.ordered_P).bit_length()) if width == 4 else None
+        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits, ring_degree=ctx.N)
     if 1 in used:
         entry_names = list(dict.fromkeys(names.values()))
         image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
@@ -349,6 +319,23 @@ def _plaintext_count(flow):
     return len(keys)
 
 
+def _slot_plaintexts(flow, params):
+    """MAC captures that may need a simultaneous set of immutable mounts.
+
+    Online encodes consume a slot earlier and produce ordinary arena values.
+    Use the same cached route as Stream, without assigning parameter ordinals.
+    """
+    blocked = set()
+    for view in _block(_host(flow)).operations:
+        op = view.operation
+        if op.name == 'rns.pt_unpack':
+            source = op.operands[0].owner
+            kind = getattr(source, 'name', None)
+            if kind == 'rns.pt_ref' or (kind == 'rns.encode_ckks' and params._constant(source)[0] == 'pt'):
+                blocked.add(op.result)
+    return blocked
+
+
 def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='canonical_u64_le',
                    encode_route='auto', num_slots=None, slot_bytes=None, param_store_dir=None,
                    include_host_summary=None, host_pipeline=None, allow_research=False,
@@ -356,15 +343,26 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    force_single_workgroup=False, backend=None, fuse_pointwise_nvptx=True,
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
-                   parameter_residency='streaming', parameter_budget_bytes=None):
+                   parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
+                   stage2_fusions=None, expected_stage1_sha256=None):
     """Select the target offline; return a standalone HFR0 bundle path.
+
+    expected_stage1_sha256 pins an independently approved root. Reopen the
+    handoff and check its payloads before planning; never authorize based on
+    a digest supplied by the cache itself. An explicit cache_dir must be
+    trusted local storage. Native CUDA may reuse certified i64 coefficients
+    across targets, independently of the final parameter layout.
 
     Multi-rank CUDA uses static HDS1 (v4 when smaller or required, else v3). Small single-device models
     retain v2 unless async queues or packing are requested. In auto mode
     larger plaintext catalogs are packed into content-addressed weight slabs.
 
-    Supply the full immutable EVK digest(s) by logical name. CUDA gathers only
-    each rank's live digit rows at the highest required basis (including P);
+    Supply the immutable EVK digests by name, matching the Stage 1 storage
+    layout (full v0 when absent), or pass a trusted evk_content_ids(requirements)
+    returning that mapping. It receives the post-selection native EVKs and
+    detached ordered external sites once, after simplification and before
+    parameter linking. CUDA gathers only each rank's live digit rows at the
+    highest required basis (including its P);
     slot_bytes limits the projected slot, not the mounted key file. No key payloads,
     GPU driver or mounted device are needed to compile. CUDA uses reusable
     physical slots, an open-time table initializer and, when available, the
@@ -380,11 +378,18 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     physical slot capacities per GPU, in addition to the target memory limit.
     ir_dump_dir optionally receives the logical Stream and, for async CUDA,
     the post-packing Stream and HAL schedules in target rank order.
+    c2s0_only=True is a research measurement ABI: after full Gate 1B,
+    expose only the unique checked C2S L0 CT -> CT call, before real
+    rescale. Multiple L0 call sites are ambiguous and rejected.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
     """
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
-    artifact = verify_rns_artifact(directory, allow_research=allow_research)
+    with inspect_scope():
+        artifact = verify_stage1_artifact(directory, allow_research=allow_research)
+        if expected_stage1_sha256 is not None:
+            from ..stage1._native_artifact import verify_pinned_payloads
+            verify_pinned_payloads(artifact, expected_stage1_sha256)
     widths = {'canonical_u64_le': 8, 'canonical_u32_le': 4}
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
@@ -397,6 +402,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         raise ValueError('parameter_budget_bytes must be a positive integer')
     if not cuda and (parameter_residency != 'streaming' or parameter_budget_bytes is not None):
         raise ValueError('parameter residency and parameter budgets require CUDA')
+    fusion_policy = resolve_fusions(
+        stage2_fusions, backend=target.backend, ranks=len(target.devices),
+        parameter_residency=parameter_residency if cuda else None,
+        fuse_pointwise_nvptx=fuse_pointwise_nvptx if cuda else False,
+    )
+    if cuda:
+        fusion_policy = _static_fusions(fusion_policy, kernel_dir, width)
     if cuda and force_single_workgroup:
         raise ValueError('force_single_workgroup is a CPU-only geometry')
     if any(x is not None and type(x) is not bool for x in (pack_slabs, async_queues)):
@@ -408,13 +420,24 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         async_queues = True
     dump_dir = Path(ir_dump_dir) if ir_dump_dir is not None else None
     flow = artifact.module
-    with flow.context, ir.Location.unknown():
+    with inspect_scope(), flow.context, ir.Location.unknown():
+        from ._native_c2s import expand_c2s, isolate_c2s, cse_boundary
+        if type(c2s0_only) is not bool:
+            raise ValueError('c2s0_only must be a boolean')
+        segments = expand_c2s(artifact, allow_research)
+        if segments and len(target.devices) != 1:
+            raise ValueError('C2S QP plaintexts require single-device placement')
+        if c2s0_only:
+            if host_pipeline is not None or artifact.manifest['host_pipeline']:
+                raise ValueError('C2S measurement cannot inherit a host pipeline')
+            flow, segments = isolate_c2s(flow, segments)
+        direct = lower_planned(artifact, target, kernel_bindings, allow_research)
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
-        externals = {}
-        if artifact.manifest['imports']:
-            externals = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings,
-                                            allow_research=allow_research, single_workgroup=force_single_workgroup)
+        externals, calls = {}, ()
+        if artifact.manifest['imports'] or direct:
+            externals, calls = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings, direct=direct,
+                                                   allow_research=allow_research, single_workgroup=force_single_workgroup)
             if cuda and any(isinstance(e, LinkedHostEntry) and e.buffers for e in externals.values()):
                 if async_queues is False:
                     raise ValueError('borrowed buffer calls require scheduled CUDA execution')
@@ -427,34 +450,56 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
         params = ParamPlanner(artifact, width, encode_route, param_store_dir, prefer_coeff=can_pack and nplain > 32,
-                              evk_content_ids=evk_content_ids, slot_bytes=slot_bytes)
-        simplify_rns(flow, params)
+                              evk_content_ids=None if callable(evk_content_ids) else evk_content_ids, slot_bytes=slot_bytes,
+                              cache_dir=cache_dir if cuda else None)
+        if segments:
+            params.stage_qp_plaintexts()
+        with cse_boundary(flow, segments):
+            simplify_rns(flow, params)
+        if callable(evk_content_ids):
+            from ._native_fhe import requirements
+            request = requirements(artifact, target, calls, externals, flow=flow)
+            params.bind_evks(evk_content_ids(request))
+        if fusion_policy.cancel_ntt != 'off':
+            cancel_inverse_pairs(flow, mode=fusion_policy.cancel_ntt)
         materialize_passthrough(flow)
-        if len(target.devices) > 1:
-            from ._native_multigpu import contract_multiply_add
-            contract_multiply_add(flow)
+        if fusion_policy.effective_madd(ranks=len(target.devices)):
+            contract_multiply_add_rns(flow, mode=fusion_policy.madd or 'auto')
+        if cuda and len(target.devices) == 1 and fusion_policy.ntt_crt:
+            from ._native_ntt_crt import outline_ntt_crt
+            outline_ntt_crt(flow, ctx, fusion_policy)
+        if fusion_policy.mac_width:
+            from ._native_mac import outline_mac_trees
+            # A streaming slot can be overwritten between two unpack sites.
+            # Don't require concurrent mounts in a budgeted/streaming plan.
+            budgeted = num_slots is not None or parameter_budget_bytes is not None
+            may_stream = parameter_residency == 'streaming' or (parameter_residency == 'auto' and budgeted)
+            outline_mac_trees(flow, fusion_policy, blocked_pt=_slot_plaintexts(flow, params) if may_stream else set())
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
+        params.stage_packed_plaintexts(flow)
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
         # CUDA checks the byte budget after EVK projection, not on logical source files.
         logical_limit = None if preplan_async or parameter_residency != 'streaming' else num_slots
         stream = to_stream(flow, ctx, width, params, logical_limit,
                            None if cuda else slot_bytes, hw=target.limits,
-                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals)
+                           force_single_workgroup=force_single_workgroup, reusable_slots=cuda, externals=externals,
+                           fusion_policy=fusion_policy, cuda_sm=target.sm)
         if dump_dir is not None:
             dump_dir.mkdir(parents=True, exist_ok=True)
+            (dump_dir / 'logical.flow.mlir').write_text(str(flow) + '\n')
             (dump_dir / 'logical.stream.mlir').write_text(str(stream) + '\n')
         hal = to_hal(stream)
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        status = artifact.manifest['numerical_status']
+        status = 'Unknown' if direct else artifact.manifest['numerical_status']
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                                  parameter_residency, parameter_budget_bytes)
+                                  parameter_residency, parameter_budget_bytes, fusion_policy=fusion_policy)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:

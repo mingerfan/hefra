@@ -158,11 +158,19 @@ def _compile_bundle(source, out, cache, args):
         raise ValueError(f'{route} requires a GPU backend')
     route = {'offline_rns': 'pt', 'coeff_gpu': 'coeff', 'online_gpu': 'raw'}.get(route, route)
     from .stage2 import compile_stage2
+    from .stage2._native_fusion import parse_fusion_args
 
+    fusions = parse_fusion_args(args.stage2_fusion)
     out.parent.mkdir(parents=True, exist_ok=True)
     store = args.param_store or _default_store(out, cache)
     with TemporaryDirectory(dir=out.parent, prefix='.stage2-') as tmp:
         options = {} if args.residue_format is None else {'residue_format': args.residue_format}
+        if fusions is not None:
+            options['stage2_fusions'] = fusions
+        if args.cache_dir is not None:
+            options['cache_dir'] = cache
+        if args.stage1_sha256 is not None:
+            options['expected_stage1_sha256'] = args.stage1_sha256
         bundle = compile_stage2(source, Path(tmp) / 'program.hefra', hw_query=query, encode_route=route,
                                 param_store_dir=store, evk_content_ids=ids, num_slots=args.num_slots,
                                 slot_bytes=args.slot_bytes, collective_domain=args.collective_domain,
@@ -261,10 +269,13 @@ def main(argv):
     compile_.add_argument("--parameter-residency", choices=('streaming', 'resident', 'auto'),
                           help="CUDA parameter loading: inference (default), Session open, or budgeted placement")
     compile_.add_argument("--parameter-budget-bytes", type=int, help="Maximum total parameter slot bytes per GPU")
+    compile_.add_argument("--stage2-fusion", action="append", metavar="NAME=MODE",
+                          help="Enable or override a Stage 2 bit-exact fusion pass (repeatable)")
     compile_.add_argument("--param-store", type=Path, help="Directory for this bundle's immutable parameter mounts")
     compile_.add_argument("--evk-content-ids", type=Path, help="JSON mapping logical EVK names to provisioned SHA-256s")
     compile_.add_argument("--inspect", action="store_true", help="Inspect the emitted Stage 2 bundle")
-    compile_.add_argument("--cache-dir", type=Path)
+    compile_.add_argument("--cache-dir", type=Path, help="Trusted local cache (including native CUDA coefficient packs)")
+    compile_.add_argument("--stage1-sha256", help="Require this independently approved Stage 1 root and verify payloads")
     inspect = commands.add_parser("inspect", help="Check and display a bundle's TOC and Plans")
     inspect.add_argument("bundle", type=Path)
     inspect.add_argument("--json", action="store_true")
@@ -287,7 +298,8 @@ def main(argv):
                                          args.encode_route, args.param_store,
                                          args.residue_format, args.inspect, args.evk_content_ids,
                                          args.num_slots is not None, args.slot_bytes is not None,
-                                         args.parameter_residency, args.parameter_budget_bytes is not None)):
+                                         args.parameter_residency, args.parameter_budget_bytes is not None,
+                                         args.stage2_fusion, args.stage1_sha256 is not None)):
                 compile_.error("Stage 2 options require --plan/--target")
             if args.plan and args.catalog is not None:
                 compile_.error("--catalog requires --stage1-only")

@@ -1,0 +1,323 @@
+{
+  "label": "B8",
+  "step": "s1",
+  "jobs": 8,
+  "simd": "auto",
+  "backend": "native",
+  "capabilities": "STAGE1_ANALYZE|STAGE1_GATE1B|OFFLINE_ENCODE|PHYSICAL_PLAN|MULTITHREAD",
+  "phase_timers": true,
+  "pid": 3894212,
+  "extension": "benchmarks/resnet20_native",
+  "registration": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/_hefraRegistration.cpython-312-x86_64-linux-gnu.so",
+  "limits": {
+    "jobs": 8,
+    "memory_bytes": 8589934592,
+    "io_depth": 2
+  },
+  "affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47
+  ],
+  "expected_root": "37dd63a9c67d6ea235c84561df2fbed5a367c9c52074a97060f5d4417cbc84ca",
+  "start_utc": "2026-12-20T09:41:05.348996+00:00",
+  "start_load": [
+    2.4638671875,
+    2.32421875,
+    1.4716796875
+  ],
+  "vmhwm_before_kib": 56312,
+  "start_ns": 4126034594506686,
+  "end_ns": 4126223972835106,
+  "end_utc": "2026-12-20T09:44:14.727783+00:00",
+  "end_load": [
+    2.580078125,
+    2.26708984375,
+    1.59716796875
+  ],
+  "wall_s": 189.37832842,
+  "cpu_s": 293.418302225,
+  "vmhwm_kib": 6176984,
+  "vmhwm_mib": 6032.2109375,
+  "ru_maxrss_kib": 6176984,
+  "phases": [
+    {
+      "phase": "trace",
+      "start_s": 0.026991484,
+      "s": 17.713101898,
+      "sampled_rss_peak_mib": 2060.0234375
+    },
+    {
+      "phase": "trial_gate_1a",
+      "start_s": 43.118051392,
+      "s": 37.629394587,
+      "sampled_rss_peak_mib": 5102.25390625
+    },
+    {
+      "phase": "_select_plan",
+      "start_s": 18.234794508,
+      "s": 62.797223625,
+      "sampled_rss_peak_mib": 5110.80078125
+    },
+    {
+      "phase": "final_gate_1a",
+      "start_s": 81.118393373,
+      "s": 37.56861212,
+      "sampled_rss_peak_mib": 5102.41015625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 122.16250592,
+      "s": 7.407055938,
+      "sampled_rss_peak_mib": 5652.71484375
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 129.839398217,
+      "s": 0.23652269,
+      "sampled_rss_peak_mib": 5168.453125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 130.331907982,
+      "s": 0.234352347,
+      "sampled_rss_peak_mib": 5168.484375
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 130.825112454,
+      "s": 0.234604667,
+      "sampled_rss_peak_mib": 5168.51953125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 131.303612579,
+      "s": 0.238956994,
+      "sampled_rss_peak_mib": 5168.5703125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 131.785900114,
+      "s": 0.23942972,
+      "sampled_rss_peak_mib": 5168.61328125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 132.300753449,
+      "s": 0.241166986,
+      "sampled_rss_peak_mib": 5168.66015625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 132.788443325,
+      "s": 0.235387611,
+      "sampled_rss_peak_mib": 5168.703125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 133.268172313,
+      "s": 0.234571978,
+      "sampled_rss_peak_mib": 5168.75390625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 133.7489243,
+      "s": 0.234643864,
+      "sampled_rss_peak_mib": 5168.40234375
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 134.229537983,
+      "s": 0.234563413,
+      "sampled_rss_peak_mib": 5168.47265625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 134.708781627,
+      "s": 0.234741923,
+      "sampled_rss_peak_mib": 5168.5234375
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 135.19778929,
+      "s": 0.237477065,
+      "sampled_rss_peak_mib": 5168.58203125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 135.694689943,
+      "s": 0.23930042,
+      "sampled_rss_peak_mib": 5168.62890625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 136.18446018,
+      "s": 0.237700444,
+      "sampled_rss_peak_mib": 5168.69140625
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 136.67047259,
+      "s": 0.237416573,
+      "sampled_rss_peak_mib": 5168.7421875
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 137.155330361,
+      "s": 0.234455145,
+      "sampled_rss_peak_mib": 5168.80078125
+    },
+    {
+      "phase": "bind_constants",
+      "start_s": 137.637576006,
+      "s": 0.234542019,
+      "sampled_rss_peak_mib": 5168.86328125
+    },
+    {
+      "phase": "bind_qp",
+      "start_s": 137.964088992,
+      "s": 5.558867087,
+      "sampled_rss_peak_mib": 5999.32421875
+    },
+    {
+      "phase": "bind_qp",
+      "start_s": 143.567447505,
+      "s": 10.343244113,
+      "sampled_rss_peak_mib": 5983.25390625
+    },
+    {
+      "phase": "bind_qp",
+      "start_s": 153.955227749,
+      "s": 10.220954067,
+      "sampled_rss_peak_mib": 5967.2578125
+    },
+    {
+      "phase": "finish_templates",
+      "start_s": 121.627985033,
+      "s": 42.939549064,
+      "sampled_rss_peak_mib": 5999.32421875
+    },
+    {
+      "phase": "convert_fhe_to_rns",
+      "start_s": 118.687036341,
+      "s": 45.88148332,
+      "sampled_rss_peak_mib": 5999.32421875
+    },
+    {
+      "phase": "serialize_stage1_artifact",
+      "start_s": 164.568548001,
+      "s": 18.141883225,
+      "sampled_rss_peak_mib": 5416.01171875
+    }
+  ],
+  "compile_s": 182.82017465075478,
+  "reload_s": 6.4871463109739125,
+  "stage1_sha256": "014bdc752797ad65b61391b607f90e935f67843d749e7141bc721d62f02d7235",
+  "c2s": "D3",
+  "dispatch": [
+    {
+      "dso": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/libHefraPythonCAPI.so.23.1",
+      "initialized": true,
+      "sha_ni": false,
+      "avx2": true
+    },
+    {
+      "dso": "$REMOTE_HOME/hefra-remote-compiler/build/profiles/77c3a6d35ac70fa5/mlir-python/hefra/_mlir/_mlir_libs/libhefra_runtime.so",
+      "initialized": true,
+      "avx2": true
+    }
+  ],
+  "root_digest": "014bdc752797ad65b61391b607f90e935f67843d749e7141bc721d62f02d7235",
+  "root_matches_archive": false,
+  "program_sha256": "f4488cd1b5cdd40eced29768316f1d39e162d14d7def9afa532d5b5c73e24aa0",
+  "context_id": "e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7",
+  "bootstrap_plans": 18,
+  "expansion_sha256": "bcf46451a87f9a600568a1e4a5dbac09cd864531ccdbb6e909503af1ab2e1451",
+  "evk_map_sha256": "ddf574ad1b4e70d5a1c39dcfb01c470de2a13cbc15ea1eb53f36d3b17ea21750",
+  "private_definitions": 3,
+  "status": "Unknown",
+  "N": 65536,
+  "verified": true,
+  "controls": {
+    "stat-index.json": "bb6a2725352e7a914f8230f839b95b9006a9cc286111544a9c7741ba3e853b72",
+    "manifest.json": "aa7ed00867f91e616edccbe43549bcbea94662340baa80090148bf6f8990ec15",
+    "program.rns.mlirbc": "f4488cd1b5cdd40eced29768316f1d39e162d14d7def9afa532d5b5c73e24aa0"
+  },
+  "proposal_implementation": [
+    "7fd676754a465ff821dffe66b92b6e668d2b193cd1d36b410275838679f25c52"
+  ],
+  "strategy_sha256": [
+    "4a992cee7c347b0ae2a75d9ade8149321030e72fe6687c231d2b3ec0a39c0765"
+  ],
+  "blobs_sha256": "89a3ffdebda693254c2fdcd60bf4c13badca53eaa1c85947e5ac95373548a797",
+  "storage": {
+    "raw": {
+      "references": 7890,
+      "unique": 7471,
+      "files": 16,
+      "shards": 15,
+      "indices": 1,
+      "loose": 0,
+      "bytes": 1958865091
+    },
+    "pt": {
+      "references": 3740,
+      "unique": 357,
+      "files": 50,
+      "shards": 49,
+      "indices": 1,
+      "loose": 0,
+      "bytes": 5587388502
+    }
+  },
+  "s1_files": 69,
+  "vmhwm_exit_mib": 6032.2109375,
+  "samples": 3762,
+  "sampled_rss_peak_mib": 5999.32421875,
+  "sampled_rss_peak_at_s": 138.987848419
+}

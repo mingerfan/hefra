@@ -2,6 +2,8 @@
 from hashlib import sha256
 import os
 import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -11,6 +13,31 @@ from test_stage1_native import SLOTS, _catalog, _evaluate
 from test_stage2_parameter_identity import _collision
 
 pytestmark = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+
+
+def test_stage2_ssa_view_lifetimes():
+    # A normal allocator can mask freed wrappers for many consecutive compilations.
+    # Exercise both views used to build a Stream entry, without risking the pytest process.
+    script = '''
+from hefra.mlir import create_context, ir
+from hefra.stage2._native_mlir import _op
+from hefra.stage2._native_stream import _function
+
+with create_context(), ir.Location.unknown():
+    module = ir.Module.create()
+    types = [ir.IntegerType.get_signless(w) for w in (32, 64)]
+    with ir.InsertionPoint(module.body):
+        fn = _function('pair', types, types)
+    block = ir.Block.create_at_start(fn.regions[0], types)
+    with ir.InsertionPoint(block):
+        pair = _op('builtin.unrealized_conversion_cast', block.arguments, types)
+        ret = _op('func.return', pair.results)
+    assert module.operation.verify()
+    assert tuple(pair.operands) == tuple(block.arguments)
+    assert tuple(ret.operands) == tuple(pair.results)
+'''
+    subprocess.run([sys.executable, '-X', 'faulthandler', '-c', script], check=True,
+                   env=dict(os.environ, PYTHONMALLOC='debug'))
 
 
 def _run(root, artifact, words, expected, *, route='auto', ids=None, mounts=None):

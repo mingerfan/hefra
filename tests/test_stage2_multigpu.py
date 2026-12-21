@@ -20,8 +20,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
+import subprocess
 import sys
 from time import perf_counter
 
@@ -37,6 +39,15 @@ MESHES = [(r, t) for r in (2, 3) for t in ('p2p', 'host_staged')]
 OFFLINE = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1' or
                              not shutil.which(os.environ.get('HEFRA_NVCC', 'nvcc')),
                              reason='requires HEFRA_TEST_NATIVE=1 and real offline nvcc')
+
+
+def _require_sm70():
+    nvcc = os.environ.get('HEFRA_NVCC', 'nvcc')
+    probe = subprocess.run([nvcc, '--list-gpu-code'], capture_output=True, text=True)
+    # An inconclusive probe (older nvcc or wrapper) must still try the real build.
+    codes = set(re.findall(r'\bsm_[0-9]+[af]?\b', probe.stdout))
+    if probe.returncode == 0 and codes and 'sm_70' not in codes:
+        pytest.skip(f'{nvcc} does not support sm_70')
 
 
 def _mesh(ranks, transport):
@@ -299,8 +310,12 @@ def _check_small_sites(sites, fmt, ranks):
             compute_ranks.add(site.rank)
     assert compute_ranks == set(range(ranks))
     suffix = 'u32' if fmt == U32 else 'u64'
-    assert {f'hefra_{name}_{suffix}' for name in ('key_switch_inner', 'mod_up', 'intt_rows', 'ntt_rows')} <= kernels
-    assert any('mod_down' in name for name in kernels)
+    assert {f'hefra_{name}_{suffix}' for name in ('mod_up', 'intt_rows', 'ntt_rows')} <= kernels
+    assert any(name.startswith('hefra_key_switch_inner_') and name.endswith('_'+suffix) for name in kernels)
+    if ranks == 1:
+        assert any('mod_down' in name or 'ntt_crt_correct' in name for name in kernels)
+    else:
+        assert any('mod_down' in name for name in kernels)
     assert f"hefra_rescale_{'basis' if fmt == U32 else 'last'}_{suffix}" in kernels
 
 
@@ -484,6 +499,8 @@ def test_offline_async_bundle(tmp_path, monkeypatch, weighted, cubin_cache, rank
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
     monkeypatch.setitem(sys.modules, 'hefra.runtime_bridge', None)  # any attempted import fails
     sm = 80 if ranks == 1 else 70
+    if sm == 70:
+        _require_sm70()
     path = _compile_weighted(weighted, tmp_path, cubin_cache, sm, ranks, transport)
     _, _, _, entries, *_ = _audit(path, weighted.fmt, sm, ranks, transport)
     # Check the actual bytes gathered from independently generated keys. The
@@ -603,6 +620,8 @@ def _scaling_metrics(tmp_path, cache, fn, name, ranks, slots, depth, *, security
 @OFFLINE
 @pytest.mark.parametrize('name,ranks', [('b1', 1), ('b1', 2), ('stage3b', 2)])
 def test_full_n32768_scaling(tmp_path, cubin_cache, name, ranks):
+    if ranks > 1:  # The multi-rank scaling targets are V100 meshes.
+        _require_sm70()
     slots = 16384
     if name == 'b1':
         from benchmarks.bsgs_conv_block.model import seeded_fixture

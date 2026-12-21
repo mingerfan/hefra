@@ -16,10 +16,26 @@ def record_bytes(launch):
     return 56 + 48 * len(launch.bindings) + 1 + len(launch.name) + 8 * len(launch.constants)
 
 
-def encode_static(records, count):
+def encode_static(records, count, *, launches=None):
     """Intern complete v3 CUDA records. Never construct an oversized flat table."""
     if not 0 < count <= MAX_SCHEDULE_SITES:
         raise ValueError(f'invalid HDS1 schedule length: {count}')
+    # Keep the streaming oracle for unbounded generators, scaled test budgets
+    # and pure Python users. Compiler launches use compact, pre-wire columns.
+    if (MAX_BYTES, MAX_DESCRIPTORS, MAX_SCHEDULE_SITES) == (64 << 20, 1 << 18, 1 << 21):
+        from . import _cpp_physical
+        mode = _cpp_physical.backend()
+        if mode != 'python' and (launches is not None or
+                                 isinstance(records, (tuple, list)) and sum(map(len, records)) <= MAX_BYTES):
+            table = (_cpp_physical.cuda_hds(*launches) if launches is not None
+                     else _cpp_physical.hds(records, count))
+            if mode == 'shadow' and table != _encode_static(records, count):
+                raise AssertionError('HDS1 bytes differ from Python')
+            return table
+    return _encode_static(records, count)
+
+
+def _encode_static(records, count):
     ids = {}
     schedule = bytearray()
     flat = HEADER.size

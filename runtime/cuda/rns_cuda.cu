@@ -3,6 +3,7 @@
 #define HEFRA_RNS_IMPLEMENTATION
 #define HEFRA_RNS_CERTIFY
 #include "hefra_rt/rns_kernels.h"
+#include "rns_u32.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -121,13 +122,9 @@ template <class T> __device__ __forceinline__ T mont(T a, T b, Mod<T> m) {
   T r = h + v;
   return (r < h || r >= m.q) ? r - m.q : r;
 }
-// Route B uses real 32-bit residues and a widening product. For q < 2^30,
-// ab + kq < 2^60 + 2^62, so even the complete REDC numerator fits in u64.
+// Unlike AOT images, this binary accepts arbitrary mixtures of u32 primes.
 template <> __device__ __forceinline__ u32 mont(u32 a, u32 b, Mod<u32> m) {
-  u64 ab = u64(a) * b;
-  u32 k = u32(ab) * m.neg_inv;
-  u32 r = u32((ab + u64(k) * m.q) >> 32);
-  return r >= m.q ? r - m.q : r;
+  return hefra_u32::mont<32>(a, b, m.q, m.neg_inv);
 }
 template <class T> __device__ __forceinline__ T reduce(T x, T q) { return x < q ? x : x % q; }
 template <class T> using Product = std::conditional_t<sizeof(T) == 4, u64, u128>;
@@ -204,7 +201,7 @@ template <class T> void init_tables(HefraCudaRnsContext &c, const HefraRnsContex
   std::vector<BaseChange<T>> base(size_t(l) * l);
   for (unsigned i = 0; i < l; ++i) {
     T q = qs[i];
-    require(q == qs[i] && q > 2 && (q & 1) && (sizeof(T) != 4 || q < (u64(1) << 30)));
+    require(q == qs[i] && q > 2 && (q & 1)); // no narrowing of the verified CPU basis
     const u64 r = (Product<T>(1) << (8 * sizeof(T))) % q;
     auto to_mont = [=](u64 x) { return T(Product<T>(x) * r % q); };
     T inv_q = 1;
@@ -316,6 +313,24 @@ template <class T, bool inverse> void ntt(const HefraCudaRnsContext &c, const T 
     strided();
     contiguous();
   }
+}
+
+// base[i,j].radix is q_j * R mod q_i. Keep the ordered suffix
+// product in Montgomery form until the final canonical multiply.
+template <class T>
+__global__ void embed_p(const T *a, T *out, const Mod<T> *mods, const BaseChange<T> *base, u32 n, u32 cut) {
+  const u32 i = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  const size_t k = size_t(i) * n + j;
+  if (i >= cut) {
+    out[k] = 0;
+    return;
+  }
+  const auto *row = base + size_t(i) * gridDim.y;
+  T factor = row[cut].radix;
+  for (u32 t = cut + 1; t < gridDim.y; ++t)
+    factor = mont(factor, row[t].radix, mods[i]);
+  out[k] = mont(a[k], factor, mods[i]);
 }
 
 template <class T>
@@ -571,6 +586,11 @@ template <class T> void dispatch(const HefraCudaRnsContext &c, HefraRnsCall call
   case HEFRA_RNS_NEG:
     pointwise();
     break;
+  case HEFRA_RNS_EMBED_P:
+    embed_p<<<dim3(blocks(c.n), c.limbs), threads, 0, s>>>(
+        a, out, c.mods.as<Mod<T>>(), c.base.as<BaseChange<T>>(), c.n, c.limbs - call.arg);
+    check(cudaGetLastError());
+    break;
   case HEFRA_RNS_RESCALE_LAST:
   case HEFRA_RNS_MOD_DOWN:
   case HEFRA_RNS_MOD_UP:
@@ -691,6 +711,10 @@ extern "C" int hefra_rns_cuda(HefraCudaRnsContext *c, const HefraRnsCall *call, 
       check(cudaSetDevice(c->device));
     require(current_context() == c->owner);
     auto s = static_cast<cudaStream_t>(stream);
+    if (s) {
+      CUcontext owner = nullptr;
+      require(cuStreamGetCtx(s, &owner) == CUDA_SUCCESS && owner == c->owner);
+    }
     try {
       require(accessible(*c, call, sizeof(*call), true) && call->abi_version == HEFRA_DISPATCH_ABI_VERSION &&
               call->struct_size >= sizeof(*call) &&

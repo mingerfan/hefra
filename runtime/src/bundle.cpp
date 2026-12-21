@@ -1,6 +1,9 @@
 #include "hefra_rt/bundle.h"
 #include "hefra_rt/channel.h"
 #include "hefra_rt/param_store.h"
+#include "buffer_call.h"
+#include "buffer_params.h"
+#include "rns_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -487,34 +490,69 @@ HefraPlanResources resources(Json &j, Fields &plan, Metadata &m) {
         "invalid Plan resources");
   return r;
 }
-// The only v2 layout is cyclic sharding of a whole, non-aliased arena CT.
-// Derive per-rank extents from this definition, never trust pointer capacities.
+void buffer_basis(Json &j, std::vector<uint64_t> &basis) {
+  std::set<uint64_t> seen;
+  j.array([&] {
+    auto q = j.u64();
+    check(basis.size() < hefra::rt::kMaxBufferBasis && seen.insert(q).second, "invalid buffer call basis");
+    basis.push_back(q);
+  });
+  check(!basis.empty(), "empty buffer call basis");
+}
+void buffer_ports(Json &j, std::vector<hefra::rt::BufferCallPort> &ports) {
+  j.array([&] {
+    check(ports.size() < hefra::rt::kMaxBufferPorts, "too many buffer call ports");
+    auto &p = ports.emplace_back();
+    Fields f(j);
+    f.key("basis"); buffer_basis(j, p.basis);
+    f.key("ncomp"); p.ncomp = j.u32();
+    f.key("offset"); p.offset = j.u64();
+    f.key("padded"); p.padded = j.u32();
+    f.key("scale_bits"); p.scale_bits = scale_bits(j.str());
+    f.end();
+    check(p.ncomp >= 1 && p.ncomp <= 3 && p.padded <= 1, "invalid buffer call port");
+  });
+  check(!ports.empty(), "empty buffer call port list");
+}
+std::string buffer_params(View hex) {
+  check(!hex.empty() && !(hex.size() % 2) && hex.size() <= 2 * hefra::rt::kMaxBufferParams &&
+            lower_hex(hex, hex.size()), "invalid buffer call params encoding or size");
+  auto digit = [](char c) { return c <= '9' ? c - '0' : 10 + c - 'a'; };
+  std::string result(hex.size() / 2, '\0');
+  for (size_t i = 0; i < result.size(); ++i)
+    result[i] = char(16 * digit(hex[2 * i]) + digit(hex[2 * i + 1]));
+  check(hefra::rt::BufferParams(result).valid(), "noncanonical buffer call params JSON");
+  return result;
+}
 void buffer_calls(Json &j, Metadata &m) {
   j.array([&] {
     check(m.buffer_sites.size() < 8192, "too many buffer calls");
     auto &s = m.buffer_sites.emplace_back();
     Fields h(j);
-    h.key("basis");
-    std::set<uint64_t> seen;
-    j.array([&] {
-      auto q = j.u64();
-      check(s.basis.size() < 4096 && seen.insert(q).second, "invalid buffer call basis");
-      s.basis.push_back(q);
-    });
-    h.key("degree"); s.degree = j.u32();
-    h.key("dst"); s.dst = j.u64();
-    h.key("dst_padded"); s.dst_padded = j.u32();
-    h.key("import"); s.symbol = name(j);
-    h.key("ncomp"); s.ncomp = j.u32();
-    h.key("src"); s.src = j.u64();
-    h.key("src_padded"); s.src_padded = j.u32();
+    // Canonical key order distinguishes the two encodings before version.
+    if (h.opt("basis")) {
+      s.version = HEFRA_BUFFER_CALL_ABI_VERSION;
+      buffer_basis(j, s.basis);
+      h.key("degree"); s.degree = j.u32();
+      h.key("dst"); s.dst = j.u64();
+      h.key("dst_padded"); s.dst_padded = j.u32();
+      h.key("import"); s.symbol = name(j);
+      h.key("ncomp"); s.ncomp = j.u32();
+      h.key("src"); s.src = j.u64();
+      h.key("src_padded"); s.src_padded = j.u32();
+      check(s.ncomp && s.ncomp <= 16 && s.src_padded <= 1 && s.dst_padded <= 1, "invalid buffer call layout");
+    } else {
+      s.version = HEFRA_BUFFER_CALL_ABI_VERSION_V3;
+      h.key("degree"); s.degree = j.u32();
+      h.key("import"); s.symbol = name(j);
+      h.key("inputs"); buffer_ports(j, s.inputs);
+      h.key("outputs"); buffer_ports(j, s.outputs);
+      h.key("params"); s.params = buffer_params(j.str());
+    }
     h.key("version");
-    check(j.u32() == 2 && !s.basis.empty() && s.degree >= 2 && !(s.degree & (s.degree - 1)) &&
-              s.degree == m.buffer_sites.front().degree && s.ncomp && s.ncomp <= 16 &&
-              s.src_padded <= 1 && s.dst_padded <= 1 && s.symbol.find_first_of(".-") == View::npos &&
-              ((s.symbol.size() > 4 && s.symbol.substr(0, 4) == "ext_") ||
-               (s.symbol.size() > 6 && s.symbol.substr(0, 6) == "bench_") ||
-               (s.symbol.size() > 8 && s.symbol.substr(0, 8) == "example_")), "invalid buffer call contract");
+    check(j.u32() == s.version && s.degree >= 2 && !(s.degree & (s.degree - 1)) &&
+              s.degree == m.buffer_sites.front().degree && hefra::rt::buffer_symbol(s.symbol),
+          "invalid buffer call contract");
     h.end();
   });
   check(!m.buffer_sites.empty(), "empty buffer call table");
@@ -524,21 +562,48 @@ void validate_buffer_calls(const Metadata &m) {
   check(m.has_host_imports && m.fields.vm_code_id && m.fields.imports_id &&
             (r.device_kind == HEFRA_PLAN_CUDA || m.ranks.empty()), "missing buffer call imports or invalid domain");
   const uint64_t width = m.fields.residue_format == HEFRA_FORMAT_CANONICAL_U32_LE ? 4 : 8;
-  std::set<View> names;
+  const size_t ranks = m.ranks.empty() ? 1 : m.ranks.size();
+  std::map<View, uint32_t> versions;
   for (const auto &s : m.buffer_sites) {
-    names.insert(s.symbol);
-    for (auto q : s.basis)
-      check(q > 2 && q < (uint64_t(1) << (width == 4 ? 30 : 60)) && q % (2ull * s.degree) == 1,
-            "invalid buffer call modulus");
+    check(versions.emplace(s.symbol, s.version).first->second == s.version && versions.size() <= 64,
+          "conflicting or excessive buffer call symbols");
+    auto check_basis = [&](const auto &basis) {
+      for (auto q : basis)
+        check(hefra::rt::fits_rns_profile(q, m.fields.residue_format) && q % (2ull * s.degree) == 1,
+              "invalid buffer call modulus");
+    };
     // ncomp <= 16, limbs <= 4096 and degree is u32, so all products fit u64.
-    uint64_t size = width * s.degree * s.basis.size() * s.ncomp;
-    check(size <= r.arena_bytes && std::max(s.src, s.dst) <= r.arena_bytes - size &&
-              !(s.src % width || s.dst % width) && std::min(s.src, s.dst) + size <= std::max(s.src, s.dst),
-          "overlapping, misaligned or out-of-bounds buffer call");
+    const uint64_t row = width * s.degree;
+    if (s.version == HEFRA_BUFFER_CALL_ABI_VERSION) {
+      check_basis(s.basis);
+      const uint64_t size = row * s.basis.size() * s.ncomp;
+      check(size <= r.arena_bytes && std::max(s.src, s.dst) <= r.arena_bytes - size &&
+                !(s.src % width || s.dst % width) && std::min(s.src, s.dst) + size <= std::max(s.src, s.dst),
+            "overlapping, misaligned or out-of-bounds buffer call");
+      continue;
+    }
+    // All ranks share offsets. Rank zero always owns ceil(basis/ranks)
+    // rows, so its actual span dominates every compact or padded shard.
+    std::vector<hefra::rt::BufferAccess> spans;
+    spans.reserve(s.inputs.size() + s.outputs.size());
+    for (auto *ports : {&s.inputs, &s.outputs}) {
+      for (const auto &p : *ports) {
+        check_basis(p.basis);
+        const uint64_t size = row * ((p.basis.size() + ranks - 1) / ranks) * p.ncomp;
+        check(!(p.offset % width) && size <= r.arena_bytes && p.offset <= r.arena_bytes - size,
+              "misaligned or out-of-bounds buffer call port");
+        spans.push_back({p.offset, p.offset + size, ports == &s.outputs});
+      }
+    }
+    check(hefra::rt::disjoint_buffer_writes(spans.data(), spans.size()), "overlapping writable buffer call port");
   }
-  check(names.size() <= 64, "too many buffer call symbols");
-  for (const auto &h : m.host_imports)
-    check(names.count(h.symbol), "embedded buffer import has no call site");
+  std::map<uint32_t, uint32_t> images;
+  for (const auto &h : m.host_imports) {
+    auto it = versions.find(h.symbol);
+    check(it != versions.end(), "embedded buffer import has no call site");
+    check(images.emplace(h.image_id, it->second).first->second == it->second,
+          "one host image cannot supply different buffer call ABIs");
+  }
 }
 void parse_plan_meta(const HefraVerifiedBundle &v, Json &j, Fields &f, uint64_t enabled, Metadata &m) {
   if (f.opt("collective_table_id")) m.collective_table_id = link(v, j.u32(), HEFRA_SECTION_RODATA);
@@ -911,11 +976,10 @@ void parse_collective_table(const HefraVerifiedBundle &v, const Metadata &plan, 
     check(payload <= uint64_t(PTRDIFF_MAX) / parts, "HCG1 output size overflow");
     if (reduce || scatter) {
       const auto *words = in.take(size_t(g.limbs) * 8);
-      const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
       storage.moduli.resize(g.limbs);
       for (uint32_t l = 0; l < g.limbs; ++l) {
         uint64_t q = le64(words + size_t(l) * 8);
-        check(q > 2 && (q & 1) && q < limit, "invalid HCG1 modulus");
+        check(hefra::rt::fits_rns_profile(q, p.residue_format), "invalid HCG1 modulus");
         storage.moduli[l] = q;
       }
       g.moduli = storage.moduli.data();

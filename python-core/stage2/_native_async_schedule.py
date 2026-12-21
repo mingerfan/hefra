@@ -5,10 +5,10 @@ one ordered communication domain. Only commute work in a collective's local
 neighbourhood: no global all-pairs graph or assumption of fresh scratch.
 """
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import _hds
-from ._native_cuda_kernels import _PERSISTENT, _overlap
+from ._native_cuda_kernels import _PERSISTENT, _overlap, _sub
 from ._native_math import require
 from ._native_wire import slot_size
 from ._native_communication import Transfer, TransferHazards, check_links, collective
@@ -23,14 +23,35 @@ class Task:
     waits: tuple = ()                         # None denotes the input uploads
 
 
+def check_buffer_segments(nreads, nwrites, ranks):
+    require(1 <= ranks <= 64 and all(ranks <= n <= 256*ranks and n % ranks == 0 for n in (nreads, nwrites)),
+            'buffer call port or rank count mismatch')
+
+
 def check_buffer_call(reads, writes, ranks):
-    require(len(reads) == len(writes) == ranks, 'buffer call rank count mismatch')
-    for src, dst in zip(reads, writes, strict=True):
-        for resource, _, off, size in (src, dst):
-            require(resource in (0, 1) and off >= 0 and size >= 0 and off + size < 2**63,
-                    'invalid buffer call span')
-        require(bool(src[3]) == bool(dst[3]), 'inconsistent empty buffer call shards')
-        require(not src[3] or not _overlap(src, dst), 'overlapping buffer call input and output')
+    """Check two independent [port][rank] segments of arena-0 views."""
+    check_buffer_segments(len(reads), len(writes), ranks)
+    intervals = [[] for _ in range(ranks)]
+    for write, spans in enumerate((reads, writes)):
+        for i, (resource, _, off, size) in enumerate(spans):
+            require(resource == 0 and off >= 0 and size >= 0 and off + size < 2**63, 'invalid buffer call span')
+            rank = i % ranks
+            # Each nonempty cyclic basis has a nonempty prefix of ranks.
+            # Different ports need not have the same prefix length.
+            if not size:
+                require(rank > 0, 'empty first buffer call shard')
+                continue
+            require(rank == 0 or spans[i-1][3] > 0, 'inconsistent empty buffer call shards')
+            intervals[rank].append((off, off + size, write))
+    # Sweep each arena once. Repeated or overlapping reads are legal; a
+    # write must avoid every read and every other write, even if unused.
+    for local in intervals:
+        end = write_end = 0
+        for off, stop, write in sorted(local):
+            require(off >= (end if write else write_end), 'overlapping buffer call spans')
+            end = max(end, stop)
+            if write:
+                write_end = stop
 
 
 def _crosses(task, accesses, blocked_slots):
@@ -239,6 +260,73 @@ def _prefetch(order, initialized):
     return [node for i, task in enumerate(order) for node in (*loads[i], task)]
 
 
+def _resident_pt_views(groups, mappings, initialized):
+    """Resolve optional single-rank reads after slab packing AND auto placement.
+
+    The fallback copy went through parameter_uses, bind_parameters and any
+    rebind. Its first operand is the exact typed logical slice, not the raw
+    mount. Forward only initializer-owned versions, so the new simultaneous
+    reads need no streaming lanes and cannot change any eviction decision.
+
+    Closed logical intervals make a whole arena span unique until its final
+    reader group. A static Flow expansion can read it in several launches;
+    replace every occurrence but retire it only once per group, before reuse.
+    """
+    live = {}
+    for group, mapping in zip(groups, mappings, strict=True):
+        if len(group) == 1 and group[0][0] == 'launch' and group[0][2].pt_readers:
+            _, rank, copy = group[0]
+            src, _, dst = copy.bindings
+            slot = src[0] - 2
+            param = initialized.get((rank, slot))
+            if param is not None and mapping.get(param) == slot:
+                require(rank == 0 and copy.pt_readers > 0 and copy.access == (0, 0, 1) and
+                        2 <= src[0] < _PERSISTENT and dst[0] == 0 and dst not in live and
+                        src[1] == dst[1] and src[3] == dst[3], 'invalid resident plaintext copy')
+                live[dst] = src, param, copy.pt_readers
+                yield (), {}
+                continue
+        if not live:
+            yield group, mapping
+            continue
+        readers, commands = set(), []
+        selected = mapping.copy()
+        for cmd in group:
+            if cmd[0] != 'launch':
+                commands.append(cmd)
+                continue
+            _, rank, site = cmd
+            bindings = None
+            for j, span in enumerate(site.bindings):
+                # Suffix INTT and prefix correction share one typed capture.
+                # Use its exact parent, never infer identity by containment.
+                parent = site.first_read_parent if j == 0 and site.first_read_parent is not None else span
+                if parent not in live:
+                    continue
+                src, p, _ = live[parent]
+                if parent != span:
+                    delta = span[2] - parent[2]
+                    require(_sub(parent, delta, span[3]) == span, 'invalid sliced plaintext reader')
+                    src = _sub(src, delta, span[3])
+                slot = src[0] - 2
+                require(not site.access[j] and src[2] % site.aligns[j] == 0 and selected.get(p, slot) == slot,
+                        'invalid resident plaintext reader')
+                selected[p] = slot
+                if bindings is None:
+                    bindings = list(site.bindings)
+                bindings[j] = src
+                readers.add(parent)
+            if bindings is not None:
+                cmd = ('launch', rank, replace(site, bindings=tuple(bindings)))
+            commands.append(cmd)
+        for span in readers:
+            src, p, remaining = live.pop(span)
+            if remaining > 1:
+                live[span] = src, p, remaining - 1
+        yield commands, selected
+    require(not live, 'missing resident plaintext readers')
+
+
 def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initialized=None):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
     ranks = len(target.devices)
@@ -259,7 +347,9 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
         require(op == 'launch', 'expected initialization launch')
         check(rank, site)
         sites.append((True, site, rank, 0))
-    for group, mapping in zip(groups, mappings, strict=True):
+    rows = (_resident_pt_views(groups, mappings, initialized) if ranks == 1 and initialized
+            else zip(groups, mappings, strict=True))
+    for group, mapping in rows:
         physical = {s: p for p, s in mapping.items()}
         require(len(physical) == len(mapping), 'two parameters assigned to the same slot at one logical site')
         for op, rank, *args in group:
@@ -289,9 +379,9 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
                     check_buffer_call(reads, writes, ranks)
                     calls += 1
                     boundaries.append(Task(op, -1, (index, reads, writes)))
-                for r in range(ranks):
-                    extent(r, reads[r])
-                    extent(r, writes[r])
+                for spans in (reads, writes):
+                    for i, span in enumerate(spans):
+                        extent(i % ranks, span)
                 windows.append([[] for _ in range(ranks)])
                 continue
             task = Task(op, rank, tuple(args))

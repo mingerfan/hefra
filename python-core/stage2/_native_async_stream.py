@@ -50,7 +50,8 @@ def _execute(batch, sites, operands, affinity, wait):
     # just once per isolated region, regardless of the number of dispatches.
     calls, captures = [], {}
     first, count = batch.args
-    for j in range(first, first + count):
+    # A native batch starts with an empty, verified cmd_execute skeleton.
+    for j in range(first, first + count) if sites is not None else ():
         site = sites[j][1]
         args = operands.dispatch(site)
         captures.update(dict.fromkeys(args))
@@ -83,7 +84,9 @@ def _fill(task, operands, affinity, wait):
 
 
 def _ranked_views(operands, reads, writes):
-    return [operands[i].view(r, off, size) for spans in (reads, writes)
+    # Each direction is a separate port-major sequence, with no omission
+    # of empty shards or deduplication of repeated read operands.
+    return [operands[i % len(operands)].view(r, off, size) for spans in (reads, writes)
             for i, (r, _, off, size) in enumerate(spans)]
 
 
@@ -150,6 +153,24 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
             init_order.append(('param.load_slot_async', rank, param, slot, wait, 1))
         else:
             init_order.append(('param.load_slot_async_on', rank, param, slot, copy_queue, wait, 1))
+    from . import _cpp_physical
+
+    def build(dispatches):
+        return _stream_module(target, parameters, copy_queue, batches, terminal, dispatches, sizes)
+
+    mode = _cpp_physical.backend()
+    if (mode != 'python' and len(target.devices) == 1 and len(sites) - len(init) >= 128 and
+            all(task.kind in ('load', 'dispatch') for task in batches)):
+        module = _cpp_physical.scheduled(build(None), sites, len(init))
+        if mode == 'shadow':
+            from ._cpp_fusion import _compare
+            _compare('scheduled Stream', build(sites), module)
+    else:
+        module = build(sites)
+    return module, sites, init_order
+
+
+def _stream_module(target, parameters, copy_queue, batches, terminal, sites, sizes):
     module = ir.Module.create()
     tp = ir.Type.parse('!stream.timepoint')
     owners = [ir.FlatSymbolRefAttr.get(name) for name in target.devices]
@@ -207,4 +228,4 @@ def scheduled_stream(groups, init, mappings, target, parameters, caps, *, copy_q
         _op('stream.timepoint_await', [join(terminal)])
         _op('func.return')
     module.operation.verify()
-    return module, sites, init_order
+    return module

@@ -102,11 +102,15 @@ def FHE_NonlinearOp : FHE_MathOp<"nonlinear", (ins FHE_Ct:$x, StrAttr:$fn, StrAt
                                                OptionalAttr<F64ArrayAttr>:$domain)>;
 
 def FHE_RelinOp : FHE_UnaryOp<"relin">;
+// Internal planned primitive. The input type supplies the source keyset.
+def FHE_KeySwitchOp : FHE_MathOp<"key_switch", (ins FHE_Ct:$in, FlatSymbolRefAttr:$destination)>;
 def FHE_RescaleNextOp : FHE_UnaryOp<"rescale_next">;
 def FHE_ModDropOp : FHE_MathOp<"mod_drop", (ins FHE_Ct:$in, I32Attr:$target_level)>;
 def FHE_ReinterpretScaleOp : FHE_MathOp<"reinterpret_scale",
                                         (ins FHE_Ct:$in, F64Attr:$target_scale)>;
-def FHE_BootstrapOp : FHE_MathOp<"bootstrap", (ins FHE_Ct:$in, I32Attr:$target_level)>;
+// Only an explicit real_projection=true permits discarding the imaginary slots.
+def FHE_BootstrapOp : FHE_MathOp<"bootstrap", (ins FHE_Ct:$in, OptionalAttr<I32Attr>:$target_level,
+                                                   OptionalAttr<BoolAttr>:$real_projection)>;
 
 def FHE_RegionOp : FHE_Op<"region", [IsolatedFromAbove, SingleBlock, RecursiveMemoryEffects]> {
   let arguments = (ins Variadic<FHE_Port>:$args, FHE_RegionContract:$contract);
@@ -127,7 +131,7 @@ def FHE_CustomCallOp : FHE_Op<"custom_call"> {
   }];
   let arguments = (ins Variadic<FHE_Encoded>:$args, SymbolRefAttr:$callee,
                        OptionalAttr<DictionaryAttr>:$params);
-  let results = (outs Variadic<FHE_Ct>:$outputs);
+  let results = (outs Variadic<FHE_Encoded>:$outputs);
   let assemblyFormat = "$callee `(` $args `)` attr-dict `:` functional-type($args, $outputs)";
   let hasVerifier = 1;
 }

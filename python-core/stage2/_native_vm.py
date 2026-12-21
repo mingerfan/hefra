@@ -7,11 +7,26 @@ from ..mlir import ir
 from ._native_host import host_abi
 from ._native_hal import kernel
 from ._native_math import require
-from ._sync_host import HostSite, LinkedHostEntry, schedule_host_views
+from ._sync_host import BufferPort, HostSite, LinkedHostEntry, schedule_host_views
+from ..mlir import inspect_type
 
 
 def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
+    from . import _cpp_physical
+
+    def oracle():
+        return _python_resolve(hal, ctx, parameters, reusable_slots, externals)
+
+    if reusable_slots and not externals:
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            return _cpp_physical.resolve(hal, ctx, parameters, mode, oracle)
+    return oracle()
+
+
+def _python_resolve(hal, ctx, parameters, reusable_slots, externals):
     host = _host(hal)
+    symbols = ir.SymbolTable(hal.operation)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
     has_views = any(isinstance(v, LinkedHostEntry) and not v.buffers for v in (externals or {}).values())
@@ -48,13 +63,27 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
             order.append(('param.load_slot', ordinal, r-2) if reusable_slots else ('param.load', ordinal))
             loaded[r] = ordinal
             previous = op.result
-        elif op.name == 'hal.sync_host_call':
-            entry = (externals or {}).get(a['binding'].value)
-            src, dst = (spans[v] for v in args[:2])
-            require(isinstance(entry, LinkedHostEntry) and args[2] == previous and
-                    src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
-                    'invalid sync host call dependency or arena ports')
-            site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
+        elif op.name in ('hal.sync_host_call', 'hal.sync_buffer_call'):
+            multi = op.name == 'hal.sync_buffer_call'
+            entry = (externals or {}).get(a['hefra.binding' if multi else 'binding'].value)
+            require(isinstance(entry, LinkedHostEntry) and entry.v3 == multi and args[-1] == previous,
+                    'invalid sync host call dependency or binding')
+            if multi:
+                n, m = len(entry.input_types), len(entry.output_types)
+                require(tuple(a['operandSegmentSizes']) == (n, m, 1), 'invalid buffer port segments')
+                ports = []
+                for ty, arg in zip((*entry.input_types, *entry.output_types), args[:-1], strict=True):
+                    root, off, size = spans[arg]
+                    require(root == 0 and (len(ports) < n or all(
+                        p.offset + p.size <= off or off + size <= p.offset for p in ports)),
+                        'overlapping or non-arena buffer ports')
+                    ports.append(BufferPort(ty, off, size))
+                site = HostSite(entry, 0, 0, 0, len(host_sites), inputs=tuple(ports[:n]), outputs=tuple(ports[n:]))
+            else:
+                src, dst = (spans[v] for v in args[:2])
+                require(src[0] == dst[0] == 0 and src[2] == dst[2] and abs(src[1]-dst[1]) >= src[2],
+                        'invalid sync host call arena ports')
+                site = HostSite(entry, src[1], dst[1], src[2], len(host_sites))
             host_sites.append(site)
             if entry.buffers and reusable_slots:
                 # Keep the logical boundary through physical rank planning, without an HDS ordinal.
@@ -74,16 +103,21 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
                     require(impl is not None and launch == (impl.geometry.grid, impl.geometry.block, impl.geometry.shared_bytes),
                             'unresolved external HAL dispatch')
                 else:
-                    impl = kernel(hal, ref, ctx, launch)
+                    impl = kernel(hal, ref, ctx, launch, symbols=symbols)
                 kernels[ordinal] = ((ref, launch), impl)
             require((ref, launch) == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
+            if not isinstance(ref, ir.FlatSymbolRefAttr):
+                entry = kernels[ordinal][1]
+                if not isinstance(entry[0], tuple) and 'hefra.ntt_crt' in entry[0].attributes:
+                    from ._native_kernels import check_ntt_crt_dispatch
+                    check_ntt_crt_dispatch(entry, ctx, a['hefra.access'])
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
                 r, off, n = spans[val]
                 require(r < 2 or r in loaded and not rw and off+n <= parameters[loaded[r]]['byte_length'],
                         'dispatch uses unloaded, undersized or writable parameter')
                 if rw:
-                    require(all(rr != r or e+l <= off or off+n <= e for rr, _, e, l in bindings),
+                    require(all(rr != r or e+size <= off or off+n <= e for rr, _, e, size in bindings),
                             'overlapping writable binding in HAL command')
                 bindings.append((r, fmt, off, n))
             site = (ordinal, f'k{ordinal}', *launch, bindings)
@@ -114,7 +148,14 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
 
 def to_vm(hal, ctx, width, params, pipeline, summary, host_view_contracts, *, externals=None):
     order, results, kernels, sites, roots, loads, buffers = _resolve(hal, ctx, params, externals=externals)
-    require(all(site.size == prod(site.impl.shape) * width for site in buffers), 'invalid CPU buffer call extent')
+    for site in buffers:
+        if site.impl.v3:
+            for p in (*site.inputs, *site.outputs):
+                t = inspect_type(p.type)
+                require(p.size == t.get('ncomp', 1) * ctx.N * len(t['basis']) * width,
+                        'invalid CPU buffer port extent')
+        else:
+            require(site.size == prod(site.impl.shape) * width, 'invalid CPU buffer call extent')
     vm, spans = build_vm(hal, width, results, order, pipeline, summary, host_view_contracts)
     return vm, kernels, sites, roots, loads, spans, buffers
 

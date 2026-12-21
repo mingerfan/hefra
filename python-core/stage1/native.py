@@ -3,27 +3,40 @@
 The raw-source table travels alongside the module through expansion and scale
 planning; neither raw payloads nor their local filenames are IR attributes.
 """
-from dataclasses import replace
+from contextlib import ExitStack, nullcontext
+from dataclasses import asdict, replace
+import errno
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from io import BytesIO
+from itertools import product
 from pathlib import Path
 import os
 import shutil
 import tempfile
 
-from ..cache import ContentStore, StatIndex, stage1_key
-from ..dsl.native import FheFunction
-from ..mlir import ir, passmanager
+from ..cache import ContentStore, PackWriter, StatIndex, canonical_json, stage1_key
+from ..dsl.native import FheFunction, _snapshot_raw
+from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
+from . import _gate_reuse
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
-from ._native_analysis import _bounds_for_args, verify_fhe_crypto_contract
-from ._native_artifact import VerifiedNativeArtifact, serialize_stage1_artifact, verify_rns_artifact
+from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
+from ._native_artifact import (VerifiedNativeArtifact, _collect, _pack_threshold, _pack_writer, _stores,
+                               _use_pack, serialize_stage1_artifact, verify_rns_artifact)
+from ._native_bootstrap import BootstrapProfile
+from ._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
+from ._native_bootstrap_strategy import BootstrapProposal, C2S_BASE, proposals
+from ._native_c2s import consume_qp_plaintexts, verify_qp_store
 from ._native_contracts import (CustomCall, CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, EVKRequirement,
-                                NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
-from ._native_data import (CryptoContext, NumericWarning, PrimeCatalog, Profile, Stage1Error, _ENCODER,
-                           _host_manifest, catalog_candidates, require, scale_bits, scale_from_bits)
+                                InputRule, NumericalTransfer, OutputRule, RnsTemplate, SelfAddTemplate, TemplateStep, TemplateType)
+from ._native_data import (CryptoContext, NumericWarning, PlanningUnsat, PrimeCatalog, Profile, Stage1Error, _ENCODER,
+                           _host_manifest, catalog_candidates, feasible, require, scale_bits, scale_from_bits)
+from ._native_island import has_island
+from ._native_keyswitch_plan import plan_keyswitches, source_anchors
+from ._native_keyswitch_strategy import candidates as keyswitch_candidates
 from ._native_mlir import info, unpack
+from ._native_planned import serialize_planned_artifact, verify_planned_artifact, verify_stage1_artifact
 from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
 from ._native_templates import finish_templates
 
@@ -36,7 +49,8 @@ def _run(module, pipeline):
         passmanager.PassManager.parse(text).run(module.operation)
 
 
-def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False):
+def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
+                       bootstrap_profile=None, profile=Profile(), raw_sources=None, keyswitches=None, staged=None):
     """Convert frozen native FHE ports, then instantiate any checked RNS templates."""
     with module.context:
         attrs = module.operation.attributes
@@ -45,30 +59,50 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
         # Rational basis hops are valid mathematical FHE/RNS IR, but M0 has
         # execution kernels only for one- and two-prime drops. Never silently
         # publish a projection for a transition which introduces a prime.
-        for view in _function(module, custom_calls).regions[0].blocks[0].operations:
+        fn = module.body.operations[0] if has_island(module) else _function(module, custom_calls, bootstrap_profile)
+        block = fn.regions[0].blocks[0]
+        for view in block.operations:
             op = view.operation
             if op.name == 'fhe.rescale_next':
                 src = set(context.basis_at_level[info(op.operands[0].type)['level']])
                 dst = set(context.basis_at_level[info(op.result.type)['level']])
                 require(dst < src and len(src - dst) in (1, 2), 'rational/unsupported rescale is not enabled')
+        actual = plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile,
+                                  replay=keyswitches, allow_research=allow_research)
+        if keyswitches is None:  # Direct low-level conversion, without compile_stage1.
+            keyswitches = actual
+        require(actual == keyswitches, 'KeySwitch plan mismatch before conversion')
+        keyswitches.annotate(module, block, context)
         _run(module, 'hefra-convert-fhe-to-rns')
-        return finish_templates(module, context, custom_calls)
+        keyswitches.converted(module)
+        return finish_templates(module, context, custom_calls, keyswitches=keyswitches, bootstrap_profile=bootstrap_profile,
+                                profile=profile, raw_sources=raw_sources, staged=staged)
 
 
 def _publish(artifact, root, allow_research, hit):
-    # Payloads stay immutable and are only ever hard-linked. Copy small controls
-    # so edits to a published manifest cannot mutate the cache object.
+    # Layout is not in the cache key. Honor an explicit change even on a
+    # hit, without modifying the cached artifact or its shared CAS.
+    repack = 'HEFRA_PACK_THRESHOLD' in os.environ and any(
+        _use_pack(scope, {r['sha256']: r for r in refs}) != (artifact.root/scope/'pack-index.json').exists()
+        for scope, _, refs in _stores(artifact.manifest))
+    if hit:
+        verify_qp_store(artifact)  # freshly serialized candidates already checked their staged bytes
     with tempfile.TemporaryDirectory(prefix='.publish-', dir=root.parent) as tmp:
         dest = Path(tmp) / 's1'
         dest.mkdir()
+        if repack:
+            _collect(dest, artifact.manifest, {}, ContentStore(artifact.root/'raw', durable=False),
+                     ContentStore(artifact.root/'pt', durable=False))
         for path in artifact.root.iterdir():
             if path.is_dir():
+                if repack:
+                    continue
                 (dest/path.name).mkdir()
                 for blob in path.iterdir():
                     os.link(blob, dest/path.name/blob.name)
             else:
                 shutil.copyfile(path, dest/path.name)
-        verified = verify_rns_artifact(dest, allow_research=allow_research)
+        verified = verify_stage1_artifact(dest, allow_research=allow_research)
         dest.rename(root)
         return replace(verified, root=root, cache_hit=hit)
 
@@ -94,17 +128,133 @@ def _native_identity():
     return build, {p.name: digest(p) for p in registration.parent.glob('_hefra_ext_*.so')}
 
 
+def _check_cached(artifact, key, storage, switches, plans, regions=None):
+    # Old artifacts can be valid in isolation but are not valid hits for a
+    # compiler that froze a different (or additional) plan, even in a race.
+    m = artifact.manifest
+    require(m['cache_key'] == key and m.get('evk_storage', 'full') == storage and
+            canonical_json(m.get('keyswitch')) == canonical_json(switches) and
+            canonical_json(m.get('regions')) == canonical_json(regions) and
+            canonical_json(m.get('bootstrap', {}).get('plans', [])) == canonical_json(plans),
+            'cached artifact key mismatch')
+
+
+def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
+                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None):
+    """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
+    snapshot = None
+    if candidates[0] is not None or len(contexts) > 1:
+        source = BytesIO()
+        module.operation.write_bytecode(source)
+        snapshot = source.getvalue()
+    failures = []
+    for index, ctx in enumerate(contexts):
+        ctx.security_check()
+        for proposal, region in product(candidates, region_candidates):
+            choices = ()
+            try:
+                contract = proposal.contract(ctx) if proposal else None
+                if contract and contract.lift:
+                    feasible(not has_opaque, 'SSE cannot be combined with opaque imports')
+                for _ in range(128):
+                    scratch = ir.Module.parse(snapshot) if snapshot is not None else module
+                    sources = dict(raw)
+                    trial = BootstrapTrial(contract, choices) if contract else None
+                    try:
+                        fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
+                                                 allow_research=allow_research, bootstrap_profile=trial)
+                        if not trial:
+                            # Drift and other port constraints are candidate-specific,
+                            # including when v2 defers all physical switch choices.
+                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes, raw_sources=sources)
+                        if preserve_fhe:
+                            # V2 freezes the logical FHE graph. Only after target
+                            # selection is the set of native KS sites known.
+                            return ctx, scratch, sources, None, None
+                        bindings = None
+                        if trial:
+                            bindings = BootstrapBindings(tuple(trial.plans))
+                            if region is not None:
+                                from ._native_c2s_plan import propose
+                                try:
+                                    bindings = propose(scratch, bindings, ctx, region)
+                                except Stage1Error:
+                                    raise
+                                except Exception as exc:
+                                    raise Stage1Error(f'invalid C2S proposal: {exc}') from exc
+                            block = _function(scratch, calls, bindings).regions[0].blocks[0]
+                            bindings = replace(bindings, input_digest=bindings.origins(block))
+                        switches = plan_keyswitches(scratch, ctx, calls, bindings, profile, passes=ks_passes,
+                                                   implementation=implementation, allow_research=allow_research)
+                        if trial:
+                            with _gate_reuse.gate(reuse, scratch, capture=True):
+                                verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
+                                                           raw_sources=sources, allow_research=allow_research, recipes=recipes,
+                                                           bootstrap_profile=bindings, keyswitches=switches, warn=False)
+                            if region is not None:
+                                from ._native_c2s_plan import implement
+                                bindings, switches = implement(scratch, bindings, ctx, switches, region)
+                        return ctx, scratch, sources, bindings, switches
+                    except PlanningUnsat:
+                        reuse = None  # candidate fallback takes the full final path
+                        choices = trial.next_choices() if trial else None
+                        if choices is None:
+                            raise
+                raise Stage1Error('bootstrap automatic target search limit reached; specify target_level')
+            except PlanningUnsat as exc:
+                reuse = None
+                if proposal is None:
+                    if index+1 == len(contexts):
+                        raise
+                    continue
+                failures.append(f'{ctx.context_id[:12]} / {proposal.strategy}: {exc}')
+    raise PlanningUnsat('UNSAT: no feasible bootstrap plan: ' + '; '.join(failures))
+
+
 def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=None, recipes=DEFAULT_RECIPES,
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
-                   host_pipeline=None, racy_window_ns=2_000_000_000):
+                   host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None,
+                   keyswitch_passes=None, evk_storage=None, preserve_fhe=False, prelower_neg=False,
+                   region_candidates=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     Destination must not already exist. The optional local cache and destination
-    must be on the same filesystem for zero-payload-read publication.
+    must be on the same filesystem for zero-copy publication. The physical
+    layout does not affect the cache key. HEFRA_PACK_THRESHOLD sets a distinct
+    blob count (0 forces packing, off disables it); by default use 64, keeping
+    PT catalogues under 64 MiB loose for legacy per-key readers. Stage 1
+    HEFRA_PACK_SHARD_MIB accepts 64..128 (default 128).
+    Bootstrap requires either a test-only BootstrapProfile or an ordered
+    bootstrap_passes candidate list. External strategies require allow_research.
+    HEFRA_E1_REUSE=0 disables reuse of the winning native trial's numerical
+    report. The final Gate 1A still checks the graph and bindings on a miss.
+    The default is the original fixed KeySwitch with full EVKs. Select
+    evk_storage='compact' for lossless source projection, or give an ordered
+    keyswitch_passes list (compact by default) to plan a scheme at each site.
+    A research SSE template pins both cross-key sites and requires compact
+    storage even with the default same-key strategy.
+
+    region_candidates is an ordered research-only list of C2S proposals
+    (first layer or all three, shared by compatible real K17 refreshes).
+    Without bootstrap_passes it uses the unmodified L0 real K17 reference.
+    No post-planning passes, custom calls or v2 islands on this path.
+
+    preserve_fhe=True freezes v2 planned FHE before target selection. It
+    supports prelower_neg=True for a verified negation island, but not Route A,
+    nonlinear recipes, native bootstrap or preselected KeySwitch schemes.
     """
+    require(type(preserve_fhe) is bool and type(prelower_neg) is bool and (preserve_fhe or not prelower_neg),
+            'preserve_fhe and prelower_neg must be boolean; prelower_neg requires preserve_fhe=True')
+    if preserve_fhe:
+        require(bootstrap_profile is None and bootstrap_passes is None and keyswitch_passes is None
+                and evk_storage in (None, 'full'),
+                'planned artifacts do not support bootstrap, KeySwitch passes or compact EVKs')
+    verify = verify_planned_artifact if preserve_fhe else verify_rns_artifact
+    planning_version = ('planned-v2-neg' if prelower_neg else 'planned-v2') if preserve_fhe else 'native-v1'
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
     require(type(allow_research) is bool, 'research authorization must be boolean')
+    ks_passes, storage = keyswitch_candidates(keyswitch_passes, evk_storage, allow_research)
     contexts = catalog_candidates(context)
     first = contexts[0]
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -112,14 +262,29 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         require(cache_dir.stat().st_dev == root.parent.stat().st_dev, 'cache must share artifact filesystem')
-    with tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp:
-        work = Path(temp) if cache_dir is None else cache_dir
+    with inspect_scope(), tempfile.TemporaryDirectory(prefix='.stage1-', dir=root.parent) as temp, ExitStack() as stack:
+        private = cache_dir is None
+        work = Path(temp) if private else cache_dir
+        # A private trace has no future stat hits. Do not rewrite a growing
+        # on-disk StatIndex per file or create a CAS inode per literal.
         index = StatIndex(work/'stat-index.json', racy_window_ns=racy_window_ns)
-        store = ContentStore(work/'raw')
+        if private:  # validate the public racy_window_ns option, but never persist this memo
+            index = None
+
+        def staging(scope):
+            if private and _pack_threshold() is not None:
+                return stack.enter_context(_pack_writer(work / scope))
+            return ContentStore(work / scope, durable=not private)
+
+        store, pt_store = staging('raw'), staging('pt')
         is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')
-            module, raw = source.trace(stat_index=index, store=store)
+            from ._native_offline import _limits
+            # Only this trace owns a persistent source table. Host functions
+            # and all later planning/collection use the ordinary writer.
+            with store._stage_raw(_limits()) if isinstance(store, PackWriter) else nullcontext():
+                module, raw = source.trace(stat_index=index, store=store)
         else:
             original, raw = source if isinstance(source, tuple) else (source, {})
             require(isinstance(original, ir.Module), 'expected an @fhe_func or native MLIR trace')
@@ -135,15 +300,22 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                host_pipeline.trace(module.context, stat_index=index, store=store))
         _host_manifest(host)
         extra_passes = tuple(extra_passes)
+        if region_candidates is not None:
+            require(type(region_candidates) in (list, tuple) and region_candidates and
+                    all(c is not None for c in region_candidates) and allow_research and not preserve_fhe and
+                    bootstrap_profile is None and not extra_passes and len(contexts) == 1,
+                    'C2S requires research opt-in, one context and no extra_passes or planned artifacts')
         fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw)
-        with module.context:
+        with module.context, ir.Location.unknown():
             block = _function(module).regions[0].blocks[0]
             names = source.input_names if is_dsl else tuple(f'arg{i}' for i in range(len(block.arguments)))
             bounds = (source.input_bounds if is_dsl else {}) | (input_bounds or {})
             bounds = {names.index(k) if type(k) is str and k in names else k: v for k,v in bounds.items()}
             weights, callees, inline_constants = [], set(), []
+            boot_count = 0
             for op in block.operations:
-                if op.operation.name == 'fhe.const_raw':
+                name = op.operation.name
+                if name == 'fhe.const_raw':
                     a = op.attributes
                     key, digest = unpack(a['raw_id']), unpack(a['sha256'])
                     shape = list(a['shape'])
@@ -153,61 +325,123 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                             require(sha256(raw[key]).hexdigest() == digest and len(raw[key]) == shape[0]*8,
                                     'raw content mismatch')
                         else:
-                            require(index.digest(raw[key], store=store, expected_size=shape[0]*8) == digest,
-                                    'raw source changed since trace')
+                            actual = (_snapshot_raw(raw[key], shape[0]*8, store) if private else
+                                      index.digest(raw[key], store=store, expected_size=shape[0]*8))
+                            require(actual == digest, 'raw source changed since trace')
                     if isinstance(raw[key], bytes):
                         inline_constants.append(key)  # analysis knows the inline interval, not a file's range
                     weights.append(dict(sha256=digest, shape=shape, dtype='f64'))
-                if op.operation.name == 'fhe.custom_call':
+                elif name == 'fhe.custom_call':
                     callees.add(ir.FlatSymbolRefAttr(op.attributes['callee']).value)
+                elif name == 'fhe.bootstrap':
+                    boot_count += 1
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
+            if preserve_fhe:
+                require(not boot_count, 'unverified bootstrap: planned artifacts do not support bootstrap')
+                require(not fingerprints, 'planned artifacts do not support nonlinear recipes')
+                require(all(c.route == 'B' for c in calls), 'planned artifacts do not support Route A templates')
+            if cache_dir is not None or boot_count or ks_passes:
+                build, extensions = _native_identity()
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
-                build, extensions = _native_identity()
-            for i, ctx in enumerate(contexts):
-                ctx.security_check()
-                inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
-                records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
-                           dict(error=b.error) for b in inputs.values()]
-                key, dest = None, root
-                if cache_dir is not None:
-                    key = stage1_key(source_ir=normalized, raw_weights=weights,
-                                     input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
-                                     output_budget=profile.manifest(), orchestration_contract=host,
-                                     parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
-                                     basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
-                                     rel_tol=profile.rel_tol, rn64_version='1', planning_version='native-v1', analysis_version='native-v1',
-                                     encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
-                                     custom_calls=[rec['fingerprint'] for rec in contracts],
-                                     passes=[dict(name=p, options={}) for p in extra_passes], extensions=extensions, hefra_build_id=build)
-                    dest = cache_dir/'stage1'/key
-                    if dest.exists():
-                        cached = verify_rns_artifact(dest, allow_research=allow_research)
-                        require(cached.manifest['cache_key'] == key, 'cached artifact key mismatch')
-                        return _publish(cached, root, allow_research, hit=True)
-                try:
-                    fhe_level_and_scale_plan(module, ctx, profile, custom_calls=custom_calls, raw_sources=raw,
-                                             allow_research=allow_research)
-                except Stage1Error as exc:
-                    if i+1 < len(contexts) and str(exc).startswith('UNSAT:'):
-                        continue
-                    raise
-                break
-            for pipeline in extra_passes:
-                _run(module, pipeline)
-            analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
-                                                  raw_sources=raw, allow_research=allow_research, recipes=recipes)
-            convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research)
+            implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count or ks_passes else None
+            if region_candidates is not None:
+                require(boot_count and not calls, 'C2S requires refreshes and no custom calls')
+            if region_candidates is not None and bootstrap_passes is None:
+                template = {64: 's2c_n64_real_k17', 512: 's2c_signed512'}.get(first.N, 's2c_q43_real_k17')
+                candidates = (BootstrapProposal(C2S_BASE, template, 1., implementation, input_level=3),)
+            else:
+                candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
+            reuse = _gate_reuse.Trial() if boot_count and not calls and not extra_passes else None
+            ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
+                                                                recipes, custom_calls, allow_research,
+                                                                ks_passes, implementation, preserve_fhe,
+                                                                has_opaque=any(c.route == 'B' for c in calls),
+                                                                region_candidates=region_candidates or (None,), reuse=reuse)
+            if bindings and any(p.contract.lift for p in bindings.plans):
+                require(evk_storage != 'full', 'SSE requires compact EVK storage')
+                storage = 'compact'
+            # Planning replaces the original function, possibly the entire module.
+            block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+            plans = []
+            regions = bindings.region_manifest() if bindings else None
+            passes = [dict(name=p, options={}) for p in extra_passes]
+            if bindings:
+                plans = [p.manifest() for p in bindings.plans]
+                fingerprints.extend(p.contract.profile.fingerprint() for p in bindings.plans)
+                passes.insert(0, dict(name='bootstrap-search-v1', options=dict(
+                    candidates=[asdict(c) for c in candidates], plans=plans)))
+                if regions:
+                    planning_version = 'native-v1-explicit-regions-1'
+                    passes.append(dict(name='c2s-double-explicit-v1', options=regions))
+            inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
+            records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
+                       dict(error=b.error) for b in inputs.values()]
+            if extra_passes:
+                if switches is not None:
+                    anchors = source_anchors(block, ctx)
+                for pipeline in extra_passes:
+                    _run(module, pipeline)
+                if switches is not None:
+                    block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+                    require(anchors == source_anchors(block, ctx), 'KeySwitch or private call input SSA changed')
+                    switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile,
+                                                                  replay=switches, allow_research=allow_research))
+            key = None
+            if cache_dir is not None:
+                switch_plan = switches.manifest() if switches is not None else None
+                if switches is not None:
+                    passes.append(dict(name='keyswitch-search-v2', options=dict(candidates=ks_passes, storage=storage,
+                                                                               plan=switch_plan)))
+                key = stage1_key(source_ir=normalized, raw_weights=weights,
+                                 input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
+                                 output_budget=profile.manifest(), orchestration_contract=host,
+                                 parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
+                                 basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
+                                 rel_tol=profile.rel_tol, rn64_version='1', planning_version=planning_version, analysis_version='native-v1',
+                                 encoder_convention=_ENCODER, nonlinear_recipes=fingerprints,
+                                 custom_calls=[rec['fingerprint'] for rec in contracts],
+                                 passes=passes, extensions=extensions, hefra_build_id=build)
+                dest = cache_dir/'stage1'/key
+                if dest.exists():
+                    cached = verify(dest, allow_research=allow_research)
+                    _check_cached(cached, key, storage, switch_plan, plans, regions)
+                    return _publish(cached, root, allow_research, hit=True)
+            with _gate_reuse.gate(reuse, module):
+                analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
+                                                      raw_sources=raw, allow_research=allow_research, recipes=recipes,
+                                                      bootstrap_profile=bindings, keyswitches=switches)
+            if preserve_fhe:
+                serialize = serialize_planned_artifact
+                options = dict(prelower_neg=prelower_neg)
+            else:
+                convert_fhe_to_rns(module, ctx, analysis, custom_calls=custom_calls, allow_research=allow_research,
+                                   bootstrap_profile=bindings, profile=profile, raw_sources=raw, keyswitches=switches,
+                                   staged=pt_store)
+                serialize = serialize_stage1_artifact
+                options = dict(bootstrap_plans=plans, keyswitches=switches, evk_storage=storage, staged_pt=pt_store,
+                               regions=regions)
+            # Serialize privately: another compiler can finish at any point
+            # after the cache lookup, even before our serializer starts. Only
+            # a conflicting *publication* can turn an I/O error into a hit.
+            candidate = Path(temp)/'candidate' if cache_dir is not None else root
+            result = serialize(module, candidate, context=ctx, profile=profile, analysis=analysis, raw_sources=raw,
+                               staged=store, input_names=names, input_records=records, recipes=fingerprints,
+                               custom_contracts=contracts, host_pipeline=host, allow_research=allow_research,
+                               cache_key=key, **options)
+            if cache_dir is None:
+                return result
+            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                result = serialize_stage1_artifact(module, dest, context=ctx, profile=profile, analysis=analysis,
-                                                   raw_sources=raw, staged=store, input_names=names, input_records=records,
-                                                   recipes=fingerprints, custom_contracts=contracts, host_pipeline=host,
-                                                   allow_research=allow_research, cache_key=key)
-            except OSError:
-                if cache_dir is None or not dest.is_dir():
+                candidate.rename(dest)
+            except OSError as exc:
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
                     raise
-                result = verify_rns_artifact(dest, allow_research=allow_research)
-                require(result.manifest['cache_key'] == key, 'concurrent publication key mismatch')
-        return result if cache_dir is None else _publish(result, root, allow_research, hit=False)
+                result = verify(dest, allow_research=allow_research)
+                _check_cached(result, key, storage, switch_plan, plans, regions)
+                verify_qp_store(result)  # a concurrent publisher supplied these files
+            else:
+                result = replace(result, root=dest)
+        return _publish(result, root, allow_research, hit=False)

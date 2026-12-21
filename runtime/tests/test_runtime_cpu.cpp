@@ -212,6 +212,93 @@ void test_bundle() {
   c[off + s.length - 1] = ']';
   OK(hefra_bundle_sha256(c.data() + off, s.length, c.data() + 64 * 9 + 32));
   reject_toc(c);
+
+  // The v2 host basis uses decimal u64 moduli, but the two disjoint
+  // [2][8] payloads must still fit exactly in 128 bytes of u32 storage.
+  const std::string buffers =
+      R"({"feature_bits":"4","host_buffer_sites":[{"basis":["1073741857","4294966769"],"degree":8,)"
+      R"("dst":"64","dst_padded":0,"import":"ext_test","ncomp":1,"src":"0","src_padded":0,"version":2}],)"
+      R"("host_imports":[],"imports_id":4,"numerical_status":"Unknown","residue_format":"canonical_u32_le",)"
+      R"("resources":{"arena_alignment":64,"arena_bytes":"128","device_kind":"cpu","event_capacity":8,)"
+      R"("queue_count":1,"staging_chunk_bytes":"0","staging_chunks":0,"target_sm":0,"workspace_bytes":"0"},)"
+      R"("version":1,"vm_code_id":3})";
+  sections[1] = json(HEFRA_SECTION_PLAN_META, 2, buffers);
+  c = encode(sections);
+  auto host = verify(c, HEFRA_FEATURE_OPAQUE_CALL_RESEARCH);
+  CHECK(buffer_call_sites(*host, 2).at(0).basis == std::vector<uint64_t>({1073741857, 4294966769}));
+  for (auto invalid : {"4294967969", "4294967291", "1073741857"}) // too wide, wrong congruence, duplicate
+    reject_json(1, replace(buffers, "4294966769", invalid));
+
+  // Repeated PT reads are legal. CT3 writes the remaining 96 bytes exactly.
+  const std::string pt = R"({"basis":["4294966769"],"ncomp":1,"offset":"0","padded":0,"scale_bits":"0000000000000001"})";
+  const std::string ct = R"({"basis":["17"],"ncomp":3,"offset":"32","padded":1,"scale_bits":"3ff0000000000000"})";
+  const std::string site = R"({"degree":8,"import":"bench_ports","inputs":[)" + pt + "," + pt +
+      R"(],"outputs":[)" + ct + R"(],"params":"7b7d","version":3})";
+  const auto begin = buffers.find("[{"), end = buffers.find("],\"host_imports\"");
+  const auto v2 = buffers.substr(begin + 1, end - begin - 1);
+  const std::string multi = replace(buffers, v2, site + "," + v2);
+  auto validate = [&](const std::string &plan) {
+    sections[1] = json(HEFRA_SECTION_PLAN_META, 2, plan);
+    c = encode(sections);
+    auto verified = verify(c, HEFRA_FEATURE_OPAQUE_CALL_RESEARCH);
+    return buffer_call_sites(*verified, 2).front().params;
+  };
+  CHECK(validate(multi) == "{}");
+  auto hex = [](const std::string &value) {
+    std::string result;
+    for (unsigned char b : value) {
+      result += "0123456789abcdef"[b >> 4];
+      result += "0123456789abcdef"[b & 15];
+    }
+    return result;
+  };
+  const std::string params = R"({"a":[false,true,1,-0.0,1e-05,1.25,null,{"x":"\n\u0001"}],"β":"雪"})";
+  CHECK(validate(replace(multi, "7b7d", hex(params))) == params);
+  const auto largest = std::string("{\"v\":\"") + std::string(65528, 'x') + "\"}";
+  CHECK(validate(replace(multi, "7b7d", hex(largest))).size() == 65536);
+  reject_json(1, replace(multi, "7b7d", hex(replace(largest, "x", "xx"))));
+  for (const auto *bad : {"", "7b7", "7B7D", "7b007d", "7bff7d", "7b2261223a22c080227d"})
+    reject_json(1, replace(multi, "7b7d", bad));
+  for (const auto *bad : {"{ }", "{}{}", "{\"a\":1,\"a\":2}", "{\"b\":1,\"a\":2}", "{\"x\":1e999}",
+                          "{\"x\":NaN}", "{\"x\":01}", "{\"x\":[1,]}", "{\"x\":\"\\u0041\"}"})
+    reject_json(1, replace(multi, "7b7d", hex(bad)));
+  for (const auto *bad : {"7ff0000000000000", "8000000000000000", "0000000000000000", "3FF0000000000000", "1"})
+    reject_json(1, replace(multi, "0000000000000001", bad));
+  for (const auto *bad : {"28", "33", "36", "18446744073709551612", "18446744073709551616"})
+    reject_json(1, replace(multi, "\"32\"", std::string("\"") + bad + "\""));
+  for (const auto *bad : {"ext_test", "bad", "example_", "ext_x.y", "hal.upload"})
+    reject_json(1, replace(multi, "bench_ports", bad));
+  for (const auto &bad : {replace(multi, pt + "," + pt, ""), replace(multi, ct, ""),
+                          replace(multi, ct, ct + "," + ct), replace(multi, "\"version\":3", "\"version\":2"),
+                          replace(multi, "\"degree\":8", "\"degree\":4"), replace(multi, "\"ncomp\":1", "\"ncomp\":0"),
+                          replace(multi, "\"ncomp\":3", "\"ncomp\":4"), replace(multi, "\"padded\":1", "\"padded\":2"),
+                          replace(multi, "\"padded\":1", "\"padded\":1,\"resource\":2"),
+                          replace(multi, "[\"17\"]", "[\"17\",\"17\"]"), replace(multi, "[\"17\"]", "[]"),
+                          replace(multi, "4294966769", "4294967969"), replace(multi, "4294966769", "4294967291")})
+    reject_json(1, bad);
+  std::string ports = pt;
+  for (int i = 1; i < 256; ++i) ports += "," + pt;
+  CHECK(validate(replace(multi, pt + "," + pt, ports)) == "{}");
+  reject_json(1, replace(multi, pt + "," + pt, ports + "," + pt));
+  std::string writes;
+  for (unsigned i = 1; i <= 256; ++i) {
+    if (i > 1) writes += ',';
+    writes += replace(pt, "\"0\"", "\"" + std::to_string(32 * i) + "\"");
+  }
+  auto wide = replace(multi, "\"128\"", "\"8224\"");
+  CHECK(validate(replace(wide, ct, writes)) == "{}");
+  reject_json(1, replace(wide, ct, writes + "," + pt));
+
+  // Offline ranked validation: rank 1 has no PT and only one CT limb;
+  // rank 0's two CT limbs per component fit exactly, not a global 3x3 CT.
+  auto ranked = replace(multi, "," + v2, "");
+  ranked = replace(ranked, "[\"17\"]", "[\"17\",\"97\",\"113\"]");
+  ranked = replace(ranked, "\"128\"", "\"224\"");
+  ranked = replace(ranked, "\"cpu\"", "\"cuda\"");
+  ranked = replace(ranked, "\"queue_count\"", "\"logical_ranks\":[17,4],\"queue_count\"");
+  ranked = replace(ranked, "\"target_sm\":0", "\"target_sm\":80,\"transport\":\"host_staged\"");
+  CHECK(validate(ranked) == "{}");
+  reject_json(1, replace(ranked, "\"224\"", "\"220\""));
 }
 
 struct TempFile {
@@ -675,15 +762,18 @@ void validation() {
   // 2,3,5,7,11,13,17, and an actual NTT prime beyond the 60-bit limit.
   for (u64 q : {1ULL, 2ULL, 19ULL, 49ULL, 341550071728321ULL, 2305843009213693921ULL})
     reject(8, 1, &q, f64);
-  // These are primes congruent to 1 mod 16, but outside route B (< 2^30),
-  // even though the first two still fit in uint32_t.
-  for (u64 q : {1073741857ULL, 4294966769ULL, 8589934513ULL})
+  // Valid NTT primes above UINT32_MAX. Truncating the first to u32 would
+  // give 673, itself a valid NTT prime, so check the original u64 value.
+  for (u64 q : {4294967969ULL, 8589934513ULL}) {
     reject(8, 1, &q, f32);
-  const u64 five = 5, aboveRouteB = 1073741857;
+    HefraRnsContext *ctx = nullptr;
+    CHECK(hefra_rns_create(8, 1, &q, f64, &ctx) == 0 && hefra_rns_primes(ctx)[0] == q);
+    hefra_rns_destroy(ctx);
+  }
+  for (u64 q : {4294967281ULL, 4294967291ULL}) // composite, wrong congruence
+    reject(8, 1, &q, f32);
+  const u64 five = 5;
   HefraRnsContext *ctx = nullptr;
-  CHECK(hefra_rns_create(8, 1, &aboveRouteB, f64, &ctx) == 0);
-  hefra_rns_destroy(ctx);
-  ctx = nullptr;
   CHECK(hefra_rns_create(2, 1, &five, f32, &ctx) == 0); // MR witness divisible by 5
   u32 a[2]{}, out[2]{};
   auto call = kernel(HEFRA_RNS_ADD, a, out);
@@ -710,6 +800,14 @@ template <class T> void arithmetic(const HefraRnsContext *ctx, const Basis &qs, 
     a[k] = k % N == 0 ? 0 : mod(wide(q) - 11 * k, q);
     b[k] = k % 3 ? q - 1 : q / 2;
     c[k] = mod(123 + wide(k) * 117, q);
+    // Exercise a 33-bit sum and products above INT64_MAX on full u32 limbs.
+    if (q > INT32_MAX && q <= UINT32_MAX) {
+      if (k % N == 1) a[k] = b[k] = q - 1;
+      if (k % N == 2) {
+        a[k] = b[k] = q - 37;
+        c[k] = q - 1;
+      }
+    }
   }
   for (u32 op : {HEFRA_RNS_ADD, HEFRA_RNS_SUB, HEFRA_RNS_NEG, HEFRA_RNS_MUL, HEFRA_RNS_MADD}) {
     auto call = kernel(op, a.data(), out.data());
@@ -806,6 +904,28 @@ template <class T> void basisChanges(const HefraRnsContext *ctx, const Basis &qs
     call.indices = indices;
     CHECK(hefra_rns_cpu(ctx, &call) != 0);
   }
+
+  static_assert(HEFRA_RNS_ONLINE_ENCODE == 16 && HEFRA_RNS_EMBED_P == 17);
+  call = kernel(HEFRA_RNS_EMBED_P, want.data(), out.data());
+  for (u32 drop : {1u, 2u, 3u}) {
+    call.arg = drop;
+    out.fill(T(-1));
+    CHECK(hefra_rns_cpu(ctx, &call) == 0);
+    for (size_t i = 0; i < L; ++i)
+      for (size_t j = 0; j < N; ++j) {
+        wide x = want[i * N + j];
+        for (size_t t = L - drop; t < L; ++t)
+          x = x * qs[t] % qs[i];
+        CHECK(out[i * N + j] == x);
+      }
+  }
+  for (u32 bad : {0u, u32(L), UINT32_MAX}) {
+    call.arg = bad;
+    CHECK(hefra_rns_cpu(ctx, &call) == HEFRA_STATUS_INVALID_ARGUMENT);
+  }
+  call.arg = 1;
+  call.indices = selected;
+  CHECK(hefra_rns_cpu(ctx, &call) == HEFRA_STATUS_INVALID_ARGUMENT);
 
   // Check each individual rescale and a two-prime mod_down; also verify
   // that successive single-prime tail deletions implement the same division.
@@ -1037,6 +1157,12 @@ int main() {
   const Basis smallPsi = {8, 154235627, 114739670, 234737418};
   suite<u32>(small, smallPsi, HEFRA_FORMAT_CANONICAL_U32_LE);
   suite<u64>(small, smallPsi, HEFRA_FORMAT_CANONICAL_U64_LE);
+  // A 31-bit limb and three 32-bit primes. Both two-prime products used
+  // by the mixed-radix tests exceed INT64_MAX. psi = g^((q-1)/16) mod q.
+  const Basis full = {1073741857, 4267442177, 4294966769, 4293918721};
+  const Basis fullPsi = {980524046, 3575980608, 934114644, 3453551898};
+  suite<u32>(full, fullPsi, HEFRA_FORMAT_CANONICAL_U32_LE);
+  suite<u64>(full, fullPsi, HEFRA_FORMAT_CANONICAL_U64_LE);
   suite<u64>({97, 1152921504606846577, 1152921504606846097, 1152921504606845777},
              {8, 155081206635847819, 853650392011927380, 732797018223858342},
              HEFRA_FORMAT_CANONICAL_U64_LE);

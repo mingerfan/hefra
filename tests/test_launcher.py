@@ -171,7 +171,7 @@ class NativeBuildTests(unittest.TestCase):
                 f"-DLLVM_DIR={self.llvm_build / 'lib/cmake/llvm'}",
                 f"-DPython3_EXECUTABLE={sys.executable}",
                 f"-DPython3_INCLUDE_DIR={sysconfig.get_path('include')}",
-                "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=", "-DHEFRA_EXTENSIONS=",
+                "-DHEFRA_DIALECTS=", "-DHEFRA_PASSES=", "-DHEFRA_EXTENSIONS=", "-DHEFRA_ENABLE_PROFILER=OFF",
             ],
             [
                 "cmake", f"-DLLVM_BUILD_DIR={self.llvm_build}",

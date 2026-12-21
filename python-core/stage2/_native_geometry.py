@@ -18,7 +18,8 @@ class LaunchGeometry:
 
 
 CPU_WORKERS_MAX = 16  # hal_cpu.cpp Workers
-CRT = frozenset(('rns.mod_up', 'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis'))
+CRT_LIFTS = frozenset(('rns.mod_up', 'rns.mod_raise'))
+CRT = CRT_LIFTS | {'rns.mod_down', 'rns.rescale_last', 'rns.rescale_basis'}
 
 
 def geometry_for_tile(name, n, limbs, tile_n, digits, single=False) -> LaunchGeometry:

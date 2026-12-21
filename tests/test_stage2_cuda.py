@@ -41,6 +41,15 @@ def test_offline_cuda_target(sm, tmp_path, monkeypatch):
     assert (target.device, target.backend, target.sm, target.width) == ('gpu0', 'cuda', sm, 8)
     with pytest.raises(ValueError, match='modulus'):
         select_target(query, ctx, 4)
+    # Both auxiliary primes are 1 mod 16. The second truncates to 673,
+    # itself a valid NTT prime; validate its real value before narrowing.
+    n, q, _, levels, digits = _catalog(U32)
+    full = OracleContext(n, q, (4294966769,), levels, digits)
+    assert select_target(query, full, 4).width == 4
+    too_wide = OracleContext(n, q, (4294967969,), levels, digits)
+    with pytest.raises(ValueError, match='modulus outside physical profile'):
+        select_target(query, too_wide, 4)
+    assert select_target(query, too_wide, 8).width == 8
     mesh = select_target(ROOT / 'targets/4x_v100_pcie.toml', ctx, 8, backend='cuda')
     assert mesh.devices == ('gpu0', 'gpu1', 'gpu2', 'gpu3') and mesh.transport == 'p2p'
     with pytest.raises(ValueError, match='host|GPU|device'):
@@ -88,7 +97,23 @@ def test_static_kernel_sidecar(suffix, residue):
         assert k['binding_access'] == access and k['binding_format'] == formats
         assert (k['binding_count'], k['constant_count']) == (len(access), constants)
         assert k['fixed_block_dim'] == [256, 1, 1] and k['max_dynamic_shared_bytes'] == 0
+    w = 4 if residue == U32 else 8
+    for d in (2, 3, 4):
+        k = kernels[f'hefra_key_switch_inner_d{d}_{suffix}']
+        assert (k['binding_count'], k['constant_count']) == (d+5, 4)
+        assert k['binding_access'] == ['RO']*(d+3) + ['RW']*2
+        assert k['binding_format'] == [residue]*(d+1) + ['raw_bytes']*2 + [residue]*2
+        assert k['binding_min_align'] == [w]*(d+1) + [4, w, w, w]
+    for size in (4, 8):
+        k = kernels[f'hefra_poly_mac{size}_{suffix}']
+        assert (k['binding_count'], k['constant_count']) == (2*size+3, 2)
+        assert k['binding_access'] == ['RO']*(2*size+2) + ['RW']
+        assert k['binding_format'] == [residue]*(2*size+1) + ['raw_bytes', residue]
+        assert k['binding_min_align'] == [w]*(2*size+3)
     for k in kernels.values():
+        if k['entry_name'].startswith(('hefra_poly_mac', 'hefra_key_switch_inner_d')):
+            assert k['in_place_pairs'] == [] and k['max_dynamic_shared_bytes'] == 0
+            assert k['fixed_block_dim'] == [256, 1, 1]
         assert len(k['binding_min_align']) == len(k['binding_format']) == k['binding_count']
         assert all(a > 0 and a & (a-1) == 0 for a in k['binding_min_align'])
         assert 0 <= k['constant_count'] <= 4 and 8*(k['binding_count'] + k['constant_count']) <= 4096
@@ -154,6 +179,20 @@ def _hds(data, executables):
         sites.append((k['name'], flags, shared, bindings))
     assert pos == len(data)
     return sites
+
+
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+def test_older_kernel_directory_caps_static_widths(tmp_path):
+    from hefra.stage2._native_fusion import FusionPolicy
+    from hefra.stage2.native import _static_fusions
+    meta = json.loads(SIDECAR.read_bytes())
+    policy = FusionPolicy(ks_digits='all', multi_mac='auto')
+    for missing, expected in [(('inner_d4_u32', 'mac8_u32'), FusionPolicy(ks_digits='3', multi_mac='4')),
+                              (('inner_d2_u32', 'mac4_u32'), FusionPolicy(ks_digits='off', multi_mac='off'))]:
+        meta['kernels'] = [k for k in meta['kernels'] if not k['entry_name'].endswith(missing)]
+        (tmp_path/SIDECAR.name).write_text(json.dumps(meta))
+        assert _static_fusions(policy, tmp_path, 4) == expected
+        assert _static_fusions(policy, tmp_path, 8) == policy
 
 
 @pytest.mark.parametrize('n,width', [(16, 4), (32768, 8), (65536, 4)])

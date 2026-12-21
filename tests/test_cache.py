@@ -410,3 +410,29 @@ with mock.patch.object(Path, 'open', side_effect=AssertionError('blob opened')):
 """, str(control), str(manifest), str(self.store.directory)],
             env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, sys.path))}, text=True)
         self.assertEqual(output.strip(), root)
+
+    def test_store_put_bytes_and_staging_durability(self):
+        staging = cache.ContentStore(self.root / "staging", durable=False)
+        with self.assertRaises(ValueError):
+            cache.ContentStore(self.root / "bad", durable=1)
+        data = b"hefra-fast-blob"
+        expected = digest(data)
+        with mock.patch("os.fsync") as fsync_mock:
+            got = staging.put_bytes(data, expected_size=len(data))
+            self.assertEqual(got, expected)
+            self.assertEqual(fsync_mock.call_count, 0)
+            # Second call hits existing blob without temp file or fsync.
+            self.assertEqual(staging.put_bytes(data, verified_sha256=expected, expected_size=len(data)), expected)
+            self.assertEqual(fsync_mock.call_count, 0)
+            staging.sync()
+            self.assertEqual(fsync_mock.call_count, 1)
+        self.assertEqual(staging.path(expected).read_bytes(), data)
+        for kwargs in ({"expected_size": len(data) - 1}, {"expected_sha256": D2}):
+            with self.assertRaises(cache.CacheError):
+                staging.put_bytes(data, **kwargs)
+        with self.assertRaises(cache.CacheError):
+            staging.put_bytes("not-bytes")  # type: ignore[arg-type]
+        with mock.patch("os.fsync") as durable_fsync:
+            durable_store = cache.ContentStore(self.root / "durable")
+            self.assertEqual(durable_store.put_bytes(data), expected)
+            self.assertEqual(durable_fsync.call_count, 1)

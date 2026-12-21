@@ -1,0 +1,747 @@
+{
+  "schema": 1,
+  "source": {
+    "baseline": "e181dfb",
+    "e1": "6d31707",
+    "e4": "ae36f54"
+  },
+  "fixture": {
+    "model": "resnet20_native D3",
+    "N": 65536,
+    "bootstrap_sites": 18,
+    "seed": 17,
+    "images": 1,
+    "evk_count": 225,
+    "residue_format": "canonical_u32_le",
+    "encode_route": "coeff",
+    "budget_bytes": 17179869184,
+    "backend": "native"
+  },
+  "compiler": {
+    "host": "188Server",
+    "cpu": "Xeon E5-2650 v4",
+    "logical_cpus": 48,
+    "jobs": 16,
+    "simd": "auto",
+    "python": "3.12.13",
+    "nvcc": "12.2",
+    "ptxas": "12.9",
+    "gpu_visible": false
+  },
+  "summary": {
+    "baseline_s": 269.7364411475137,
+    "one_off_s": 214.60124368220568,
+    "fill_s": 223.90302441921085,
+    "pinned_hot_median_s": 56.62800731463358
+  },
+  "baseline": {
+    "stage1": {
+      "compile_s": 175.00263659609482,
+      "reload_s": 6.41147699020803,
+      "stage1_sha256": "e50e3d22e7c40410421176ef671639969b0057df016df7f2027b258e9e89e5e0",
+      "c2s": "D3"
+    },
+    "sm80": {
+      "compile_s": 94.73380455141887,
+      "target": "1x_a800_pcie",
+      "budget_bytes": 17179869184,
+      "published": true,
+      "bundle_sha256": "0096abfa0707257bac44c295195170ff53f789b1e2fb46222b996779e1129830",
+      "bundle_bytes": 8280874,
+      "functions": [
+        {
+          "export": false,
+          "i64_registers": 4,
+          "ref_registers": 0,
+          "size": 7456,
+          "results": 0,
+          "instructions": 803,
+          "calls": {
+            "hal.dispatch_range_async": 1,
+            "param.load_slot_async_on": 277,
+            "hal.fence_await": 1
+          }
+        },
+        {
+          "export": true,
+          "i64_registers": 4,
+          "ref_registers": 2,
+          "size": 78,
+          "results": 1,
+          "instructions": 11,
+          "calls": {
+            "hal.upload_rank": 1,
+            "hal.dispatch_range_async": 1,
+            "hal.download_like_rank": 1
+          }
+        }
+      ],
+      "instructions": 814,
+      "vm_bytes": 7569,
+      "parameter_count": 277,
+      "parameter_index_bytes": 150314,
+      "slots": 277,
+      "slot_bytes": 13856145408,
+      "arena_bytes": 1550319616,
+      "workspace_bytes": 28311552,
+      "persistent_bytes": 402329016,
+      "evk_bytes": 7143948288,
+      "pt_bytes": 6712197120,
+      "dispatch_version": 4,
+      "dispatch_format": "HDS1",
+      "dispatch_sites": 111120,
+      "dispatch_descriptors": 23310,
+      "dispatch_bytes": 7425791
+    },
+    "sm70_plan_only": {
+      "compile_s": 92.13499499578029,
+      "target": "1x_v100_pcie",
+      "budget_bytes": 17179869184,
+      "published": false,
+      "bundle_sha256": "59d4780307f6545d7631866e9887c5ebe13d52985a34acfd86310f6b27152b66",
+      "bundle_bytes": 8286634,
+      "functions": [
+        {
+          "export": false,
+          "i64_registers": 4,
+          "ref_registers": 0,
+          "size": 7456,
+          "results": 0,
+          "instructions": 803,
+          "calls": {
+            "hal.dispatch_range_async": 1,
+            "param.load_slot_async_on": 277,
+            "hal.fence_await": 1
+          }
+        },
+        {
+          "export": true,
+          "i64_registers": 4,
+          "ref_registers": 2,
+          "size": 78,
+          "results": 1,
+          "instructions": 11,
+          "calls": {
+            "hal.upload_rank": 1,
+            "hal.dispatch_range_async": 1,
+            "hal.download_like_rank": 1
+          }
+        }
+      ],
+      "instructions": 814,
+      "vm_bytes": 7569,
+      "parameter_count": 277,
+      "parameter_index_bytes": 150314,
+      "slots": 277,
+      "slot_bytes": 13856145408,
+      "arena_bytes": 1550319616,
+      "workspace_bytes": 28311552,
+      "persistent_bytes": 402329016,
+      "evk_bytes": 7143948288,
+      "pt_bytes": 6712197120,
+      "dispatch_version": 4,
+      "dispatch_format": "HDS1",
+      "dispatch_sites": 111120,
+      "dispatch_descriptors": 23310,
+      "dispatch_bytes": 7425791
+    }
+  },
+  "optimized": {
+    "stage1": {
+      "hefra_jobs": "16",
+      "step": "stage1",
+      "compile_s": 127.91203223029152,
+      "rss_kib": 4197060,
+      "counts": {
+        "main_c1_full": 1,
+        "main_c1_hard": 1,
+        "tasks_wide": 357
+      },
+      "timings": {
+        "c1_hard": {
+          "n": 937,
+          "s": 1.050057839602232,
+          "first": 0.003792745992541313,
+          "last": 0.0008216719143092632
+        },
+        "run": {
+          "n": 95,
+          "s": 3.327865849249065,
+          "first": 0.008001826703548431,
+          "last": 0.6934442571364343
+        },
+        "c1_full": {
+          "n": 1,
+          "s": 30.871136725414544,
+          "first": 30.871136725414544,
+          "last": 30.871136725414544
+        },
+        "verify_fhe_crypto_contract": {
+          "n": 2,
+          "s": 40.58535491814837,
+          "first": 35.58365587703884,
+          "last": 5.001699041109532
+        },
+        "_select_plan": {
+          "n": 1,
+          "s": 50.55524954898283,
+          "first": 50.55524954898283,
+          "last": 50.55524954898283
+        },
+        "run_batch": {
+          "n": 4,
+          "s": 7.260422231629491,
+          "first": 1.6028764881193638,
+          "last": 2.0961199020966887
+        },
+        "convert_fhe_to_rns": {
+          "n": 1,
+          "s": 36.12297210004181,
+          "first": 36.12297210004181,
+          "last": 36.12297210004181
+        },
+        "serialize_stage1_artifact": {
+          "n": 1,
+          "s": 17.93850269727409,
+          "first": 17.93850269727409,
+          "last": 17.93850269727409
+        }
+      }
+    },
+    "one_off_sm80": {
+      "compile_s": 86.68921145191416,
+      "target": "1x_a800_pcie",
+      "budget_bytes": 17179869184,
+      "published": true,
+      "bundle_sha256": "0096abfa0707257bac44c295195170ff53f789b1e2fb46222b996779e1129830",
+      "bundle_bytes": 8280874,
+      "functions": [
+        {
+          "export": false,
+          "i64_registers": 4,
+          "ref_registers": 0,
+          "size": 7456,
+          "results": 0,
+          "instructions": 803,
+          "calls": {
+            "hal.dispatch_range_async": 1,
+            "param.load_slot_async_on": 277,
+            "hal.fence_await": 1
+          }
+        },
+        {
+          "export": true,
+          "i64_registers": 4,
+          "ref_registers": 2,
+          "size": 78,
+          "results": 1,
+          "instructions": 11,
+          "calls": {
+            "hal.upload_rank": 1,
+            "hal.dispatch_range_async": 1,
+            "hal.download_like_rank": 1
+          }
+        }
+      ],
+      "instructions": 814,
+      "vm_bytes": 7569,
+      "parameter_count": 277,
+      "parameter_index_bytes": 150314,
+      "slots": 277,
+      "slot_bytes": 13856145408,
+      "arena_bytes": 1550319616,
+      "workspace_bytes": 28311552,
+      "persistent_bytes": 402329016,
+      "evk_bytes": 7143948288,
+      "pt_bytes": 6712197120,
+      "dispatch_version": 4,
+      "dispatch_format": "HDS1",
+      "dispatch_sites": 111120,
+      "dispatch_descriptors": 23310,
+      "dispatch_bytes": 7425791
+    },
+    "fill_sm80": {
+      "hefra_jobs": "16",
+      "step": "cold80",
+      "compile_s": 95.99099218891934,
+      "rss_kib": 3023104,
+      "counts": {
+        "tasks_coeff": 7474
+      },
+      "timings": {
+        "run": {
+          "n": 1,
+          "s": 0.7407381981611252,
+          "first": 0.7407381981611252,
+          "last": 0.7407381981611252
+        },
+        "verify_stage1_artifact": {
+          "n": 1,
+          "s": 6.5684870621189475,
+          "first": 6.5684870621189475,
+          "last": 6.5684870621189475
+        },
+        "stage_qp_plaintexts": {
+          "n": 1,
+          "s": 3.9698851946741343,
+          "first": 3.9698851946741343,
+          "last": 3.9698851946741343
+        },
+        "run_batch": {
+          "n": 30,
+          "s": 21.36137992935255,
+          "first": 0.7202145359478891,
+          "last": 0.19538127118721604
+        },
+        "_finish": {
+          "n": 31,
+          "s": 14.397200013510883,
+          "first": 2.8759241104125977e-06,
+          "last": 0.2079097516834736
+        },
+        "_commit": {
+          "n": 30,
+          "s": 39.54248845670372,
+          "first": 0.8677223967388272,
+          "last": 0.20771510200574994
+        },
+        "preencode_coeffs": {
+          "n": 1,
+          "s": 42.980799856130034,
+          "first": 42.980799856130034,
+          "last": 42.980799856130034
+        },
+        "to_stream": {
+          "n": 1,
+          "s": 9.813792161177844,
+          "first": 9.813792161177844,
+          "last": 9.813792161177844
+        },
+        "finalize_cuda": {
+          "n": 1,
+          "s": 4.741964419838041,
+          "first": 4.741964419838041,
+          "last": 4.741964419838041
+        },
+        "_fingerprint": {
+          "n": 2,
+          "s": 1.1979601811617613,
+          "first": 0.5569107229821384,
+          "last": 0.6410494581796229
+        },
+        "_static_cuda": {
+          "n": 1,
+          "s": 8.73830913985148,
+          "first": 8.73830913985148,
+          "last": 8.73830913985148
+        },
+        "publish": {
+          "n": 1,
+          "s": 1.4411023459397256,
+          "first": 1.4411023459397256,
+          "last": 1.4411023459397256
+        }
+      }
+    },
+    "pinned_hot_sm80": [
+      {
+        "hefra_jobs": "16",
+        "step": "warm80",
+        "compile_s": 56.76377036422491,
+        "rss_kib": 2813124,
+        "counts": {},
+        "timings": {
+          "run": {
+            "n": 1,
+            "s": 0.7754882709123194,
+            "first": 0.7754882709123194,
+            "last": 0.7754882709123194
+          },
+          "verify_stage1_artifact": {
+            "n": 1,
+            "s": 6.532269234769046,
+            "first": 6.532269234769046,
+            "last": 6.532269234769046
+          },
+          "verify_pinned_payloads": {
+            "n": 1,
+            "s": 4.166632148902863,
+            "first": 4.166632148902863,
+            "last": 4.166632148902863
+          },
+          "stage_qp_plaintexts": {
+            "n": 1,
+            "s": 3.97235837765038,
+            "first": 3.97235837765038,
+            "last": 3.97235837765038
+          },
+          "_finish": {
+            "n": 1,
+            "s": 2.0531006157398224e-06,
+            "first": 2.0531006157398224e-06,
+            "last": 2.0531006157398224e-06
+          },
+          "preencode_coeffs": {
+            "n": 1,
+            "s": 6.295344059821218,
+            "first": 6.295344059821218,
+            "last": 6.295344059821218
+          },
+          "to_stream": {
+            "n": 1,
+            "s": 9.908472723793238,
+            "first": 9.908472723793238,
+            "last": 9.908472723793238
+          },
+          "finalize_cuda": {
+            "n": 1,
+            "s": 4.65509693371132,
+            "first": 4.65509693371132,
+            "last": 4.65509693371132
+          },
+          "_fingerprint": {
+            "n": 1,
+            "s": 0.5592215992510319,
+            "first": 0.5592215992510319,
+            "last": 0.5592215992510319
+          },
+          "_static_cuda": {
+            "n": 1,
+            "s": 0.5689171589910984,
+            "first": 0.5689171589910984,
+            "last": 0.5689171589910984
+          },
+          "publish": {
+            "n": 1,
+            "s": 2.793645141646266,
+            "first": 2.793645141646266,
+            "last": 2.793645141646266
+          }
+        }
+      },
+      {
+        "hefra_jobs": "16",
+        "step": "warm80",
+        "compile_s": 56.62800731463358,
+        "rss_kib": 2805888,
+        "counts": {},
+        "timings": {
+          "run": {
+            "n": 1,
+            "s": 0.7843579272739589,
+            "first": 0.7843579272739589,
+            "last": 0.7843579272739589
+          },
+          "verify_stage1_artifact": {
+            "n": 1,
+            "s": 6.554363906849176,
+            "first": 6.554363906849176,
+            "last": 6.554363906849176
+          },
+          "verify_pinned_payloads": {
+            "n": 1,
+            "s": 4.2556501110084355,
+            "first": 4.2556501110084355,
+            "last": 4.2556501110084355
+          },
+          "stage_qp_plaintexts": {
+            "n": 1,
+            "s": 4.1055304813198745,
+            "first": 4.1055304813198745,
+            "last": 4.1055304813198745
+          },
+          "_finish": {
+            "n": 1,
+            "s": 2.2300519049167633e-06,
+            "first": 2.2300519049167633e-06,
+            "last": 2.2300519049167633e-06
+          },
+          "preencode_coeffs": {
+            "n": 1,
+            "s": 6.231833152938634,
+            "first": 6.231833152938634,
+            "last": 6.231833152938634
+          },
+          "to_stream": {
+            "n": 1,
+            "s": 10.033648337703198,
+            "first": 10.033648337703198,
+            "last": 10.033648337703198
+          },
+          "finalize_cuda": {
+            "n": 1,
+            "s": 4.649735376238823,
+            "first": 4.649735376238823,
+            "last": 4.649735376238823
+          },
+          "_fingerprint": {
+            "n": 1,
+            "s": 0.5560215599834919,
+            "first": 0.5560215599834919,
+            "last": 0.5560215599834919
+          },
+          "_static_cuda": {
+            "n": 1,
+            "s": 0.5658093928359449,
+            "first": 0.5658093928359449,
+            "last": 0.5658093928359449
+          },
+          "publish": {
+            "n": 1,
+            "s": 1.907552664168179,
+            "first": 1.907552664168179,
+            "last": 1.907552664168179
+          }
+        }
+      },
+      {
+        "hefra_jobs": "16",
+        "step": "warm80",
+        "compile_s": 55.80336616933346,
+        "rss_kib": 2796428,
+        "counts": {},
+        "timings": {
+          "run": {
+            "n": 1,
+            "s": 0.7891017789952457,
+            "first": 0.7891017789952457,
+            "last": 0.7891017789952457
+          },
+          "verify_stage1_artifact": {
+            "n": 1,
+            "s": 6.538253916893154,
+            "first": 6.538253916893154,
+            "last": 6.538253916893154
+          },
+          "verify_pinned_payloads": {
+            "n": 1,
+            "s": 3.9676779131405056,
+            "first": 3.9676779131405056,
+            "last": 3.9676779131405056
+          },
+          "stage_qp_plaintexts": {
+            "n": 1,
+            "s": 4.016257021110505,
+            "first": 4.016257021110505,
+            "last": 4.016257021110505
+          },
+          "_finish": {
+            "n": 1,
+            "s": 1.9329600036144257e-06,
+            "first": 1.9329600036144257e-06,
+            "last": 1.9329600036144257e-06
+          },
+          "preencode_coeffs": {
+            "n": 1,
+            "s": 6.507371936924756,
+            "first": 6.507371936924756,
+            "last": 6.507371936924756
+          },
+          "to_stream": {
+            "n": 1,
+            "s": 9.899972141254693,
+            "first": 9.899972141254693,
+            "last": 9.899972141254693
+          },
+          "finalize_cuda": {
+            "n": 1,
+            "s": 4.580150331836194,
+            "first": 4.580150331836194,
+            "last": 4.580150331836194
+          },
+          "_fingerprint": {
+            "n": 1,
+            "s": 0.5530236642807722,
+            "first": 0.5530236642807722,
+            "last": 0.5530236642807722
+          },
+          "_static_cuda": {
+            "n": 1,
+            "s": 0.5627636797726154,
+            "first": 0.5627636797726154,
+            "last": 0.5627636797726154
+          },
+          "publish": {
+            "n": 1,
+            "s": 1.8381993230432272,
+            "first": 1.8381993230432272,
+            "last": 1.8381993230432272
+          }
+        }
+      }
+    ],
+    "pinned_cross_sm70_plan_only": {
+      "hefra_jobs": "16",
+      "step": "warm70",
+      "compile_s": 60.723731574136764,
+      "rss_kib": 2704944,
+      "counts": {},
+      "timings": {
+        "run": {
+          "n": 1,
+          "s": 0.7403194229118526,
+          "first": 0.7403194229118526,
+          "last": 0.7403194229118526
+        },
+        "verify_stage1_artifact": {
+          "n": 1,
+          "s": 6.489643330220133,
+          "first": 6.489643330220133,
+          "last": 6.489643330220133
+        },
+        "verify_pinned_payloads": {
+          "n": 1,
+          "s": 4.202297316864133,
+          "first": 4.202297316864133,
+          "last": 4.202297316864133
+        },
+        "stage_qp_plaintexts": {
+          "n": 1,
+          "s": 4.103787349071354,
+          "first": 4.103787349071354,
+          "last": 4.103787349071354
+        },
+        "_finish": {
+          "n": 1,
+          "s": 1.4938414096832275e-06,
+          "first": 1.4938414096832275e-06,
+          "last": 1.4938414096832275e-06
+        },
+        "preencode_coeffs": {
+          "n": 1,
+          "s": 5.671268784906715,
+          "first": 5.671268784906715,
+          "last": 5.671268784906715
+        },
+        "to_stream": {
+          "n": 1,
+          "s": 10.074184616096318,
+          "first": 10.074184616096318,
+          "last": 10.074184616096318
+        },
+        "finalize_cuda": {
+          "n": 1,
+          "s": 4.401644899044186,
+          "first": 4.401644899044186,
+          "last": 4.401644899044186
+        },
+        "_fingerprint": {
+          "n": 2,
+          "s": 1.1915682395920157,
+          "first": 0.5546748768538237,
+          "last": 0.6368933627381921
+        },
+        "_static_cuda": {
+          "n": 1,
+          "s": 7.684027117211372,
+          "first": 7.684027117211372,
+          "last": 7.684027117211372
+        },
+        "publish": {
+          "n": 1,
+          "s": 0.4651450621895492,
+          "first": 0.4651450621895492,
+          "last": 0.4651450621895492
+        }
+      }
+    }
+  },
+  "cache": {
+    "packs": 30,
+    "pack_bytes": 3919006848,
+    "coeff_count": 7474,
+    "cuda_refs": 2
+  },
+  "comparison": {
+    "model.s1": {
+      "files": 69,
+      "bytes": 7557556317,
+      "inventory_sha256": "1d14a471a711e2a17f6f7885e299b8c1fffae1fc4e19f44bf347f72f75868116",
+      "compared_to_baseline": [
+        "stage1"
+      ],
+      "byte_identical": true
+    },
+    "seed17/cuda-params": {
+      "files": 53,
+      "bytes": 6712648405,
+      "inventory_sha256": "e6f5ed2a110726c35f9f338bb53f0d7c58aff5be471be0530914dec5dc1f6d3e",
+      "compared_to_baseline": [
+        "one_off",
+        "fill",
+        "hot1",
+        "hot2",
+        "hot3"
+      ],
+      "byte_identical": true
+    },
+    "seed17/sm80.hefra": {
+      "files": 1,
+      "bytes": 8280874,
+      "inventory_sha256": "dbcc82de7a17a845db6585d23916f8b06648dd665691d035fd6ce7288f592cbf",
+      "compared_to_baseline": [
+        "one_off",
+        "fill",
+        "hot1",
+        "hot2",
+        "hot3"
+      ],
+      "byte_identical": true
+    },
+    "seed17/sm70.hefra": {
+      "files": 1,
+      "bytes": 8286634,
+      "inventory_sha256": "4c4eb29b46b1ed660a11b674a2c83be22e558beceeb9c02180d8b21760e93861",
+      "compared_to_baseline": [
+        "cross_sm70"
+      ],
+      "byte_identical": true
+    }
+  },
+  "gpu": {
+    "cuda_graph": "off",
+    "a800": {
+      "sm": 80,
+      "bundle_sha256": "0096abfa0707257bac44c295195170ff53f789b1e2fb46222b996779e1129830",
+      "input_sha256": "8cbd5051c935d27797647129fb62954d740d5b1c092b9b1f107ac58532f83608",
+      "output_sha256": "0499f8665e5756d911f2b2f7cebff01a63db7fe77b056cb624316e49a5129d56",
+      "repeats_bit_exact": true,
+      "invocations_completed": 3,
+      "max_complex": 1.634943665375923e-06,
+      "tail": 9.032011660782885e-08,
+      "top1_actual_poly_relu": [
+        4,
+        4,
+        2
+      ],
+      "live_allocations": 0,
+      "quarantined": 0,
+      "validation_bytes_read": 0,
+      "steady_parameter_bytes": 0,
+      "initialization_parameter_bytes": 13856145408
+    },
+    "v100": {
+      "sm": 70,
+      "bundle_sha256": "59d4780307f6545d7631866e9887c5ebe13d52985a34acfd86310f6b27152b66",
+      "input_sha256": "8cbd5051c935d27797647129fb62954d740d5b1c092b9b1f107ac58532f83608",
+      "output_sha256": "0499f8665e5756d911f2b2f7cebff01a63db7fe77b056cb624316e49a5129d56",
+      "repeats_bit_exact": true,
+      "invocations_completed": 3,
+      "max_complex": 1.634943665375923e-06,
+      "tail": 9.032011660782885e-08,
+      "top1_actual_poly_relu": [
+        4,
+        4,
+        2
+      ],
+      "live_allocations": 0,
+      "quarantined": 0,
+      "validation_bytes_read": 0,
+      "steady_parameter_bytes": 0,
+      "initialization_parameter_bytes": 13856145408
+    },
+    "cross_device_byte_identical": true,
+    "output_bytes": 1048576,
+    "default_graph_a800": "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (900) in cuStreamGetCtx"
+  }
+}

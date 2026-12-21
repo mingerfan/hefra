@@ -1,6 +1,7 @@
 #include "hefra/Dialect/RNS/RNSDialect.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -13,8 +14,7 @@ using namespace mlir;
 
 namespace hefra::rns {
 namespace {
-template <typename T>
-FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
+template <typename T> FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   SmallVector<T> ids;
   if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Square, [&] {
         return parser.parseInteger(ids.emplace_back());
@@ -23,8 +23,7 @@ FailureOr<SmallVector<T>> parseIds(AsmParser &parser) {
   return ids;
 }
 
-template <typename T>
-void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
+template <typename T> void printIds(AsmPrinter &printer, ArrayRef<T> ids) {
   printer << '[';
   llvm::interleaveComma(ids, printer);
   printer << ']';
@@ -160,8 +159,13 @@ LogicalResult EvkType::verify(EmitError err, FlatSymbolRefAttr ctx,
     if (kind == "conj" && *g != -1 &&
         (*g <= 0 || !llvm::isPowerOf2_64(static_cast<uint64_t>(*g) + 1)))
       return err() << "conjugation galois_elt must be -1 or 2N-1";
+  } else if (kind == "cross") {
+    if (g || src.getValue() != keyset.getValue() || dst.getValue().empty() ||
+        src.getValue() == dst.getValue())
+      return err() << "cross requires src equal to keyset, a distinct nonempty "
+                      "dst and no galois_elt";
   } else {
-    return err() << "expected EVK kind relin, rot or conj";
+    return err() << "expected EVK kind relin, rot, conj or cross";
   }
   return success();
 }
@@ -221,6 +225,44 @@ static bool isProperPrefix(ArrayRef<int64_t> prefix, ArrayRef<int64_t> full) {
          full.take_front(prefix.size()) == prefix;
 }
 
+// A catalogue may use {id, value} records; level rows are always bare IDs.
+static int64_t primeId(Attribute entry, bool allowRecords = false) {
+  if (allowRecords)
+    if (auto record = dyn_cast<DictionaryAttr>(entry))
+      entry = record.get("id");
+  auto i = dyn_cast_if_present<IntegerAttr>(entry);
+  return i && i.getType().isSignlessInteger(64) ? i.getInt() : -1;
+}
+
+bool isWorkingBasis(DictionaryAttr spec, BasisAttr basis) {
+  if (!spec)
+    return false;
+  auto levels = spec.getAs<ArrayAttr>("basis_at_level");
+  auto p = spec.getAs<ArrayAttr>("ordered_P");
+  auto ids = basis.getIds();
+  // A malformed level table cannot reclassify a QP plaintext as working Q.
+  if (!levels || !p || !llvm::all_of(p, [&](Attribute entry) {
+        auto id = primeId(entry, /*allowRecords=*/true);
+        return id >= 0 && !llvm::is_contained(ids, id);
+      }))
+    return false;
+  return llvm::any_of(levels, [&](Attribute row) {
+    auto level = dyn_cast<ArrayAttr>(row);
+    return level && llvm::equal(level, ids, [](Attribute entry, int64_t id) {
+             return primeId(entry) == id;
+           });
+  });
+}
+
+bool isFullQPBasis(DictionaryAttr spec, BasisAttr work, BasisAttr full) {
+  auto q = work.getIds(), qp = full.getIds();
+  return isProperPrefix(q, qp) && isWorkingBasis(spec, work) &&
+         llvm::equal(spec.getAs<ArrayAttr>("ordered_P"),
+                     qp.drop_front(q.size()), [](Attribute entry, int64_t id) {
+                       return primeId(entry, /*allowRecords=*/true) == id;
+                     });
+}
+
 LogicalResult RescaleBasisOp::verify() {
   auto in = getInput().getType(), out = getOut().getType();
   if (failed(verifyCoeffMap(*this, in, out)))
@@ -248,6 +290,31 @@ LogicalResult ModUpOp::verify() {
     return failure();
   if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
     return emitOpError("must extend B to B || P in order");
+  return success();
+}
+LogicalResult EmbedPOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  auto work = in.getBasis().getIds(), full = out.getBasis().getIds();
+  if (in.getCtx() != out.getCtx() || in.getDomain() != "ntt" ||
+      out.getDomain() != "ntt" || !isProperPrefix(work, full))
+    return emitOpError("requires same-context NTT B -> B || nonempty P");
+  // Standalone dialect fragments have only ordered IDs, like ModDown. When
+  // the module carries a catalogue, also require the actual B and full P.
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  if (!module || !module->hasAttr("rns.crypto_context"))
+    return success();
+  auto spec = module->getAttrOfType<DictionaryAttr>("rns.crypto_context");
+  if (!isFullQPBasis(spec, in.getBasis(), out.getBasis()))
+    return emitOpError("expected a working basis and the ordered auxiliary P");
+  return success();
+}
+LogicalResult ModRaiseOp::verify() {
+  auto in = getInput().getType(), out = getOut().getType();
+  if (failed(verifyCoeffMap(*this, in, out)))
+    return failure();
+  // Gate 1B also binds the two bases to the artifact's working catalogue.
+  if (!isProperPrefix(in.getBasis().getIds(), out.getBasis().getIds()))
+    return emitOpError("must strictly extend the ordered working basis");
   return success();
 }
 LogicalResult ModDownOp::verify() {
@@ -379,14 +446,21 @@ LogicalResult OpaqueCallOp::verify() {
     return emitOpError(
         "requires a callee and a 64-character lowercase hex contract_sha256");
   if (getOutputs().empty())
-    return emitOpError("expected at least one ciphertext result");
-  auto ct = cast<CtType>(getOutputs().front().getType());
+    return emitOpError("expected at least one encoded result");
+  FlatSymbolRefAttr ctx, keyset;
+  auto commonContext = [&](auto port) {
+    if (!ctx)
+      ctx = port.getCtx();
+    return port.getCtx() == ctx;
+  };
   auto matchesIdentity = [&](Type t) {
     return llvm::TypeSwitch<Type, bool>(t)
         .Case<CtType, EvkType>([&](auto p) {
-          return p.getCtx() == ct.getCtx() && p.getKeyset() == ct.getKeyset();
+          if (!keyset)
+            keyset = p.getKeyset();
+          return commonContext(p) && p.getKeyset() == keyset;
         })
-        .Case<PtType>([&](auto p) { return p.getCtx() == ct.getCtx(); })
+        .Case<PtType>(commonContext)
         .Default(false);
   };
   if (!llvm::all_of(getOperandTypes(), matchesIdentity) ||

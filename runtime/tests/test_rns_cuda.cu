@@ -225,6 +225,19 @@ void directBoundary(int device, int devices) {
   }
   cu(cudaSetDevice(device));
 
+  c = op(HEFRA_RNS_EMBED_P, 1);
+  c.a = row.d + 1;
+  c.out = arena.d;
+  CHECK(run(c) == invalid); // short prefix
+  c.a = arena.d;
+  c.out = row.d;
+  CHECK(run(c) == invalid); // tail must also fit
+  c.out = arena.d + n - 1;
+  CHECK(run(c) == invalid); // last input word overlaps
+  c.out = arena.d + n;
+  c.count = 1;
+  CHECK(run(c) == invalid);
+
   // All three key-switch inputs have a digit dimension, unlike its outputs.
   Array<u32> digits(2 * span);
   c = op(HEFRA_RNS_KEY_SWITCH_INNER);
@@ -495,6 +508,10 @@ template <class T> void suite(int device, u32 n, const std::vector<u64> &q) {
     case 5:
       a.h[k] = m / 2 + 2;
       break;
+    case 6:
+      // For 4267442177, dropping REDC bit 64 gives 1406 instead of 1369.
+      a.h[k] = b.h[k] = m - 37;
+      break;
     }
   }
   a.upload(f.stream);
@@ -541,6 +558,15 @@ template <class T> void suite(int device, u32 n, const std::vector<u64> &q) {
   std::copy_n(a.h.begin(), src.h.size(), src.h.begin());
   src.upload(f.stream);
   f.run(lift, src, out);
+  for (u32 cut : {1u, 4u}) {
+    for (size_t k = 0; k < span; ++k) {
+      W x = k < size_t(cut) * n ? src.h[k] : 0;
+      for (u32 t = cut; t < l; ++t)
+        x = x * q[t] % q[k / n];
+      out1.h[k] = x;
+    }
+    f.checkDevice(op(HEFRA_RNS_EMBED_P, l - cut), src, out1);
+  }
   if (n > 4) {
     // Independent target-limb check for P/2 on either side. Compute P mod
     // 2q, never P itself (three wide source primes exceed even 128 bits).
@@ -627,9 +653,10 @@ int main() {
     return 77;
   }
   cu(e);
-  // All primes are 1 modulo 131072. Route B uses physical primes < 2^30;
-  // the wide context also exercises the full 60x60-bit product.
+  // All primes are 1 modulo 131072. Mix 30/31/32-bit primes in both
+  // the working and auxiliary rows, including Poseidon's ConvBN q[8].
   const std::vector<u64> narrow{1073479681, 1065484289, 1070727169, 1068236801, 1071513601};
+  const std::vector<u64> full{4267442177, 4293918721, 1073479681, 2147352577, 4266393601};
   const std::vector<u64> wide{1152921504598720513ULL, 1125899903827969ULL, 1152921504606584833ULL,
                               288230376147386369ULL, 1152921504595968001ULL};
   for (int device = 0; device < devices; ++device) {
@@ -645,6 +672,7 @@ int main() {
     pairDrop(device);
     for (u32 n : {2u, 64u, 1024u, 65536u}) {
       suite<u32>(device, n, narrow);
+      suite<u32>(device, n, full);
       suite<u64>(device, n, wide);
     }
     std::printf("CUDA device %d: RNS oracle and differential tests passed (u32/u64, N through 65536)\n", device);

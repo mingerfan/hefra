@@ -147,6 +147,35 @@ typedef struct HefraBufferCallContext {
 const char *hefra_register_buffer_fn(const char *name, HefraHostFn fn, uint32_t dtype,
                                      void *user_data) HEFRA_RT_NOEXCEPT;
 #endif
+#ifndef HEFRA_BUFFER_CALL_ABI_VERSION_V3
+/* V3 has the same table and two-list signature as v2, with version 3. */
+#define HEFRA_BUFFER_CALL_ABI_VERSION_V3 3u
+#define HEFRA_BUFFER_DSO_QUERY_SYMBOL_V3 "hefra_host_executable_query_v3"
+const HefraHostExportTable *hefra_host_executable_query_v3(void);
+/* Ordered NTT-domain ports. ncomp=1 is PT, 2 or 3 is CT. scale_bits is the
+ * positive finite binary64 pattern. limb_indices index this port's arrays. */
+typedef struct HefraBufferPort {
+ uint32_t ncomp, basis_count;
+ uint64_t scale_bits;
+ const uint64_t *basis, *moduli;
+} HefraBufferPort;
+/* Same access, lifetime and synchronization rules as v2. Check version 3
+ * and sizeof(HefraBufferCallContextV3) before casting. Input and output
+ * lists are port-major [port][rank] with 1..256 ports each. Empty ranks
+ * are independent per port. params_size excludes the NUL terminator of
+ * the borrowed canonical UTF-8 JSON string. */
+typedef struct HefraBufferCallContextV3 {
+ HefraHostCallContext base;
+ uint32_t ring_degree, dtype, rank_count, input_count, output_count, params_size;
+ const HefraBufferPort *inputs, *outputs;
+ const char *params;
+ int32_t (*get_shard)(const HefraHostCallContext*, const HefraVmRef *list,
+                      uint32_t port_index, uint32_t rank_index, HefraBufferShard *out);
+} HefraBufferCallContextV3;
+/* Same namespace as v2, but the registration must match the site's version. */
+const char *hefra_register_buffer_fn_v3(const char *name, HefraHostFn fn, uint32_t dtype,
+                                        void *user_data) HEFRA_RT_NOEXCEPT;
+#endif
 #undef HEFRA_RT_NOEXCEPT
 #define HEFRA_LAYOUT(T,N,F,O) HEFRA_STATIC_ASSERT(sizeof(T)==(N) && offsetof(T,F)==(O),#T " layout")
 HEFRA_STATIC_ASSERT(sizeof(void*)==8,"64-bit pointers required");
@@ -167,6 +196,17 @@ HEFRA_LAYOUT(HefraBufferShard,80,limb_indices,48);
 HEFRA_LAYOUT(HefraBufferShard,80,limb_stride_bytes,72);
 HEFRA_LAYOUT(HefraBufferCallContext,104,base,0);
 HEFRA_LAYOUT(HefraBufferCallContext,104,get_shard,96);
+HEFRA_STATIC_ASSERT(HEFRA_BUFFER_CALL_ABI_VERSION_V3==3u,"multiport buffer call ABI version");
+HEFRA_LAYOUT(HefraBufferPort,32,scale_bits,8);
+HEFRA_LAYOUT(HefraBufferPort,32,basis,16);
+HEFRA_LAYOUT(HefraBufferPort,32,moduli,24);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,base,0);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,ring_degree,56);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,params_size,76);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,inputs,80);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,outputs,88);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,params,96);
+HEFRA_LAYOUT(HefraBufferCallContextV3,112,get_shard,104);
 /* Standalone session API, version 1 (distinct from both extension ABIs).
  * Inputs, including bundle bytes, must be immutable during open. Native code
  * and host callbacks are TRUSTED, never sandboxed. No path comes from a bundle.

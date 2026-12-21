@@ -30,6 +30,7 @@ if(NOT HEFRA_PROFILE STREQUAL "default")
   set(LLVM_DIR "${llvm_build}/lib/cmake/llvm")
 endif()
 find_package(MLIR REQUIRED CONFIG)
+find_package(Threads REQUIRED)
 include(cmake/Components.cmake)
 if(NOT HEFRA_PROFILE STREQUAL "default")
   list(APPEND HEFRA_MLIR_TARGETS "LLVM${LLVM_NATIVE_ARCH}CodeGen")
@@ -77,7 +78,7 @@ target_include_directories(hefraCompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/inc
 target_include_directories(hefraCompiler SYSTEM PUBLIC ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 separate_arguments(_llvm_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(hefraCompiler PUBLIC ${_llvm_definitions})
-target_link_libraries(hefraCompiler PUBLIC ${HEFRA_MLIR_TARGETS} LLVMSupport)
+target_link_libraries(hefraCompiler PUBLIC ${HEFRA_MLIR_TARGETS} LLVMSupport Threads::Threads)
 if(NOT LLVM_ENABLE_RTTI)
   if(MSVC)
     target_compile_options(hefraCompiler PUBLIC /GR-)
@@ -96,6 +97,20 @@ endblock()
 target_include_directories(hefra_runtime PRIVATE
   "${PROJECT_SOURCE_DIR}/include" "${HEFRA_COMPONENT_OUTPUT_DIR}")
 target_compile_definitions(hefra_runtime PRIVATE HEFRA_ENFORCE_SELECTED_HOST_PREFIXES=1)
+
+# Each compiler track owns its explicit list, not a separate library/DSO.
+include(src/Compiler/Common/Sources.cmake)
+include(src/Compiler/Stage1/Sources.cmake)
+include(src/Compiler/Offline/Sources.cmake)
+include(src/Compiler/Physical/Sources.cmake)
+include(src/Compiler/Subprogram/Sources.cmake)
+include(src/Transforms/Stage2/Sources.cmake)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
+  get_target_property(compiler_sources hefraCompiler SOURCES)
+  list(FILTER compiler_sources INCLUDE REGEX "(^|/)src/Compiler/")
+  set_property(SOURCE ${compiler_sources} APPEND PROPERTY
+    COMPILE_OPTIONS -fvisibility=hidden -fvisibility-inlines-hidden)
+endif()
 
 include(cmake/PythonBindings.cmake)
 # BuildMLIR consumes this tool target alongside the selected upstream libraries.

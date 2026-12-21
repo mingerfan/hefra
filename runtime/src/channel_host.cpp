@@ -1,6 +1,7 @@
 #define HEFRA_RT_CHANNEL_IMPL
 #include "hefra_rt/channel.h"
 #include "../profiler/trace.h"
+#include "rns_profile.h"
 
 #include <cstring>
 #include <memory>
@@ -98,10 +99,8 @@ HefraStatus validate(const HefraChannel &h, const HefraCollective &c, size_t wid
     }
   }
   if (c.moduli) {
-    const uint64_t limit = UINT64_C(1) << (width == 4 ? 30 : 60);
     for (uint32_t l = 0; l < c.limbs; ++l) {
-      const uint64_t q = c.moduli[l];
-      if (q <= 2 || !(q & 1) || q >= limit)
+      if (!hefra::rt::fits_rns_profile(c.moduli[l], h.format))
         return invalid("modulus outside the channel's canonical prime profile");
     }
   }

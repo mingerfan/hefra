@@ -10,7 +10,9 @@ def _require(test, message):
 
 def _op(name, operands=(), results=(), *, regions=0, **attrs):
     _require(ir.Context.current.is_registered_operation(name), f"operation is not registered: {name}")
-    return ir.Operation.create(name, operands=operands, results=results, regions=regions, attributes=attrs)
+    # MLIR's sequence views yield temporary wrappers. The native binding borrows
+    # PyValue*/PyType*; keep their owners alive until Operation.create returns.
+    return ir.Operation.create(name, operands=tuple(operands), results=tuple(results), regions=regions, attributes=attrs)
 
 
 def _integer(n, width=64):

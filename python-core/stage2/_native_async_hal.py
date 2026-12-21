@@ -4,7 +4,7 @@ import heapq
 
 from ..mlir import inspect_attr, ir
 from . import _hds
-from ._native_async_schedule import check_buffer_call
+from ._native_async_schedule import check_buffer_call, check_buffer_segments
 from ._native_communication import Collective, Transfer, TransferHazards, check_links, collective
 from ._native_cuda_kernels import _overlap
 from ._native_math import require
@@ -18,12 +18,21 @@ def _nat(attrs, name):
     return int(attrs[name])
 
 
-def _command_buffer(execute, device, cb_type, slots, env, scalar):
+def _buffer_segments(op, ranks):
+    reads, writes, waits = op.attributes['operandSegmentSizes']
+    check_buffer_segments(reads, writes, ranks)
+    require(waits == 1 and reads + writes + 1 == len(op.operands), 'invalid buffer call segments')
+    return reads, writes
+
+
+def _command_buffer(execute, device, cb_type, slots, env, scalar, *, checked=False):
     """HDS1 owns dispatch descriptors. Fills instead carry their actual HAL operands."""
     a = execute.attributes
     body = _block(execute)
-    captures = dict(zip(body.arguments, execute.operands[1:], strict=True))
-    if len(body.operations) == 1 and body.operations[0].operation.name == 'stream.cmd_fill':
+    is_fill = len(body.operations) == 1 and body.operations[0].operation.name == 'stream.cmd_fill'
+    if is_fill or not checked:
+        captures = dict(zip(body.arguments, execute.operands[1:], strict=True))
+    if is_fill:
         fill = body.operations[0].operation
         dst = captures[fill.operands[0]]
         require(dst.owner.name == 'stream.resource_alloc', 'fill requires a physical allocation')
@@ -34,6 +43,13 @@ def _command_buffer(execute, device, cb_type, slots, env, scalar):
     first, count = (_nat(a, k) for k in ('hefra.first', 'hefra.count'))
     require(0 < count <= min(_hds.MAX_ASYNC_RANGE, _hds.MAX_SCHEDULE_SITES - first), 'invalid HDS1 site range')
     require(len(body.operations) == count, 'site range does not match dispatch count')
+    fields = ('hefra.first', 'hefra.count', 'hefra.read_slots', 'hefra.read_params')
+    if not checked:
+        _check_dispatches(body, captures, slots, a)
+    return _op('hal.command_buffer_create', [device], [cb_type], **{k: a[k] for k in fields if k in a}).result
+
+
+def _check_dispatches(body, captures, slots, a):
     reads = set()
     for view in body.operations:
         cmd = view.operation
@@ -47,12 +63,17 @@ def _command_buffer(execute, device, cb_type, slots, env, scalar):
     k = 'hefra.read_slots'
     require(k in a and isinstance(a[k], ir.DenseI32ArrayAttr) and
             sorted(a[k]) == sorted(reads), 'hefra.read_slots must match actual dispatch slot reads')
-    fields = ('hefra.first', 'hefra.count', 'hefra.read_slots', 'hefra.read_params')
-    return _op('hal.command_buffer_create', [device], [cb_type], **{k: a[k] for k in fields if k in a}).result
 
 
-def _to_hal(stream, queue_count):
+def _to_hal(stream, queue_count, *, native_check=False):
     stream.operation.verify()
+    checked = False
+    if native_check:
+        from . import _cpp_physical
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            _cpp_physical.validate_commands(stream)
+            checked = mode == 'native'  # shadow also replays the Python checks
     require(len(stream.body.operations) == 1, 'expected one physical schedule function')
     host = _host(stream)
     ops = [view.operation for view in _block(host).operations]
@@ -158,12 +179,12 @@ def _to_hal(stream, queue_count):
                             if str(v.type).startswith('!stream.resource')), 'nonlocal dispatch binding')
                 wait = env[op.operands[0]]
                 device = devices[owner]
-                cbv = _command_buffer(op, device, cb, slots, env, scalar)
+                cbv = _command_buffer(op, device, cb, slots, env, scalar, checked=checked)
                 _op('hal.command_buffer_finalize', [cbv])
                 env[op.result] = _op('hal.device_queue_execute', [device, wait, cbv], [fence], queue=q).result
             elif op.name == 'stream.sync_buffer_call':
-                require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
-                views = [buffer(v) for v in op.operands[:2*n]]
+                reads, writes = _buffer_segments(op, n)
+                views = [buffer(v) for v in op.operands[:reads+writes]]
                 env[op.result] = _op('hal.sync_buffer_call', [*views, env[op.operands[-1]]], [fence],
                                      site_id=a['site_id'], operandSegmentSizes=a['operandSegmentSizes']).result
             elif op.name == 'stream.resource_transfer':
@@ -256,7 +277,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
     ranks = {dev: r for r, dev in enumerate(devices)}
     if target is not None:
         require(tuple(devices.values()) == target.devices, 'device order disagrees with CUDA target')
-    n = len(devices)
+    devs = tuple(devices)
+    n = len(devs)
     writes, last_read, site_queues, commands, fills = {}, {}, {}, [], {}
     compute, pending = [0]*n, defaultdict(list)
     initialized = initialized or {}
@@ -277,8 +299,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
                 all(deps.get(key, 0) == v for key, v in transfers.items()) and
                 all(deps.get(r, 0) == v for r, v in enumerate(compute)))
 
-    def ranked_spans(op, start):
-        return tuple(_span(v, dev) for v, dev in zip(op.operands[start:start+n], devices, strict=True))
+    def ranked_spans(op, start, count=n):
+        return tuple(_span(v, devs[i % n]) for i, v in enumerate(op.operands[start:start+count]))
 
     def check_overlap(group, rank, access):
         require(not any((w or other_w) and _overlap(b, other) for b, w in access if b[0] < 2
@@ -387,8 +409,8 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
             last_work = op.result
         elif op.name == 'hal.sync_buffer_call':
             require(int(a['site_id']) == calls, 'missing or out-of-order buffer call site')
-            require(tuple(a['operandSegmentSizes']) == (n, n, 1), 'buffer call rank count mismatch')
-            check_buffer_call(ranked_spans(op, 0), ranked_spans(op, n), n)
+            nreads, nwrites = _buffer_segments(op, n)
+            check_buffer_call(ranked_spans(op, 0, nreads), ranked_spans(op, nreads, nwrites), n)
             w, deps = bank.consume(op.operands[-1])
             require(complete(deps), 'incomplete buffer call wait')
             calls += 1
@@ -403,7 +425,6 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
             t = hcg[ordinal]
             t.check(n, target.width)
             src, dst, wait = op.operands
-            devs = tuple(devices)
             require(a['route'].value == target.transport and _span(src, devs[t.src]) == t.send and
                     _span(dst, devs[t.dst]) == t.recv, 'transfer disagrees with HCG')
             w, deps = bank.consume(wait)
@@ -456,6 +477,7 @@ def _resolve(hal, *, launches=None, hcg=None, target=None, initialized=None):
 def lower_schedule(stream, *, queue_count, launches=None, hcg=None, target=None, initialized=None):
     """Return verified HAL SSA, asynchronous VM commands and HDS site queue assignments."""
     require(type(queue_count) is int and 1 <= queue_count <= 3, 'invalid physical CUDA queue count')
-    hal = _to_hal(stream, queue_count)
+    native_check = target is not None and len(target.devices) == 1 and launches is not None and len(launches) >= 128
+    hal = _to_hal(stream, queue_count, native_check=native_check)
     commands, site_queues = _resolve(hal, launches=launches, hcg=hcg, target=target, initialized=initialized)
     return hal, commands, site_queues
