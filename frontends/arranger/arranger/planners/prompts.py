@@ -182,6 +182,15 @@ def build_system_prompt(ctx, *, version=None) -> str:
         description = descriptions[info.task]
         text = text.replace('the top-1 accuracy on these images is at most 0.5 percentage points below that of the exact network',
                             description)
+    if getattr(ctx, 'crypto_catalog', False):
+        text += (
+            '\nCrypto parameter selection: you may declare `crypto_profile="<name>"` in `@fhe.program(...)` '
+            'from `target.crypto_catalog`. Every catalog entry is verified against the 128-bit lattice '
+            'log2(QP) budget (including layered min-dnum=4 Q43 profiles). For shallow networks, prefer a '
+            'smaller non-bootstrap tier (lower slots/N and zero bootstraps); for deep networks, choose '
+            '`poseidon_q43_dnum4_real` or `poseidon_q43_dnum4_dual` and match `slots` to the tier capacity. '
+            'Any profile violating the 128-bit budget is rejected at typecheck.\n'
+        )
     return text
 
 
@@ -200,6 +209,11 @@ def initial_message(ctx) -> str:
     target = dict(profile=ctx.profile, placement="depth-dp",
                   limits={key: value for key, value in profile["limits"].items() if value is not None},
                   boot_input_bound=profile["boot_input_bound"])
+    if getattr(ctx, 'crypto_catalog', False):
+        from ..crypto_params import catalog_prompt_summary
+        target['crypto_catalog'] = catalog_prompt_summary(
+            include_research=getattr(ctx, 'allow_research_crypto', False)
+        )
     nodes = []
     for node in graph.nodes:
         a = node.attrs

@@ -153,33 +153,67 @@ def _apply_shared_rotation_hoisting(fn: ExportedFunction, output_vids: list[str]
     }
 
 
-def _apply_lazy_rescale(fn: ExportedFunction, output_vids: list[str]) -> tuple[ExportedFunction, dict]:
-    """Defer closed, same-depth linear reductions and rewrite this function's returns in place."""
+def _apply_lazy_rescale(
+    fn: ExportedFunction,
+    output_vids: list[str],
+    *,
+    linear_only: bool = False,
+) -> tuple[ExportedFunction, dict]:
+    """Defer closed, same-depth linear reductions and rewrite this function's returns in place.
+
+    When ``linear_only=True``, reduction trees that combine two or more distinct
+    ciphertext-ciphertext (``mul`` / ``square``) polynomial power terms are left eager so
+    high-degree Chebyshev/Remez activations stay inside Hefra Stage 1's steady scale drift band,
+    while linear / conv / QKV BSGS reduction trees retain full lazy-rescale savings.
+    """
     linear = {"add", "sub", "neg", "rotate", "conjugate"}
     by_id = {op.result: op for op in fn.ops}
     uses = defaultdict(set)
     depth = {f"x{i}": 0 for i in fn.input_indices}
     pre = {}
+    poly_origin: dict[str, str | None] = {f"x{i}": None for i in fn.input_indices}
+
+    def _strip_rot(vid: str) -> str:
+        while vid in by_id and by_id[vid].op in ("rotate", "neg", "conjugate"):
+            vid = by_id[vid].args[0]
+        return vid
+
     for op in fn.ops:
         args = op.args[:1] if op.op.endswith("_plain") else op.args
         for arg in args:
             uses[arg].add(op.result)
-        d = max(depth[arg] for arg in args)
-        depth[op.result] = 0 if op.op == "bootstrap" else d + (op.op in ("mul", "square", "mul_plain"))
-        if op.op == "mul_plain":
-            pre[op.result] = d
-        elif op.op in linear and args[0] in pre and all(pre.get(a) == pre[args[0]] for a in args):
-            pre[op.result] = pre[args[0]]
     for value in output_vids:
         uses[value].add(None)
 
+    for op in fn.ops:
+        args = op.args[:1] if op.op.endswith("_plain") else op.args
+        d = max(depth[arg] for arg in args)
+        depth[op.result] = 0 if op.op == "bootstrap" else d + (op.op in ("mul", "square", "mul_plain"))
+        if op.op in ("mul", "square"):
+            poly_origin[op.result] = op.result
+        elif op.op in ("rotate", "neg", "conjugate"):
+            poly_origin[op.result] = poly_origin.get(args[0])
+        else:
+            poly_origin[op.result] = None
+        if op.op == "mul_plain":
+            pre[op.result] = d
+        elif (
+            op.op in linear
+            and args[0] in pre
+            and all(pre.get(a) == pre[args[0]] and len(uses[a]) == 1 for a in args)
+        ):
+            pre[op.result] = pre[args[0]]
+
     roots = {}
     deferred = 0
+    skipped_poly = 0
     for root, d in pre.items():
         # A subsequent mul_plain starts another tree, even though it too is in pre.
         if by_id[root].op == "mul_plain" or all(pre.get(u) == d for u in uses[root]):
             continue
         tree, stack, leaves = set(), [root], 0
+        leaf_poly_bases: set[str] = set()
+        leaf_plain_bases: set[str] = set()
         while stack:
             vid = stack.pop()
             if vid in tree:
@@ -187,9 +221,16 @@ def _apply_lazy_rescale(fn: ExportedFunction, output_vids: list[str]) -> tuple[E
             tree.add(vid)
             if by_id[vid].op == "mul_plain":
                 leaves += 1
+                base = _strip_rot(by_id[vid].args[0])
+                leaf_plain_bases.add(base)
+                if poly_origin.get(base) is not None:
+                    leaf_poly_bases.add(base)
             else:
                 stack.extend(by_id[vid].args)
-        if leaves >= 2 and all(uses[v] <= tree for v in tree if v != root):
+        if leaves >= 2 and all(len(uses[v]) == 1 and uses[v] <= tree for v in tree if v != root):
+            if linear_only and (len(leaf_poly_bases) >= 2 or (leaf_poly_bases and len(leaf_plain_bases) >= 2)):
+                skipped_poly += 1
+                continue
             roots[root] = f"{root}_rs"
             deferred += leaves
 
@@ -201,7 +242,11 @@ def _apply_lazy_rescale(fn: ExportedFunction, output_vids: list[str]) -> tuple[E
             ops.append(HefraOp(roots[op.result], "rescale_next", (op.result,)))
     output_vids[:] = [roots.get(v, v) for v in output_vids]
     return replace(fn, ops=tuple(ops)), {
-        "enabled": True, "rescale_roots": len(roots), "deferred_mul_plain_count": deferred,
+        "enabled": True,
+        "mode": "linear_only" if linear_only else "all",
+        "rescale_roots": len(roots),
+        "deferred_mul_plain_count": deferred,
+        "skipped_poly_trees": skipped_poly,
     }
 
 
@@ -300,6 +345,7 @@ def _export_recorded(
     output_layout=None,
     single_output_split: bool = False,
     lazy_rescale: bool = False,
+    lazy_rescale_mode: str = "all",
     hoist_rotations: bool = False,
     input_bound: float = 2.0,
     input_types: list[str] | dict[str, str] | None = None,
@@ -336,8 +382,12 @@ def _export_recorded(
         hoist_stats[fn.name] = h_stats
         stats = {"enabled": False, "rescale_roots": 0, "deferred_mul_plain_count": 0}
         if lazy_rescale:
+            if lazy_rescale_mode not in ("all", "linear_only"):
+                raise ValueError(f"lazy_rescale_mode must be 'all' or 'linear_only', got {lazy_rescale_mode!r}")
             returns = [output_vids[i] for i in fn.output_indices]
-            functions[index], stats = _apply_lazy_rescale(fn, returns)
+            functions[index], stats = _apply_lazy_rescale(
+                fn, returns, linear_only=(lazy_rescale_mode == "linear_only"),
+            )
             for i, vid in zip(fn.output_indices, returns, strict=True):
                 output_vids[i] = vid
         lazy_stats[fn.name] = stats
@@ -441,6 +491,7 @@ def export_callable(
     output_layout=None,
     single_output_split: bool = False,
     lazy_rescale: bool = False,
+    lazy_rescale_mode: str = "all",
     hoist_rotations: bool = False,
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
@@ -468,6 +519,7 @@ def export_callable(
         output_layout=output_layout,
         single_output_split=single_output_split,
         lazy_rescale=lazy_rescale,
+        lazy_rescale_mode=lazy_rescale_mode,
         hoist_rotations=hoist_rotations,
         input_bound=input_bound,
         input_types=input_types,
@@ -484,6 +536,7 @@ def export_ptdsl_program(
     approximations: dict | None = None,
     single_output_split: bool = False,
     lazy_rescale: bool = False,
+    lazy_rescale_mode: str = "all",
     hoist_rotations: bool = False,
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
@@ -526,6 +579,7 @@ def export_ptdsl_program(
         output_layout=out_lay,
         single_output_split=single_output_split,
         lazy_rescale=lazy_rescale,
+        lazy_rescale_mode=lazy_rescale_mode,
         hoist_rotations=hoist_rotations,
         input_bound=input_bound,
         input_types=input_types,

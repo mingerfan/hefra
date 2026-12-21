@@ -58,6 +58,8 @@ class AgentContext:
     prompt_version: str = "r8-v4"
     placement: str | None = None
     tune_search: str = "sweep"
+    crypto_catalog: bool = False
+    allow_research_crypto: bool = False
 
 
 def apply_placement(source, ctx) -> str:
@@ -88,9 +90,28 @@ def apply_placement(source, ctx) -> str:
 
 
 def cost_feedback(program, ctx, estimator, line_text):
-    cost = cached_estimate(program, ctx.weights, ctx.profile, estimator, cache=False)
+    active_profile = ctx.profile
+    crypto_spec = None
+    if program.header.crypto_profile is not None:
+        from ..crypto_params import get_crypto_profile, estimate_crypto_adjusted_cost
+        crypto_spec = get_crypto_profile(program.header.crypto_profile)
+        active_profile = crypto_spec.cost_profile
+    if crypto_spec is not None and not crypto_spec.supports_boot:
+        cost = estimate(program, ctx.weights, profile=active_profile, placement_model="lazy", verify_plan=False)
+    else:
+        cost = cached_estimate(program, ctx.weights, active_profile, estimator, cache=False)
+    if crypto_spec is not None:
+        adjusted = estimate_crypto_adjusted_cost(cost, crypto_spec)
+        cost = dict(cost)
+        if adjusted["feasible_for_depth"]:
+            cost["latency_pred_us"] = adjusted["latency_pred_us"]
+            cost["boots_pred"] = adjusted["boots_pred"]
+        cost["crypto_eval"] = adjusted
     feedback = {key: cost[key] for key in ('latency_pred_us', 'boots_pred', 'max_depth', 'ops_total', 'rot_keys',
                                          'placement_model', 'placement_exact', 'barriers', 'boot_share')}
+    if crypto_spec is not None:
+        feedback['crypto_profile'] = crypto_spec.name
+        feedback['crypto_eval'] = cost['crypto_eval']
     feedback['hotspots'] = [dict(row, line_text=line_text(row['line']),
                                call_texts=[line_text(line) for line in row['call_lines']])
                             for row in cost['hotspots']]
@@ -417,7 +438,8 @@ def evaluate(source: str, ctx: AgentContext, *, engine: str = "mock", cache: boo
     fb["stage"] = "typecheck"
     weight_usage = engine_profile == "tensor" or getattr(ctx, "prompt_version", "r8-v4") in ("r8-v5","r8-v6")
     checked = check(program, ctx.weight_shapes, **(dict(graph=ctx.graph) if weight_usage else {}),
-                    **(dict(prompt_version=version) if version in ('r8-v8','r8-v9','r8-v10','r8-v11') else {}))
+                    **(dict(prompt_version=version) if version in ('r8-v8','r8-v9','r8-v10','r8-v11') else {}),
+                    allow_research_crypto=getattr(ctx, 'allow_research_crypto', False))
     if not checked.ok:
         errors = [diag for diag in checked.diags if diag.severity == "error"]
         shown = errors[:20]
@@ -460,6 +482,9 @@ def evaluate(source: str, ctx: AgentContext, *, engine: str = "mock", cache: boo
     profile = PROFILES[ctx.profile]
     errors = [dict(code='E_RESOURCE', limit=name, value=cost[name], max=limit)
               for name, limit in profile['limits'].items() if limit is not None and cost[name] > limit]
+    if program.header.crypto_profile is not None and not cost.get('crypto_eval', {}).get('feasible_for_depth', True):
+        errors.append(dict(code='E_CRYPTO_DEPTH', limit='usable_levels',
+                           value=cost['max_depth'], max=cost['crypto_eval'].get('reason')))
     if errors:
         return dict(fb, errors=errors)
     fb["stage"] = "validation"

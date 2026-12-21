@@ -98,12 +98,44 @@ def weight_usage_diags(program: Program, graph) -> list[Diag]:
 
 
 def check(program: Program, weights: Mapping[str, Sequence[int]], *, graph=None,
-          prompt_version=None) -> CheckResult:
+          prompt_version=None, allow_research_crypto: bool = False) -> CheckResult:
     diags = []
     if program.header.manage == "dsl" and (program.header.refresh != "compiler" or
                                            program.header.placement != "depth-dp"):
         diags.append(Diag("E_MANAGEMENT", "error", program.header.lineno, None,
                           '暂不支持：manage="dsl" requires refresh="compiler", placement="depth-dp"'))
+    if program.header.crypto_profile is not None:
+        from ..crypto_params import CRYPTO_CATALOG, audit_crypto_profile
+        cp_name = program.header.crypto_profile
+        if cp_name not in CRYPTO_CATALOG:
+            diags.append(Diag("E_CRYPTO_PROFILE", "error", program.header.lineno, None,
+                              f"Unknown crypto_profile {cp_name!r}; allowed: {', '.join(sorted(CRYPTO_CATALOG))}"))
+        else:
+            spec = CRYPTO_CATALOG[cp_name]
+            audit = audit_crypto_profile(spec)
+            if not audit["budget_ok"] and not allow_research_crypto:
+                diags.append(Diag(
+                    "E_SECURITY_BUDGET", "error", program.header.lineno, None,
+                    f"crypto_profile {cp_name!r} fails 128-bit lattice security budget "
+                    f"(max_log2_pq={audit['max_log2_pq']:.2f} vs budget={audit['budget_bits']:.1f}, "
+                    f"tier={audit['security_tier']})",
+                ))
+            if program.header.slots > spec.slots:
+                diags.append(Diag(
+                    "E_CRYPTO_SLOTS", "error", program.header.lineno, None,
+                    f"Header slots={program.header.slots} exceeds crypto_profile {cp_name!r} capacity {spec.slots}",
+                ))
+            if program.header.boot_out_level is not None and spec.supports_boot and spec.boot_out_level is not None:
+                if program.header.boot_out_level > spec.boot_out_level:
+                    diags.append(Diag(
+                        "E_CRYPTO_LEVEL", "error", program.header.lineno, None,
+                        f"boot_out_level={program.header.boot_out_level} exceeds {cp_name!r} boot_out_level={spec.boot_out_level}",
+                    ))
+            if program.header.l_max is not None and program.header.l_max > spec.q_count:
+                diags.append(Diag(
+                    "E_CRYPTO_LEVEL", "error", program.header.lineno, None,
+                    f"l_max={program.header.l_max} exceeds {cp_name!r} q_count={spec.q_count}",
+                ))
     shapes = {p.name: p.shape for p in program.params}
     layouts = {p.name: 'plain' if p.kind == 'plain' else 'raw' for p in program.params}
     plain = {p.name for p in program.params if p.kind == "plain"}

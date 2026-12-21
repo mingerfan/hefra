@@ -22,6 +22,10 @@ MINIMAX_SETS = {(15, 15, 27): ((0, 16, 2.0), (16, 32, 1.7), (32, 60, 2.0))}
 def minimax_coeffs(degrees: tuple) -> list[np.ndarray]:
     if degrees not in MINIMAX_SETS:
         raise KernelError(f"minimax_comp supports degrees {sorted(MINIMAX_SETS)}")
+    if not MINIMAX_DATA.is_file():
+        raise KernelError(
+            "minimax_comp coefficient table unavailable on this host; use method='cheb' or 'remez'"
+        )
     values = np.asarray([float(line.strip()) for line in MINIMAX_DATA.read_text().splitlines()])
     return [values[start:end]/divisor for start, end, divisor in MINIMAX_SETS[degrees]]
 

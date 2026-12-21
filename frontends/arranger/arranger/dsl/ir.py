@@ -22,6 +22,7 @@ class Header:
     boot_out_level: int | None = None
     lineno: int = 0
     manage: str = "compiler"
+    crypto_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,8 @@ def canonical(program: Program) -> dict:
     header.pop("lineno")
     if header["manage"] == "compiler":
         header.pop("manage")
+    if header.get("crypto_profile") is None:
+        header.pop("crypto_profile", None)
     return dict(header=header,
                 params=[[p.name, p.kind, list(p.shape)] for p in program.params],
                 ops=ops, outputs=[ids[x] for x in program.outputs], regions=regions)

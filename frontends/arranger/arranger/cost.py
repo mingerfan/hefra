@@ -35,6 +35,9 @@ POSEIDON_GPU_NATIVE_PROFILE = 'poseidon_gpu8192_native'
 POSEIDON_GPU32768_S2C_PROFILE = 'poseidon_gpu32768_s2c'
 POSEIDON_GPU32768_S2C_Q50P25_PROFILE = 'poseidon_gpu32768_s2c_q50p25'
 POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE = 'poseidon_gpu32768_s2c_q50p25_ladder'
+POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE = 'poseidon_gpu32768_s2c_q43dnum4'
+POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE = 'poseidon_gpu32768_s2c_q43dnum4_real'
+HEFRA_A800_Q43_P11_BOOT_PROFILE = 'hefra_a800_q43_p11_boot'
 _gpu_spec = json.loads((PROFILES_DIR / POSEIDON_GPU_PROFILE / 'operator-spec.json').read_text())
 _gpu_boot, = _gpu_spec['boot_profiles']
 _gpu_context = _gpu_spec['context']
@@ -75,6 +78,63 @@ PROFILES[POSEIDON_GPU32768_S2C_Q50P25_PROFILE] = dict(
 PROFILES[POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE] = dict(
     PROFILES[POSEIDON_GPU32768_S2C_Q50P25_PROFILE], scale_mode='s2c_ladder', ladder_high_scale_log2=50,
 )
+_q43d4_directory = PROFILES_DIR / POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE
+_q43d4_spec = json.loads((_q43d4_directory / 'operator-spec.json').read_text())
+_q43d4_dual_spec = json.loads(json.dumps(_q43d4_spec))
+_q43d4_dual_spec['boot_profiles'][0]['profile_id'] = 's2c-first-degree22-da3-q43-dnum4'
+_q43d4_dual_spec['boot_profiles'][0]['latency_us_by_input_level'][5] = 25500
+PROFILES[POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE] = dict(
+    PROFILES[POSEIDON_GPU32768_S2C_PROFILE],
+    rns_moduli=json.loads((_q43d4_directory / 'moduli.json').read_text())['q_primes'],
+    peak_dnum=4,
+    pq_budget_bits=1782.0,
+    security_tier='128bit_budget_verified',
+)
+PROFILES[POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE] = dict(
+    PROFILES[POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE],
+)
+# Calibrated to hefra@8c7c62f A800 Q43/P11 dnum=4 native real-projection bootstrap:
+#   Q6 -> Q24 (18 usable multiplicative levels per refresh), 1 limb/mul under Hefra ScalePlanner,
+#   resident u32 coeff encoding, ~255 ms/Boot + A800 calibrated per-level op latencies.
+PROFILES[HEFRA_A800_Q43_P11_BOOT_PROFILE] = dict(
+    input_level=24,
+    boot_in_level=6,
+    boot_out_level=24,
+    boot_normalization_levels=0,
+    mul_levels=1,
+    mul_cp_levels=1,
+    boot_align_drop=0,
+    scale_mode='hefra_q43_p11',
+    default_scale_log2=40,
+    boot_scale_log2=40,
+    boot_range_cap=1.0,
+    peak_dnum=4,
+    pq_budget_bits=1782.0,
+    security_tier='128bit_budget_verified',
+    hefra_residency='resident',
+    hefra_encode_route='coeff',
+    rns_moduli=json.loads((_q43d4_directory / 'moduli.json').read_text())['q_primes'],
+    limits=dict(const_bytes=12 * 2**30, rot_keys=256),
+    boot_input_bound=1.0,
+    boot_abs_error=None,
+)
+
+
+def _hefra_q43_p11_latency_table() -> dict:
+    """Level-indexed A800 latency table (us) calibrated to hefra@8c7c62f u32 resident coeff."""
+    n_levels = 44
+    levels = range(n_levels)
+    return {
+        'add_double': [round(6.0 + 0.55 * lv, 2) for lv in levels],
+        'add_single': [round(5.0 + 0.45 * lv, 2) for lv in levels],
+        'mul_double': [round(180.0 + 26.0 * lv, 2) for lv in levels],
+        'mul_single': [round(45.0 + 4.8 * lv, 2) for lv in levels],
+        'negate_single': [round(4.0 + 0.35 * lv, 2) for lv in levels],
+        'rotate_single': [round(140.0 + 16.5 * lv, 2) for lv in levels],
+        'rescale_single': [round(35.0 + 3.8 * lv, 2) for lv in levels],
+        'modswitch_single': [round(8.0 + 0.5 * lv, 2) for lv in levels],
+        'bootstrap_single': [255000.0 for _ in levels],
+    }
 
 
 _estimate_backends = WeakSet()
@@ -96,9 +156,13 @@ def release_estimate_caches():
 
 
 def load_latency(profile: str) -> dict:
+    if profile == HEFRA_A800_Q43_P11_BOOT_PROFILE:
+        return _hefra_q43_p11_latency_table()
     specs = {POSEIDON_GPU_PROFILE: _gpu_spec, POSEIDON_GPU_NATIVE_PROFILE: _gpu_spec,
              POSEIDON_GPU32768_S2C_PROFILE: _s2c_spec, POSEIDON_GPU32768_S2C_Q50P25_PROFILE: _q50_spec,
-             POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE: _q50_spec}
+             POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE: _q50_spec,
+             POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE: _q43d4_spec,
+             POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE: _q43d4_dual_spec}
     if profile in specs:
         s2c = PROFILES[profile].get('scale_mode') in ('s2c_v4', 's2c_ladder')
         spec = specs[profile]

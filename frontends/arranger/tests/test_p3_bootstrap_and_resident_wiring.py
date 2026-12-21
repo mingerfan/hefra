@@ -89,6 +89,71 @@ class P3BootstrapAndResidentWiringTests(unittest.TestCase):
                 parameter_residency="invalid_mode",
             )
 
+    def test_t3_subtree_linear_only_lazy_rescale_preserves_linear_and_skips_poly(self):
+        rng = np.random.default_rng(19)
+        slots = 64
+        w0, w1, w2 = [rng.uniform(-0.2, 0.2, size=slots) for _ in range(3)]
+        c1, c2 = rng.uniform(-0.2, 0.2, size=slots), rng.uniform(-0.2, 0.2, size=slots)
+        x = rng.uniform(-0.4, 0.4, size=slots)
+
+        def linear_then_poly(backend, ct):
+            # Linear BSGS-like sum (3 mul_plain on rotations of same base ct -> SHOULD be deferred)
+            h = ct * backend.const(w0) + ct.rotate(1) * backend.const(w1) + ct.rotate(2) * backend.const(w2)
+            # Same-depth polynomial sum combining two distinct mul_cc powers (p1, p2 both at depth=2 -> SHOULD stay eager)
+            p1 = h * h
+            p2 = (h + backend.const(np.full(slots, 0.2))) * h
+            return p1 * backend.const(c1) + p2 * backend.const(c2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            b_all = exporter.export_callable(
+                linear_then_poly, slots=slots, n_inputs=1,
+                output_dir=Path(tmp) / "all", name="m_all",
+                lazy_rescale=True, lazy_rescale_mode="all",
+            )
+            b_lin = exporter.export_callable(
+                linear_then_poly, slots=slots, n_inputs=1,
+                output_dir=Path(tmp) / "lin", name="m_lin",
+                lazy_rescale=True, lazy_rescale_mode="linear_only",
+            )
+            st_all = b_all.manifest["functions"][0]["lazy_rescale"]
+            st_lin = b_lin.manifest["functions"][0]["lazy_rescale"]
+            self.assertEqual(st_all["rescale_roots"], 2)
+            self.assertEqual(st_lin["mode"], "linear_only")
+            self.assertEqual(st_lin["rescale_roots"], 1)
+            self.assertEqual(st_lin["deferred_mul_plain_count"], 3)
+            self.assertEqual(st_lin["skipped_poly_trees"], 1)
+
+            y_all, _ = evaluate_exported_module(b_all.root, [x])
+            y_lin, _ = evaluate_exported_module(b_lin.root, [x])
+            self.assertLessEqual(float(np.max(np.abs(y_all[0] - y_lin[0]))), 1e-15)
+
+    def test_t4_lazy_rescale_stops_before_diamond_fold_sum(self):
+        rng = np.random.default_rng(29)
+        slots = 64
+        w0, w1, w2 = [rng.uniform(-0.2, 0.2, size=slots) for _ in range(3)]
+        x = rng.uniform(-0.4, 0.4, size=slots)
+
+        def bsgs_then_fold(backend, ct):
+            # Strict single-use BSGS sum tree (3 mul_plain) followed by diamond fold-sum s + rot(s, 4)
+            s = ct * backend.const(w0) + ct.rotate(1) * backend.const(w1) + ct.rotate(2) * backend.const(w2)
+            folded = s + s.rotate(4)
+            return folded + folded.rotate(8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            b = exporter.export_callable(
+                bsgs_then_fold, slots=slots, n_inputs=1,
+                output_dir=Path(tmp) / "fold", name="m_fold",
+                lazy_rescale=True, lazy_rescale_mode="linear_only",
+            )
+            st = b.manifest["functions"][0]["lazy_rescale"]
+            self.assertEqual(st["rescale_roots"], 1)
+            self.assertEqual(st["deferred_mul_plain_count"], 3)
+            src = b.module_path.read_text(encoding="utf-8")
+            # rescale_next must happen BEFORE the diamond fold (rotate by 4/8) so Hefra Stage 1 propagates cleanly.
+            self.assertLess(src.index("fhe.rescale_next("), src.index("fhe.rotate(" + src.split("fhe.rescale_next(")[1].split(")")[0] + "_rs, 4)"))
+            y, _ = evaluate_exported_module(b.root, [x])
+            self.assertTrue(np.isfinite(y[0]).all())
+
 
 if __name__ == "__main__":
     unittest.main()

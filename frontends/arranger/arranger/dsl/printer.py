@@ -26,6 +26,8 @@ def print_program(program: Program) -> str:
                          if getattr(header, name) is not None)
     if header.manage != "compiler":
         settings += ", manage="+_literal(header.manage)
+    if header.crypto_profile is not None:
+        settings += ", crypto_profile="+_literal(header.crypto_profile)
     params = ", ".join(p.name + ": " + {'cipher':'Cipher', 'mask':'Mask', 'plain':'Plain'}[p.kind]
                        + "[" + ", ".join(map(str, p.shape)) + "]" for p in program.params)
     lines = [f"@fhe.program({settings})", f"def {program.name}({params}):"]

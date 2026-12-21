@@ -158,7 +158,7 @@ class _Parser:
             _fail("E_HEADER", decorator, "Expected @fhe.program(keyword=value)")
         values = {}
         for kw in decorator.keywords:
-            if kw.arg not in ("slots", "refresh", "placement", "l_max", "boot_out_level", "manage") or kw.arg in values:
+            if kw.arg not in ("slots", "refresh", "placement", "l_max", "boot_out_level", "manage", "crypto_profile") or kw.arg in values:
                 _fail("E_HEADER", decorator, "Unknown, expanded or duplicate header keyword")
             try:
                 values[kw.arg] = self.literal(kw.value, _Scope({}))
@@ -183,6 +183,10 @@ class _Parser:
                 "l_max" not in values or "boot_out_level" not in values
                 or values["boot_out_level"] > values["l_max"]):
             _fail("E_HEADER", decorator, "agent requires boot_out_level <= l_max")
+        if "crypto_profile" in values:
+            cp = values["crypto_profile"]
+            if cp is not None and (type(cp) is not str or not cp.strip()):
+                _fail("E_HEADER", decorator, "crypto_profile must be a non-empty string")
         return Header(**values, lineno=decorator.lineno)
 
     def params(self, fn):
