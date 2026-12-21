@@ -1,9 +1,11 @@
-"""6c–d: actual native planning, unsimplified SSA, sealed portable handoffs."""
+"""Checked C2S: real native planning, explicit private definitions and sealed Gate 1B handoffs."""
 from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
+import math
 import os
 import shutil
+from uuid import uuid4
 
 import pytest
 
@@ -25,19 +27,57 @@ def _compile(root, *, small=True, candidates=None, **options):
         return fhe.rotate(y, -1)
 
     options.setdefault('allow_research', True)
-    return compile_stage1(graph, root, context=ctx, region_candidates=candidates or [DoubleHoist()], **options)
+    if candidates is None:
+        candidates = [DoubleHoist()]
+    return compile_stage1(graph, root, context=ctx, region_candidates=candidates or None, **options)
 
 
-def _ops(a):
-    return [v.operation for v in a.module.body.operations[0].regions[0].blocks[0].operations]
+def build_signed(tmp_path, *, twice=False, layers=3):
+    """A fresh, independently reopened SIGNED512 handoff for Gate 1B and Stage 2 tests."""
+    from benchmarks.ckks_bootstrap.c2s_layer0_double_region import DoubleHoist, TripleDouble
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import NumericWarning, compile_stage1, verify_rns_artifact
+    ctx = replace(_ctx(), N=512, security_profile='test-only-ternary')
+    candidate = {1: DoubleHoist, 3: TripleDouble}[layers]()
+    pt_scale = math.nextafter(ctx.divisor(21), 0.)
+
+    @fhe_func(logN=9, input_bounds={'x': 1.}, input_types={
+        'x': '!fhe.ct<ctx=@ctx0, keyset=@ks0, level=3, ncomp=2, scale=1.099511627776e12:f64>'})
+    def graph(x):
+        if not twice:
+            return fhe.bootstrap(x, real_projection=True, target_level=21)
+        # q43_twice: the second input drifts through a real product and rescale.
+        y = fhe.bootstrap(x, real_projection=True)
+        z = fhe.rescale_next(fhe.mul_plain(y, fhe.encode(.5, scale=pt_scale)))
+        z = fhe.mod_drop(z, target_level=3)
+        return y, z, fhe.bootstrap(z, target_level=21, real_projection=True)
+
+    with pytest.warns(NumericWarning, match='Unknown'):
+        a = compile_stage1(graph, tmp_path/f'signed512-{uuid4().hex}', context=ctx, allow_research=True,
+                           region_candidates=[candidate])
+    b = verify_rns_artifact(a.root, allow_research=True)
+    assert b.root_digest == a.root_digest and b.module.operation.verify()
+    return b
 
 
-def _segment(a):
-    ops = _ops(a)
-    embed = next(op for op in ops if op.name == 'rns.embed_p')
-    i = ops.index(embed.operands[0].owner.operation)
-    j = next(j for j in range(i, len(ops)) if ops[j].name == 'rns.ct_pack')
-    return ops[i:j+1]
+def _ops(a, index=0):
+    return [v.operation for v in a.module.body.operations[index].regions[0].blocks[0].operations]
+
+
+def _segment(a, layer=0):
+    # The function (not an inferred interval in the caller) is the boundary.
+    *body, ret = _ops(a, 1+layer)
+    assert ret.name == 'func.return' and ret.operands[0] == body[-1].result
+    return body
+
+
+def _calls(a):
+    return [op for op in _ops(a) if op.name == 'func.call']
+
+
+def _sites(a, layer=0):
+    scope = a.manifest['regions']['definitions'][layer]['definition_id']
+    return [s for s in a.manifest['keyswitch']['sites'] if s['requirement']['scope'] == scope]
 
 
 @pytest.fixture(scope='module')
@@ -59,16 +99,32 @@ def _check(a):
     assert m['numerical_status'] == m['conditional_status'] == 'Unknown'
     plan, = m['bootstrap']['plans']
     sites = m['keyswitch']['sites']
-    rs = [p for p in sites if p['requirement']['scope'] == plan['region']['scope']]
+    assert 'region' not in plan and m['regions']['version'] == 1 and m['keyswitch']['version'] == 2
+    definition, = m['regions']['definitions']
+    symbol = definition['definition_id']
+    assert symbol.startswith('__hefra_region_') and definition['region_id'] == 'c2s.l0'
+    assert plan['region_calls'] == [dict(site_scope=plan['site_id'], region_id='c2s.l0', definition_id=symbol)]
+    rs = _sites(b)
     assert [p['requirement']['source_value_id'] for p in rs] == [0]*7+[1, 2, 3]
-    assert sites[-1]['requirement']['scope'] is None and sites[-1]['requirement']['kind'] == 'rot'
+    assert sites[-10:] == rs
+    assert sites[-11]['requirement']['scope'] is None and sites[-11]['requirement']['kind'] == 'rot'
     assert sum(p['requirement']['kind'] == 'cross' for p in sites) == 2
     assert m['keyswitch']['inner_sites'] == list(range(len(sites)))
     stride = b.context.N//64
     expected = [pow(5, i*stride, 2*b.context.N) for i in (*range(1, 8), 8, 16, 24)]
     assert [p['requirement']['galois_elt'] for p in rs] == expected
     with b.module.context:
+        from hefra.stage1.nonlinear import digest
+        assert b.module.operation.attributes['hefra.region_binding'].value == digest(m['regions'])
+        _, private = b.module.body.operations
+        assert private.attributes['sym_name'].value == symbol and private.attributes['sym_visibility'].value == 'private'
+        assert private.attributes['hefra.region_id'].value == definition['region_id']
+        assert private.attributes['hefra.region_policy'].value == definition['policy']
+        block, = private.regions[0].blocks
+        arg, = block.arguments
         body = _segment(b)
+        assert body[0].name == 'rns.ct_unpack' and body[0].operands[0] == arg and body[-1].name == 'rns.ct_pack'
+        assert [op.name for op in body[1:43]] == ['rns.pt_ref']*32 + ['rns.evk_ref']*10
         counts = Counter(op.name for op in body)
         assert counts['rns.mod_up'] == 16 and counts['rns.mod_down'] == 5
         assert counts['rns.embed_p'] == counts['rns.ct_pack']+counts['rns.ct_unpack'] == 2
@@ -79,7 +135,13 @@ def _check(a):
         assert keys == expected and len(set(keys)) == 10
         assert all(tuple(info(op.result.type)['basis']) == b.context.working_prime_universe+b.context.ordered_P
                    for op in body if op.name == 'rns.pt_ref')
-        assert _ops(b)[_ops(b).index(body[-1])+1].name == 'rns.ct_unpack'
+        call, = _calls(b)
+        assert call.attributes['callee'].value == symbol
+        assert call.operands[0].type == arg.type and call.result.type == body[-1].result.type
+        ops = _ops(b)
+        assert all(op.name != 'rns.embed_p' for op in ops)
+        tail = ops[ops.index(call)+1]
+        assert tail.name == 'rns.ct_unpack' and tail.operands[0] == call.result
 
 
 def test_small(small, monkeypatch):
@@ -95,29 +157,16 @@ def test_small(small, monkeypatch):
     _check(small)
 
 
-def test_q43_full_diagonals_real_qp(tmp_path, monkeypatch):
-    # Only unrelated STANDARD assets get stat-only sparse stand-ins. Real
-    # C2S0 vectors, all 32 QP encodings and their independent replay run.
-    from test_s2c_structure import _bind_test_refs
+@pytest.mark.skipif(os.environ.get('HEFRA_TEST_Q43') != '1', reason='remote-only N=65536')
+def test_q43_full_diagonals_real_qp(tmp_path):
+    # Exercise the real ordinary PT producer too. Its old sparse, loose-only
+    # stand-ins had no valid payload digest and could not enter a Pack.
     from hefra.stage1 import NumericWarning, consume_qp_plaintexts
-    from hefra.stage1 import _native_s2c_first as s2c
-    def bind(args, literals, ctx, staged):
-        from hefra.mlir import ir
-        staged.directory.mkdir(exist_ok=True)
-        _bind_test_refs(args, literals, ctx, staged)
-        for arg in args:
-            assert not list(arg.uses)
-        for op in ir.InsertionPoint.current.block.operations:
-            if op.operation.name == 'rns.pt_ref':
-                path = staged.path(op.attributes['sha256'].value)
-                with path.open('wb') as f:
-                    f.truncate(int(op.attributes['byte_len']))
-    monkeypatch.setattr(s2c, 'bind_constants', bind)
     with pytest.warns(NumericWarning, match='Unknown'):
         a = _compile(tmp_path/'q43', small=False)
     _check(a)
     assert sum(len(data) for _, data in consume_qp_plaintexts(a)) == 32*54*65536*8
-    shutil.rmtree(a.root)  # don't retain 864 MiB per pytest session
+    shutil.rmtree(a.root)  # don't retain the multi-GiB library for the pytest session
 
 
 def test_limb_oracle_qp_plaintexts(small):
@@ -126,7 +175,7 @@ def test_limb_oracle_qp_plaintexts(small):
     from hefra.stage1 import consume_qp_plaintexts, scale_from_bits
     from hefra.stage1._native_s2c_first import _diagonals
     ctx = small.context
-    record = small.manifest['bootstrap']['plans'][0]['region']['plaintexts']
+    record = small.manifest['regions']['definitions'][0]['plaintexts']
     scale = scale_from_bits(record['scale_bits'])
     rows = _diagonals(1, True, 32)
     for i, (name, data) in enumerate(consume_qp_plaintexts(small)):
@@ -141,7 +190,7 @@ def test_gate_1a_replays_witness_sources(tmp_path, monkeypatch):
     def corrupt(*args, **kwargs):
         ks = kwargs['keyswitches']
         sites = list(ks.sites)
-        site = next(s for s in sites if (s.requirement.scope or '').endswith('.c2s0'))
+        site = next(s for s in sites if (s.requirement.scope or '').startswith('__hefra_region_'))
         sites[site.requirement.site_id] = replace(site, requirement=replace(site.requirement, source_value_id=1))
         kwargs['keyswitches'] = replace(ks, sites=tuple(sites))
         return verify(*args, **kwargs)
@@ -151,9 +200,13 @@ def test_gate_1a_replays_witness_sources(tmp_path, monkeypatch):
     assert not (tmp_path/'bad').exists()
 
 
-def _copy(a, root):
+def _copy(a, root, *, share_blobs=False):
     from hefra.stage1 import verify_rns_artifact
-    shutil.copytree(a.root, root)
+    def copy(src, dst):
+        if share_blobs and src.endswith('.bin'):
+            return os.link(src, dst)
+        return shutil.copyfile(src, dst)
+    shutil.copytree(a.root, root, copy_function=copy)
     return verify_rns_artifact(root, allow_research=True)
 
 
@@ -169,6 +222,8 @@ def _seal(a):
     plans = m['bootstrap']['plans']
     m['bootstrap'] = _bootstrap_record(a.module.body.operations[0].operation, plans)
     a.module.operation.attributes[PLAN_BINDING] = ir.StringAttr.get(digest(plans))
+    if 'regions' in m:
+        a.module.operation.attributes['hefra.region_binding'] = ir.StringAttr.get(digest(m['regions']))
     assert a.module.operation.verify()
     _rebind(a, m)
 
@@ -191,21 +246,58 @@ def _swap_steps(ops, first, second):
     assert changes == {g: 2, h: 2}
 
 
+def _rebind_implementation(a, layer):
+    """Even with a fresh implementation identity, the approved terms are immutable."""
+    from hefra.mlir import ir
+    from hefra.stage1._native_artifact import _bootstrap_record
+    from hefra.stage1._native_c2s import layers
+    from hefra.stage1._native_c2s_verify import implementation_digest
+    m = a.manifest
+    plans = m['bootstrap']['plans']
+    # At this point only a *private* body has changed, not a caller or a plan.
+    assert _bootstrap_record(a.module.body.operations[0].operation, plans) != m['bootstrap']
+    defs = m['regions']['definitions']
+    record = defs[layer]
+    old = record['definition_id']
+    first, *rest = _segment(a, layer)
+    params = [first.operands[0], *(op.result for op in rest if op.name in ('rns.pt_ref', 'rns.evk_ref'))]
+    body = [first, *(op for op in rest if op.name not in ('rns.pt_ref', 'rns.evk_ref'))]
+    impl = implementation_digest(body, params)
+    assert impl != record['implementation_sha256']
+    sites = _sites(a, layer)
+    defs[layer] = layers(a.context, len(defs))[layer].control(a.context, impl, record['witness_sha256'])
+    new = defs[layer]['definition_id']
+    assert new != old
+    a.module.body.operations[layer+1].attributes['sym_name'] = ir.StringAttr.get(new)
+    for call in _calls(a):
+        if call.attributes['callee'].value == old:
+            call.attributes['callee'] = ir.FlatSymbolRefAttr.get(new)
+    for plan in plans:
+        assert plan['region_calls'][layer]['definition_id'] == old
+        plan['region_calls'][layer]['definition_id'] = new
+    for site in sites:
+        site['requirement']['scope'] = new
+
+
+def _rebind_giants(a, layer, first, second):
+    body = _segment(a, layer)
+    counts = Counter(op.name for op in body)
+    _swap_steps(body, first, second)
+    region = _sites(a, layer)
+    x, y = region[first], region[second]
+    x['evk_id'], y['evk_id'] = y['evk_id'], x['evk_id']
+    p, q = x['requirement'], y['requirement']
+    p['galois_elt'], q['galois_elt'] = q['galois_elt'], p['galois_elt']
+    assert Counter(op.name for op in _segment(a, layer)) == counts
+    _rebind_implementation(a, layer)
+
+
 def test_giant_rebinding_resealed(small, tmp_path):
     from hefra.mlir import ir
     from hefra.stage1 import Stage1Error, verify_rns_artifact
     a = _copy(small, tmp_path/'giants')
     with a.module.context, ir.Location.unknown():
-        body = _segment(a)
-        counts = Counter(op.name for op in body)
-        _swap_steps(body, 7, 8)
-        sites = a.manifest['keyswitch']['sites']
-        region = [p for p in sites if (p['requirement']['scope'] or '').endswith('.c2s0')]
-        x, y = region[7:9]
-        x['evk_id'], y['evk_id'] = y['evk_id'], x['evk_id']
-        p, q = x['requirement'], y['requirement']
-        p['galois_elt'], q['galois_elt'] = q['galois_elt'], p['galois_elt']
-        assert Counter(op.name for op in _segment(a)) == counts
+        _rebind_giants(a, 0, 7, 8)
         _seal(a)
     with pytest.raises(Stage1Error, match='C2S Reference terms differ'):
         verify_rns_artifact(a.root, allow_research=True)
@@ -227,12 +319,14 @@ def test_resealed_rejections(small, tmp_path, fault):
         body = _segment(a)
         ops = _ops(a)
         entry, pack = body[0], body[-1]
-        exit_ct = entry.operands[0]
-        tail = ops[ops.index(pack)+1]
-        assert tail.name == 'rns.ct_unpack'
+        arg = entry.operands[0]
+        call, = _calls(a)
+        exit_pack = call.operands[0].owner.operation
+        tail = ops[ops.index(call)+1]
+        assert exit_pack.name == 'rns.ct_pack' and tail.name == 'rns.ct_unpack'
         keys = a.manifest['keyswitch']
-        region = a.manifest['bootstrap']['plans'][0]['region']
-        sites = [s for s in keys['sites'] if s['requirement']['scope'] == region['scope']]
+        region, = a.manifest['regions']['definitions']
+        sites = _sites(a)
 
         def select(name):
             return [op for op in body if op.name == 'rns.'+name]
@@ -247,7 +341,7 @@ def test_resealed_rejections(small, tmp_path, fault):
         if fault == 'source':
             inv.operands[0] = entry.results[0]
         elif fault == 'foreign':
-            first.operands[0] = exit_ct.owner.operands[0]  # right type and phase, wrong edge
+            first.operands[0] = entry.results[1]  # shape-correct but not c0
         elif fault == 'bucket_c0':
             pivot = select('key_switch_inner')[8]
             add, = (u.owner for u in pivot.results[0].uses)
@@ -278,7 +372,7 @@ def test_resealed_rejections(small, tmp_path, fault):
             adds[0].result.replace_all_uses_with(sub)
             adds[0].erase()
         elif fault == 'extra_embed':
-            put(tail, 'embed_p', [pack.operands[0]], first.result.type)
+            put(pack, 'embed_p', [pack.operands[0]], first.result.type)
         elif fault in ('giant_project_c0', 'project_both'):
             pivot = select('key_switch_inner')[7]
             add, = (u.owner for u in pivot.results[0].uses)
@@ -304,15 +398,17 @@ def test_resealed_rejections(small, tmp_path, fault):
         elif fault == 'dead':
             put(pack, 'poly_neg', [first.result], first.result.type)
         elif fault == 'escape':
-            put(ops[-1], 'poly_neg', [first.result], first.result.type)
+            # Keep the QP consumer in its defining function, but after the required final pack.
+            put(_ops(a, 1)[-1], 'poly_neg', [first.result], first.result.type)
         elif fault in ('bare_out', 'no_reunpack'):
-            tail.results[0].replace_all_uses_with(pack.operands[0])
+            # A same-basis pair available in the caller, never a private SSA value.
+            tail.results[0].replace_all_uses_with(exit_pack.operands[0])
             if fault == 'no_reunpack':
-                tail.results[1].replace_all_uses_with(pack.operands[1])
+                tail.results[1].replace_all_uses_with(exit_pack.operands[1])
                 tail.erase()
         elif fault == 'ambiguous_entry':
             with ir.InsertionPoint(entry):
-                ir.Operation.create('rns.ct_unpack', operands=[exit_ct], results=[v.type for v in entry.results])
+                ir.Operation.create('rns.ct_unpack', operands=[arg], results=[v.type for v in entry.results])
         elif fault in ('unowned_up', 'unowned_down'):
             example = next(op for op in ops if op.name == ('rns.mod_up' if fault == 'unowned_up' else 'rns.mod_down'))
             # Outside the checked interval. Its old primitive must still be verified.
@@ -322,19 +418,23 @@ def test_resealed_rejections(small, tmp_path, fault):
         elif fault == 'wrong_scope':
             sites[0]['requirement']['scope'] = None
         elif fault == 'standard_source':
-            keys['sites'][-1]['requirement']['source_value_id'] = 0
+            outer = next(s for s in keys['sites'] if s['requirement']['scope'] is None)
+            outer['requirement']['source_value_id'] = 0
         elif fault == 'wrong_gadget':
             a.manifest['crypto_context']['ks_gadget'] = 'power-of-two'
         elif fault == 'p_order':
             a.manifest['evks'][0]['storage']['ordered_P'].reverse()
         elif fault == 'no_record':
-            del a.manifest['bootstrap']['plans'][0]['region']
+            del a.manifest['bootstrap']['plans'][0]['region_calls']
         elif fault == 'no_derivation':
             del region['plaintexts']
         elif fault == 'scale':
             region['output_scale_bits'] = region['input_scale_bits']
         elif fault == 'physical_scale':
-            pack.result.set_type(exit_ct.type)
+            pack.result.set_type(arg.type)
+            call.result.set_type(arg.type)
+            fn = a.module.body.operations[1]
+            fn.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get([arg.type], [arg.type]))
         elif fault == 'pt_scale':
             from hefra.stage1._native_contracts import _basis_attr
             basis = _basis_attr(a.context.working_prime_universe+a.context.ordered_P)
@@ -344,7 +444,7 @@ def test_resealed_rejections(small, tmp_path, fault):
             left, right = [op for op in ops[ops.index(tail):] if op.name == 'rns.intt'][:2]
             left.operands[0], right.operands[0] = right.operands[0], left.operands[0]
         elif fault == 'resealed_offset':
-            region['skip'] = [ops.index(entry), ops.index(pack)]
+            region['skip'] = [0, len(body)-1]
         elif fault == 'unauthorized_policy':
             region['policy'] = 'defer-all-projections'
         else:
@@ -356,7 +456,6 @@ def test_resealed_rejections(small, tmp_path, fault):
 
 @pytest.mark.parametrize('fault', ['times_P', 'bad_Q', 'bad_P', 'noncanonical'])
 def test_qp_bytes_and_resealed_handles(small, tmp_path, fault):
-    import math
     import numpy as np
     from hefra.mlir import ir
     from hefra.stage1 import Stage1Error, consume_qp_plaintexts, verify_rns_artifact
@@ -397,9 +496,11 @@ def test_poisoned_producer_not_published(tmp_path, monkeypatch):
     from hefra.stage1 import NumericWarning, Stage1Error
     from hefra.stage1._native_wide_encoding import WideEncoder
     encode = WideEncoder._encode_qp
-    def corrupted(*args):
-        data = encode(*args)
+    def corrupted(*args, **kwargs):
+        data = encode(*args, **kwargs)
         return data[:-1]+bytes([data[-1] ^ 1])
+    # This fault is injected into the Python oracle, not the native batch.
+    monkeypatch.setenv('HEFRA_COMPILER_BACKEND', 'python')
     monkeypatch.setattr(WideEncoder, '_encode_qp', corrupted)
     with pytest.warns(NumericWarning), pytest.raises(Stage1Error, match='QP PT derivation'):
         _compile(tmp_path/'bad')
@@ -407,11 +508,13 @@ def test_poisoned_producer_not_published(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['main', 'template', 'boundary', 'reference', 'witness', 'signature', 'outside',
-                                   'implementation', 'giants', 'self_certify', 'fake_unsat', 'extra', 'research'])
+                                   'evk_ref', 'implementation', 'giants', 'self_certify', 'fake_unsat', 'extra',
+                                   'research', 'preserve_fhe', 'neg_island'])
 def test_invalid_proposal_never_falls_back(tmp_path, fault):
     from benchmarks.ckks_bootstrap.c2s_layer0_double_region import DoubleHoist, _block
     from hefra.mlir import ir
     from hefra.stage1 import PlanningUnsat, Stage1Error
+    forged = []
     class Invalid(DoubleHoist):
         def match(self, main, template):
             start, out = super().match(main, template)
@@ -444,6 +547,21 @@ def test_invalid_proposal_never_falls_back(tmp_path, fault):
                     pt.operands[0] = ir.Operation.create('rns.pt_ref', results=[pt.operands[0].type], attributes={
                         'pt_id': ir.StringAttr.get('forged'), 'sha256': ir.StringAttr.get('f'*64),
                         'byte_len': ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 27648)}).result
+            if fault == 'evk_ref':
+                from hefra.stage1._native_contracts import _basis_attr
+                from hefra.stage1._native_mlir import attr, info
+                inner = next(op for op in body if op.name == 'rns.key_switch_inner')
+                ty = inner.operands[-1].type
+                t = info(ty)
+                attrs = dict(key_name=attr(f"ks0.rot.{t['galois_elt']}"), kind=attr('rot'), dir=attr('s->inv_sigma_s'),
+                             galois_elt=attr(t['galois_elt']), basis=_basis_attr(t['basis']),
+                             active_digits=ir.DenseI32ArrayAttr.get(t['active_digits']))
+                with ir.InsertionPoint(inner):
+                    inner.operands[len(inner.operands)-1] = ir.Operation.create(
+                        'rns.evk_ref', results=[ty], attributes=attrs).result
+            if fault in ('outside', 'evk_ref'):
+                # An ill-typed fake would only exercise ODS, not the L0 ownership check.
+                forged.append(module.operation.verify())
             if fault == 'implementation':
                 body[1].operands[0] = body[0].results[1]
             if fault == 'giants':
@@ -451,10 +569,13 @@ def test_invalid_proposal_never_falls_back(tmp_path, fault):
             if fault == 'self_certify':
                 body[0].attributes['hefra.verified'] = ir.BoolAttr.get(True)
 
-    options = {'extra_passes': ['canonicalize']} if fault == 'extra' else {'allow_research': fault != 'research'}
+    options = {'extra': dict(extra_passes=['canonicalize']), 'research': dict(allow_research=False),
+               'preserve_fhe': dict(preserve_fhe=True), 'neg_island': dict(preserve_fhe=True, prelower_neg=True)}
     with pytest.raises(Stage1Error, match='C2S') as exc:
-        _compile(tmp_path/'invalid', candidates=[Invalid(), DoubleHoist()], **options)
+        _compile(tmp_path/'invalid', candidates=[Invalid(), DoubleHoist()], **options.get(fault, {}))
     assert not isinstance(exc.value, PlanningUnsat) and not (tmp_path/'invalid').exists()
+    if fault in ('outside', 'evk_ref'):
+        assert forged == [True]
 
 
 def test_candidate_decline_signed_shifts_and_cache(tmp_path):
@@ -483,6 +604,9 @@ def test_candidate_decline_signed_shifts_and_cache(tmp_path):
     hit = _compile(tmp_path/'hit', **options)
     assert hit.cache_hit and first.root_digest == hit.root_digest
     assert events == ['declined', 'witness', 'implementation']*2
+    with pytest.warns(NumericWarning):
+        ordinary = _compile(tmp_path/'ordinary', cache_dir=tmp_path/'cache')
+    assert not ordinary.cache_hit and ordinary.manifest['cache_key'] != first.manifest['cache_key']
     # A policy name or an old valid cache object must not endorse new IR.
     class Bad(Signed):
         def implement(self, module):
@@ -492,19 +616,123 @@ def test_candidate_decline_signed_shifts_and_cache(tmp_path):
         _compile(tmp_path/'bad-hit', candidates=[Bad()], cache_dir=tmp_path/'cache')
 
 
-def test_standard_keeps_fixed_topology(tmp_path):
+@pytest.mark.parametrize('fault', ['witness', 'truncated'])
+def test_corrupt_cache_not_republished(tmp_path, fault):
+    from hefra.mlir import ir
+    from hefra.stage1 import NumericWarning, Stage1Error, verify_rns_artifact
+    cache = tmp_path/'cache'
+    with pytest.warns(NumericWarning):
+        a = _compile(tmp_path/'published', cache_dir=cache)
+    root = cache/'stage1'/a.manifest['cache_key']
+    if fault == 'witness':
+        # Witness bytecode identity is cache evidence, not the logical anchor
+        # table. Keep the artifact otherwise valid in isolation (even its key,
+        # plan and KS bindings); the compiler must compare *all* definitions.
+        cached = verify_rns_artifact(root, allow_research=True)
+        with cached.module.context, ir.Location.unknown():
+            cached.manifest['regions']['definitions'][0]['witness_sha256'] = '0'*64
+            _seal(cached)
+        assert verify_rns_artifact(root, allow_research=True).root_digest != a.root_digest
+        error = 'cached artifact key mismatch'
+    else:
+        program = root/'program.rns.mlirbc'
+        program.write_bytes(program.read_bytes()[:-1])
+        error = 'bytecode digest mismatch'
+    with pytest.raises(Stage1Error, match=error):
+        _compile(tmp_path/'poisoned', cache_dir=cache)
+    assert not (tmp_path/'poisoned').exists()
+
+
+@pytest.mark.parametrize('fault', ['projection', 'second_function', 'call'])
+def test_standard_keeps_fixed_topology(tmp_path, fault):
     from test_keyswitch_plan import _model, _catalog, _rebind
     from hefra.mlir import ir
     from hefra.stage1 import Stage1Error, compile_stage1, verify_rns_artifact
     a = compile_stage1(_model(), tmp_path/'standard', context=_catalog()[0])
     assert a.manifest['version'] == a.manifest['keyswitch']['version'] == 1
+    assert 'regions' not in a.manifest and 'hefra.region_binding' not in a.module.operation.attributes
+    assert len(a.module.body.operations) == 1 and not _calls(a)
     assert verify_rns_artifact(a.root).root_digest == a.root_digest
     with a.module.context, ir.Location.unknown():
-        first, second = [op for op in _ops(a) if op.name == 'rns.mod_down'][:2]
-        second.operands[0] = first.operands[0]
+        main = a.module.body.operations[0].operation
+        if fault == 'projection':
+            first, second = [op for op in _ops(a) if op.name == 'rns.mod_down'][:2]
+            second.operands[0] = first.operands[0]
+        elif fault == 'second_function':
+            with ir.InsertionPoint(a.module.body):
+                extra = main.clone()
+                extra.attributes['sym_name'] = ir.StringAttr.get('__hefra_region_rogue')
+                extra.attributes['sym_visibility'] = ir.StringAttr.get('private')
+        else:
+            # A recursive, correctly typed call needs no second symbol.
+            ret = _ops(a)[-1]
+            with ir.InsertionPoint(ret):
+                ir.Operation.create('func.call', operands=list(main.regions[0].blocks[0].arguments),
+                                    results=[v.type for v in ret.operands],
+                                    attributes={'callee': ir.FlatSymbolRefAttr.get(main.attributes['sym_name'].value)})
         _rebind(a, a.manifest)
-    with pytest.raises(Stage1Error, match='KeySwitch projection'):
+        if fault != 'projection':
+            from hefra.mlir import passmanager
+            gate = passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)')
+            with pytest.raises(ir.MLIRError):
+                gate.run(a.module.operation)
+    with pytest.raises(Stage1Error, match='KeySwitch projection' if fault == 'projection' else 'Gate 1B'):
         verify_rns_artifact(a.root)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'uppercase', 'short', 'stale'])
+def test_region_binding_required_in_both_directions(small, tmp_path, fault):
+    from test_keyswitch_plan import _rebind
+    from hefra.mlir import ir, passmanager
+    from hefra.stage1 import Stage1Error, verify_rns_artifact
+    a = _copy(small, tmp_path/fault)
+    with a.module.context, ir.Location.unknown():
+        attrs = a.module.operation.attributes
+        if fault == 'missing':
+            del attrs['hefra.region_binding']
+        else:
+            value = {'uppercase': 'A'*64, 'short': 'a'*63, 'stale': '0'*64}[fault]
+            attrs['hefra.region_binding'] = ir.StringAttr.get(value)
+        _rebind(a, a.manifest)  # intentionally leave *only* the region binding incorrect
+        gate = passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)')
+        if fault == 'stale':
+            gate.run(a.module.operation)  # C++ sees the syntax, not the manifest.
+        else:
+            with pytest.raises(ir.MLIRError):
+                gate.run(a.module.operation)
+    with pytest.raises(Stage1Error, match='Gate 1B'):
+        verify_rns_artifact(a.root, allow_research=True)
+
+
+def test_retired_flat_plan_requires_recompile(small, tmp_path):
+    from hefra.mlir import ir
+    from hefra.stage1 import Stage1Error, verify_rns_artifact
+    a = _copy(small, tmp_path/'retired')
+    m = a.manifest
+    with a.module.context, ir.Location.unknown():
+        # Construct the retired layout only as a rejection fixture. Rebuild
+        # each operation with caller-local operands; never move a foreign SSA.
+        body = _segment(a)
+        call, = _calls(a)
+        values = {body[0].operands[0]: call.operands[0]}
+        with ir.InsertionPoint(call):
+            for op in body:
+                clone = ir.Operation.create(op.name, operands=[values[v] for v in op.operands],
+                                            results=[v.type for v in op.results], attributes=dict(op.attributes.items()))
+                values.update(zip(op.results, clone.results, strict=True))
+        call.result.replace_all_uses_with(values[body[-1].result])
+        call.erase()
+        a.module.body.operations[1].operation.erase()
+        del a.module.operation.attributes['hefra.region_binding']
+        plan, = m['bootstrap']['plans']
+        del plan['region_calls']
+        definition, = m.pop('regions')['definitions']
+        plan['region'] = {k: definition[k] for k in ('input_scale_bits', 'output_scale_bits', 'plaintexts',
+                                                     'reference_sha256', 'witness_sites_sha256')}
+        plan['region'].update(scope=plan['site_id']+'.c2s0', policy='c2s0.double-hybrid-c1-final-pair.v1')
+        _seal(a)
+    with pytest.raises(Stage1Error, match='(?i)recompil'):
+        verify_rns_artifact(a.root, allow_research=True)
 
 
 def test_embed_p_dialect(small):

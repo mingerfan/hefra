@@ -42,7 +42,7 @@ def _lower(monkeypatch, real):
     profile = Profile(bottom_scale=2.**(40 if real else 50))
     # A small diagonal family still exercises the native two-sided template,
     # both cross sites and all EvalMod layers. No large vector literals needed.
-    monkeypatch.setattr(s2c, '_diagonals', lambda stride, inverse: {i*stride: np.array([i+1.]) for i in range(8)})
+    monkeypatch.setattr(s2c, '_diagonals', lambda stride, inverse, slots: {i*stride: np.array([i+1.]) for i in range(8)})
     monkeypatch.setattr(s2c, 'bind_constants', _bind_test_refs)
     original = []
 

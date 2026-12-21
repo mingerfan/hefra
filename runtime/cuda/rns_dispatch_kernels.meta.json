@@ -80,6 +80,28 @@
       "in_place_pairs": [[0, 4], [1, 4], [2, 4]]
     },
     {
+      "entry_name": "hefra_poly_mac4_u32",
+      "binding_count": 11,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_poly_mac8_u32",
+      "binding_count": 19,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_poly_neg_u32",
       "binding_count": 3,
       "constant_count": 1,
@@ -278,6 +300,17 @@
       "in_place_pairs": []
     },
     {
+      "entry_name": "hefra_basis_conv_u32",
+      "binding_count": 7,
+      "constant_count": 3,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_embed_p_u32",
       "binding_count": 4,
       "constant_count": 2,
@@ -344,12 +377,78 @@
       "in_place_pairs": []
     },
     {
+      "entry_name": "hefra_ntt_crt_center_u32",
+      "binding_count": 3,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_ntt_crt_correct_u32",
+      "binding_count": 5,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_ntt_crt_correct_add_u32",
+      "binding_count": 6,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_key_switch_inner_u32",
       "binding_count": 6,
       "constant_count": 4,
       "binding_access": ["RO", "RO", "RO", "RO", "RW", "RW"],
       "binding_format": ["canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le", "canonical_u32_le"],
       "binding_min_align": [4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d2_u32",
+      "binding_count": 7,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d3_u32",
+      "binding_count": 8,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4, 4],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d4_u32",
+      "binding_count": 9,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "canonical_u32_le", "raw_bytes", "raw_bytes", "canonical_u32_le", "canonical_u32_le"],
+      "binding_min_align": [4, 4, 4, 4, 4, 4, 4, 4, 4],
       "fixed_block_dim": [256, 1, 1],
       "max_dynamic_shared_bytes": 0,
       "in_place_pairs": []
@@ -430,6 +529,28 @@
       "fixed_block_dim": [256, 1, 1],
       "max_dynamic_shared_bytes": 0,
       "in_place_pairs": [[0, 4], [1, 4], [2, 4]]
+    },
+    {
+      "entry_name": "hefra_poly_mac4_u64",
+      "binding_count": 11,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_poly_mac8_u64",
+      "binding_count": 19,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
     },
     {
       "entry_name": "hefra_poly_neg_u64",
@@ -630,6 +751,17 @@
       "in_place_pairs": []
     },
     {
+      "entry_name": "hefra_basis_conv_u64",
+      "binding_count": 7,
+      "constant_count": 3,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 4, 8, 8, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_embed_p_u64",
       "binding_count": 4,
       "constant_count": 2,
@@ -696,12 +828,78 @@
       "in_place_pairs": []
     },
     {
+      "entry_name": "hefra_ntt_crt_center_u64",
+      "binding_count": 3,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_ntt_crt_correct_u64",
+      "binding_count": 5,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_ntt_crt_correct_add_u64",
+      "binding_count": 6,
+      "constant_count": 2,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
       "entry_name": "hefra_key_switch_inner_u64",
       "binding_count": 6,
       "constant_count": 4,
       "binding_access": ["RO", "RO", "RO", "RO", "RW", "RW"],
       "binding_format": ["canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le", "canonical_u64_le"],
       "binding_min_align": [8, 8, 4, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d2_u64",
+      "binding_count": 7,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 4, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d3_u64",
+      "binding_count": 8,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 4, 8, 8, 8],
+      "fixed_block_dim": [256, 1, 1],
+      "max_dynamic_shared_bytes": 0,
+      "in_place_pairs": []
+    },
+    {
+      "entry_name": "hefra_key_switch_inner_d4_u64",
+      "binding_count": 9,
+      "constant_count": 4,
+      "binding_access": ["RO", "RO", "RO", "RO", "RO", "RO", "RO", "RW", "RW"],
+      "binding_format": ["canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "canonical_u64_le", "raw_bytes", "raw_bytes", "canonical_u64_le", "canonical_u64_le"],
+      "binding_min_align": [8, 8, 8, 8, 8, 4, 8, 8, 8],
       "fixed_block_dim": [256, 1, 1],
       "max_dynamic_shared_bytes": 0,
       "in_place_pairs": []

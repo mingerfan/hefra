@@ -18,11 +18,10 @@ from benchmarks._single_track_driver import CPU_BUILTINS
 from benchmarks.ckks_bootstrap import q34, wide
 
 
-def run(work, cache):
+def compile_graph(work, *, d3=False):
     from hefra.bench import ckks_bootstrap
     from hefra.dsl import fhe, fhe_func
-    from hefra.stage1 import compile_stage1, scale_bits, scale_from_bits, verify_rns_artifact
-    from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
+    from hefra.stage1 import compile_stage1, scale_bits, verify_rns_artifact
     ckks_bootstrap.register_passes()
     ctx = wide.context('q43p11')
     ty = f'!fhe.ct<ctx=@ctx0, keyset=@ks0, level=3, ncomp=2, scale={q34.SCALE:.17e}:f64>'
@@ -38,23 +37,40 @@ def run(work, cache):
         z = fhe.mod_drop(z, target_level=3)
         return y, z, fhe.bootstrap(z, target_level=21, real_projection=True)
 
+    options = {}
+    if d3:
+        from benchmarks.ckks_bootstrap.c2s_layer0_double_region import TripleDouble
+        options['region_candidates'] = [TripleDouble()]
     a = compile_stage1(graph, work/'twice.s1', context=ctx, allow_research=True,
-                       bootstrap_passes=['bench-ckks-bootstrap-s2c-real'])
+                       bootstrap_passes=['bench-ckks-bootstrap-s2c-real'], **options)
+    digest = a.root_digest
     a = verify_rns_artifact(a.root, allow_research=True)
+    assert a.root_digest == digest and ('regions' in a.manifest) == d3
     with a.module.context:
         assert a.module.operation.verify()
     m = a.manifest
     assert m['numerical_status'] == m['conditional_status'] == 'Unknown' and not m['imports']
     first, second = m['bootstrap']['plans']
     assert first['real_projection'] and second['real_projection'] and first['site_id'] != second['site_id']
-    src, = m['interface']['inputs']
     ports = m['interface']['outputs']
     bits = [p['scale_bits'] for p in ports]
     assert [len(p['basis']) for p in ports] == [24, 6, 24]
     assert bits[0] == bits[2] == first['input_scale_bits'] == scale_bits(q34.SCALE)
     assert bits[1] == second['input_scale_bits'] == scale_bits(q34.SCALE*pt_scale/divisor) != bits[0]
     cross = [v['key_name'] for v in m['evks'] if v['kind'] == 'cross']
-    assert len(m['evks']) == 204 and cross == ['ks0.cross.boot_sparse_h32.p2.w2', 'boot_sparse_h32.cross.ks0']*2
+    assert bits[1] == '426fffffffffffff'
+    assert len(m['evks']) == (166 if d3 else 204) and cross == ['ks0.cross.boot_sparse_h32.p2.w2', 'boot_sparse_h32.cross.ks0']*2
+    return a
+
+
+def run(work, cache):
+    from hefra.stage1 import scale_from_bits
+    from hefra.stage2 import compile_stage2_cpu, run_cpu_bundle
+    a = compile_graph(work)
+    ctx, m = a.context, a.manifest
+    src, = m['interface']['inputs']
+    ports = m['interface']['outputs']
+    bits = [p['scale_bits'] for p in ports]
     fmt = 'canonical_u32_le'
     with closing(CkksClient(ctx, fmt, seed=17)) as client:
         ids, mounts = client.provision_evks(m['evks'], cache/'evk', workers=1)

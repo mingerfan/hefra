@@ -19,6 +19,7 @@ This checks lowering shape and launch coverage, not values or accuracy.
 # Derived from: benchmarks/ckks_bootstrap/sse_trace.py
 # Derived from: benchmarks/ckks_bootstrap/q34_trace.py
 # Derived from: benchmarks/ckks_bootstrap/q43_trace.py
+# Derived from: benchmarks/ckks_bootstrap/q43_6f2_trace.py (EmbedP and component cuts).
 # Adapted for a multi-refresh DAG, residual skips, coefficient slabs and NVPTX.
 import argparse
 from collections import Counter, defaultdict
@@ -50,6 +51,7 @@ INNER = 'key_switch_inner'
 GALOIS, RELIN = 's-to-inv_sigma_s', 's2-to-s'
 SOURCE = (None, 0)
 PHASES = ('boot', 'ps', 'conv', 'head', 'other')
+BOOT_PARTS = ('s2c', 'sse', 'c2s', 'evalmod')  # EvalMod includes the final Q24 recovery.
 
 
 def _require(ok, why):
@@ -192,7 +194,7 @@ def _graph(plan):
                  poly_mul=2, poly_madd=3, poly_add=2, poly_sub=2, poly_neg=1, drop_limbs=1,
                  intt_rows=1, intt_cols=1, ntt_cols=1, ntt_rows=1, automorphism_ntt=1,
                  key_switch_inner=2, garner=1, mod_up=1, mod_down=2, mod_down_add=3,
-                 rescale_basis=2, rescale_last=2)
+                 rescale_basis=2, rescale_last=2, embed_p=1)
 
     def write(b, v):
         r, off, n = b
@@ -251,6 +253,9 @@ def _graph(plan):
                      (op != 'rescale_last' or d == 1) and (op != 'rescale_basis' or d == 2), f'bad CRT at {i}')
             if op == 'mod_up' and (q, d) == (43, 2):
                 _require(plan.sites[g].ports[0][2] == 2*row, f'expected a whole Q2 component raise at {i}')
+        elif op == 'embed_p':
+            _require(q in (52, 53, 54) and s.constants == (11,) and reads[0][2] == (q-11)*row,
+                     f'bad EmbedP at {i}')
         elif op == 'drop_limbs':
             _require(reads[0][2] > q*row, f'not a drop at {i}')
         elif op != 'garner':
@@ -321,9 +326,11 @@ def _check_stage(plan, phase, n, ids):
              f'wrong {phase} {n} reductions: singles={drops}, basis={basis}, projections={projections}, raises={raises}')
 
 
-def classify(plan, *, numbered=False):
+def classify(plan, *, numbered=False, detail=False):
     sites = plan.sites
     parents, users, depth, output = _graph(plan)
+    d3 = any(s.op == 'embed_p' for s in sites.values())
+    parts = {}
 
     def peel(v, q, *ops):
         for op in ops:
@@ -377,6 +384,45 @@ def classify(plan, *, numbered=False):
         c0, = (v for v in parents[add] if v != term)
         return cut(q, (c0, c1)) | bypass
 
+    def split_boot(ids):
+        # Traverse the encrypted ancestors of each *actual* component cut.
+        # A rescale's surviving NTT and pack belong to its producer. The
+        # input operands of L0 EmbedP pin the two post-cross Q43 components.
+        def selected(op, q):
+            found = [i for i in ids if (sites[i].op, sites[i].q) == (op, q)]
+            _require(len(found) == 2, f'expected two {op} at width {q}')
+            return found
+
+        def reduced(q):
+            pair = []
+            for i in selected('rescale_basis', q):
+                v = i, 0
+                if any(sites[k].op == 'ntt_cols' for k in users[v]):
+                    v = child(child(v, 'ntt_cols'), 'ntt_rows')
+                pair.append(v)
+            return cut(q, pair)
+
+        def mark(name, roots):
+            todo = [i for i, _ in roots]
+            while todo:
+                i = todo.pop()
+                if i not in ids or i in parts:
+                    continue
+                parts[i] = name
+                todo.extend(k for k, _ in parents[i])
+
+        mark('s2c', reduced(2))
+        mark('sse', cut(43, [component(parents[i][0]) for i in selected('embed_p', 54)]))
+        mark('c2s', reduced(39))
+        for i in ids:
+            parts.setdefault(i, 'evalmod')
+        switches = Counter(parts[i] for i in ids if sites[i].op == INNER and sites[i].constants[1] == 0)
+        _require(switches == dict(s2c=38, sse=2, c2s=38, evalmod=24), f'wrong boot partitions: {switches}')
+        _require(all(parts[i] == 'sse' for i in ids if sites[i].op == INNER and
+                     plan.slots[sites[i].ports[1][0]]['evk_direction'] == 'cross'), 'misattributed cross switch')
+        _require(Counter(sites[i].q for i in ids if sites[i].op == 'embed_p' and parts[i] == 'c2s') ==
+                 {54: 2, 53: 2, 52: 2}, 'missing C2S EmbedP')
+
     entries, first = defaultdict(list), {}
     for i, s in sites.items():
         if s.op == 'rescale_last' and s.q == 23:
@@ -419,6 +465,8 @@ def classify(plan, *, numbered=False):
         _require((touched == {SOURCE} or len(touched) >= 2 or any(sites[i].op == 'ct_pack' for i, _ in touched))
                  and used_skip == bool(skip), f'incomplete {phase} {n} input cut')
         _check_stage(plan, phase, n, ids)
+        if d3 and phase == 'boot':
+            split_boot(ids)
 
     claim('conv', 0, q24[1], {SOURCE})
     for n in range(1, 20):
@@ -435,8 +483,17 @@ def classify(plan, *, numbered=False):
             _require(used and sites[i].op in ('pt_unpack', 'coeff_to_ntt', 'ntt_cols', 'ntt_rows'),
                      f'unsupported constant-only dispatch at {i}')
             labels[i] = (used.pop() if len(used) == 1 else 'other'), None
+            if d3 and labels[i][0] == 'boot':
+                consumers = {parts[j] for j in users[i, 0]}
+                _require(len(consumers) == 1, 'ambiguous bootstrap constant')
+                parts[i] = consumers.pop()
     _require(labels.keys() == sites.keys(), 'unassigned dispatches')
-    return labels if numbered else {i: phase for i, (phase, _) in labels.items()}
+    phases = {i: phase for i, (phase, _) in labels.items()}
+    if d3:
+        _require(parts.keys() == {i for i in sites if phases[i] == 'boot'} and
+                 sum(s.op == 'embed_p' for s in sites.values()) == 108, 'incomplete D3 coverage')
+    result = labels if numbered else phases
+    return (result, parts) if detail else result
 
 
 def _join(data, plan):
@@ -486,7 +543,7 @@ def _join(data, plan):
 
 
 def report(trace, plan):
-    labels = classify(plan)  # release the DAG before decoding a large Perfetto file
+    labels, parts = classify(plan, detail=True)  # release the DAG before decoding a large Perfetto file
     data = read_trace(trace)
     invoke, kernels, copies = _join(data, plan)
 
@@ -506,7 +563,15 @@ def report(trace, plan):
         phases[phase] = dict(kernels=len(group), kernel_ns=ns, kernel_sum_ns=sum(e['d'] for e in group),
                              kernel_pct=100*ns/total)
     overlap = merge(span for a, b in combinations(ranges.values(), 2) for span in intersection(a, b))
+    detail = {}
+    if parts:
+        for name in BOOT_PARTS:
+            group = [kernels[i] for i, part in parts.items() if part == name]
+            ns = duration(intervals(group))
+            detail[name] = dict(kernels=len(group), kernel_ns=ns, kernel_sum_ns=sum(e['d'] for e in group),
+                                kernel_pct=100*ns/total, boot_pct=100*ns/phases['boot']['kernel_ns'])
     return dict(trace=data['file'], bundle_sha256=plan.digest, scheme='resnet20_native_q43p11',
+                **(dict(boot_parts=detail, embed_p=108) if parts else {}),
                 context_id=CONTEXT, word_bits=plan.width*8, session=invoke['args'], invocation_ns=invoke['d'],
                 counts=dict(boot=18, ps=19, convolutions_including_stem_and_projections=21,
                             convolution_maps=25, head_maps=2), phases=phases, kernel_ns=total,

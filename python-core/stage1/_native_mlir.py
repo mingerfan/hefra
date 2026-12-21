@@ -1,6 +1,15 @@
 """Construction and inspection of registered MLIR port types and attributes."""
 from ..dsl.native import _attr as attr, _encoded
-from ..mlir import inspect_type as info, inspect_attr, ir
+from ..mlir import inspect_attr_readonly, inspect_type_readonly, ir
+
+
+def info(ty):
+    fields = inspect_type_readonly(ty)
+    # _native_planned._planned_port pops scale and updates FHE records. These
+    # are flat; the RNS consumers only read their basis/active_digits lists.
+    if fields is not None and fields['kind'] in ('fhe.ct', 'fhe.pt'):
+        return fields.copy()
+    return fields
 
 
 def ct_type(ctx='ctx0', keyset='ks0', ncomp=2, level=None, scale=None):
@@ -24,7 +33,9 @@ def unpack(a):
         return a.value
     if isinstance(a, (ir.DenseI64ArrayAttr, ir.DenseI32ArrayAttr, ir.DenseIntElementsAttr, ir.DenseFPElementsAttr)):
         return list(a)
-    fields = inspect_attr(a)
+    # Only borrow typed records; the mutable builtin containers above (e.g.
+    # hefra.recipes, extended by compile_stage1) are always freshly unpacked.
+    fields = inspect_attr_readonly(a)
     if fields is not None:
         return fields
     raise TypeError(f'unexpected Stage 1 attribute: {a}')

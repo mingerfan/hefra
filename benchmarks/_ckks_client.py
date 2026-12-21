@@ -7,7 +7,8 @@ sys.modules before exec_module so process-pool workers can unpickle its name.
 from array import array
 import cmath
 from collections.abc import Mapping
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes as ct
 from functools import lru_cache
 from hashlib import sha256, shake_256
@@ -18,8 +19,9 @@ from operator import index, mul
 import os
 from pathlib import Path
 import re
+import stat
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import NamedTuple, Optional
 from weakref import finalize
 
@@ -233,6 +235,148 @@ def _digest(value):
 
 def _active_ids(partition, work):
     return tuple(i for i, row in enumerate(partition) if any(q in work for q in row))
+
+
+@contextmanager
+def _evk_destination(out_dir):
+    """All-or-nothing publication, never merge untrusted files into an existing cache."""
+    dest = Path(out_dir)
+    if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+        raise ValueError('EVK destination must be absent or an empty directory')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent, prefix='.evk-') as tmp:
+        root = Path(tmp) / 'publish'
+        root.mkdir(mode=0o700)
+        yield root
+        root.rename(dest)
+
+
+def _evk_input(path, size=None):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('expected a regular EVK file')
+    f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or (size is not None and st.st_size != size):
+        f.close()
+        raise ValueError('EVK file length or type mismatch')
+    return f
+
+
+def _evk_copy(src, out, size, expected, shard):
+    key = sha256()
+    while size:
+        chunk = src.read(min(size, 1 << 20))
+        if not chunk:
+            raise ValueError('truncated EVK payload')
+        key.update(chunk)
+        shard.update(chunk)
+        out.write(chunk)
+        size -= len(chunk)
+    if key.hexdigest() != expected:
+        raise ValueError('EVK key digest mismatch')
+
+
+def _evk_index(shards):
+    return json.dumps(dict(version=1, shards=shards), sort_keys=True, separators=(',', ':')).encode('ascii')
+
+
+def pack_evk_mounts(mounts, out_dir, *, shard_bytes=256 << 20):
+    """Pack only explicitly approved ('evk', SHA-256) mounts, never the client cache.
+
+    Returns the distribution directory. No logical bindings, seeds, generation
+    index, source paths or secrets travel with the keys. Shards do not split keys.
+    """
+    if not isinstance(mounts, Mapping) or type(shard_bytes) is not int or shard_bytes <= 0:
+        raise ValueError('expected EVK mounts and a positive shard size')
+    sources = {}
+    for identity, path in mounts.items():
+        if (type(identity) is not tuple or len(identity) != 2 or identity[0] != 'evk'
+                or not _digest(identity[1])):
+            raise ValueError('expected only (evk, SHA-256) mounts')
+        sources[identity[1]] = Path(path)
+    shards = []
+    for digest, path in sorted(sources.items()):
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or not st.st_size:
+            raise ValueError('expected a nonempty regular EVK file')
+        if not shards or shards[-1]['byte_len'] + st.st_size > shard_bytes:
+            shards.append(dict(name=f'shard-{len(shards):03d}.pack', byte_len=0, keys=[]))
+        shards[-1]['keys'].append(dict(sha256=digest, size=st.st_size))
+        shards[-1]['byte_len'] += st.st_size
+
+    def write(record):
+        shard = sha256()
+        with (root / record['name']).open('xb') as out:
+            for key in record['keys']:
+                h, n = key['sha256'], key['size']
+                with _evk_input(sources[h], n) as src:
+                    _evk_copy(src, out, n, h, shard)
+                    if src.read(1):
+                        raise ValueError('EVK length changed during packing')
+            os.fchmod(out.fileno(), 0o444)
+        return dict(record, sha256=shard.hexdigest())
+
+    with _evk_destination(out_dir) as root, ThreadPoolExecutor(max_workers=4) as pool:
+        with (root / 'evk.pack').open('xb') as out:
+            out.write(_evk_index(list(pool.map(write, shards))))
+            os.fchmod(out.fileno(), 0o444)
+    return Path(out_dir)
+
+
+def unpack_evk_mounts(pack_dir, out_dir):
+    """Verify and extract read-only EVKs. A digest is NOT publisher authorization.
+
+    Only use the returned content-ID mapping with an independently trusted plan
+    or pinned keyset. Never populate the generation cache's name/spec index.
+    """
+    source = Path(pack_dir)
+    if not stat.S_ISDIR(source.lstat().st_mode):
+        raise ValueError('expected a regular EVK pack directory')
+    with _evk_input(source / 'evk.pack') as f:
+        raw = f.read()
+    index = json.loads(raw)
+    if (type(index) is not dict or type(index.get('shards')) is not list
+            or raw != _evk_index(index['shards'])):
+        raise ValueError('invalid EVK pack index')
+    shards = index['shards']
+    paths, mounts = {'evk.pack'}, {}
+    for i, record in enumerate(shards):
+        if (type(record) is not dict or record.keys() != {'name', 'byte_len', 'sha256', 'keys'}
+                or record['name'] != f'shard-{i:03d}.pack' or not _digest(record['sha256'])
+                or type(record['byte_len']) is not int or type(record['keys']) is not list or not record['keys']):
+            raise ValueError('invalid EVK shard record')
+        paths.add(record['name'])
+        size = 0
+        for item in record['keys']:
+            if (type(item) is not dict or item.keys() != {'sha256', 'size'} or not _digest(item['sha256'])
+                    or type(item['size']) is not int or item['size'] <= 0 or ('evk', item['sha256']) in mounts):
+                raise ValueError('invalid or duplicate EVK key record')
+            size += item['size']
+            mounts['evk', item['sha256']] = str(Path(out_dir) / (item['sha256'] + '.bin'))
+        if size != record['byte_len']:
+            raise ValueError('invalid EVK shard length')
+    if set(os.listdir(source)) != paths:
+        raise ValueError('unexpected or missing EVK pack files')
+
+    def extract(record):
+        shard = sha256()
+        with _evk_input(source / record['name'], record['byte_len']) as src:
+            for item in record['keys']:
+                h = item['sha256']
+                with (root / (h + '.bin')).open('xb') as out:
+                    _evk_copy(src, out, item['size'], h, shard)
+                    os.fchmod(out.fileno(), 0o444)
+            if src.read(1) or shard.hexdigest() != record['sha256']:
+                raise ValueError('EVK shard length or digest mismatch')
+
+    with _evk_destination(out_dir) as root, ThreadPoolExecutor(max_workers=4) as pool:
+        for _ in pool.map(extract, shards):
+            pass
+    return mounts
+
+
+pack_evks = pack_evk_mounts
+unpack_evks = unpack_evk_mounts
 
 
 class CkksClient:

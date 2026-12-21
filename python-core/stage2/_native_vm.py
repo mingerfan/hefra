@@ -12,7 +12,21 @@ from ..mlir import inspect_type
 
 
 def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
+    from . import _cpp_physical
+
+    def oracle():
+        return _python_resolve(hal, ctx, parameters, reusable_slots, externals)
+
+    if reusable_slots and not externals:
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            return _cpp_physical.resolve(hal, ctx, parameters, mode, oracle)
+    return oracle()
+
+
+def _python_resolve(hal, ctx, parameters, reusable_slots, externals):
     host = _host(hal)
+    symbols = ir.SymbolTable(hal.operation)
     roots, spans, pending = {}, {}, {}
     sites, order, kernels, loads = [], [], {}, []
     has_views = any(isinstance(v, LinkedHostEntry) and not v.buffers for v in (externals or {}).values())
@@ -89,16 +103,21 @@ def _resolve(hal, ctx, parameters, *, reusable_slots=False, externals=None):
                     require(impl is not None and launch == (impl.geometry.grid, impl.geometry.block, impl.geometry.shared_bytes),
                             'unresolved external HAL dispatch')
                 else:
-                    impl = kernel(hal, ref, ctx, launch)
+                    impl = kernel(hal, ref, ctx, launch, symbols=symbols)
                 kernels[ordinal] = ((ref, launch), impl)
             require((ref, launch) == kernels[ordinal][0] and args[0] not in pending, 'invalid HAL executable contract')
+            if not isinstance(ref, ir.FlatSymbolRefAttr):
+                entry = kernels[ordinal][1]
+                if not isinstance(entry[0], tuple) and 'hefra.ntt_crt' in entry[0].attributes:
+                    from ._native_kernels import check_ntt_crt_dispatch
+                    check_ntt_crt_dispatch(entry, ctx, a['hefra.access'])
             bindings = []
             for val, fmt, rw in zip(args[9:], a['hefra.formats'], a['hefra.access'], strict=True):
                 r, off, n = spans[val]
                 require(r < 2 or r in loaded and not rw and off+n <= parameters[loaded[r]]['byte_length'],
                         'dispatch uses unloaded, undersized or writable parameter')
                 if rw:
-                    require(all(rr != r or e+l <= off or off+n <= e for rr, _, e, l in bindings),
+                    require(all(rr != r or e+size <= off or off+n <= e for rr, _, e, size in bindings),
                             'overlapping writable binding in HAL command')
                 bindings.append((r, fmt, off, n))
             site = (ordinal, f'k{ordinal}', *launch, bindings)

@@ -218,7 +218,20 @@ def finish_templates(module, context, custom_calls, *, keyswitches, bootstrap_pr
             attrs['hefra.recipes'] = attr(prior + expanded)
             if type(bootstrap_profile) is BootstrapBindings:
                 attrs[PLAN_BINDING] = attr(digest([p.manifest() for p in bootstrap_profile.plans]))
-        function_layout(module)  # No temporary symbols or calls in public bytecode.
+        regions = bootstrap_profile.region_manifest() if type(bootstrap_profile) is BootstrapBindings else None
+        if regions:
+            from ._native_c2s import REGION_BINDING
+            from ._native_artifact import _rns_layout
+            bound = set()
+            for plan in bootstrap_profile.plans:
+                for region in plan.regions:
+                    if region.symbol not in bound:
+                        region.persist(module, context, keyswitches, plan.literals, staged)
+                        bound.add(region.symbol)
+            attrs[REGION_BINDING] = attr(digest(regions))
+            _rns_layout(module, regions)
+        else:
+            function_layout(module)  # No temporary symbols or calls in public bytecode.
         try:
             passmanager.PassManager.parse('builtin.module(hefra-verify-rns-artifact)').run(module.operation)
         except Exception as exc:

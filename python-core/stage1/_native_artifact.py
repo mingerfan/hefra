@@ -6,9 +6,9 @@ which cannot be recovered from RNS SSA. These are content identities, not a
 signature from a trusted compiler. Payloads belong to an immutable content
 store; mutable source files and their filesystem StatIndex stay on the producer.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from io import BytesIO
 import json
 import math
 import os
@@ -17,20 +17,21 @@ import re
 import stat
 import tempfile
 
-from ..cache import ContentStore, canonical_json, stage1_root_digest
+from ..cache import ContentStore, PackWriter, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
 from ._native_bootstrap_strategy import BootstrapProposal, C2S_BASE, check_strategy
-from ._native_c2s import control, verify_qp_store
-from ._native_c2s_verify import recover as recover_c2s
-from ._native_s2c_first import SMALL_RECIPE
+from ._cpp_stage1 import qp_handles, verify_qp_store
+from ._native_c2s import REGION_BINDING, checked_layers, layers
+from ._native_c2s_verify import CheckedDefinitions, verify_chain
+from ._native_s2c_first import SIGNED_RECIPE, SMALL_RECIPE
 from ._native_contracts import CustomContract, CustomRegistry, DEFAULT_CUSTOM_CALLS, logical_data, logical_id
 from ._native_data import (CryptoContext, Profile, Stage1Error, _fields, _host_manifest,
-                           _nonnegative, _real_sequence, require, scale_bits)
+                           _nonnegative, _real_sequence, require, scale_bits, scale_from_bits)
 from ._native_keyswitch_plan import KS_BINDING
 from ._native_keyswitch_scheme import KeySwitchScheme, variant
-from ._native_keyswitch_verify import verify_keyswitches
+from ._native_keyswitch_verify import inner_sources, verify_keyswitches, verify_switch_events
 from ._native_mlir import attr, info, unpack
 
 
@@ -122,11 +123,18 @@ def _check_metadata(m, *, version=1):
     fields = ('version', 'cache_key', 'context_id', 'crypto_context', 'profile', 'interface',
               'recipes', 'custom_contracts', 'host_pipeline', 'research', 'imports', 'evks',
               'raw_blobs', 'pt_blobs', 'numerical_status', 'diagnostic', 'conditional_status', 'stat_index_sha256')
-    optional = ('bootstrap', 'keyswitch', 'evk_storage') if version == 1 else ()
+    optional = ('bootstrap', 'keyswitch', 'evk_storage', 'regions') if version == 1 else ()
     if version == 2:
         fields += ('rns_islands',)
     require(_fields(m, fields, optional) and _same(m['version'], version), 'invalid Stage 1 manifest schema')
     require('evk_storage' not in m or m['evk_storage'] == 'compact', 'invalid EVK storage marker')
+    for plan in m.get('bootstrap', {}).get('plans', ()):
+        require('region' not in plan, 'retired flat plan.region artifact; recompile with explicit C2S Regions')
+        require(('region_calls' in plan) == ('regions' in m), 'missing C2S Region inventory or calls')
+    if 'regions' in m:
+        require(type(m['regions']) is dict and m.get('bootstrap', {}).get('plans') and
+                m.get('keyswitch', {}).get('version') == 2 and m.get('evk_storage') == 'compact' and
+                not m['custom_contracts'], 'invalid C2S Region handoff')
     require(m['cache_key'] is None or _digest(m['cache_key']), 'invalid Stage 1 cache key')
     ctx = CryptoContext.from_dict(m['crypto_context'])
     ctx.security_check()
@@ -142,7 +150,7 @@ def _check_metadata(m, *, version=1):
     status, diag, conditional = m['numerical_status'], m['diagnostic'], m['conditional_status']
     if any(r['recipe_id'] in BOOTSTRAP_RECIPES for r in m['recipes']):
         bootstrap_ids = {r['recipe_id'] for r in m['recipes']} & BOOTSTRAP_RECIPES
-        wide = bool(bootstrap_ids & S2C_RECIPES) and SMALL_RECIPE not in bootstrap_ids
+        wide = bool(bootstrap_ids & S2C_RECIPES) and bootstrap_ids.isdisjoint((SMALL_RECIPE, SIGNED_RECIPE))
         if bootstrap_ids & S2C_RECIPES:
             require('bootstrap' in m and len(bootstrap_ids) == 1, 'missing S2C-first plan')
         require(ctx.security_profile == ('128-bit-ternary' if wide else 'test-only-ternary') and
@@ -197,7 +205,7 @@ def _port(ty, ctx, *, region=False):
                  and (kind == 'rot' and g % 4 == 1 or kind == 'conj' and g == 2*ctx.N-1)),
                 'invalid EVK kind, direction or Galois element')
     elif d['kind'] in ('rns.ct', 'rns.pt'):
-        qp = region and d['kind'] == 'rns.pt' and b == ctx.basis_at_level[-1]+ctx.ordered_P
+        qp = region and d['kind'] == 'rns.pt' and any(b == q+ctx.ordered_P for q in ctx.basis_at_level[-3:])
         require(d['domain'] == 'ntt' and (b in ctx.basis_at_level or qp), 'invalid aggregate domain or working level')
         d['scale_bits'] = scale_bits(d.pop('scale'))
     return d
@@ -256,11 +264,55 @@ def _function(module):
     return ops[0].operation
 
 
+def _rns_layout(module, regions):
+    """Only the v1 RNS path may retain checked CT-to-CT definitions."""
+    binding = module.operation.attributes.get(REGION_BINDING)
+    if regions is None:
+        require(binding is None, 'unexpected C2S Region binding')
+        return _function(module), []
+    require(binding == attr(_sha(canonical_json(regions))), 'C2S Region binding mismatch')
+    main, *private = [v.operation for v in module.body.operations]
+    records = regions['definitions']
+    require(private and len(private) == len(records) and all(fn.name == 'func.func' and
+            len(fn.regions[0].blocks) == 1 for fn in [main, *private]), 'C2S Region function layout')
+    for fn, rec in zip(private, records, strict=True):
+        a = fn.attributes
+        require(set(a) == {'sym_name', 'sym_visibility', 'function_type', 'hefra.region_policy', 'hefra.region_id'} and
+                a['sym_name'] == attr(rec['definition_id']) and a['sym_visibility'] == attr('private') and
+                a['hefra.region_policy'] == attr(rec['policy']) and a['hefra.region_id'] == attr(rec['region_id']),
+                'C2S private definition binding mismatch')
+    return main, private
+
+
+def _hash_function(digest, op, quoted):
+    # Keep the original generic printer. Escape by Unicode character chunks:
+    # canonical_json uses compact UTF-8 and escapes each character independently.
+    # Strip only the encoder's surrounding quotes, never an escape in the text.
+    text = op.get_asm(print_generic_op_form=True, enable_debug_info=False)
+    if quoted:
+        digest.update(b'"')
+    for start in range(0, len(text), 1 << 20):
+        part = text[start:start + (1 << 20)]
+        digest.update(memoryview(canonical_json(part))[1:-1] if quoted else part.encode())
+    if quoted:
+        digest.update(b'"')
+
+
 def _bootstrap_record(fn, plans):
-    # Fingerprint the final SSA (including operand edges and PT references),
-    # not the module: its handoff digest in turn binds this record.
-    asm = fn.get_asm(print_generic_op_form=True, enable_debug_info=False)
-    return dict(plans=plans, expansion_sha256=_sha(asm.encode()))
+    # Hash one function at a time, without materializing all the assembly,
+    # escaped JSON and encoded bytes together. Single-function v1 is raw UTF-8.
+    functions = fn.parent.regions[0].blocks[0].operations
+    array = len(functions) != 1
+    digest = sha256()
+    if array:
+        digest.update(b'[')
+    for i, view in enumerate(functions):
+        if i:
+            digest.update(b',')
+        _hash_function(digest, view.operation, array)
+    if array:
+        digest.update(b']')
+    return dict(plans=plans, expansion_sha256=digest.hexdigest())
 
 
 def _component_sources(parts, readers):
@@ -346,15 +398,13 @@ def _s2c_boundary(ops, ports, end, first, low, prefix, ctx, prefix_gain):
     return source, segment, refs
 
 
-def _closed_half(segment, src, refs, ctx, checked=None):
+def _closed_half(segment, src, refs, ctx):
     live = {src, *refs}
     region = set(segment)
     for op in segment:
-        local = checked is not None and op in checked.operations
-        require(op.name not in ('rns.opaque_call', 'rns.raw_ref', 'rns.encode_ckks') and
-                (op.name != 'rns.pt_ref' or local) and all(x in live for x in op.operands),
-                'S2C-first bypassed lift boundary')
-        if op.name == 'rns.pt_unpack' and not local:
+        require(op.name not in ('rns.opaque_call', 'rns.raw_ref', 'rns.encode_ckks', 'rns.pt_ref') and
+                all(x in live for x in op.operands), 'S2C-first bypassed lift boundary')
+        if op.name == 'rns.pt_unpack':
             pt = op.operands[0]
             require(pt in refs, 'unexpected S2C-first plaintext')
             attrs = pt.owner.attributes
@@ -370,8 +420,7 @@ def _closed_half(segment, src, refs, ctx, checked=None):
 
 def _verify_real_projection(suffix, ports, ctx, profile, keys, pairs, recovery):
     """Recover the real split and terminal sine from pre-CSE component SSA."""
-    from collections import Counter
-    from ._native_s2c_first import REAL_DROPS, _constant
+    from ._native_s2c_first import _constant
     packs = [op for op in suffix if op.name == 'rns.ct_pack']
     conjugates = [op for op in packs if len(op.operands) == 2 and all(
         v.owner.operation.name == 'rns.automorphism' and
@@ -416,21 +465,7 @@ def _verify_real_projection(suffix, ports, ctx, profile, keys, pairs, recovery):
                     op.name == 'rns.ct_pack' and all(v in upstream for v in op.operands),
                     'bypassed real S2C-first projection')
     require(sine.result in live, 'disconnected real S2C-first projection')
-    # The degree-22 balanced tree prunes four zero high products. Both
-    # trees use five polynomial stages and three double angles, not two channels.
-    expected = {36: 1, 33: 7, 31: 4, 30: 2, 28: 1, 27: 1, 25: 1, 24: 1}
-    if profile.degree == 30:
-        expected.update({33: 9, 31: 5, 30: 3})
-    require(Counter(l for k, _, l in keys if k == 'relin') == expected and
-            [l for k, _, l in keys if k == 'conj'] == [36, 22], 'invalid real EvalMod ladder')
-    level, delta = 36, info(split.result.type)['scale']
-    for count in REAL_DROPS:
-        delta *= delta
-        for _ in range(count):
-            delta /= ctx.divisor(level)
-            level -= 1
-    require(level == 22 and info(sine.result.type)['scale'] == delta, 'invalid real EvalMod scale')
-    scale = ctx.divisor(level)*profile.output_scale/delta
+    scale = _real_recovery(ctx, profile, keys, info(split.result.type)['scale'], info(sine.result.type)['scale'])
     basis = ctx.basis_at_level[22]
     product = pairs[recovery].owner.operation
     require(product.name == 'rns.ct_pack', 'missing real recovery product')
@@ -447,16 +482,92 @@ def _verify_real_projection(suffix, ports, ctx, profile, keys, pairs, recovery):
         require(pt == unit, 'mismatched real recovery plaintext')
 
 
-def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
-    lifts = [i for i, op in enumerate(ops) if op.name == 'rns.mod_raise']
+def _real_recovery(ctx, profile, keys, split, sine):
+    from collections import Counter
+    from ._native_s2c_first import REAL_DROPS
+    # The degree-22 balanced tree prunes four zero high products. Both
+    # trees use five polynomial stages and three double angles, not two channels.
+    expected = {36: 1, 33: 7, 31: 4, 30: 2, 28: 1, 27: 1, 25: 1, 24: 1}
+    if profile.degree == 30:
+        expected.update({33: 9, 31: 5, 30: 3})
+    require(Counter(l for k, _, l in keys if k == 'relin') == expected and
+            [l for k, _, l in keys if k == 'conj'] == [36, 22], 'invalid real EvalMod ladder')
+    level, delta = 36, split
+    for count in REAL_DROPS:
+        delta *= delta
+        for _ in range(count):
+            delta /= ctx.divisor(level)
+            level -= 1
+    require(level == 22 and sine == delta, 'invalid real EvalMod scale')
+    return ctx.divisor(level)*profile.output_scale/delta
+
+
+def _observed_site(ctx, contract, plan, definitions, expected, recipe, obs, ports):
+    """Policy/number replay over SSA facts recovered by BootstrapReplay.cpp."""
+    src = ports[obs['source']]
+    t = dict(src, scale=scale_from_bits(src['scale_bits']))
+    profile = contract.profile
+    if contract.pre_transform:
+        require(type(plan['pre_steps']) is int and plan['pre_steps'] == obs['pre_steps'],
+                'invalid S2C-first prefix schedule')
+        scale = t['scale']
+        targets = (2.**49, 2.**60, math.prod(ctx.basis_at_level[0])/profile.recovery)
+        for level, target, actual in zip((3, 2, 1), targets, obs['prefix'], strict=True):
+            divisor = ctx.divisor(level)
+            scale = scale * (divisor * target / scale) / divisor
+            require(actual == scale_bits(scale), 'S2C-first phase scale mismatch')
+        require(_same(expected, recipe), 'S2C-first coefficient fingerprint mismatch')
+    profile.check(ctx, t, plan['target_level'], contract.lift)
+    require(t['keyset'] == plan['keyset'] and t['scale_bits'] == plan['input_scale_bits'],
+            'bootstrap plan input mismatch')
+    specs = layers(ctx, len(definitions), t['scale']) if definitions else ()
+    keys = []
+    for key in obs['keys']:
+        if type(key) is int:
+            require(-len(specs) <= key < 0, 'unplanned C2S call')
+            spec = specs[-key-1]
+            keys.extend(('rot', g, spec.level) for _, g in spec.anchors)
+        else:
+            keys.append(key)
+    if contract.pre_transform:
+        require(obs['output'] == scale_bits(profile.output_scale), 'S2C-first output scale mismatch')
+        if contract.real_projection:
+            from ._native_s2c_first import _constant
+            split, sine, unit, digest = obs['real']
+            scale = _real_recovery(ctx, profile, keys, scale_from_bits(split), scale_from_bits(sine))
+            require(unit == scale_bits(scale) and digest == _sha(_constant(ctx.basis_at_level[22], ctx.N, scale, -1j)),
+                    'invalid real recovery monomial')
+    schedule = obs['schedule']
+    require(schedule and schedule[-1][0] == plan['target_level'] and schedule[-1][2] == 2 and
+            _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
+            'bootstrap RNS schedule or key requirements mismatch')
+
+
+def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research, *, evidence=None):
+    lifts = ([i for i, op in enumerate(ops) if op.name == 'rns.mod_raise'] if evidence is None
+             else range(evidence['raises']))
     if lifts:
         require(manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown',
                 'uncertified centered lift cannot certify accuracy')
-    from ._native_sse import verify_lifts
-    regions = verify_lifts(ops, ports, ctx, manifest, allow_research)
-    scopes, checked = {}, None
+    from ._native_sse import SparseLift, verify_lifts
+    if evidence is None:
+        regions = verify_lifts(ops, ports, ctx, manifest, allow_research)
+    else:
+        # Native replay independently found and closed both cross switches,
+        # the lift and the exit, including the standalone primitive boundary.
+        regions = {}
+        if evidence['sse']:
+            require(allow_research is True and manifest.get('keyswitch', {}).get('version') == 2 and
+                    manifest.get('evk_storage') == 'compact' and not manifest['imports'] and
+                    manifest['numerical_status'] == manifest['conditional_status'] == 'Unknown', 'invalid SSE handoff')
+            for weight in evidence['sse']:
+                SparseLift(weight).check(ctx)
+            if 'bootstrap' not in manifest:
+                require(len(manifest['interface']['inputs']) == 1, 'invalid standalone SSE boundary')
+    scopes, called = {}, []
     if 'bootstrap' not in manifest:  # B4.1 lifts and pre-strategy v1 artifacts
-        return scopes, checked
+        return scopes
+    definitions = manifest.get('regions', {}).get('definitions', ())
     record = manifest['bootstrap']
     plans = record['plans']
     recipes = [r for r in manifest['recipes'] if r['recipe_id'] in BOOTSTRAP_RECIPES]
@@ -467,7 +578,7 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
     for i, (plan, recipe) in enumerate(zip(plans, recipes, strict=True)):
         require(_fields(plan, ('site_id', 'proposal', 'context_id', 'keyset', 'target_level', 'input_scale_bits',
                                'schedule', 'key_requirements', 'strategy_sha256', 'constants_sha256',
-                               'decomposition_sha256'), ('pre_steps', 'real_projection', 'region')) and
+                               'decomposition_sha256'), ('pre_steps', 'real_projection', 'region_calls')) and
                 plan['context_id'] == ctx.context_id and
                 _digest(plan['constants_sha256']) and _digest(plan['decomposition_sha256']) and
                 logical_id(plan['site_id']) and plan['site_id'] not in seen and
@@ -476,13 +587,15 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         p = BootstrapProposal(**plan['proposal'])
         check_strategy(p.strategy, allow_research)
         contract = p.contract(ctx)
-        if 'region' in plan:
-            require(allow_research is True and len(plans) == 1 and not manifest['custom_contracts'] and
-                    contract.real_projection and contract.profile.k == 17 and plan['keyset'] == 'ks0' and
-                    plan['input_scale_bits'] == scale_bits(2.**40) and
-                    _same(plan['region'], control(ctx, plan['site_id'])), 'invalid C2S Region control or authorization')
+        if definitions:
+            expected_calls = [dict(site_scope=plan['site_id'], region_id=d['region_id'], definition_id=d['definition_id'])
+                              for d in definitions]
+            require(allow_research is True and contract.real_projection and contract.profile.k == 17 and
+                    plan['keyset'] == 'ks0' and _same(plan['region_calls'], expected_calls),
+                    'invalid C2S Region calls or authorization')
         else:
-            require(p.strategy != C2S_BASE and recipe['recipe_id'] != SMALL_RECIPE, 'missing C2S Region control')
+            require(p.strategy != C2S_BASE and recipe['recipe_id'] not in (SMALL_RECIPE, SIGNED_RECIPE),
+                    'missing C2S Region control')
         require(('pre_steps' in plan) == contract.pre_transform, 'unexpected bootstrap pre-transform')
         require(('real_projection' in plan) == contract.real_projection and
                 plan.get('real_projection', False) is contract.real_projection, 'bootstrap projection mismatch')
@@ -490,6 +603,9 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         require(plan['strategy_sha256'] == contract.fingerprint(recipe) and
                 all(expected[k] == recipe[k] for k in expected if k != 'coefficients_sha256'),
                 'bootstrap strategy fingerprint mismatch')
+        if evidence is not None:
+            _observed_site(ctx, contract, plan, definitions, expected, recipe, evidence['bootstrap'][i], evidence['ports'])
+            continue
         start = lifts[2*i]-2
         require(start >= end and lifts[2*i+1] == start+5 and
                 [op.name for op in ops[start:start+8]] == ['rns.ct_unpack'] +
@@ -534,16 +650,19 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
             require(port['keyset'] == plan['keyset'], 'bootstrap changed keyset')
             return levels.index(tuple(port['basis'])), port['scale_bits'], port['ncomp']
         require(state(pack.result) == (len(levels)-1, lifted_bits, 2), 'bootstrap raised type mismatch')
-        if 'region' in plan:
-            checked = recover_c2s(ctx, ops, pack)
+        specs = layers(ctx, len(definitions), t['scale']) if definitions else ()
+        by_symbol = {d['definition_id']: s for d, s in zip(definitions, specs, strict=True)}
         end = finish
         schedule, keys = [], []
 
         def collect(op):
-            if op.name == 'rns.ct_pack':
+            if op.name in ('rns.ct_pack', 'func.call'):
                 schedule.append(state(op.result))
+                if op.name == 'func.call':
+                    spec = by_symbol[unpack(op.attributes['callee'])]
+                    keys.extend(('rot', g, spec.level) for _, g in spec.anchors)
             elif op.name == 'rns.key_switch_inner':
-                scopes[op] = (plan['region']['scope'] if checked and op in checked.switches else plan['site_id'])
+                scopes[op] = plan['site_id']
             elif op.name == 'rns.evk_ref':
                 key = ports[op.result]
                 require(key['keyset'] == plan['keyset'], 'bootstrap EVK keyset mismatch')
@@ -558,13 +677,13 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
         if contract.pre_transform:
             require(end > finish and ops[end-1].name == 'rns.ct_pack', 'missing S2C-first suffix')
             suffix = ops[finish:end]
-            _closed_half(suffix, pack.result, refs, ctx, checked)
+            _closed_half(suffix, pack.result, refs, ctx)
             region = set(suffix)
             require(all(use.owner in region for use in pack.result.uses), 'S2C-first lifted ciphertext escaped')
             pairs = _rescale_pairs(suffix, ports, ctx)
-            if checked:
-                require(next(iter(pairs), None) == checked.tail and checked.operations <= region,
-                        'C2S not closed at first real rescale')
+            if definitions:
+                verify_chain(ctx, specs, definitions, suffix, pack, pairs)
+                called.extend(op for op in suffix if op.name == 'func.call')
             drops = [len(ports[op.result]['basis']) for op in pairs]
             projections = [op for op in suffix if op.name == 'rns.drop_limbs']
             last = len(levels[contract.max_target])
@@ -588,7 +707,9 @@ def _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research):
                 _same(schedule, plan['schedule']) and _same(keys, plan['key_requirements']),
                 'bootstrap RNS schedule or key requirements mismatch')
     require(not regions, 'unplanned bootstrap SSE lift')
-    return scopes, checked
+    if evidence is None:
+        require(called == [op for op in ops if op.name == 'func.call'], 'unplanned C2S call')
+    return scopes
 
 
 def _split(basis, ctx):
@@ -598,8 +719,16 @@ def _split(basis, ctx):
     return q, p
 
 
-def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
-          compact=False, variable=False, region=False):
+def _plan_bindings(a, manifest):
+    plans = manifest.get('bootstrap', {}).get('plans')
+    require((PLAN_BINDING in a) == bool(plans) and
+            (not plans or a[PLAN_BINDING] == attr(_sha(canonical_json(plans)))), 'bootstrap plan binding mismatch')
+    require((KS_BINDING in a) == ('keyswitch' in manifest), 'missing KeySwitch plan binding')
+    if KS_BINDING in a:
+        require(a[KS_BINDING] == attr(_sha(canonical_json(manifest['keyswitch']))), 'KeySwitch plan digest mismatch')
+
+
+def _verify_portable(module):
     # Replay the registered C++ dialect verifiers before inspecting any assumed
     # operand arities or properties. C++ does not have the disk manifest.
     try:
@@ -607,12 +736,22 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
         pm.run(module.operation)
     except Exception as exc:
         raise Stage1Error(f'native Gate 1B rejected the RNS module: {exc}') from exc
+
+
+def _scan_python(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
+                 compact=False, variable=False, regions=None):
+    _verify_portable(module)
     a = module.operation.attributes
-    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH, PLAN_BINDING, KS_BINDING} and _same(unpack(a[_CONTEXT]), ctx.to_dict()),
+    require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH, PLAN_BINDING, KS_BINDING, REGION_BINDING} and
+            _same(unpack(a[_CONTEXT]), ctx.to_dict()),
             'module crypto context or attributes mismatch')
     research = unpack(a[_RESEARCH]) if _RESEARCH in a else False
     require(type(research) is bool, 'invalid module research authorization')
-    fn = _function(module)
+    if manifest is not None:
+        regions = manifest.get('regions')
+    fn, private = _rns_layout(module, regions)
+    require(not private or allow_research is True, 'C2S requires research opt-in')
+    specs = checked_layers(ctx, regions) if private else ()
     name = unpack(fn.attributes['sym_name'])
     require(logical_id(name) and set(fn.attributes) <= {'sym_name', 'function_type'}, 'invalid function metadata')
     b = fn.regions[0].blocks[0]
@@ -625,17 +764,14 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
     # Type identity is interned in this MLIR context. Catalog checks need only
     # run once per distinct type, even for very large arithmetic programs.
     types = {}
-    if manifest is not None:
-        region = any('region' in p for p in manifest.get('bootstrap', {}).get('plans', ()))
-    qp = ctx.basis_at_level[-1]+ctx.ordered_P
-
-    def port(v):
+    def port(v, spec=None):
         ty = v.type
         if ty not in types:
-            types[ty] = _port(ty, ctx, region=region)
+            types[ty] = _port(ty, ctx, region=spec is not None)
         t = types[ty]
-        if region and t['kind'] == 'rns.pt' and tuple(t['basis']) == qp:
-            require(isinstance(v, ir.OpResult) and v.owner.operation.name == 'rns.pt_ref', 'uncontrolled QP PT')
+        if t['kind'] == 'rns.pt' and tuple(t['basis']) not in ctx.basis_at_level:
+            require(spec and tuple(t['basis']) == spec.qp(ctx) and isinstance(v, ir.OpResult) and
+                    v.owner.operation.name == 'rns.pt_ref', 'uncontrolled QP PT')
         return t
 
     inputs = [port(v) for v in b.arguments]
@@ -657,14 +793,40 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
     # storage for the entire key if even one opaque port needs it.
     coverage, schemes, widths, opaque_keys = {}, {}, {}, set()
     variable_ups, variable_downs = set(), set()
-    fixed = KeySwitchScheme.fixed(ctx) if any(op.name == 'rns.evk_ref' for op in ops) else None
-    for op in ops[:-1]:
+    fixed = KeySwitchScheme.fixed(ctx) if private or any(op.name == 'rns.evk_ref' for op in ops) else None
+    private_ops = []
+
+    def functions():
+        # An MLIR Value has function-local identity. Never seed the next
+        # function's live set from the preceding body. The global maps below
+        # retain per-Value evidence for later KS checks and the union of EVKs.
+        for function, spec in zip([fn, *private], [None, *specs], strict=True):
+            block = function.regions[0].blocks[0]
+            live = set(block.arguments)
+            if spec:
+                require(function.location == unknown and all(v.location == unknown for v in live),
+                        'nonportable C2S function location')
+                ports.update((v, port(v, spec)) for v in live)
+            for view in block.operations:
+                op = view.operation
+                require(op.location == unknown and all(v in live for v in op.operands), 'invalid function-local RNS SSA')
+                if op.name == 'func.return':
+                    continue
+                if spec:
+                    private_ops.append(op)
+                yield op, spec
+                live.update(op.results)
+
+    for op, spec in functions():
         k = op.name.removeprefix('rns.')
         attrs = op.attributes
-        require(op.name.startswith('rns.') and k in _OP_ATTRS and not op.regions and set(attrs) <= set(_OP_ATTRS[k]),
-                f'unexpected Stage 1 operation or attributes: {op.name}')
+        if op.name == 'func.call':
+            require(private and spec is None and set(attrs) == {'callee'}, 'unexpected C2S call')
+        else:
+            require(op.name.startswith('rns.') and k in _OP_ATTRS and not op.regions and set(attrs) <= set(_OP_ATTRS[k]),
+                    f'unexpected Stage 1 operation or attributes: {op.name}')
         xs, ys = list(op.operands), list(op.results)
-        ins, outs = [ports[v] for v in xs], [port(v) for v in ys]
+        ins, outs = [ports[v] for v in xs], [port(v, spec) for v in ys]
         ports.update(zip(ys, outs, strict=True))
         out = outs[0]
         dep = set().union(*(dependencies.get(v, ()) for v in xs))
@@ -709,8 +871,8 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
                              basis=out['basis'], active_digits=out['active_digits'], src=out['src'], dst=out['dst'],
                              dir=out['src']+'->'+out['dst']))
         elif k == 'embed_p':
-            require(region and tuple(ins[0]['basis']) == ctx.basis_at_level[-1] and tuple(out['basis']) == qp,
-                    'unplanned or invalid C2S EmbedP')
+            require(spec and tuple(ins[0]['basis']) == ctx.basis_at_level[spec.level] and
+                    tuple(out['basis']) == spec.qp(ctx), 'unplanned or invalid C2S EmbedP')
         elif k == 'mod_raise':
             # A lift uses every bottom limb and no auxiliary primes. It must
             # never acquire the owner-only digit provenance of a KS ModUp.
@@ -794,18 +956,15 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
                     v.owner.operation.operands[0].owner.operation.name == 'rns.key_switch_inner',
                     'unbound variable KeySwitch ModDown')
     if manifest is not None:
-        scopes, checked = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
-        if region:
-            require(checked is not None and KS_BINDING in a and all(
-                op in checked.operations for op in ops if op.name == 'rns.embed_p' or
-                op.name == 'rns.pt_ref' and tuple(ports[op.result]['basis']) == qp), 'unowned C2S operation')
-        plans = manifest.get('bootstrap', {}).get('plans')
-        require((PLAN_BINDING in a) == bool(plans) and
-                (not plans or a[PLAN_BINDING] == attr(_sha(canonical_json(plans)))), 'bootstrap plan binding mismatch')
-        require((KS_BINDING in a) == ('keyswitch' in manifest), 'missing KeySwitch plan binding')
+        checked = None
+        if private:
+            checked = CheckedDefinitions()
+            for function, spec, record in zip(private, specs, regions['definitions'], strict=True):
+                checked.add(ctx, function, spec, record)
+        scopes = _verify_bootstrap(fn, ops, ports, ctx, manifest, allow_research)
+        _plan_bindings(a, manifest)
         if KS_BINDING in a:
-            require(a[KS_BINDING] == attr(_sha(canonical_json(manifest['keyswitch']))), 'KeySwitch plan digest mismatch')
-            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked)
+            verify_keyswitches(fn, ops, ports, digits, ctx, manifest, scopes, allow_research, checked, private_ops)
     if compact:
         layouts = {k: schemes[k].storage(work) for k, work in coverage.items() if k not in opaque_keys}
         for key in evks:
@@ -823,6 +982,133 @@ def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifes
                                                                if i in dependencies.get(v, ())])
     return dict(interface=dict(function=name, inputs=inputs, outputs=outputs, input_names=names, input_bounds=bounds),
                 raw_blobs=raw, pt_blobs=pt, evks=evks, imports=imports, research=bool(imports))
+
+
+def _scan_control(ctx, manifest, allow_research, compact, variable, specs):
+    # Internal ABI v1: no planner offsets, SSA identities or inferred ports.
+    # The only numeric wire values are nonnegative integers and binary64 hex.
+    sources = plans = None
+    divisors = []
+    if manifest is not None:
+        compact = manifest.get('evk_storage') == 'compact'
+        variable = manifest.get('keyswitch', {}).get('version') == 2
+        if 'keyswitch' in manifest:
+            sources = inner_sources(manifest['keyswitch'], ctx)
+        if 'bootstrap' in manifest:
+            require(type(manifest['bootstrap']['plans']) is list and manifest['bootstrap']['plans'],
+                    'bootstrap expansion binding mismatch')
+            plans = []
+            for p in manifest['bootstrap']['plans']:
+                proposal = BootstrapProposal(**p['proposal'])
+                check_strategy(proposal.strategy, allow_research)
+                contract = proposal.contract(ctx)
+                if contract.pre_transform and not divisors:
+                    divisors = [scale_bits(ctx.divisor(i)) for i in range(1, len(ctx.basis_at_level))]
+                plans.append([len(p['schedule']), proposal.input_level,
+                              contract.max_target if contract.pre_transform else 0,
+                              contract.lift.weight if contract.lift else 0, int(contract.real_projection),
+                              int(p['target_level'] != contract.max_target)])
+    regions = [[s.level, *map(scale_bits, s.scales)] for s in specs]
+    return canonical_json([1, allow_research is True, compact, variable, ctx.N, ctx.working_prime_universe,
+                           ctx.ordered_P, ctx.basis_at_level, ctx.digit_partition, regions,
+                           sources, plans, divisors])
+
+
+def _check_definitions(ctx, specs, records, report):
+    """Apply the trusted, signed layer policy to native SSA observations."""
+    from collections import Counter
+    checked = CheckedDefinitions()
+    qp_handles(ctx, specs, report['pt_blobs'])
+    for spec, record, evidence in zip(specs, records, report['definitions'], strict=True):
+        terms, order, ordered, fingerprint = evidence
+        rotations = spec.by_galois
+
+        def step(g, role):
+            if g == 1:
+                return 0
+            require(g in rotations, 'C2S Galois orientation')
+            require(rotations[g][0] == role, 'C2S switch role')
+            return rotations[g][1]
+
+        recovered = Counter()
+        for baby, giant, literal in terms:
+            b, g = step(baby, 'baby'), step(giant, 'giant')
+            recovered['input', (b+g) % spec.slots, literal, g % spec.slots] += 1
+        require(recovered == spec.terms('input'), 'C2S Reference terms differ')
+        require(ordered and order == list(rotations), 'C2S Witness/inner mismatch')
+        require(fingerprint == record['implementation_sha256'], 'C2S implementation fingerprint mismatch')
+        checked.bases[record['definition_id']] = ctx.basis_at_level[spec.level]
+    return checked
+
+
+def _scan_native(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
+                 compact=False, variable=False, regions=None):
+    from ._cpp_stage1 import run
+    if manifest is not None:
+        regions = manifest.get('regions')
+    try:
+        fn, private = _rns_layout(module, regions)
+        require(not private or allow_research is True, 'C2S requires research opt-in')
+        specs = checked_layers(ctx, regions) if private else ()
+        control = _scan_control(ctx, manifest, allow_research, compact, variable, specs)
+    except Stage1Error:
+        # Malformed controls cannot be sent to the batch. Preserve the
+        # registered verifier's diagnostic priority even on this path;
+        # neither outcome can turn a failed policy check into acceptance.
+        _verify_portable(module)
+        raise
+    data = run('derive' if manifest is None else 'replay', module, control)
+    if data is None:
+        return None
+    r = json.loads(data)
+    require(type(r) is dict and type(r.get('version')) is int and r['version'] == 1, 'invalid Gate 1B scan report')
+    a = module.operation.attributes
+    require(_same(unpack(a[_CONTEXT]), ctx.to_dict()), 'module crypto context or attributes mismatch')
+    ports = r['ports']
+    inputs = [ports[i] for i in r['inputs']]
+    outputs = [ports[i] for i in r['outputs']]
+    _check_inputs(names, bounds, len(inputs))
+    for ref in r['pt_blobs']:
+        ref['port'] = ports[ref['port']]
+    if r['evks'] or private:
+        fixed = KeySwitchScheme.fixed(ctx)
+        layouts = {name: variant(fixed, count, width).storage(work) for name, count, width, work in r['layouts']}
+        for key in r['evks']:
+            if key['key_name'] in layouts:
+                key['storage'] = layouts[key['key_name']]
+    imports = []
+    if r['opaques']:
+        # Only actual provider calls need the custom contract's Python infer
+        # method. The native traversal already computed all output reachability.
+        ops = fn.regions[0].blocks[0].operations
+        for pos, _ in r['opaques']:
+            op = ops[pos].operation
+            require(op.name == 'rns.opaque_call', 'invalid native opaque call ordinal')
+            imports.append(_opaque(op, [_port(v.type, ctx) for v in op.operands], ctx, contracts))
+    if manifest is not None:
+        checked = _check_definitions(ctx, specs, regions['definitions'], r) if private else None
+        _verify_bootstrap(fn, None, None, ctx, manifest, allow_research, evidence=r)
+        _plan_bindings(a, manifest)
+        if KS_BINDING in a:
+            verify_switch_events(ctx, manifest, allow_research, checked, specs, r, imports)
+    require(set(contracts) == {rec['callee'] for rec in imports},
+            'opaque import declarations or research authorization do not match bytecode')
+    for rec, proven, (_, dependent) in zip(imports, proofs, r['opaques'], strict=True):
+        require(type(proven) is bool and (not proven or contracts[rec['callee']].numerical_transfer is not None),
+                'invalid opaque call site proof')
+        rec.update(call_site_proven=proven, dependent_outputs=dependent)
+    return dict(interface=dict(function=r['function'], inputs=inputs, outputs=outputs, input_names=names,
+                               input_bounds=bounds), raw_blobs=r['raw_blobs'], pt_blobs=r['pt_blobs'],
+                evks=r['evks'], imports=imports, research=bool(imports))
+
+
+def _scan(module, ctx, names, bounds, contracts, proofs, allow_research, manifest=None, *,
+          compact=False, variable=False, regions=None):
+    from ._cpp_stage1 import backend, dispatch
+    args = (module, ctx, names, bounds, contracts, proofs, allow_research, manifest)
+    kwargs = dict(compact=compact, variable=variable, regions=regions)
+    return dispatch(backend(), lambda: _scan_native(*args, **kwargs),
+                    lambda: _scan_python(*args, **kwargs), _same, 'Gate 1B')
 
 
 def _index(refs):
@@ -843,8 +1129,39 @@ def _check_files(root, m, *, program=_PROGRAM):
     for directory, _, refs in _stores(m):
         store = ContentStore(root / directory)
         require(stat.S_ISDIR(store.directory.lstat().st_mode), f'{directory} is not a blob directory')
-        paths = {store.validate(ref['sha256'], ref['byte_len']) for ref in refs}
-        require(set(store.directory.iterdir()) == paths, f'unexpected {directory} blobs')
+        store.check_inventory((ref['sha256'], ref['byte_len']) for ref in refs)
+
+
+def verify_pinned_payloads(artifact, expected):
+    """Additional opt-in evidence for a pinned handoff, including dead inputs.
+
+    The just-reopened artifact already bound the complete inventory, lengths
+    and ranges to its controls. Check actual bytes here, not just the files
+    ultimately consumed by this target. Ordinary Gate 1B stays metadata-only.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import file_digest
+    from .._native.compile_limits import read_compile_limits
+    from ..cache import _open_regular
+
+    require(type(expected) is str and artifact.root_digest == expected, 'Stage 1 root digest mismatch')
+    limits = read_compile_limits()
+    for directory, _, refs in _stores(artifact.manifest):
+        store = ContentStore(artifact.root / directory)
+        packed = store.packed_ranges()
+        workers = max(1, limits.worker_budget(len(refs), 2 << 20))
+        store.verify_all_shards(workers)
+        loose = {r['sha256']: r['byte_len'] for r in refs if r['sha256'] not in packed}
+
+        def check(item):
+            digest, size = item
+            with _open_regular(store.path(digest), size) as f:
+                require(file_digest(f, 'sha256').hexdigest() == digest, 'Stage 1 payload digest mismatch')
+
+        if loose:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(check, loose.items()):
+                    pass
 
 
 def verify_rns_artifact(root, *, allow_research=False):
@@ -882,28 +1199,85 @@ def verify_rns_artifact(root, *, allow_research=False):
         raise Stage1Error(f'Gate 1B: {exc}') from exc
 
 
+def _pack_threshold():
+    value = os.environ.get('HEFRA_PACK_THRESHOLD', '64')
+    if value.lower() == 'off':
+        return None
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError('HEFRA_PACK_THRESHOLD must be off or a nonnegative integer')
+    return int(value)
+
+
+def _pack_writer(directory, *, durable=False):
+    value = os.environ.get('HEFRA_PACK_SHARD_MIB', '128')
+    if not value.isascii() or not value.isdecimal() or int(value) not in range(64, 129):
+        raise ValueError('HEFRA_PACK_SHARD_MIB must be 64..128')
+    return PackWriter(directory, int(value) << 20, durable=durable)
+
+
+def _use_pack(scope, unique):
+    threshold = _pack_threshold()
+    if not unique or threshold is None or len(unique) < threshold:
+        return False
+    # Existing small PT libraries are also standalone per-key oracle inputs.
+    # In auto mode keep sub-shard PT libraries loose; an explicit count
+    # always wins, independently of ring size or the selected backend.
+    return (scope != 'pt' or 'HEFRA_PACK_THRESHOLD' in os.environ or
+            sum(r['byte_len'] for r in unique.values()) >= 64 << 20)
+
+
 def _collect(directory, m, sources, staged, staged_pt=None):
+    checked_pt = False
     for subdir, id_key, refs in _stores(m):
-        store = ContentStore(directory / subdir)
+        dest = directory / subdir
+        dest.mkdir()
+        if not refs:
+            continue
         pool = staged_pt if subdir == 'pt' and staged_pt is not None else staged
-        store.directory.mkdir()
-        for ref in refs:
-            h, size = ref['sha256'], ref['byte_len']
-            if store.path(h).exists():
-                store.validate(h, size)
-            elif pool is not None and pool.path(h).exists():
-                # Only a private immutable staged copy may be hard-linked.
-                os.link(pool.validate(h, size), store.path(h))
-            else:
-                src = sources[ref[id_key]]
-                with (BytesIO(src) if isinstance(src, bytes) else Path(src).open('rb')) as stream:
-                    store.put(stream, expected_sha256=h, expected_size=size)
+        unique = {r['sha256']: r for r in refs}
+        pack = _use_pack(subdir, unique)
+        if isinstance(pool, PackWriter):
+            if pack and pool.entries.keys() <= unique.keys():
+                # Planning may introduce literals after the DSL trace. Append
+                # those before sealing; never export dead or host-only weights.
+                for h, ref in unique.items():
+                    if h not in pool.entries:
+                        _ingest(pool, sources[ref[id_key]], h, ref['byte_len'])
+                hashed = pool.link_into(dest)
+                if subdir == 'pt':
+                    checked_pt = hashed
+                continue
+            pool.close()
+            pool = ContentStore(pool.directory, durable=False)
+        target = (_pack_writer(dest, durable=pool is None or pool.durable) if pack else
+                  nullcontext(ContentStore(dest, durable=pool is None or pool.durable)))
+        with target as store:
+            for h, ref in unique.items():
+                size = ref['byte_len']
+                if pool is not None and h in pool:
+                    src = pool.validate(h, size)
+                    if not pack and isinstance(src, Path):
+                        os.link(src, store.path(h))
+                    else:
+                        with src.open('rb') as f:
+                            store.put(f, expected_sha256=h, expected_size=size)
+                else:
+                    _ingest(store, sources[ref[id_key]], h, size)
+    return checked_pt
+
+
+def _ingest(store, source, digest, size):
+    if isinstance(source, bytes):
+        store.put_bytes(source, expected_sha256=digest, expected_size=size)
+    else:
+        with Path(source).open('rb') as f:
+            store.put(f, expected_sha256=digest, expected_size=size)
 
 
 def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_sources, staged=None,
                               input_names, input_records, recipes, custom_contracts, host_pipeline=None,
                               allow_research=False, cache_key=None, bootstrap_plans=(), keyswitches=None,
-                              evk_storage='full', staged_pt=None):
+                              evk_storage='full', staged_pt=None, regions=None):
     """Publish only after a fresh bytecode reload and stat-only Gate 1B."""
     root = Path(root)
     require(type(allow_research) is bool, 'research authorization must be boolean')
@@ -920,20 +1294,22 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
             for key in ('hefra.recipe_selectors', 'hefra.recipes'):
                 if key in attrs:
                     del attrs[key]  # source-only anchors/selectors, not the RNS ABI
-            fn = _function(module)
-            block = fn.regions[0].blocks[0]
+            fn, private = _rns_layout(module, regions)
             if _RESEARCH in attrs and not contracts:
                 del attrs[_RESEARCH]  # a portable program needs no standing research authorization
-            module.operation.location = fn.location = loc
-            for v in block.arguments:
-                v.set_location(loc)
-            for op in block.operations:
-                op.operation.location = loc
+            module.operation.location = loc
+            for function in [fn, *private]:
+                function.location = loc
+                block = function.regions[0].blocks[0]
+                for v in block.arguments:
+                    v.set_location(loc)
+                for op in block.operations:
+                    op.operation.location = loc
             require(evk_storage in ('full', 'compact'), 'expected full or compact EVK storage')
             derived = _scan(module, context, list(input_names), list(input_records), contracts,
                             list(analysis.pending.values()), allow_research, compact=evk_storage == 'compact',
                             variable=keyswitches is not None and keyswitches.selection is not None,
-                            region=any('region' in p for p in bootstrap_plans))
+                            regions=regions)
             index = canonical_json(_index(derived['raw_blobs']))
             m = dict(version=1, cache_key=cache_key, context_id=context.context_id, crypto_context=context.to_dict(),
                      profile=profile.manifest(), recipes=recipes, custom_contracts=custom_contracts,
@@ -944,6 +1320,8 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
                 m['evk_storage'] = evk_storage
             if bootstrap_plans:
                 m['bootstrap'] = _bootstrap_record(fn, bootstrap_plans)
+            if regions is not None:
+                m['regions'] = regions
             if keyswitches is not None:
                 require(bool(keyswitches.sites) == bool(derived['evks']), 'KeySwitch plan/EVK presence mismatch')
                 if keyswitches.sites:
@@ -953,10 +1331,14 @@ def serialize_stage1_artifact(module, root, *, context, profile, analysis, raw_s
             attrs[_BINDING] = ir.StringAttr.get(_sha(canonical_json(m)))
             with (dest / _PROGRAM).open('wb') as f:
                 module.operation.write_bytecode(f)
-        _collect(dest, m, raw_sources, staged, staged_pt)
+        checked_pt = _collect(dest, m, raw_sources, staged, staged_pt)
         (dest / _INDEX).write_bytes(index)
         (dest / _MANIFEST).write_bytes(canonical_json(dict(m, program_sha256=_sha((dest / _PROGRAM).read_bytes()))))
         artifact = verify_rns_artifact(dest, allow_research=allow_research)
-        verify_qp_store(artifact)
+        # Replay above bound the ordered QP handles to the certified roots.
+        # Only the just-hashed, sealed private pack has already checked every
+        # payload. Shared CAS hits and external stores still require a read.
+        if not checked_pt:
+            verify_qp_store(artifact)
         dest.rename(root)
         return replace(artifact, root=root)

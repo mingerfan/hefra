@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from concurrent.futures import wait
 from dataclasses import dataclass, field
 from functools import update_wrapper
 from hashlib import file_digest, sha256 as _sha256
 from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, isgeneratorfunction, signature
-from io import BytesIO
+from itertools import batched
 import json
 import math
 from operator import index
@@ -25,6 +26,7 @@ from typing import get_type_hints
 
 import numpy as np
 
+from ..cache import PackWriter
 from ..mlir import create_context, dialect_module, inspect_type, ir
 
 __all__ = ['fhe', 'fhe_func', 'FheFunction', 'Ciphertext', 'Plaintext',
@@ -62,6 +64,11 @@ class _Trace:
     digests: dict[str, str] = field(default_factory=dict)
     literal_id: int = 0
     region_depth: int = 0
+    prepared: dict = field(default_factory=dict)
+
+    @property
+    def raw_batch(self):
+        return self.store._raw_batch if isinstance(self.store, PackWriter) else None
 
     @property
     def slots(self):
@@ -121,14 +128,17 @@ def _file_digest(path, size, trace):
     if trace.stat_index is not None:
         return trace.stat_index.digest(path, store=trace.store, expected_size=size)
 
+    return _snapshot_raw(path, size, trace.store)
+
+
+def _snapshot_raw(path, size, store):
     # No persistent index: one pass on one regular-file descriptor. Do not
     # pair a digest from one observation with the size of a different file.
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
         before = os.fstat(f.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != size:
             raise ValueError('raw source must be a regular file matching the declared byte length')
-        digest = (file_digest(f, 'sha256').hexdigest() if trace.store is None
-                  else trace.store.put(f, expected_size=size))
+        digest = file_digest(f, 'sha256').hexdigest() if store is None else store.put(f, expected_size=size)
         after = os.fstat(f.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError('raw source changed while tracing')
@@ -253,11 +263,7 @@ def _ct2(x):
     return x if _ct_info(x)['ncomp'] == 2 else fhe.relin(x)
 
 
-def _as_raw(x):
-    if isinstance(x, Plaintext):
-        if isinstance(_value(x).type, ir.RankedTensorType):
-            return x
-        raise TypeError('cannot encode an already encoded plaintext')
+def _literal_array(x):
     if not isinstance(x, (int, float, np.integer, np.floating, list, tuple, np.ndarray)):
         raise TypeError('expected real scalar or slot array')
     trace = _trace()
@@ -269,10 +275,36 @@ def _as_raw(x):
         a = np.broadcast_to(a, (trace.slots,))
     if a.ndim != 1 or not 0 < a.size <= trace.slots:
         raise ValueError('slot array must be one dimensional and fit the selected ring')
+    return a
+
+
+def _literal_digest(data):
+    return _sha256(data).hexdigest()
+
+
+def _prepared(data):
+    trace = _current.get()
+    entry = trace.prepared.get(id(data)) if trace is not None else None
+    if entry is not None and entry[0] is data and entry[1] is _scope.get():
+        return entry[2]
+    return None
+
+
+def _as_raw(x):
+    if isinstance(x, Plaintext):
+        if isinstance(_value(x).type, ir.RankedTensorType):
+            return x
+        raise TypeError('cannot encode an already encoded plaintext')
+    if type(x) is bytes and _prepared(x) is not None:
+        data, shape = x, (len(x) // 8,)
+    else:
+        a = _literal_array(x)
+        data, shape = a.tobytes(), a.shape
+    trace = _trace()
     while (name := f'literal_{trace.literal_id}') in trace.sources:
         trace.literal_id += 1
     trace.literal_id += 1
-    return fhe.const_raw(name, data=a.tobytes(), shape=a.shape)
+    return fhe.const_raw(name, data=data, shape=shape)
 
 
 def _plain(name, ct, other):
@@ -340,6 +372,51 @@ class _Fhe:
     Plaintext = Plaintext
 
     @staticmethod
+    def _prepare_literals(rows):
+        """Look ahead only in a pure producer of (*metadata, real slots) rows.
+
+        Snapshot each value before advancing the producer. Only immutable
+        bytes enter workers. No names or ops are reserved in advance:
+        normal encode/const_raw calls still emit on the tracing thread.
+        """
+        trace, scope = _trace(), _scope.get()
+        batch = trace.raw_batch
+        count = min(32, batch.limits.memory_bytes // (8 * trace.slots + 256)) if batch else 0
+        if count < 2 or trace.slots < 256:  # hashlib retains the GIL below 2048 bytes
+            yield from rows
+            return
+
+        failure = None
+
+        def snapshots():
+            nonlocal failure
+            try:
+                for row in rows:
+                    yield row[:-1], _literal_array(row[-1]).tobytes()
+            except Exception as exc:
+                # A later bad mask must not hide an earlier DSL diagnostic.
+                failure = exc
+
+        for window in batched(snapshots(), count):
+            # Finish all hashes before an op can flush a shard batch. Inspect
+            # each result only when its own source position is reached.
+            hashes = [batch.executor.submit(_literal_digest, data) for _, data in window]
+            wait(hashes)
+            for (metadata, data), future in zip(window, hashes, strict=True):
+                digest = future.result()
+                if trace is not _current.get() or scope is not _scope.get():
+                    raise ValueError('prepared literal outside the current trace block')
+                # No caller-provided digest or mutable array can identify a
+                # prepared value. Expire the exact object as iteration advances.
+                trace.prepared[id(data)] = data, scope, digest
+                try:
+                    yield (*metadata, data)
+                finally:
+                    del trace.prepared[id(data)]
+        if failure is not None:
+            raise failure
+
+    @staticmethod
     def const_raw(name, *, path=None, data=None, shape=None, dtype='f64', sha256=None):
         trace = _trace()
         if not logical_id(name) or (path is None) == (data is None):
@@ -370,17 +447,23 @@ class _Fhe:
             source = bytes(data)
             if len(source) != size:
                 raise ValueError('raw data byte length does not match declared type')
-            digest = _sha256(source).hexdigest()
-            if store is not None:
-                if store.path(digest).exists():
-                    store.validate(digest, size)
-                else:
-                    store.put(BytesIO(source), expected_sha256=digest, expected_size=size)
+            digest = _prepared(source) if sha256 is None else None
+            if digest is None:
+                digest = _literal_digest(source)
+            # A callback can catch a declaration error. Keep its original
+            # synchronous put (and physical first occurrence), but never
+            # retain rejected data outside the source table in a batch.
+            if store is not None and (trace.raw_batch is None or
+                                      (sha256 is not None and digest != sha256) or
+                                      trace.digests.get(name, digest) != digest):
+                store.put_bytes(source, expected_size=size, verified_sha256=digest)
         if sha256 is not None and digest != sha256:
             raise ValueError('raw content does not match declared sha256')
         if trace.digests.setdefault(name, digest) != digest:
             raise ValueError(f'conflicting raw sources for {name!r}')
         trace.sources.setdefault(name, source)
+        if path is None and trace.raw_batch is not None:
+            store._stage_literal(source, digest)
         attrs = dict(raw_id=ir.StringAttr.get(name), sha256=ir.StringAttr.get(digest),
                      shape=ir.DenseI64ArrayAttr.get(shape))
         return Plaintext(_op('const_raw', [], [_slots_type(shape)], attrs).result)

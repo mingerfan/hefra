@@ -1,5 +1,39 @@
 # Q43/32-bit ResNet-20
 
+## B4.6.7 Phase 3 — Stage 2 Bit-Exact 静态核融合全开 + Track S3 编译加速
+
+[整网 Phase 3 实测](b467-phase3-results.md) · [机器可读记录](b467-phase3-results.json) · [单站 Q43 Phase 3 演进](../ckks_bootstrap/q43-phase3-results.md)。基于 `main@e8bf194`，在 D3 上默认开启 7b（`cancel_ntt`、`madd`、`pt_view`）、7c（`ks_digits`、`multi_mac`）与 7d.2（`ntt_mod_down`、`ntt_rescale`）全部单卡静态 CUDA bit-exact 融合，并启用 Wave-1 Track S3（有界 MLIR 类型/属性缓存 + 普通模板明文去重）：
+
+- **稳态 exec（18 样本合并中位数）**：A800 `5.253 → 4.456 → 3.308 s`（较 Phase 2 D3 −25.76% / 1.347×，较初始 A −37.02% / 1.588×）；V100 `7.382 → 7.033 → 4.520 s`（较 Phase 2 D3 −35.74% / 1.556×，较初始 A −38.77% / 1.633×）；
+- **推理 kernel 数**：`175,758 → 109,425`（−37.74%，`pt_unpack = 0`），Runtime 预留显存 `14.772 → 14.749 GiB`（−23.25 MiB）；
+- **Stage 1 编译耗时（Track S3）**：`1550.299 → 723.540 s`（2.143×），Stage 1 根摘要与全部 6 组输出密文均 100% 逐余数一致。
+
+## B4.6.6 Step 6g — 18 站共享 C2S 三层 Double Hoisting
+
+[双站与整网实测](b466-6g-c2s-results.md) · [原始逐次记录和 CUPTI 汇总](b466-6g-c2s-results.json)。**仅在大内存编译机执行大环步骤**。沿用下节流程，先 `ulimit -Sn 65536`（整网 CPU 计划有 8053 个挂载），使用新工作目录，将 `full stage1` 换为 `full stage1 --d3`，两个 CUDA 目标都省略 `--parameter-budget-bytes`（D3 默认 16 GiB，A 仍为 12 GiB）。无需在后续步骤重复指定 D3。`full audit` 重放 Region 提案、KS 绑定和 18 站模板，分别记录静态 PT 引用与动态使用。D3 汇总要求两卡各一次独立 CUPTI 和显存探针，`boot_parts` 的 EvalMod 含末端恢复。先保留所有密文与 CPU Golden，直到 `summarize_full` 完整对拍结束。
+
+双站在同一编译机、仓库根、单独的空目录 `$twice` 运行，使用下节的 CUDA 工具链：
+
+```bash
+for c in A D3; do
+  uv run --locked python -m benchmarks.ckks_bootstrap.q43_twice_gpu "$twice" "$c"
+done
+# 在对应 GPU 的临时目录中，分别进入各 case 的 pack/；sm=70 或 80。
+python3 -ISu verify_twice.py --runtime-lib "$RT" --sm "$sm" --repeat 9 > "../$sm.json"
+# 将两个结果文件带回编译机 $twice/$c/ 后合并：
+uv run --locked python -m benchmarks.ckks_bootstrap.q43_twice_gpu "$twice" summary > "$twice/summary.json"
+```
+
+任一部署只需 1 张卡，按下节选健康 V100 或申请 `gpu9`，使用含 `EMBED_P` 和 CUPTI 的 Runtime。双站的三个输出均在 Invoke 返回后验证；整网只下载末端 Q2。报告 JSON 的 `q43_twice` 为上面的 `summary.json`，`resnet20` 为下节 `summarize_full` 产生的 `results.json`（含 `comparison_b473`）。归档 JSON 后删除所有大工件。
+
+小内存机器只核对 PT 库存和已归档的对拍、精度、计时与 CUPTI 记录，不触发原生构建：
+
+```bash
+uv run --locked --offline --with pytest python -m pytest -q tests/test_b466_6g_multisite.py -k 'not signed512'
+```
+
+在大内存编译机上，下节的 `HEFRA_TEST_NATIVE=1` 回归命令另加 `tests/test_region_c2s_signed.py tests/test_b466_6g_multisite.py`，包含双站 SIGNED512 入口漂移与定义共享测试。
+
 ## B4.7.3 — 单次 Invoke 整网
 
 ### Arthas 调度实验
@@ -32,6 +66,15 @@ full export --seed "$seed" --pack "$w/pack$seed"
 ```
 
 `stage1` 保存 `model.s1` 并独立重载；`audit` 在同一策略下重放应用 Gate 1A 和私有模板，核对重载后的每个 CT pack、应用 PT 及实际系数去重。`cpu` 只对该密钥的第一张图产生 Golden。两个 CUDA 目标共用一份已核实的参数库；第二次编译不重复发布权重。`--pack` 也可以指定已有的 `"$w/seed$seed"` 作原地发布；此时严格按 `deploy.txt` 打包（`tar -C "$w/seed$seed" -cf - -T "$w/seed$seed/deploy.txt"`），不发送本地参考或种子准备记录。
+
+**固定 `.s1` 重编译**：测 D3 时首次用 `full stage1 --d3`，按上例 `prepare` 后，首轮和后续轮都显式传入同一个私有 `--cache-dir`。后续轮使用独立保存并批准的 `stage1_sha256`，而不是把待验目录自己的清单当作授权：
+
+```bash
+full cuda --seed 17 --sm 80 --cache-dir "$w/cubins"
+full cuda --seed 17 --sm 80 --cache-dir "$w/cubins" --stage1-sha256 "$APPROVED_ROOT"
+```
+
+省略 `--cache-dir` 时改用默认 XDG 静态镜像缓存，不持久化系数。`--stage1-sha256` 不省略载荷验证。已有 `seed17/cuda-params/manifest.json` 时驱动只重做规划、生成 bundle；要对比**含发布**的编译时间，每轮用新的工作目录，带入同一 `model.s1/`、`stage1.json` 与 `seed17/prepare.json`，不带入 `cuda-params/`。跨 SM 可共用系数，不共用静态镜像。详见[编译加速记录](../../docs/roadmap/compiler-acceleration/README.md)。
 
 将包解在单卡临时目录，按下节的环境、Slurm 分配（本轮 `--time=00:20:00`）或健康 V100 完整 UUID 绑定运行。`sm` 为 80 或 70。另起进程采样，不能用 trace 计时替换常规中位数。加载对应 CUDA 12.2 模块后设置 `CUDA_HOME`（V100 可用 `/usr/local/cuda-12.2`）；若只拿到 host trace，检查 `libcupti.so.12` 的搜索路径并重采。
 

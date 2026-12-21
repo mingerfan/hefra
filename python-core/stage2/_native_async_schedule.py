@@ -5,10 +5,10 @@ one ordered communication domain. Only commute work in a collective's local
 neighbourhood: no global all-pairs graph or assumption of fresh scratch.
 """
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import _hds
-from ._native_cuda_kernels import _PERSISTENT, _overlap
+from ._native_cuda_kernels import _PERSISTENT, _overlap, _sub
 from ._native_math import require
 from ._native_wire import slot_size
 from ._native_communication import Transfer, TransferHazards, check_links, collective
@@ -283,6 +283,73 @@ def _prefetch(order, initialized, distance=None, report=None):
     return [node for i, task in enumerate(order) for node in (*loads[i], task)]
 
 
+def _resident_pt_views(groups, mappings, initialized):
+    """Resolve optional single-rank reads after slab packing AND auto placement.
+
+    The fallback copy went through parameter_uses, bind_parameters and any
+    rebind. Its first operand is the exact typed logical slice, not the raw
+    mount. Forward only initializer-owned versions, so the new simultaneous
+    reads need no streaming lanes and cannot change any eviction decision.
+
+    Closed logical intervals make a whole arena span unique until its final
+    reader group. A static Flow expansion can read it in several launches;
+    replace every occurrence but retire it only once per group, before reuse.
+    """
+    live = {}
+    for group, mapping in zip(groups, mappings, strict=True):
+        if len(group) == 1 and group[0][0] == 'launch' and group[0][2].pt_readers:
+            _, rank, copy = group[0]
+            src, _, dst = copy.bindings
+            slot = src[0] - 2
+            param = initialized.get((rank, slot))
+            if param is not None and mapping.get(param) == slot:
+                require(rank == 0 and copy.pt_readers > 0 and copy.access == (0, 0, 1) and
+                        2 <= src[0] < _PERSISTENT and dst[0] == 0 and dst not in live and
+                        src[1] == dst[1] and src[3] == dst[3], 'invalid resident plaintext copy')
+                live[dst] = src, param, copy.pt_readers
+                yield (), {}
+                continue
+        if not live:
+            yield group, mapping
+            continue
+        readers, commands = set(), []
+        selected = mapping.copy()
+        for cmd in group:
+            if cmd[0] != 'launch':
+                commands.append(cmd)
+                continue
+            _, rank, site = cmd
+            bindings = None
+            for j, span in enumerate(site.bindings):
+                # Suffix INTT and prefix correction share one typed capture.
+                # Use its exact parent, never infer identity by containment.
+                parent = site.first_read_parent if j == 0 and site.first_read_parent is not None else span
+                if parent not in live:
+                    continue
+                src, p, _ = live[parent]
+                if parent != span:
+                    delta = span[2] - parent[2]
+                    require(_sub(parent, delta, span[3]) == span, 'invalid sliced plaintext reader')
+                    src = _sub(src, delta, span[3])
+                slot = src[0] - 2
+                require(not site.access[j] and src[2] % site.aligns[j] == 0 and selected.get(p, slot) == slot,
+                        'invalid resident plaintext reader')
+                selected[p] = slot
+                if bindings is None:
+                    bindings = list(site.bindings)
+                bindings[j] = src
+                readers.add(parent)
+            if bindings is not None:
+                cmd = ('launch', rank, replace(site, bindings=tuple(bindings)))
+            commands.append(cmd)
+        for span in readers:
+            src, p, remaining = live.pop(span)
+            if remaining > 1:
+                live[span] = src, p, remaining - 1
+        yield commands, selected
+    require(not live, 'missing resident plaintext readers')
+
+
 def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initialized=None,
              schedule_policy=None, report=None, dump_dir=None):
     """Return physical submissions, terminals, HDS sites and per-rank extents."""
@@ -311,7 +378,9 @@ def schedule(groups, init, mappings, target, parameters, caps, hcg, *, initializ
         require(op == 'launch', 'expected initialization launch')
         check(rank, site)
         sites.append((True, site, rank, 0))
-    for group, mapping in zip(groups, mappings, strict=True):
+    rows = (_resident_pt_views(groups, mappings, initialized) if ranks == 1 and initialized
+            else zip(groups, mappings, strict=True))
+    for group, mapping in rows:
         physical = {s: p for p, s in mapping.items()}
         require(len(physical) == len(mapping), 'two parameters assigned to the same slot at one logical site')
         for op, rank, *args in group:

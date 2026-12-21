@@ -7,7 +7,7 @@ from ._native_bootstrap import BootstrapProfile
 from ._native_data import Stage1Error, feasible, require
 from ._native_mlir import attr, unpack
 from ._native_sse import SparseLift
-from ._native_s2c_first import ENTRY, EXIT, Q34, Q43, SMALL, S2CFirst
+from ._native_s2c_first import ENTRY, EXIT, Q34, Q43, SIGNED512, SMALL, S2CFirst
 
 C2S_BASE = 'hefra-c2s-reference'
 from .nonlinear import digest
@@ -53,8 +53,8 @@ class BootstrapProposal:
         require(type(self.implementation_sha256) is str and re.fullmatch('[0-9a-f]{64}', self.implementation_sha256) and
                 type(self.version) is int and self.version == 1 and type(self.legacy) is bool and
                 self.template in ('dense', 'radix2', 'sse_dense', 'sse_radix2', 's2c_q34', 's2c_q34_r128',
-                                  's2c_q43_real_k12', 's2c_q43_real_k17', 's2c_n64_real_k17') and
-                (self.template != 's2c_n64_real_k17' or self.strategy == C2S_BASE) and
+                                  's2c_q43_real_k12', 's2c_q43_real_k17', 's2c_n64_real_k17', 's2c_signed512') and
+                (self.template not in ('s2c_n64_real_k17', 's2c_signed512') or self.strategy == C2S_BASE) and
                 type(self.max_abs_input) in (int, float) and
                 0 < self.max_abs_input <= 1 and type(self.input_level) is int and 0 <= self.input_level < 2**31 and
                 (name not in _BUILTINS or name == 'hefra-bootstrap-'+self.template) and
@@ -71,10 +71,11 @@ class BootstrapProposal:
         return cls(text, implementation_sha256=implementation, **fields)
 
     def contract(self, ctx):
-        if self.template == 's2c_n64_real_k17':
-            feasible(ctx.context_id == SMALL, 'C2S fixture requires the test-only N64 catalogue')
+        if self.template in ('s2c_n64_real_k17', 's2c_signed512'):
+            signed = self.template == 's2c_signed512'
+            feasible(ctx.context_id == (SIGNED512 if signed else SMALL), 'C2S fixture requires the test-only catalogue')
             require(self.input_level == ENTRY, 'C2S fixture requires Q6')
-            recipe = S2CFirst(self.max_abs_input, 32, real_k=17, fixture64=True)
+            recipe = S2CFirst(self.max_abs_input, 32, real_k=17, fixture64=not signed, signed512=signed)
             return BootstrapContract(self, recipe, recipe.exit_level, SparseLift(32))
         if self.template in ('s2c_q43_real_k12', 's2c_q43_real_k17'):
             require(self.input_level == ENTRY, 'real S2C-first proposal needs input_level=3 (Q6)')

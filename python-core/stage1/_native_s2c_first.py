@@ -7,12 +7,14 @@ external strategy cannot supply constants or receive a sparse-key value.
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from functools import lru_cache
-from io import BytesIO
+from hashlib import sha256
 import math
+import struct
 
+from .._native.inspect_cache import active_scope
 from ..mlir import ir
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
-from ._native_data import feasible, require
+from ._native_data import feasible, require, scale_bits
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type
 from .nonlinear import DEFAULT_RECIPES, digest
 
@@ -23,6 +25,10 @@ REAL_RECIPE = 'hefra.bootstrap@2:s2c_first_real'
 # N=64, test-only-ternary, otherwise exactly the Q43/P11 ladder. A separate
 # recipe: one five-butterfly layer covers all 32 slots, not all 32768.
 SMALL_RECIPE = 'hefra.bootstrap@2:c2s_fixture64'
+# A structural/arithmetical fixture. The three overlapping five-stage
+# transforms exercise signed diagonals; they are NOT a 15-stage DFT.
+SIGNED_RECIPE = 'hefra.bootstrap@2:c2s_signed512'
+SIGNED512 = '32a4d9a396d36eca6ceec6f70e56f27ab8507967294aaf1a92b03d3f828124b4'
 SMALL = 'e1ba7e8badb967fb30502d54a31370485235a6b4c88be672500d4e47521e1297'
 Q43 = ('e8c024480cd6101fbfe62ce7a4d4d255a9fd74f81b902fda1b4672fba6a21db7',  # P11
        'faa2db962c57e36912500df5bcef68767aefc8c33678d6a5ee14cd1a03c4b9ca')  # P12
@@ -100,6 +106,7 @@ class S2CFirst:
     recovery: int
     real_k: int | None = None
     fixture64: bool = False
+    signed512: bool = False
 
     @property
     def real_projection(self):
@@ -123,6 +130,11 @@ class S2CFirst:
 
     def fingerprint(self):
         c = _series(self.k, self.recovery, self.degree)
+        if self.signed512:
+            return dict(recipe_id=SIGNED_RECIPE, recipe_sha256=digest([SIGNED_RECIPE, self.max_abs_input, SIGNED512]),
+                        coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
+                        template_sha256=digest(['pow5-5x3/stride8-2-1/sse-h32/real-da3/v1', REAL_DROPS]),
+                        evidence_sha256=digest('test-only; structural and arithmetic checks, not a DFT'))
         if self.fixture64:
             return dict(recipe_id=SMALL_RECIPE, recipe_sha256=digest([SMALL_RECIPE, self.max_abs_input, SMALL]),
                         coefficients_sha256=digest([(z.real.hex(), z.imag.hex()) for z in c]),
@@ -140,8 +152,9 @@ class S2CFirst:
                     evidence_sha256=digest('research only; neither security nor accuracy certified'))
 
     def check(self, ctx, port, target, lift):
-        if self.fixture64:
-            require(ctx.context_id == SMALL and self.real_k == 17 and self.recovery == 32,
+        if self.fixture64 or self.signed512:
+            require(not (self.fixture64 and self.signed512) and
+                    ctx.context_id == (SIGNED512 if self.signed512 else SMALL) and self.real_k == 17 and self.recovery == 32,
                     'invalid test-only C2S fixture')
         elif self.real_projection:
             feasible(ctx.context_id in Q43, 'real S2C-first requires the Q43/P11 or Q43/P12 catalogue')
@@ -188,10 +201,13 @@ class S2CFirst:
             scale = ctx.divisor(t['level'])*desired/t['scale']
             if self.fixture64 and stride != 1024:
                 return plan.emit('rescale_next', [pt(x, gain, scale)])
-            diagonals = _diagonals(1, inverse, 32) if self.fixture64 else _diagonals(stride, inverse)
             unsigned = stride == 1024
+            slots = ctx.N//2
             if self.fixture64:
                 stride = 1
+            elif self.signed512:
+                stride = {1024: 8, 32: 2, 1: 1}[stride]
+            diagonals = _diagonals(stride, inverse, slots)
             # Baby table with one rotation key. Signed giant Horner chains
             # share one key per direction; the last block is cyclic.
             jump = 8*stride
@@ -201,8 +217,8 @@ class S2CFirst:
             blocks = {}
             for k, d in sorted(diagonals.items()):
                 g, b = divmod(k, jump)
-                if not unsigned and g*jump >= SLOTS//2:
-                    g -= SLOTS//jump
+                if not unsigned and g*jump >= slots//2:
+                    g -= slots//jump
                 row = np.roll(d, g*jump)*gain
                 term = pt(babies[b//stride], row.astype('<c16', copy=False).tobytes(), scale)
                 blocks[g] = term if g not in blocks else plan.emit('add', [blocks[g], term])
@@ -313,20 +329,63 @@ def _constant(primes, n, scale, value):
     return data.tobytes()
 
 
-def bind_constants(args, literals, ctx, staged):
-    """Stream multi-GiB portable NTT assets through the immutable content store."""
+def _template_key(context_id, ordered_basis, scale, word_bytes, z):
+    # The diagonal encoder and exact scalar monomial are distinct even for
+    # identical byte patterns. Never narrow arbitrary numeric objects to f64.
+    if type(z) is bytes:
+        kind, contents = 'slots', z
+    elif type(z) in (float, complex):
+        kind, contents = 'monomial', struct.pack('<dd', z.real, z.imag)
+    else:
+        return None
+    return context_id, ordered_basis, scale_bits(scale), word_bytes, kind, sha256(contents).digest()
+
+
+def _stage_constant(staged, encoder, ctx, q, scale, z):
     import numpy as np
-    from ._native_wide_encoding import WideEncoder
+    if isinstance(z, bytes):
+        data = encoder.encode(q, scale, np.frombuffer(z, dtype='<c16'))
+    else:
+        data = _constant(q, ctx.N, scale, z)
+    return staged.put_bytes(data), len(data)
+
+
+def bind_constants(args, literals, ctx, staged):
+    """Resolve the entire ordinary batch before mutating any MLIR use."""
+    from .._native.offline import offline_backend
+    from ._native_offline import stage_templates, template_task
     require(staged is not None, 'S2C-first requires the Stage 1 staging store')
+    pairs = list(zip(args, literals, strict=True))
+    if offline_backend() == 'python' or any(type(z) not in (bytes, float, complex) for _, z in pairs):
+        # Do not silently narrow arbitrary exact numeric objects to binary64.
+        handles = list(_python_constants(pairs, ctx, staged))
+    else:
+        tasks = []
+        for arg, z in pairs:
+            t = info(arg.type)
+            tasks.append(template_task(ctx, tuple(t['basis']), t['scale'], z))
+        handles = stage_templates(ctx, staged, tasks, recipe='s2c-first/pre-rotated-or-monomial@1')
+    for (arg, _), (h, size) in zip(pairs, handles, strict=True):
+        attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(size))
+        v = ir.Operation.create('rns.pt_ref', results=[arg.type], attributes=attrs).result
+        arg.replace_all_uses_with(v)
+
+
+def _python_constants(pairs, ctx, staged):
+    from ._native_offline import verify_blob
+    from ._native_wide_encoding import WideEncoder
+    scope = active_scope()
+    refs = scope.pt_refs.setdefault(staged, {}) if scope is not None else None
     with WideEncoder(ctx) as encoder:
-        for arg, z in zip(args, literals, strict=True):
+        for arg, z in pairs:
             t = info(arg.type)
             q, scale = tuple(t['basis']), t['scale']
-            if isinstance(z, bytes):
-                data = encoder.encode(q, scale, np.frombuffer(z, dtype='<c16'))
+            key = _template_key(ctx.context_id, q, scale, 8, z) if refs is not None else None
+            if key is not None and key in refs:
+                h, size = refs[key]
+                verify_blob(staged, h, size)
             else:
-                data = _constant(q, ctx.N, scale, z)
-            h = staged.put(BytesIO(data))
-            attrs = dict(pt_id=attr('planner_pt_'+h), sha256=attr(h), byte_len=attr(len(data)))
-            v = ir.Operation.create('rns.pt_ref', results=[arg.type], attributes=attrs).result
-            arg.replace_all_uses_with(v)
+                h, size = _stage_constant(staged, encoder, ctx, q, scale, z)
+                if key is not None:
+                    refs[key] = h, size
+            yield h, size

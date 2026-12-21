@@ -2,15 +2,24 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from io import BytesIO
+import json
+from operator import eq
+import os
 import struct
+from types import MappingProxyType
 
+from .._native.inspect_cache import active_scope
+from ..cache import canonical_json
 from ..mlir import ir
+from . import _cpp_stage1 as cpp
 from ._native_bootstrap import BootstrapSite, _body
-from ._native_bootstrap_strategy import BootstrapContract
+from ._native_bootstrap_strategy import BootstrapContract, BootstrapProposal
 from ._native_contracts import DEFAULT_CUSTOM_CALLS
-from ._native_data import feasible, require, scale_bits
+from ._native_data import CryptoContext, Profile, feasible, require, scale_bits
 from ._native_keyswitch_plan import primitive
 from ._native_mlir import crypto_attr, info, unpack
+from ._native_s2c_first import S2CFirst
+from ._native_sse import SparseLift
 from .nonlinear import DEFAULT_RECIPES, digest
 
 PLAN_BINDING = 'hefra.bootstrap_plan_sha256'
@@ -20,8 +29,20 @@ def _state(t):
     return t['level'], scale_bits(t['scale']), t['ncomp']
 
 
-def input_origins(block):
+def input_origins(block, *, module=None):
     """Bind a private refresh to its actual incoming DAG, not only a port type."""
+    if module is None:
+        return _input_origins_python(block)
+
+    def native():
+        report = cpp.run('analyze', module, b'HFT1origins')
+        if report is not None:
+            return [(k, args) for k, args in json.loads(report)]
+
+    return cpp.dispatch(cpp.backend(), native, lambda: _input_origins_python(block), eq, 'bootstrap origin')
+
+
+def _input_origins_python(block):
     values = {v: digest(['input', i, str(v.type)]) for i, v in enumerate(block.arguments)}
     calls = []
     for view in block.operations:
@@ -36,6 +57,17 @@ def input_origins(block):
 
 
 def _inspect(module, ctx, split=False):
+    def native():
+        report = cpp.run('analyze', module, b'HFT1split' if split else b'HFT1single')
+        if report is not None:
+            ideal, schedule, keys, boundary = json.loads(report)
+            return (tuple(map(tuple, ideal)) if split else tuple(ideal), tuple(map(tuple, schedule)),
+                    tuple(map(tuple, keys)), boundary)
+
+    return cpp.dispatch(cpp.backend(), native, lambda: _inspect_python(module, ctx, split), eq, 'bootstrap inspection')
+
+
+def _inspect_python(module, ctx, split=False):
     """Separate ideal semantics from the exact (rounding-sensitive) schedule.
 
     Label each value by (expression, pending cyclic shift). Sharing and
@@ -88,6 +120,25 @@ def _inspect(module, ctx, split=False):
 
 
 def _constants(literals):
+    # One exact immutable template per compilation, never a digest keyed by
+    # object address, symbol, shape or float equality (+0 and -0 differ).
+    scope = active_scope()
+    mode = cpp.backend()
+    if (scope is None or mode == 'python' or type(literals) not in (tuple, list) or
+            not all(type(z) in (bytes, float, complex) for z in literals)):
+        return _constants_python(literals)
+    key = tuple((0, z) if type(z) is bytes else (1, struct.pack('<dd', z.real, z.imag)) for z in literals)
+    cached = scope.pt_refs.get(_constants)
+    if cached is not None and cached[0] == key:
+        if mode == 'shadow':
+            require(cached[1] == _constants_python(literals), 'bootstrap constants shadow mismatch')
+        return cached[1]
+    result = _constants_python(literals)
+    scope.pt_refs[_constants] = key, result
+    return result
+
+
+def _constants_python(literals):
     h = sha256()
     for row in literals:
         if isinstance(row, bytes):  # immutable little-endian complex128 diagonal
@@ -100,6 +151,46 @@ def _constants(literals):
         for v in row:
             h.update(struct.pack('<dd', v.real, v.imag))
     return h.hexdigest()
+
+
+def _snapshot(module):
+    data = BytesIO()
+    module.operation.write_bytecode(data)
+    return data.getvalue()
+
+
+def _s2c_template(contract, ctx, internal, port, target):
+    """Reuse only L0 construction. Never hand a strategy another site's IR."""
+    scope = active_scope()
+    profile = contract.profile
+    args = ctx, internal, port, target, contract.lift
+    if (scope is None or os.environ.get('HEFRA_E1_REUSE') == '0' or cpp.backend() != 'native' or
+            type(contract) is not BootstrapContract or type(contract.proposal) is not BootstrapProposal or
+            type(profile) is not S2CFirst or type(contract.lift) is not SparseLift or
+            type(ctx) is not CryptoContext or type(internal) is not Profile or type(target) is not int or
+            (scope.ctx is not None and scope.ctx is not ir.Context.current) or ir.Location.current != ir.Location.unknown()):
+        return profile.build(*args)
+
+    # Bind the entire ordered catalogue, port (including scale bits), internal
+    # policy, proposal/build identity, lift and L0 recipe. No caller SSA, site
+    # symbol, strategy output, region binding or switch scope belongs here.
+    key = canonical_json(['s2c-first/pre-rewrite@1', ctx.to_dict(), port, target, internal.manifest(),
+                          asdict(contract), profile.fingerprint()])
+    cached = scope.pt_refs.get(_s2c_template)
+    if cached is not None and cached[0] == key:
+        from ._native_analysis import _hard_gate
+        profile.check(ctx, port, target, contract.lift)
+        module = ir.Module.parse(cached[1])
+        _hard_gate(module, ctx, internal, DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
+        return module, cached[2]
+
+    module, literals = profile.build(*args)
+    literals = tuple(literals)
+    # One entry, even during automatic-target search. Snapshot before rewrite
+    # and keep only immutable payloads shared with the plans themselves.
+    if all(type(z) in (bytes, float, complex) for z in literals):
+        scope.pt_refs[_s2c_template] = key, _snapshot(module), literals
+    return module, literals
 
 
 @dataclass(frozen=True)
@@ -117,14 +208,14 @@ class BootstrapPlan:
     schedule: tuple
     keys: tuple
     pre_steps: int
-    region: object = None
+    regions: tuple = ()
 
     @classmethod
     def freeze(cls, symbol, contract, ctx, numeric, x, target):
         port = info(x.type)
         internal = contract.internal_profile(numeric)
         if contract.pre_transform:
-            module, literals = contract.profile.build(ctx, internal, port, target, contract.lift)
+            module, literals = _s2c_template(contract, ctx, internal, port, target)
         else:
             module, literals = _body(BootstrapSite(contract.profile, target), ctx, internal, port, contract.lift)
         signature = dict(module.body.operations[0].attributes.items())
@@ -137,10 +228,8 @@ class BootstrapPlan:
                 len(module.body.operations[0].regions[0].blocks) == 1, 'bootstrap strategy changed signature or context')
         actual, schedule, keys, pre_steps = _inspect(module, ctx, contract.pre_transform)
         require(actual == ideal, 'bootstrap strategy changed the ideal template expression')
-        snapshot = BytesIO()
-        module.operation.write_bytecode(snapshot)
         return cls(symbol, contract, ctx.context_id, port['keyset'], scale_bits(port['scale']), target,
-                   snapshot.getvalue(), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
+                   _snapshot(module), tuple(literals), _constants(literals), ideal, schedule, keys, pre_steps)
 
     def materialize(self, port, ctx, numeric):
         from ._native_analysis import _hard_gate
@@ -148,12 +237,13 @@ class BootstrapPlan:
         require(ctx.context_id == self.context_id and port['keyset'] == self.keyset and
                 scale_bits(port['scale']) == self.input_scale_bits, 'bootstrap plan input mismatch')
         module = ir.Module.parse(self.body)
-        _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES)
+        _hard_gate(module, ctx, self.contract.internal_profile(numeric), DEFAULT_CUSTOM_CALLS, False, DEFAULT_RECIPES,
+                   validate_only=True)
         frozen = self.ideal, self.schedule, self.keys, self.pre_steps
         require(_inspect(module, ctx, self.contract.pre_transform) == frozen and
                 _constants(self.literals) == self.constants_sha256, 'bootstrap frozen decomposition mismatch')
-        if self.region:
-            self.region.replay(ctx, self, module.body.operations[0].regions[0].blocks[0])
+        for region in self.regions:
+            region.replay(ctx, module.body.operations[0].regions[0].blocks[0])
         return module, self.literals
 
     def manifest(self):
@@ -162,16 +252,17 @@ class BootstrapPlan:
         if self.contract.real_projection:
             prefix['real_projection'] = True
         schedule, keys = self.schedule, self.keys
-        if self.region:
-            from ._native_c2s import REFERENCE_OPS, ROTATIONS
-            prefix['region'] = self.region.record
-            # Only one physical ct_pack for the entire interval. The logical
-            # rotations, by contrast, come from the checked Witness.
-            start = self.pre_steps
-            level = schedule[start][0]
-            schedule = schedule[:start] + schedule[start+REFERENCE_OPS-1:]
-            i = next(i for i, k in enumerate(keys) if k[2] == level)
-            keys = keys[:i] + tuple(('rot', g, level) for _, g in self.region.switches) + keys[i+ROTATIONS:]
+        if self.regions:
+            prefix['region_calls'] = [dict(site_scope=self.symbol, region_id=r.spec.region_id, definition_id=r.symbol)
+                                      for r in self.regions]
+            # Work backwards at transient FHE coordinates. One state per
+            # call; the ordinary rescale following each cut stays intact.
+            for r in reversed(self.regions):
+                start, level = r.start, r.spec.level
+                schedule = schedule[:start] + schedule[start+r.spec.extent-1:]
+                i = next(i for i, k in enumerate(keys) if k[2] == level)
+                rotations = tuple(('rot', g, level) for _, g in r.spec.anchors)
+                keys = keys[:i] + rotations + keys[i+len(rotations):]
         return dict(**prefix, site_id=self.symbol, proposal=asdict(p), strategy_sha256=self.contract.fingerprint(),
                     context_id=self.context_id, keyset=self.keyset,
                     input_scale_bits=self.input_scale_bits, target_level=self.target, schedule=schedule,
@@ -184,12 +275,31 @@ class BootstrapBindings:
     plans: tuple[BootstrapPlan, ...]
     input_digest: str | None = None
 
-    def origins(self, block):
-        symbols = {p.symbol for p in self.plans}
-        return digest([(k, args) for k, args in input_origins(block) if k in symbols])
+    def __post_init__(self):
+        by_symbol = {p.symbol: p for p in self.plans}
+        require(len(by_symbol) == len(self.plans), 'duplicate bootstrap symbol')
+        # Derived, not a dataclass field: replace rebuilds it; asdict omits it.
+        object.__setattr__(self, '_by_symbol', MappingProxyType(by_symbol))
+
+    def definitions(self):
+        unique = {}
+        for plan in self.plans:
+            for r in plan.regions:
+                prior = unique.setdefault(r.symbol, r)
+                require(prior.record == r.record and prior.implementation == r.implementation,
+                        'conflicting C2S definition')
+        return tuple(unique.values())
+
+    def region_manifest(self):
+        definitions = [r.record for r in self.definitions()]
+        if definitions:
+            return dict(version=1, definitions=definitions)
+
+    def origins(self, block, *, module=None):
+        return digest([(k, args) for k, args in input_origins(block, module=module) if k in self._by_symbol])
 
     def resolve(self, symbol):
-        plan = next((p for p in self.plans if p.symbol == symbol), None)
+        plan = self._by_symbol.get(symbol)
         require(plan is not None, 'unverified bootstrap declaration: no frozen site')
         return BootstrapSite(plan.contract.profile, plan.target, plan)
 

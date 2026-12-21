@@ -5,6 +5,7 @@ import re
 
 from ..mlir import ir, passmanager
 from ._native_bootstrap_strategy import _PASS
+from ._native_c2s import PREFIX
 from ._native_data import Stage1Error, feasible, require
 from ._native_keyswitch_scheme import variant
 from ._native_mlir import attr, unpack
@@ -97,17 +98,22 @@ def check_site(strategy, req, pair, fixed):
     default = (len(fixed.ordered_P), 0)
     if req.kind == 'cross':
         require(pair == ((2, 2) if req.source_keyset == 'ks0' else default), 'invalid pinned SSE scheme')
-    elif strategy == FIXED or (req.scope or '').endswith('.c2s0'):
+    elif strategy == FIXED or (req.scope or '').startswith(PREFIX):
         require(pair == default, 'KeySwitch strategy and selected scheme disagree')
 
 
-def _problem(n, fixed, requests, fixed_only):
+def _problem(n, fixed, requests, fixed_only, multiplicity=None):
     # Share immutable arrays across repeated levels. A native pass gets no
     # application handles, raw buffers, or writable candidate state.
     rows, choices, cache = [], [], {}
+    # Present the cost pass with dynamic work, without changing the static
+    # disk table. Every instance has private decomposition coordinates, but
+    # its EVK key is shared. These sites have one pinned legal option.
+    sources = {}
+    base = max((r.source_value_id for r in requests), default=-1)+1
     for r in requests:
         enter = r.kind == 'cross' and r.source_keyset == 'ks0'
-        region = (r.scope or '').endswith('.c2s0')
+        region = (r.scope or '').startswith(PREFIX)
         key = r.working_basis, fixed_only or region or r.contract_id is not None or r.kind == 'cross', enter
         if key not in cache:
             if enter:
@@ -119,10 +125,14 @@ def _problem(n, fixed, requests, fixed_only):
         options, pairs = cache[key]
         choices.append(pairs)
         name = f'{r.source_keyset}.cross.{r.destination_keyset}' if r.kind == 'cross' else fixed.bind(r).evk_id
-        rows.append(ir.DictAttr.get(dict(site_id=attr(r.site_id), source_value_id=attr(r.source_value_id),
-                                         kind=attr(r.kind), key=attr(name),
-                                         q_count=attr(len(r.working_basis)), options=options,
-                                         **({'scope': attr(r.scope)} if region else {}))))
+        executions = (multiplicity or {}).get(r.scope, 1) if region else 1
+        for instance in range(executions):
+            source = r.source_value_id
+            if region:
+                source = sources.setdefault((r.scope, instance, source), base+len(sources))
+            rows.append(ir.DictAttr.get(dict(site_id=attr(len(rows)), source_value_id=attr(source),
+                                             kind=attr(r.kind), key=attr(name),
+                                             q_count=attr(len(r.working_basis)), options=options)))
     return ir.DictAttr.get(dict(version=attr(1), N=attr(n), sites=ir.ArrayAttr.get(rows))), choices
 
 
@@ -146,15 +156,23 @@ def _run(text, problem):
     return indices
 
 
-def select(n, fixed, requests, passes, implementation):
-    problem, options = _problem(n, fixed, requests, all(p == FIXED for p in passes))
+def select(n, fixed, requests, passes, implementation, *, multiplicity=None):
+    problem, options = _problem(n, fixed, requests, all(p == FIXED for p in passes), multiplicity)
     for text in passes:
         indices = _run(text, problem)
         if not indices:  # The only permitted fallback signal.
             continue
-        require(len(indices) == len(options) and all(0 <= i < len(row) for i, row in zip(indices, options)),
-                'invalid KeySwitch strategy option index or count')
-        return Selection(text, implementation, tuple(row[i] for i, row in zip(indices, options, strict=True)))
+        require(len(indices) == len(problem['sites']), 'invalid KeySwitch strategy option index or count')
+        selected, pos = [], 0
+        for req, row in zip(requests, options, strict=True):
+            count = (multiplicity or {}).get(req.scope, 1)
+            i = indices[pos]
+            require(0 <= i < len(row) and indices[pos:pos+count] == [i]*count,
+                    'invalid KeySwitch strategy option index or count')
+            selected.append(row[i])
+            pos += count
+        require(pos == len(indices), 'invalid KeySwitch strategy option count')
+        return Selection(text, implementation, tuple(selected))
     feasible(False, 'no feasible KeySwitch strategy: ' + ', '.join(passes))
 
 

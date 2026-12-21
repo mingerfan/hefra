@@ -3,10 +3,11 @@ from math import prod
 
 from ..mlir import inspect_attr, inspect_type, ir
 from ._native_mlir import _block, _constant, _host, _integer, _op
-from ._native_geometry import plan_geometry, read_launch_geometry
+from ._native_fusion import basis_conv_auto
+from ._native_geometry import CRT_LIFTS, plan_geometry, read_launch_geometry
 from ._native_kernels import scratch_count, workspace_size
 from ._native_math import require
-from ._native_schedule import pack, prefetch
+from ._native_schedule import _python_pack, pack, prefetch
 from ._sync_host import LinkedHostEntry
 
 
@@ -117,10 +118,122 @@ def _sites(src, external, materialized):
         yield op
 
 
+def _pt_readers(src, out, ctx, width):
+    """Count distinct logical whole-polynomial RO sites, following Flow boxing only.
+
+    No uses is NOT a proof: _sites creates copies with implicit buffer_call
+    readers. A host/public/unknown use anywhere rejects the entire alias.
+    """
+    pt, poly = _info(src.type), _info(out.type)
+    if not (pt['kind'] == 'rns.pt' and poly['kind'] == 'rns.poly' and
+            pt['ctx'] == poly['ctx'] and pt['basis'] == poly['basis'] and
+            pt['domain'] == poly['domain'] == 'ntt' and
+            _size(src, ctx, width) == _size(out, ctx, width) == width * ctx.N * len(pt['basis'])):
+        return 0
+    pending, readers = [out], set()
+    while pending:
+        for use in pending.pop().uses:
+            user = use.owner.operation
+            if user.name == 'builtin.unrealized_conversion_cast':
+                pending.append(user.result)
+            elif user.name in ('rns.poly_add', 'rns.poly_sub', 'rns.poly_neg', 'rns.poly_mul', 'rns.poly_madd',
+                               'rns.automorphism', 'rns.drop_limbs', 'rns.intt', 'rns.ct_pack', 'flow.dispatch'):
+                readers.add(user)
+            else:
+                return 0
+    return len(readers)
+
+
+def _canonical_pt(src, params, index):
+    """Prove the logical item canonical *before* it can become part of a raw slab."""
+    rec = params.parameters[index]
+    pt = _info(src.type)
+    ctx, width = params.ctx, params.word_bytes
+    desc = rec['descriptor']
+    catalog = ctx.working_prime_universe + ctx.ordered_P
+    if not (rec['scope'] == 'pt' and rec['byte_length'] == _size(src, ctx, width) and
+            desc.get('context_id') == ctx.context_id and desc.get('residue_format') == f'canonical_u{8*width}_le' and
+            desc.get('scale_bits') == f"{pt['scale_bits']:016x}" and
+            desc.get('ordered_prime_ids') == [catalog.index(q) for q in pt['basis']]):
+        return False
+    if src.owner.name == 'rns.encode_ckks':
+        return True  # ParamPlanner's offline encoder produces canonical residues.
+    if src.owner.name != 'rns.pt_ref':
+        return False
+    # Gate 1B checks the type and size, not arbitrary same-width PT words.
+    # Only narrowing and staged QP sources already checked every residue.
+    if src.owner.attributes['pt_id'].value in params._qp:
+        return True
+    if int(src.owner.attributes['byte_len']) != rec['byte_length']:
+        return width == 4 and int(src.owner.attributes['byte_len']) == 2 * rec['byte_length']
+    import numpy as np
+    from ._native_params import _verified_bytes
+    data = _verified_bytes(rec, params._sources[index])
+    rows = np.frombuffer(data, dtype=f'<u{width}').reshape(len(pt['basis']), ctx.N)
+    return all(int(row.max()) < q for row, q in zip(rows, pt['basis'], strict=True))
+
+
+def _basis_conv_shape(impl, ctx):
+    if impl.name == 'flow.executable':
+        # NTT-CRT has no logical scratch. The checked body removes exactly
+        # the suffix after the retained rows, even with a trailing add.
+        sig = ir.SymbolTable(impl)['entry'].attributes['function_type'].value
+        limbs = len(_info(sig.results[0])['basis'])
+        return len(_info(sig.inputs[0])['basis']) - limbs, limbs
+    # scratch_count uses the same _crt_indices as CUDA projection, including
+    # the active intersection of a global digit and the full ModRaise basis.
+    return scratch_count(impl, ctx), len(_info(impl.result.type)['basis'])
+
+
 def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force_single_workgroup=False,
-              reusable_slots=False, externals=None):
+              reusable_slots=False, externals=None, fusion_policy=None, cuda_sm=None):
+    from . import _cpp_physical
+
+    def oracle(planner, evidence=None):
+        return _python_to_stream(flow, ctx, width, planner, num_slots, slot_bytes, hw, force_single_workgroup,
+                                 reusable_slots, externals, fusion_policy, evidence)
+
+    native = reusable_slots and not externals and not force_single_workgroup and slot_bytes is None
+    mode = _cpp_physical.backend() if native else 'python'
+    stream = (oracle(params) if mode == 'python' else
+              _cpp_physical.stream(flow, ctx, width, params, num_slots, hw, fusion_policy, mode, oracle))
+    # Attach physical policy only to the outlined copies, after either Stream
+    # builder. HAL clones these into both the v2 and ranked CUDA planners.
+    # Never inherit a fusion request from the input artifact.
+    if reusable_slots:
+        mode = fusion_policy.basis_conv if fusion_policy is not None else 'off'
+        if mode == 'auto':
+            # The image is specialized on the complete Q || P catalogue,
+            # not the subset of primes visible at one conversion.
+            prime_bits = max(ctx.working_prime_universe + ctx.ordered_P).bit_length()
+        for view in stream.body.operations:
+            exe = view.operation
+            if exe.name != 'flow.executable':
+                continue
+            if 'hefra.primitive' in exe.attributes and exe.attributes['hefra.primitive'].value in CRT_LIFTS:
+                impl = _block(ir.SymbolTable(exe)['entry']).operations[0].operation
+            elif 'hefra.ntt_crt' in exe.attributes:
+                impl = exe
+            else:
+                continue
+            if mode == 'on' or (mode == 'auto' and basis_conv_auto(
+                    cuda_sm, ctx.N, width, prime_bits, *_basis_conv_shape(impl, ctx))):
+                impl.attributes['hefra.basis_conv'] = ir.UnitAttr.get()
+            elif 'hefra.basis_conv' in impl.attributes:
+                del impl.attributes['hefra.basis_conv']
+    return stream
+
+
+def _python_to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw, force_single_workgroup,
+                      reusable_slots, externals, fusion_policy, evidence):
+    pt_view = fusion_policy.pt_view if fusion_policy is not None else 'off'
     fn = _host(flow)
     src = _block(fn)
+    # 'resident' excludes streaming at policy validation. With only one
+    # possible mount even budgeted auto must dedicate it or reject the plan.
+    # This proof also works before v2 (single-queue) and cyclic rank binding.
+    sole_mount = reusable_slots and pt_view == 'resident' and sum(
+        v.operation.name in ('rns.pt_ref', 'rns.evk_ref', 'rns.encode_ckks') for v in src.operations) == 1
     module = ir.Module.create()
     module.operation.attributes['rns.crypto_context'] = flow.operation.attributes['rns.crypto_context']
     fmt = 1 if width == 4 else 2
@@ -133,6 +246,7 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     max_work = 0
     affinity = flow.operation.attributes['flow.affinity']
     materialized = {}
+    symbols = ir.SymbolTable(flow.operation)
     for op in _sites(src, external, materialized):
         route = None
         impl = op
@@ -161,12 +275,14 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
                 external[op.result] = index
                 continue
         elif op.name == 'flow.dispatch':
-            # Flow's logical dispatch is specialized to the selected CPU below.
+            # Typed composites (MAC and NTT-CRT) capture whole SSA values here,
+            # before slot scheduling and closed-interval arena placement. Only
+            # the physical CUDA planner may split a capture into row slices.
             read_launch_geometry(args[:7])
             require(op.attributes['affinity'] == affinity, 'nonlocal CPU dispatch')
             symbol, entry = op.attributes['callee'].value
             require(entry == 'entry', 'unknown pointwise export')
-            impl = ir.SymbolTable(flow.operation)[symbol].operation
+            impl = symbols[symbol].operation
             args = args[7:]
         elif op.name in ('rns.opaque_call', 'flow.buffer_call'):
             multi = op.name == 'flow.buffer_call'
@@ -211,7 +327,32 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
             raise ValueError(f'unsupported CPU instruction {op.name}')
         ins, outs = _types(args), _types(outputs)
         attrs = _attrs(impl)
+        if op.name == 'rns.pt_unpack' and pt_view != 'off' and params.word_bytes == width:
+            source = aliases.get(args[0], args[0])
+            count = _pt_readers(source, op.result, ctx, width)
+            if count and source in starts and getattr(source.owner, 'name', None) == 'rns.encode_ckks':
+                # Only coeff/raw reach the arena. Keep the consumer's poly
+                # signature, but extend the encoder's interval at EVERY use.
+                aliases[op.result] = source
+                continue
+            if (count and reusable_slots and pt_view in ('resident', 'auto') and source in external
+                    and _canonical_pt(source, params, external[source])):
+                if sole_mount:
+                    # Each real consumer now registers its own logical RO
+                    # operand; parameter_uses/bind_parameters project it.
+                    aliases[op.result] = source
+                    continue
+                # Neither logical_limit nor 'resident' alone proves permanence:
+                # async streaming also plans unlimited logical slots, and
+                # auto residency may evict. Keep a real scheduled fallback
+                # until the initializer's final (rank, slot) map is known.
+                attrs['hefra.pt_readers'] = _integer(count, 32)
         if op.name == 'rns.key_switch_inner':
+            # Carry the resolved single-device cap on the outlined primitive.
+            # Both v2 and the G=1 rank planner consume the same HAL clone.
+            attrs.pop('hefra.ks_digits', None)
+            if reusable_slots and fusion_policy is not None and fusion_policy.ks_width > 1:
+                attrs['hefra.ks_digits'] = _integer(fusion_policy.ks_width, 32)
             # Bind before outlining: the cloned primitive sees only an entry
             # block argument, and equal EVK types can have different files.
             evk = params.parameters[external[args[-1]]]['evk']
@@ -222,6 +363,12 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
         key = (impl.name, ins, outs, tuple(sorted(attrs.items())), route)
         if key not in entries:
             i = len(entries)
+            if impl.name == 'flow.executable' and 'hefra.ntt_crt' in attrs:
+                # Verify the actual call types before they become byte spans.
+                # Equal lengths alone cannot distinguish two ordered bases.
+                fn_type = ir.SymbolTable(impl)['entry'].attributes['function_type'].value
+                require(reusable_slots and fn_type == ir.FunctionType.get(ins, outs),
+                        'invalid NTT-CRT dispatch placement or capture types')
             if op.name == 'flow.extern_kernel':
                 # A flat ref names a linked image export, not a generated MLIR function.
                 geometry, ref, work = entry.geometry, ir.FlatSymbolRefAttr.get(op.attributes['manifest_ref'].value), 0
@@ -267,7 +414,11 @@ def to_stream(flow, ctx, width, params, num_slots, slot_bytes, *, hw=None, force
     if slot_bytes is not None:
         require(type(slot_bytes) is int and slot_bytes > 0 and all(n <= slot_bytes for n in caps),
                 'parameter does not fit slot byte capacity')
-    offsets, arena = pack(sizes, starts, ends)
+    # The shadow liveness oracle must not call the allocator under test.
+    allocate = pack if evidence is None else _python_pack
+    offsets, arena = allocate(sizes, starts, ends)
+    if evidence is not None:
+        evidence.extend((starts[v], ends[v], size, offsets[v]) for v, size in sizes.items())
     res, slot, tp = map(ir.Type.parse, ('!stream.resource<transient>', '!stream.resource<slot>', '!stream.timepoint'))
     with ir.InsertionPoint(module.body):
         host = _function(fn.attributes['sym_name'].value, [], [res] * len(returned))

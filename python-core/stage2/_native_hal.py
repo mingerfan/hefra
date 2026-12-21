@@ -10,6 +10,14 @@ _IO = ('hefra.input_offsets', 'hefra.input_lengths', 'hefra.naive_arena_bytes')
 
 
 def to_hal(stream):
+    from . import _cpp_physical
+    mode = _cpp_physical.backend()
+    if mode != 'python':
+        return _cpp_physical.hal(stream, mode, _python_to_hal)
+    return _python_to_hal(stream)
+
+
+def _python_to_hal(stream):
     host = _host(stream)
     dev, buf, exe, cb, fence = map(ir.Type.parse, ('!hal.device', '!hal.buffer', '!hal.executable',
                                                      '!hal.command_buffer', '!hal.fence'))
@@ -80,10 +88,12 @@ def to_hal(stream):
     return module
 
 
-def kernel(hal, ref, ctx, launch):
+def kernel(hal, ref, ctx, launch, *, symbols=None):
     """Resolve the actual HAL symbol reference, including the selected encoding cut."""
     symbol, entry = ref.value
-    exe = ir.SymbolTable(hal.operation)[symbol].operation
+    if symbols is None:
+        symbols = ir.SymbolTable(hal.operation)
+    exe = symbols[symbol].operation
     fn = ir.SymbolTable(exe)[entry].operation
     b = _block(fn)
     impl = exe

@@ -25,7 +25,7 @@ alignment per pointer), constants (u64 slots appended after all pointers).
 No launch requires an in-place pair. Deduplicate HCK1 metadata by image/name,
 not by logical ordinal. Neither geometry nor constants nor span lengths are executable IDs.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 import re
 
@@ -46,6 +46,7 @@ _ARITH = {'rns.poly_add': 'add', 'rns.poly_sub': 'sub', 'rns.poly_neg': 'neg',
 _REINDEX = {'rns.automorphism', 'rns.drop_limbs'}
 _THREADS = 256
 _NTT_ROW_BITS = 9  # ntt_tile in rns_dispatch_kernels.cu
+_MAX_REG_GARNER = 12  # basis_conv in the same static image
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,8 @@ class Launch:
     access: tuple
     aligns: tuple
     constants: tuple
+    pt_readers: int = 0  # conditional unpack: logical reader groups, never part of HDS/HCK
+    first_read_parent: tuple | None = None  # whole arena capture for a sliced RO port 0; planning only
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,18 +301,23 @@ class _Planner:
         selection = _crt_indices(op, self.ctx)
         radices = tuple(src_qs[i] for i in selection)
         keep = None if op.name in CRT_LIFTS else tuple(map(src_qs.index, qs))
-        self.crt_rows(op.name, src, selection, radices, qs, out, src, keep)
+        self.crt_rows(op.name, src, selection, radices, qs, out, src, keep,
+                      basis_conv='hefra.basis_conv' in op.attributes)
 
-    def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None):
+    def crt_rows(self, name, digit_src, selection, radices, qs, out, keep_src=None, keep=None, *, basis_conv=False):
         """Garner and project; digit and surviving rows need not share storage."""
         d, w = len(radices), self.width
         require(0 < d <= 64 and len(selection) == d and
                 all(0 <= i < digit_src[3]//self.row for i in selection), 'invalid CUDA Garner rows')
-        x = self.indices(selection)
-        work = self.scratch.alloc((d+1)*self.row, _RAW, w)
+        sources = (digit_src, self.indices(selection), self.mods(radices), self.pairs(radices, radices))
         constants = self.n, d
-        self.static('garner', (digit_src, x, self.mods(radices), self.pairs(radices, radices)), (work,), constants,
-                    aligns=(w, 4, w, w, w))
+        if basis_conv and name in CRT_LIFTS and 1 < d <= _MAX_REG_GARNER:
+            require(0 < len(qs) < 2**16 and out[3] == len(qs)*self.row, 'invalid CUDA basis conversion extent')
+            self.static('basis_conv', (*sources, self.mods(qs), self.pairs(qs, radices)), (out,),
+                        (*constants, len(qs)), aligns=(w, 4, w, w, w, w, w))
+            return
+        work = self.scratch.alloc((d+1)*self.row, _RAW, w)
+        self.static('garner', sources, (work,), constants, aligns=(w, 4, w, w, w))
         reads = (work, self.mods(qs), self.pairs(qs, radices))
         if name in CRT_LIFTS:
             self.static('mod_up', reads, (out,), constants, gy=len(qs))
@@ -320,17 +328,73 @@ class _Planner:
             self.static(name.removeprefix('rns.'), (keep_src, self.indices(keep), *reads), (out,), constants,
                         aligns=(w, 4, w, w, w, w), gy=len(qs))
 
-    def key_switch(self, digits, evk, layout, writes, qs):
+    def ntt_crt(self, site, reads, out, *, basis_conv=False):
+        """One logical read of A, split only after closed arena and slot placement."""
+        qs = tuple(self.catalog[i] for i in site.dst_basis)
+        radices = tuple(self.catalog[i] for i in site.removed_basis)
+        b, d = len(qs), len(radices)
+        a, *z = reads
+        keep = _sub(a, 0, b*self.row)
+        suffix = _sub(a, b*self.row, d*self.row)
+        m, pairs = self.mods(qs), self.pairs(qs, radices)
+        mark = self.scratch.end
+        # Two launches can reuse dead U for C. A single center/basis_conv
+        # needs them disjoint; its inverse tile can instead borrow the lower
+        # max(B,D) rows before C is live, even when D > B.
+        fused = basis_conv and 1 < d <= _MAX_REG_GARNER
+        lower = self.scratch.alloc(max(b, d)*self.row, self.fmt)
+        c = _sub(lower, 0, b*self.row)
+        if fused or d == 1:
+            u = self.scratch.alloc(d*self.row, self.fmt)
+            if fused:
+                self.scratch.end = mark
+        else:
+            u = _sub(lower, 0, d*self.row)
+        live = self.scratch.end
+        first = len(self.group)
+        self.ntt(suffix, u, radices, inverse=True)
+        self.scratch.end = live  # any inverse tile is dead
+        if d == 1:
+            self.static('ntt_crt_center', (u, m), (c,), (self.n, radices[0]), gy=b)
+        else:
+            self.crt_rows('rns.mod_up', u, tuple(range(d)), radices, qs, c, basis_conv=fused)
+        # Only C survives. Two-pass transforms ping-pong C -> tile -> R;
+        # for a single pass R must instead live alongside C.
+        self.scratch.end = c[2] + c[3]
+        r = c if self.n > (1 << _NTT_ROW_BITS) else self.scratch.alloc(c[3], self.fmt)
+        self.ntt(c, r, qs, inverse=False)
+        self.static('ntt_crt_correct_add' if z else 'ntt_crt_correct', (keep, r, m, pairs, *z),
+                    (out,), (self.n, d), gy=b)
+        if a[0] == 0:
+            # A conditional resident PT copy must forward BOTH slices and
+            # retire exactly one logical reader, not two independent views.
+            for i in (first, -1):
+                self.group[i] = replace(self.group[i], first_read_parent=a)
+        self.scratch.end = mark
+
+    def key_switch(self, digits, evk, layout, writes, qs, *, max_digits=1):
         # A key can be shared by many levels. Use the uploaded stride and
         # local digit positions even for a lower-level invocation.
         require(layout is not None and digits and len(writes) == 2 and
                 evk[3] == layout.size == 2*self.row*len(layout.basis)*len(layout.digits),
                 'incorrect projected EVK extent')
+        require(type(max_digits) is int and 1 <= max_digits <= 4, 'invalid KeySwitch dispatch width')
+        spans, ids = zip(*digits, strict=True)
+        local = tuple(layout.digits.index(d) for d in ids)
+        if max_digits > 1:
+            require(all(0 <= i < 65536 for i in local), 'KeySwitch local digit exceeds 16 bits')
+            # Even the first chunk must not destroy inputs of a later one.
+            require(not any(_overlap(out, src) for out in writes for src in spans),
+                    'overlapping KeySwitch input/output')
         indices, m, w = self.indices(map(layout.basis.index, qs)), self.mods(qs), self.width
-        for pos, (digit, original) in enumerate(digits):
-            self.static('key_switch_inner', (digit, evk, indices, m), writes,
-                        (self.n, len(layout.basis), layout.digits.index(original), int(pos != 0)),
-                        aligns=(w, w, 4, w, w, w), gy=len(qs))
+        for pos in range(0, len(spans), max_digits):
+            chunk = spans[pos:pos+max_digits]
+            packed = sum(i << (16*t) for t, i in enumerate(local[pos:pos+max_digits]))
+            d = len(chunk)
+            name = 'key_switch_inner' if d == 1 else f'key_switch_inner_d{d}'
+            self.static(name, (*chunk, evk, indices, m), writes,
+                        (self.n, len(layout.basis), packed, int(pos != 0)),
+                        aligns=(w,)*d + (w, 4, w, w, w), gy=len(qs))
 
     def raw(self, op, raw):
         n, bits = self.n, _info(op.result.type)['scale_bits']
@@ -399,6 +463,8 @@ class _Planner:
                         (self.n,), gy=len(qs))
         elif name == 'rns.pt_unpack':
             self.static('pt_unpack', (*reads, self.mods(qs)), writes, (self.n,), gy=len(qs))
+            if 'hefra.pt_readers' in op.attributes:
+                self.group[-1] = replace(self.group[-1], pt_readers=int(op.attributes['hefra.pt_readers']))
         elif name == 'rns.ct_pack':
             for i, val in enumerate(reads):
                 self.copy(val, _sub(out, i*val[3], val[3]), qs)
@@ -409,9 +475,33 @@ class _Planner:
             raise ValueError(f'unsupported single-device CUDA instruction {name}')
 
     def flow(self, op, inputs, outputs, reads, writes, fused):
+        if 'hefra.ntt_crt' in op.attributes:
+            from ._native_ntt_crt import checked_ntt_crt_body
+            require(fused is None, 'NTT-CRT cannot use a pointwise image')
+            site = checked_ntt_crt_body(op, inputs, outputs, self.ctx)
+            self.ntt_crt(site, reads, writes[0], basis_conv='hefra.basis_conv' in op.attributes)
+            return
         args, body, result = _flow_body(op, inputs, outputs)
         env = dict(zip(args, reads, strict=True))
         out, = writes
+        if 'hefra.mac_width' in op.attributes:
+            # Recheck the outlined scalar semantics and operand order; don't
+            # substitute a kernel merely because an attribute names a width.
+            k = int(op.attributes['hefra.mac_width'])
+            acc = len(args) - 2*k
+            require(fused is None and k in (4, 8) and acc in (0, 1) and len(body) == k and
+                    all(t == outputs[0] for t in inputs), 'invalid CUDA MAC signature')
+            last = args[-1] if acc else None
+            for t, (inst, vals, v) in enumerate(body):
+                pair = args[2*t:2*t+2]
+                expected = ('rns.poly_mul', pair) if last is None else ('rns.poly_madd', (*pair, last))
+                require((inst.name, vals) == expected, 'invalid CUDA MAC chain')
+                last = v
+            require(last == result, 'invalid CUDA MAC result')
+            qs = self.basis(outputs[0])
+            c = reads[-1] if acc else reads[0]
+            self.static(f'poly_mac{k}', (*reads[:2*k], c, self.mods(qs)), (out,), (self.n, acc), gy=len(qs))
+            return
         if fused is not None:
             # NVPTX bakes in N, ordered moduli and any reindexing maps. Only
             # data pointers cross the ABI, in exported argument/result order.
@@ -539,8 +629,9 @@ class _Planner:
             if op.name == 'rns.key_switch_inner':
                 active = _info(op.operands[-1].type)['active_digits']
                 require(len(set(active)) == len(active), 'invalid projected EVK digits')
+                cap = int(op.attributes['hefra.ks_digits']) if 'hefra.ks_digits' in op.attributes else 1
                 self.key_switch(list(zip(reads[:-1], active, strict=True)), reads[-1], evk, writes,
-                                self.basis(op.results[0].type))
+                                self.basis(op.results[0].type), max_digits=cap)
             else:
                 self.primitive(op, route, reads, writes)
         require(self.group, 'empty CUDA site expansion')
@@ -586,6 +677,21 @@ def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3
     require(all(type(i) is int and type(idx) is int and idx >= 0 for i, idx in external.items()) and
             external.keys() == {i for i, k in enumerate(kernels) if isinstance(k, LinkedCudaEntry)} and
             external.keys().isdisjoint(fused), 'invalid external CUDA image mapping')
+    if not (fused or external or host_boundaries) and isinstance(sites, (list, tuple)) and sites:
+        from . import _cpp_physical
+        mode = _cpp_physical.backend()
+        if mode != 'python':
+            result = _cpp_physical.cuda(planner, kernels, sites, evks or {})
+            if mode == 'shadow':
+                reference = _expand_sites(_Planner(context, word_bytes, v3=v3), kernels, sites, fused, external,
+                                          host_boundaries, evks)
+                if result != reference:
+                    raise AssertionError('CUDA launches, table order or high water differ from Python')
+            return result
+    return _expand_sites(planner, kernels, sites, fused, external, host_boundaries, evks)
+
+
+def _expand_sites(planner, kernels, sites, fused, external, host_boundaries, evks):
     groups = []
     for i, _, grid, block, shared, bindings in sites:
         require(0 <= i < len(kernels), 'unknown logical CUDA kernel ordinal')

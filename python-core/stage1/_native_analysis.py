@@ -382,7 +382,7 @@ def _closed_rescale_pair(rs1, types, context, profile, raw_sources):
     return _inline_bytes(raw.owner, slots, raw_sources) == struct.pack('<d', 1.) * slots
 
 
-def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None, raw_sources=None):
+def _begin_gate(module, context):
     # Use the *registered native pass* to replay the dialect verifiers. In
     # particular, scale products/quotients are checked in APFloat binary64.
     try:
@@ -395,6 +395,9 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
     require('fhe.crypto_context' in attrs, 'Gate 1A requires the planned module context')
     spec = inspect_attr(attrs['fhe.crypto_context'])
     require(spec and CryptoContext.from_dict(spec['spec']) == context, 'Gate 1A context mismatch')
+
+
+def _hard_gate_python(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources):
     fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
     block = fn.regions[0].blocks[0]
     if type(bootstrap_profile) is BootstrapBindings:
@@ -429,6 +432,32 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
             calls[op] = _check_call(op, outs, context, profile, custom_calls, allow_research, declarations)
     require(all(types[v]['kind'] in ('fhe.ct', 'fhe.pt') for v in returns), 'Stage 1 must return CKKS values')
     return args, ops[:-1], returns, types, calls, resolve_recipe_anchors(module, recipes, custom_calls, bootstrap_profile)
+
+
+def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None,
+               raw_sources=None, *, validate_only=False):
+    from . import _cpp_stage1 as cpp
+    _begin_gate(module, context)
+    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources
+
+    def native():
+        block = cpp.analyze(*args, hard=True)
+        if block is None or validate_only:
+            return block
+        # Keep the low-level graph API used by the isolated C2S witness checker.
+        # Only ordinary single-function graphs can take the native hard-only path.
+        inputs = tuple(block.arguments)
+        *ops, ret = (v.operation for v in block.operations)
+        types, cache = {}, {}
+        for v in (*inputs, *(op.result for op in ops)):
+            ty = v.type
+            if ty not in cache:
+                cache[ty] = _type(ty, context)
+            types[v] = cache[ty]
+        return inputs, tuple(ops), tuple(ret.operands), types, {}, ()
+
+    return cpp.dispatch(cpp.backend(), native, lambda: _hard_gate_python(*args),
+                        lambda a, b: validate_only or a == b, 'Gate 1A')
 
 
 def _inline_bytes(op, count, raw_sources):
@@ -665,9 +694,11 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
                                recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None,
                                keyswitches=None) -> Analysis:
     """Reject structural errors and deterministic wrap; warn once on a failed proof."""
-    with module.context, ir.Location.unknown():
-        graph = _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile,
-                           raw_sources=raw_sources)
+    from . import _cpp_stage1 as cpp
+    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources
+
+    def oracle():
+        graph = _hard_gate_python(*args)
         changed = set()
         if keyswitches is not None:
             require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap_profile, profile,
@@ -678,4 +709,13 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
                 ops = (op for op in graph[1] if primitive(op, context))
                 changed = {op for op, p in zip(ops, sites, strict=True) if keyswitches.width(p)}
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
-                     {} if raw_sources is None else raw_sources, warn, changed)
+                     {} if raw_sources is None else raw_sources, False, changed)
+
+    with module.context, ir.Location.unknown():
+        _begin_gate(module, context)
+        result = cpp.dispatch(cpp.backend(), lambda: cpp.analyze(*args, input_bounds=input_bounds,
+                                                                keyswitches=keyswitches),
+                              oracle, cpp.same_analysis, 'Gate 1A')
+        if warn and result.diagnostic is not None:
+            warnings.warn('Unknown: ' + result.diagnostic, NumericWarning, stacklevel=2)
+        return result
