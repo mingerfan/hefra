@@ -68,6 +68,79 @@ def _tensor_check(path, outputs):
     }
 
 
+def _resolve_stage1_context_and_options(
+    *,
+    N: int,
+    fn_rec: dict,
+    catalog: str,
+    security_profile: str,
+    extra_depth: int,
+    bootstrap_mode: str | None = None,
+    bootstrap_passes=None,
+    evk_storage: str | None = None,
+    region_candidates=None,
+    allow_research: bool = False,
+    stage1_cache_dir: str | Path | None = None,
+) -> tuple[object, object, dict, bool]:
+    """Build Stage 1 CryptoContext, Profile, and compile_stage1 keyword options."""
+    from benchmarks._native_dsl_engine import make_benchmark_context
+
+    has_boot = bool(fn_rec.get("bootstrap_count", 0) > 0)
+    eff_boot_mode = bootstrap_mode
+    if eff_boot_mode is None and has_boot:
+        eff_boot_mode = "q43_real_k17"
+    eff_research = bool(allow_research or eff_boot_mode is not None)
+    s1_opts: dict = {}
+    if stage1_cache_dir is not None:
+        s1_opts["cache_dir"] = Path(stage1_cache_dir)
+
+    if eff_boot_mode is not None:
+        if N != 65536:
+            raise ValueError(f"hefra Q43 native bootstrap requires ring_degree=65536, got {N}")
+        from hefra.stage1.native import Profile
+        if eff_boot_mode in ("q43_real_k17", "q43_real_k12"):
+            from benchmarks.ckks_bootstrap import wide
+            ctx = wide.context("q43p11")
+            if bootstrap_passes is not None:
+                from hefra.bench import ckks_bootstrap
+                ckks_bootstrap.register_passes()
+                s1_opts["bootstrap_passes"] = list(bootstrap_passes)
+                if region_candidates is not None:
+                    s1_opts["region_candidates"] = list(region_candidates)
+            else:
+                # Built-in s2c_q43_real_k17 with 3-layer C2S Double Hoisting requires no external bench extension.
+                if region_candidates is not None:
+                    s1_opts["region_candidates"] = list(region_candidates)
+                else:
+                    from benchmarks.ckks_bootstrap.c2s_layer0_double_region import TripleDouble
+                    s1_opts["region_candidates"] = [TripleDouble()]
+        elif eff_boot_mode == "resnet20_q43_real_k17":
+            from benchmarks.resnet20_native import segments
+            segments.register()
+            ctx = segments.context()
+            s1_opts["bootstrap_passes"] = list(bootstrap_passes) if bootstrap_passes is not None else [segments.PASS]
+            if region_candidates is not None:
+                s1_opts["region_candidates"] = list(region_candidates)
+        else:
+            raise ValueError(f"Unsupported bootstrap_mode={eff_boot_mode!r}")
+        profile = Profile(E_max=1e-8)
+        s1_opts["evk_storage"] = "compact" if evk_storage is None else evk_storage
+        s1_opts["allow_research"] = True
+        return ctx, profile, s1_opts, True
+
+    depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
+    ctx, profile = make_benchmark_context(
+        N, depth, catalog=catalog, security_profile=security_profile,
+    )
+    if evk_storage is not None:
+        s1_opts["evk_storage"] = evk_storage
+    if region_candidates is not None:
+        s1_opts["region_candidates"] = list(region_candidates)
+    if eff_research:
+        s1_opts["allow_research"] = True
+    return ctx, profile, s1_opts, eff_research
+
+
 def compile_exported_stage1(
     export_dir: str | Path,
     artifact_root: str | Path,
@@ -75,6 +148,12 @@ def compile_exported_stage1(
     catalog: str = "single",
     security_profile: str = "128-bit-ternary",
     extra_depth: int = 1,
+    bootstrap_mode: str | None = None,
+    bootstrap_passes=None,
+    evk_storage: str | None = None,
+    region_candidates=None,
+    allow_research: bool = False,
+    stage1_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile every @fhe_func in export_dir via real hefra.stage1.native.compile_stage1."""
     if sys.platform != "linux":
@@ -83,7 +162,6 @@ def compile_exported_stage1(
             "run Tier 1 on Linux/A800 or use sim_hefra for Tier 0 verification on macOS."
         )
     from hefra.stage1.native import compile_stage1
-    from benchmarks._native_dsl_engine import make_benchmark_context
 
     root = Path(export_dir)
     out_root = Path(artifact_root)
@@ -94,21 +172,25 @@ def compile_exported_stage1(
         fn_name = fn_rec["name"]
         fn_obj = getattr(mod, fn_name)
         depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
-        ctx, profile = make_benchmark_context(
-            N,
-            depth,
-            catalog=catalog,
-            security_profile=security_profile,
+        ctx, profile, s1_opts, eff_research = _resolve_stage1_context_and_options(
+            N=N, fn_rec=fn_rec, catalog=catalog, security_profile=security_profile,
+            extra_depth=extra_depth, bootstrap_mode=bootstrap_mode,
+            bootstrap_passes=bootstrap_passes, evk_storage=evk_storage,
+            region_candidates=region_candidates, allow_research=allow_research,
+            stage1_cache_dir=stage1_cache_dir,
         )
         dest = out_root / fn_name
         t0 = perf_counter()
-        artifact = compile_stage1(fn_obj, dest, context=ctx, profile=profile)
+        artifact = compile_stage1(fn_obj, dest, context=ctx, profile=profile, **s1_opts)
         results[fn_name] = {
             "artifact_root": str(artifact.root),
             "lazy_rescale": fn_rec.get("lazy_rescale"),
             "depth": depth,
             "catalog": catalog,
             "security_profile": security_profile,
+            "bootstrap_mode": bootstrap_mode,
+            "allow_research": eff_research,
+            "evk_storage": s1_opts.get("evk_storage"),
             "stage1_s": perf_counter() - t0,
             "cache_hit": bool(getattr(artifact, "cache_hit", False)),
             "evk_count": len(artifact.manifest.get("evks", [])),
@@ -189,7 +271,7 @@ def _persistent_cuda(bundle_path, ciphertexts, options, warmup, runs):
     lib = rt._library(str(Path(path).expanduser().resolve(strict=True)))
     fmt, pin = options["residue_format"], options["bundle_sha256"]
     opts = rt._options(pin, options["allowlist"])
-    opts.enabled_features = rt.wire.features(fmt)
+    opts.enabled_features = rt.wire.features(fmt, research=bool(options.get("allow_research", False)))
     opts.force_plan_id = rt.wire.PLAN
     bundle = bundle_path.read_bytes()
     ordinal, roots, ranks, transport, nargs, degree, spans = rt._attach_mounts(
@@ -273,6 +355,12 @@ def run_exported_stage2_cpu(
     extra_depth: int = 1,
     seed: int = 0,
     encode_route: str = "auto",
+    bootstrap_mode: str | None = None,
+    bootstrap_passes=None,
+    evk_storage: str | None = None,
+    region_candidates=None,
+    allow_research: bool = False,
+    stage1_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile Stage 1 + Stage 2 CPU ELF and run real CKKS encrypt/execute/decrypt parity vs sim_hefra."""
     if sys.platform != "linux":
@@ -280,7 +368,9 @@ def run_exported_stage2_cpu(
 
     return _run_stage2(
         export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
-        backend="cpu",
+        backend="cpu", bootstrap_mode=bootstrap_mode, bootstrap_passes=bootstrap_passes,
+        evk_storage=evk_storage, region_candidates=region_candidates,
+        allow_research=allow_research, stage1_cache_dir=stage1_cache_dir,
     )
 
 
@@ -298,10 +388,24 @@ def run_exported_stage2_cuda(
     warmup: int = 1,
     runs: int = 3,
     session_mode: str = "reopen",
+    bootstrap_mode: str | None = None,
+    bootstrap_passes=None,
+    evk_storage: str | None = None,
+    region_candidates=None,
+    allow_research: bool = False,
+    parameter_residency: str = "streaming",
+    parameter_budget_bytes: int | None = None,
+    pack_slabs: bool | None = None,
+    async_queues: bool | None = None,
+    stage2_fusions: dict | None = None,
+    stage1_cache_dir: str | Path | None = None,
+    stage2_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile CUDA plans and compare decrypted single-card outputs with their slot references."""
     if session_mode not in ("reopen", "persistent"):
         raise ValueError("session_mode must be 'reopen' or 'persistent'")
+    if parameter_residency not in ("streaming", "resident", "auto"):
+        raise ValueError("parameter_residency must be 'streaming', 'resident', or 'auto'")
     if sys.platform != "linux":
         raise RuntimeError("Real hefra Stage 2 CUDA requires Linux.")
     if warmup < 0 or runs < 1:
@@ -309,14 +413,21 @@ def run_exported_stage2_cuda(
     return _run_stage2(
         export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
         backend="cuda", target_toml=target_toml, runtime_lib=runtime_lib, session_mode=session_mode,
-        warmup=warmup, runs=runs,
+        warmup=warmup, runs=runs, bootstrap_mode=bootstrap_mode, bootstrap_passes=bootstrap_passes,
+        evk_storage=evk_storage, region_candidates=region_candidates, allow_research=allow_research,
+        parameter_residency=parameter_residency, parameter_budget_bytes=parameter_budget_bytes,
+        pack_slabs=pack_slabs, async_queues=async_queues, stage2_fusions=stage2_fusions,
+        stage1_cache_dir=stage1_cache_dir, stage2_cache_dir=stage2_cache_dir,
     )
 
 
 def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_depth, seed, encode_route,
-                *, backend, target_toml=None, runtime_lib=None, session_mode=None, warmup=0, runs=1):
+                *, backend, target_toml=None, runtime_lib=None, session_mode=None, warmup=0, runs=1,
+                bootstrap_mode=None, bootstrap_passes=None, evk_storage=None, region_candidates=None,
+                allow_research=False, parameter_residency="streaming", parameter_budget_bytes=None,
+                pack_slabs=None, async_queues=None, stage2_fusions=None,
+                stage1_cache_dir=None, stage2_cache_dir=None):
     from benchmarks._ckks_client import CkksClient, context_spec_dict
-    from benchmarks._native_dsl_engine import make_benchmark_context
     from benchmarks._single_track_driver import CPU_BUILTINS, FORMATS
     from hefra.stage1.native import compile_stage1, scale_from_bits
     from hefra.stage2._native_runtime import CUDA_ASYNC_BUILTINS, run_cpu_bundle
@@ -337,6 +448,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
 
     results = {}
     decoded_outputs = {}
+    any_research = bool(allow_research or bootstrap_mode is not None)
     for fn_rec in manifest["functions"]:
         name = fn_rec["name"]
         fn_root = out_root / name
@@ -344,10 +456,17 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         bundle_path = fn_root / "model.hefra"
         store_dir = fn_root / "params"
         depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
-        ctx, profile = make_benchmark_context(N, depth, catalog=catalog, security_profile=security_profile)
+        ctx, profile, s1_opts, eff_research = _resolve_stage1_context_and_options(
+            N=N, fn_rec=fn_rec, catalog=catalog, security_profile=security_profile,
+            extra_depth=extra_depth, bootstrap_mode=bootstrap_mode,
+            bootstrap_passes=bootstrap_passes, evk_storage=evk_storage,
+            region_candidates=region_candidates, allow_research=allow_research,
+            stage1_cache_dir=stage1_cache_dir,
+        )
+        any_research = any_research or eff_research
 
         t0 = perf_counter()
-        artifact = compile_stage1(getattr(mod, name), s1_dir, context=ctx, profile=profile)
+        artifact = compile_stage1(getattr(mod, name), s1_dir, context=ctx, profile=profile, **s1_opts)
         stage1_s = perf_counter() - t0
         # Each CKKS rescale lowers to one RNS operation per ciphertext component.
         rescale_components = None
@@ -362,11 +481,27 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         evk_dir = out_root / "evk_cache" if backend == "cuda" else fn_root / "evk"
         workers = int(os.environ.get("SLURM_CPUS_PER_TASK", 8))
         evk_ids, mounts = client.provision_evks(evks, evk_dir, workers=workers)
-        t0 = perf_counter()
-        compile_stage2(
-            s1_dir, bundle_path, backend=backend, hw_query=query, residue_format=fmt,
+        s2_opts = dict(
+            backend=backend, hw_query=query, residue_format=fmt,
             encode_route=encode_route, evk_content_ids=evk_ids, param_store_dir=store_dir,
         )
+        if eff_research:
+            s2_opts["allow_research"] = True
+        if backend == "cuda":
+            if parameter_residency != "streaming":
+                s2_opts["parameter_residency"] = parameter_residency
+            if parameter_budget_bytes is not None:
+                s2_opts["parameter_budget_bytes"] = int(parameter_budget_bytes)
+            if pack_slabs is not None:
+                s2_opts["pack_slabs"] = bool(pack_slabs)
+            if async_queues is not None:
+                s2_opts["async_queues"] = bool(async_queues)
+            if stage2_fusions is not None:
+                s2_opts["stage2_fusions"] = dict(stage2_fusions)
+            if stage2_cache_dir is not None:
+                s2_opts["cache_dir"] = Path(stage2_cache_dir)
+        t0 = perf_counter()
+        compile_stage2(s1_dir, bundle_path, **s2_opts)
         stage2_s = perf_counter() - t0
 
         interface = artifact.manifest["interface"]
@@ -381,6 +516,8 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
             bundle_sha256=sha256(bundle_path.read_bytes()).digest(), residue_format=fmt, mounts=mounts,
             output_words=output_words, param_store_dir=store_dir,
         )
+        if eff_research:
+            options["allow_research"] = True
         if backend == "cuda":
             options.update(runtime_lib=runtime_lib, allowlist=CUDA_ASYNC_BUILTINS,
                            ncomp_in=in_ports[0]["ncomp"], ncomp_out=out_ports[0]["ncomp"], poly_degree=N)
@@ -393,22 +530,35 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         results[name] = {
             "depth": depth, "stage1_s": stage1_s, "stage2_s": stage2_s, "evk_count": len(evk_ids),
             "lazy_rescale": fn_rec.get("lazy_rescale"), "rns_rescale_components": rescale_components,
+            "bootstrap_count": fn_rec.get("bootstrap_count", 0),
+            "allow_research": eff_research,
+            "evk_storage": s1_opts.get("evk_storage"),
+            "parameter_residency": parameter_residency if backend == "cuda" else "streaming",
+            "pack_slabs": pack_slabs if backend == "cuda" else None,
+            "async_queues": async_queues if backend == "cuda" else None,
             "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
             "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
             **timing,
             **_check_outputs(client, fn_rec["output_indices"], out_ports, words, ref_outputs, decoded_outputs),
         }
 
+    formal_sec = (
+        "NOT_MET (research bootstrap)"
+        if any_research
+        else ("128-bit-ternary" if security_profile == "128-bit-ternary" else "NOT_MET (test-only)")
+    )
     summary = {
         "export_dir": str(root), "ring_degree": N, "backend": backend, "residue_format": fmt,
         "catalog": catalog, "security_profile": security_profile, "functions": results,
         "encode_route": encode_route, "extra_depth": extra_depth, "seed": seed,
+        "bootstrap_mode": bootstrap_mode, "allow_research": any_research,
         "all_original_ckks_tol_pass": all(item["original_ckks_tol_pass"] for item in results.values()),
-        "formal_security": "128-bit-ternary" if security_profile == "128-bit-ternary" else "NOT_MET (test-only)",
+        "formal_security": formal_sec,
     }
     if backend == "cuda":
         summary.update(
             target_toml=str(target_toml), session_mode=session_mode, warmup=warmup, runs=runs,
+            parameter_residency=parameter_residency, pack_slabs=pack_slabs, async_queues=async_queues,
             total_exec_ms_median=sum(item["exec_ms_median"] for item in results.values()),
             max_reserved_vram_bytes=max(item["reserved_vram_bytes"] for item in results.values()),
         )
@@ -434,10 +584,36 @@ def main(argv=None) -> int:
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--session-mode", choices=("reopen", "persistent"), default=None)
+    parser.add_argument("--bootstrap-mode", choices=("q43_real_k17", "q43_real_k12", "resnet20_q43_real_k17"), default=None)
+    parser.add_argument("--evk-storage", choices=("compact", "full"), default=None)
+    parser.add_argument("--allow-research", action="store_true")
+    parser.add_argument("--parameter-residency", choices=("streaming", "resident", "auto"), default="streaming")
+    parser.add_argument("--parameter-budget-bytes", type=int, default=None)
+    parser.add_argument("--pack-slabs", action="store_true", default=None)
+    parser.add_argument("--async-queues", action="store_true", default=None)
     args = parser.parse_args(argv)
+    extra_common = {}
+    if args.bootstrap_mode is not None:
+        extra_common["bootstrap_mode"] = args.bootstrap_mode
+    if args.evk_storage is not None:
+        extra_common["evk_storage"] = args.evk_storage
+    if args.allow_research:
+        extra_common["allow_research"] = True
+
     if args.mode == "cuda":
         if args.target_toml is None:
             parser.error("--mode cuda requires --target-toml")
+        extra_cuda = dict(extra_common)
+        if args.session_mode is not None:
+            extra_cuda["session_mode"] = args.session_mode
+        if args.parameter_residency != "streaming":
+            extra_cuda["parameter_residency"] = args.parameter_residency
+        if args.parameter_budget_bytes is not None:
+            extra_cuda["parameter_budget_bytes"] = args.parameter_budget_bytes
+        if args.pack_slabs is not None:
+            extra_cuda["pack_slabs"] = args.pack_slabs
+        if args.async_queues is not None:
+            extra_cuda["async_queues"] = args.async_queues
         summary = run_exported_stage2_cuda(
             args.export_dir,
             args.artifact_root,
@@ -450,7 +626,7 @@ def main(argv=None) -> int:
             encode_route=args.encode_route,
             warmup=args.warmup,
             runs=args.runs,
-            **({"session_mode": args.session_mode} if args.session_mode is not None else {}),
+            **extra_cuda,
         )
     elif args.mode == "cpu":
         summary = run_exported_stage2_cpu(
@@ -461,6 +637,7 @@ def main(argv=None) -> int:
             extra_depth=args.extra_depth,
             seed=args.seed,
             encode_route=args.encode_route,
+            **extra_common,
         )
     else:
         summary = compile_exported_stage1(
@@ -469,6 +646,7 @@ def main(argv=None) -> int:
             catalog=args.catalog,
             security_profile=args.security_profile,
             extra_depth=args.extra_depth,
+            **extra_common,
         )
     print(json.dumps(summary, indent=2))
     return 0

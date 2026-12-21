@@ -41,6 +41,7 @@ class HefraOp:
     args: tuple[str, ...]
     step: int | None = None
     target_level: int | None = None
+    real_projection: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,11 +63,13 @@ class HefraBackend(Backend):
         *,
         allow_bootstrap: bool = False,
         bootstrap_target_level: int | None = None,
+        bootstrap_real_projection: bool = False,
     ):
         super().__init__(slots)
         self.logN = int(math.log2(2 * slots))
         self.allow_bootstrap = bool(allow_bootstrap)
         self.bootstrap_target_level = bootstrap_target_level
+        self.bootstrap_real_projection = bool(bootstrap_real_projection)
         self.ops: list[HefraOp] = []
         self.consts: dict[str, HefraConst] = {}
         self._const_by_digest: dict[str, str] = {}
@@ -99,9 +102,13 @@ class HefraBackend(Backend):
         return HefraCipher(self, f"x{index}", is_input=True, depth=0, mul_cc_depth=0)
 
     def _emit(self, op: str, args: tuple[str, ...], *, depth: int, mul_cc_depth: int,
-              step: int | None = None, target_level: int | None = None) -> HefraCipher:
+              step: int | None = None, target_level: int | None = None,
+              real_projection: bool = False) -> HefraCipher:
         vid = self._new_vid()
-        self.ops.append(HefraOp(result=vid, op=op, args=args, step=step, target_level=target_level))
+        self.ops.append(HefraOp(
+            result=vid, op=op, args=args, step=step,
+            target_level=target_level, real_projection=bool(real_projection),
+        ))
         self._max_depth = max(self._max_depth, depth)
         self._max_mul_cc_depth = max(self._max_mul_cc_depth, mul_cc_depth)
         return HefraCipher(self, vid, depth=depth, mul_cc_depth=mul_cc_depth)
@@ -125,7 +132,7 @@ class HefraBackend(Backend):
                     "fhe.bootstrap is rejected by hefra main Gate 1A; "
                     "pass allow_bootstrap=True only when targeting a bootstrap-enabled hefra build"
                 )
-            if self.bootstrap_target_level is None:
+            if self.bootstrap_target_level is None and not self.bootstrap_real_projection:
                 raise BackendError("bootstrap_target_level must be set when allow_bootstrap=True")
             self._counters.record("boot")
             return self._emit(
@@ -133,7 +140,8 @@ class HefraBackend(Backend):
                 (left.vid,),
                 depth=0,
                 mul_cc_depth=0,
-                target_level=int(self.bootstrap_target_level),
+                target_level=None if self.bootstrap_target_level is None else int(self.bootstrap_target_level),
+                real_projection=self.bootstrap_real_projection,
             )
 
         if kind == "add":

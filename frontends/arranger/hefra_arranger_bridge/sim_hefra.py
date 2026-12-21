@@ -228,7 +228,7 @@ class _SimFhe:
         return Ciphertext(x.slots)
 
     @staticmethod
-    def bootstrap(x, target_level):
+    def bootstrap(x, target_level=None, *, real_projection=False):
         x = _require_ct(x)
         _record("bootstrap")
         return Ciphertext(x.slots.copy())
