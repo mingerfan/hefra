@@ -1,5 +1,10 @@
 # plan_server：Arthas 调用 hefra Stage 2 的规划工具
 
+从 HEFRA 源码直接运行搜索、单卡和双卡比较以及结果复验，见[规划器用法](../README.md)。默认服务提供 16 个标准工具。`python -m arthas.plan_server --b3 serve` 额外启用 `b3_info`、`b3_prepare`、`b3_invoke`，需要在同一连接中按此顺序调用，切换配置或关闭服务时释放分段会话。
+
+通用搜索和插槽可在 `describe_target` 传入 `allocation=true` 查询按 CUDA 可见顺序排列的 SM80 物理卡号与 UUID。原生整网使用 `benchmark="resnet20_native"` 进行独立预检。联合流程在 P1 的 `describe_target` 与 `measure` 使用 `first_visible=true`，由服务发现首卡 UUID 并仅对 P1 子进程设置可见性。原生搜索保留原始分配。
+
+
 设计见 Arthas 侧的《Arthas 旁路接入 hefra 设计方案》（P1–P4）；hefra 侧新增的挂接点见 [`docs/planner-hooks.md`](../../docs/planner-hooks.md)。
 
 Arthas 在 hefra 外面做 Stage 2 决策（卡数、通信、配置），写成**决策文件**；这里的工具把决策交给
@@ -100,7 +105,7 @@ JSON 结果，成功退出码 0、被拒绝 1；hefra 调用的 nvcc 等工具�
 使用 [整网复现环境](../../benchmarks/resnet20_native/README.md)，为两套密钥及独立对照预留充足的节点本地空间。
 启动前加载 CUDA、编译器和 HEFRA 的 Python 环境，设置 `HEFRA_RUNTIME_LIB`。可用
 `bash arthas/plan_server/serve_native.sh` 启动标准服务。它为每次运行在 `ARTHAS_NATIVE_WORK_ROOT`
-（默认检出目录同级的 `work/`）下创建独立的 `ARTHAS_PLAN_WORKSPACE` 和 `TMPDIR`。
+（默认检出目录内的 `work/`）下创建独立的 `ARTHAS_PLAN_WORKSPACE` 和 `TMPDIR`。
 `HEFRA_PYTHON` 默认使用检出目录的 `.venv/bin/python`。无 Git 的部署包需设置 `HEFRA_COMMIT` 为完整提交号。
 
 1. 用 `describe_target` 传入 `{"target":"hefra:targets/1x_a800_pcie.toml","benchmark":"resnet20_native"}`。

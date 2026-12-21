@@ -3,10 +3,10 @@
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-work_root=${ARTHAS_NATIVE_WORK_ROOT:-"$root/../work"}
+work_root=${ARTHAS_NATIVE_WORK_ROOT:-"$root/work"}
 mkdir -p "$work_root"
 if [[ -n ${ARTHAS_NATIVE_RUN:-} ]]; then
-    [[ $ARTHAS_NATIVE_RUN =~ ^hefra-p[123]-[a-zA-Z0-9_-]+$ ]] || exit 2
+    [[ $ARTHAS_NATIVE_RUN =~ ^hefra-(p[123]|full|compare|apply)-[a-zA-Z0-9_-]+$ ]] || exit 2
     run="$work_root/$ARTHAS_NATIVE_RUN"
     mkdir "$run"
 else

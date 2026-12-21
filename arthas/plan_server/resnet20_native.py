@@ -52,11 +52,14 @@ def revision():
     return dict(commit=commit, version=hefra.__version__, source_sha256=text_sha256(canonical_json(sources)))
 
 
-def run_step(work, step, module, *args, stage="artifact", evaluator=False):
+def run_step(work, step, module, *args, stage="artifact", evaluator=False, visible_uuid=None):
     """Each step has its own process, log and temporary files. No child writes to MCP stdout."""
     tmp = work / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TMPDIR=str(tmp), OPENBLAS_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1")
+    env = {k: v for k, v in env.items() if not k.endswith("_API_KEY")}
+    if visible_uuid is not None:
+        env["CUDA_VISIBLE_DEVICES"] = visible_uuid
     if evaluator:
         keep = {"PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
                 "SLURM_JOB_ID", "TMPDIR", "CUDA_HOME", "CUDA_CACHE_PATH", "LANG", "LC_ALL"}
@@ -81,11 +84,22 @@ def run_step(work, step, module, *args, stage="artifact", evaluator=False):
     return perf_counter() - start
 
 
-def preflight(workspace, *, search=False):
+def preflight(workspace, *, search=False, first_visible=False):
     root = workspace / NAME
+    # Only a server-discovered UUID may narrow the allocation. Never change the
+    # parent environment: the next P2/P3 call needs all of the original ranks.
+    pin = {}
+    if first_visible:
+        allocation = preflight(workspace, search=True)["devices"]
+        pin["visible_uuid"] = allocation[0]["uuid"]
     seconds = run_step(root, "preflight", WORKER, "preflight", root, *("search",) if search else (),
-                       stage="environment")
-    return dict(read(root / "environment.json"), hefra=revision(), seconds=seconds, workspace=str(workspace),
+                       stage="environment", **pin)
+    info = read(root / "environment.json")
+    if pin and info["uuid"] != pin["visible_uuid"]:
+        raise ToolError("environment", "P1 worker did not select the first allocated GPU")
+    if pin:
+        info["allocation_uuids"] = [device["uuid"] for device in allocation]
+    return dict(info, **pin, hefra=revision(), seconds=seconds, workspace=str(workspace),
                 cpu_golden=PARAMETERS["cpu_golden"])
 
 
@@ -375,7 +389,8 @@ def _evaluate(w, directory, env, count, result, compiled=None, *, screen=False, 
         flags.extend(["--trace", directory / "invoke.pftrace"])
     seconds["evaluator"] = run_step(directory, "verify_gpu", directory / "pack/verify_gpu.py",
                                     "--sm", 80, "--repeat", 3, "--runtime-lib", env["runtime_lib"],
-                                    "--allow-research", "--result", gpu_result, *flags, evaluator=True, stage="runtime")
+                                    "--allow-research", "--result", gpu_result, *flags, evaluator=True, stage="runtime",
+                                    **({"visible_uuid": env["visible_uuid"]} if "visible_uuid" in env else {}))
     # Preserve timings and input/output identities even if decryption or comparison fails.
     result.update(read(gpu_result / "gpu.json"))
     if reference:
@@ -404,7 +419,7 @@ def measure_native(server, workload, args):
         raise ToolError("decision", "measure must use the decision's prepared workload", field="workload")
     for key, value in (("repeats", 3), ("warmup", 1)):
         _int_arg(args, key, value, value, value)
-    for key in ("primary_only", "compare_direct", "screen", "trace"):
+    for key in ("primary_only", "compare_direct", "screen", "trace", "first_visible"):
         if type(args.get(key, False)) is not bool:
             raise ToolError("arguments", f"{key} must be boolean", field=key)
     if args.get("tolerance", 1e-3) != 1e-3:
@@ -416,7 +431,8 @@ def measure_native(server, workload, args):
     search = decision.raw["schema"] in (SEARCH_SCHEMA, SCHEDULE_SCHEMA)
     screen, trace = args.get("screen", False), args.get("trace", False)
     if ((screen or trace) and not (search and primary) or screen and trace or
-            search and args.get("compare_direct") or not search and "reference_digest" in args):
+            search and (args.get("compare_direct") or args.get("first_visible"))
+            or not search and "reference_digest" in args):
         raise ToolError("arguments", "invalid P1 / screening / trace measurement combination")
     target = decision.target
     if search and isinstance(target, dict):
@@ -430,7 +446,7 @@ def measure_native(server, workload, args):
             raise ToolError("target", "missing directed CUDA peer access", field="target.transport")
         env["ordered_uuids"] = [devices[g]["uuid"] for g in ordered]
     else:
-        env = preflight(server.workspace)
+        env = preflight(server.workspace, first_visible=True) if args.get("first_visible") else preflight(server.workspace)
         ordered = [env["physical_device"]]
     if args.get("devices") not in (None, ordered):
         raise ToolError("target", "requested devices differ from the bound A800 ranks", field="devices")
@@ -441,6 +457,8 @@ def measure_native(server, workload, args):
     reference = None
     if "reference_digest" in args or len(ordered) > 1 or decision.options.get("schedule_policy"):
         reference = _reference(workload, args.get("reference_digest"), count, compiled)
+        if not set(reference["uuids"]) <= {d["uuid"] for d in env["devices"]}:
+            raise ToolError("target", "reference GPUs are no longer visible", field="reference_digest")
         if decision.options.get("schedule_policy") and reference["uuids"] != env.get("ordered_uuids", [env["uuid"]]):
             raise ToolError("target", "ordered GPU UUIDs changed from the default schedule")
     folder = Path(tempfile.mkdtemp(dir=workload.root, prefix="measurement-"))
@@ -474,9 +492,12 @@ def measure_native(server, workload, args):
                       traffic_bytes=sessions[0]["steady_bytes"], spread=(max(samples)-min(samples))/median(samples))
         if search and not trace and not decision.options.get("schedule_policy"):
             ref_file = workload.root / "references" / (result["digest"] + ".json")
-            if not ref_file.exists() or len(read(ref_file)["samples"]) < count:
+            previous = read(ref_file) if ref_file.exists() else None
+            uuids = env.get("ordered_uuids", [env["uuid"]])
+            # A new allocation can reuse the same ordinal names and compile digest.
+            if not previous or previous["uuids"] != uuids or len(previous["samples"]) <= count:
                 save(ref_file, dict(workload=workload.id, digest=result["digest"], options=decision.options,
-                     uuids=env.get("ordered_uuids", [env["uuid"]]), target=compiled["identity"]["files"]["target"],
+                     uuids=uuids, target=compiled["identity"]["files"]["target"],
                      directory=str(folder / "arthas/result"), params_sha256=compiled["params_sha256"],
                      samples=[{k: s[k] for k in ("input_sha256", "output_sha256")} for s in sessions]))
     save(folder / "measurement.json", result)

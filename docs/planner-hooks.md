@@ -122,5 +122,5 @@ boundary for it, so Stage 2 rejects the combination.
 ## Merge gate: `--role arthas --target <name>`
 
 `scripts/check_merge_gate.py --role arthas --target <name>` allows changes only
-under `arthas/<name>/` (never `arthas/plan_server/`) and builds the default
+under `arthas/<name>/` (excluding `arthas/plan_server/` and `arthas/planner/`) and builds the default
 profile with `--extra-ext arthas/<name>` when the slot has C++ sources.

@@ -96,7 +96,7 @@ class PlanServer:
         self.tools = {t.name: t for t in TOOLS}
 
     def list_tools(self) -> list[dict]:
-        return [t.describe() for t in TOOLS]
+        return [t.describe() for t in self.tools.values()]
 
     def call(self, name: str, arguments: dict | None) -> dict:
         tool = self.tools.get(name)
@@ -300,6 +300,10 @@ def _describe_artifact(server: PlanServer, args: dict) -> dict:
 
 def _describe_target(server: PlanServer, args: dict) -> dict:
     spec = args["target"]
+    if "first_visible" in args and ("benchmark" not in args or type(args["first_visible"]) is not bool):
+        raise ToolError("arguments", "first_visible requires a native P1 target and a boolean")
+    if "allocation" in args and ("benchmark" in args or type(args["allocation"]) is not bool):
+        raise ToolError("arguments", "allocation is a boolean for non-native targets")
     if "benchmark" in args:
         from .resnet20_native import NAME, TARGET, MACHINE
         if args["benchmark"] != NAME or not isinstance(spec, str) or resolve_path(spec, HEFRA_ROOT) not in (TARGET, MACHINE):
@@ -332,7 +336,14 @@ def _describe_target(server: PlanServer, args: dict) -> dict:
            "target": normalized["target"]}
     if "benchmark" in args:
         from .resnet20_native import preflight
-        out["environment"] = preflight(server.workspace, search=True) if spec == MACHINE else preflight(server.workspace)
+        if args.get("first_visible"):
+            if spec != TARGET:
+                raise ToolError("arguments", "first_visible is only available on the P1 target")
+            out["environment"] = preflight(server.workspace, first_visible=True)
+        else:
+            out["environment"] = preflight(server.workspace, search=True) if spec == MACHINE else preflight(server.workspace)
+    elif args.get("allocation"):
+        out["visible_gpus"] = visible_gpus()
     if profile is not None:
         mib = 1 << 20
         gpus = [d.id for d in query.devices() if d.backend == "cuda"]
@@ -459,6 +470,23 @@ def _gpu_uuids() -> dict:
         if uuid.strip():
             table[f"gpu{int(index)}"] = uuid.strip()
     return table
+
+
+def visible_gpus() -> dict[str, str]:
+    """Match driver-visible SM80 UUIDs to the physical GPU IDs in the GPU9 preset."""
+    import ctypes as ct
+    from uuid import UUID
+    from hefra.stage2._native_runtime import _discover_cuda_uuids
+
+    try:
+        driver = ct.CDLL("libcuda.so.1")
+        count = ct.c_int()
+        if driver.cuInit(0) or driver.cuDeviceGetCount(ct.byref(count)) or not 1 <= count.value <= 8:
+            raise RuntimeError("expected 1..8 allocated GPUs")
+        by_uuid = {UUID(v.removeprefix("GPU-")).bytes: (k, v) for k, v in _gpu_uuids().items()}
+        return dict(by_uuid[u] for u in _discover_cuda_uuids(80, count.value))
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        raise ToolError("environment", f"cannot resolve the CUDA allocation: {exc}") from exc
 
 
 def _int_arg(args, key, default, low, high):
@@ -644,7 +672,7 @@ def _measure(server: PlanServer, args: dict) -> dict:
     if workload.benchmark == "resnet20_native":
         from .resnet20_native import measure_native
         return measure_native(server, workload, args)
-    if {"primary_only", "compare_direct", "screen", "reference_digest", "trace"} & args.keys():
+    if {"primary_only", "compare_direct", "screen", "reference_digest", "trace", "first_visible"} & args.keys():
         raise ToolError("arguments", "native measurement controls require resnet20_native")
     repeats = _int_arg(args, "repeats", 5, 1, 100)
     warmup = _int_arg(args, "warmup", 1, 0, 10)
@@ -742,6 +770,8 @@ TOOLS = (
          "object picks GPUs and a transport from a full-machine target (card count + communication). With a "
          "profile, also return move and collective estimates per MiB.",
          {"type": "object", "properties": {"target": _TARGET, "profile": {"type": ["string", "null"]},
+                                          "allocation": {"type": "boolean", "description": "Report visible SM80 GPUs in rank order"},
+                                          "first_visible": {"type": "boolean", "description": "Pin P1 workers to the first visible GPU"},
                                           "benchmark": {"enum": ["resnet20_native"],
                                                         "description": "Check B4.7.3 native build and CUDA allocation"}},
           "required": ["target"], "additionalProperties": False},
@@ -789,6 +819,7 @@ TOOLS = (
                          "devices": {"type": ["array", "null"], "items": {"type": "string"}},
                          "repeats": {"type": "integer"}, "warmup": {"type": "integer"},
                          "primary_only": {"type": "boolean", "description": "Native diagnostic: seed 17, image 0"},
+                         "first_visible": {"type": "boolean", "description": "Pin P1 workers to the first visible GPU"},
                          "compare_direct": {"type": "boolean", "description": "Also run the independent native CUDA entry"},
                          "screen": {"type": "boolean", "description": "Adaptive 2 or 3 steady calls on the primary input"},
                          "reference_digest": {"type": "string", "description": "Compare all words to a verified native decision"},

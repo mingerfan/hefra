@@ -72,7 +72,7 @@ class MergeGateTest(unittest.TestCase):
             with self.subTest(path=bad):
                 errors = gate.validate_paths_for_role([bad], role="arthas", target="fast_ntt")
                 self.assertEqual(len(errors), 1)
-        for target in (None, "", "plan_server", "bad-name"):
+        for target in (None, "", "plan_server", "planner", "Planner", "bad-name"):
             with self.subTest(target=target):
                 with self.assertRaises(ValueError):
                     gate.validate_paths_for_role([], role="arthas", target=target)

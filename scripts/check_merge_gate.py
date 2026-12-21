@@ -102,8 +102,8 @@ def validate_paths_for_role(
                 )
     elif role == "arthas":
         # Arthas writes only its own opt-in slot directory (python-core/layers.py:
-        # default_enabled=False, packaged=False); plan_server is maintained by people.
-        if not target or not _VALID_TARGET.fullmatch(target) or target == "plan_server":
+        # default_enabled=False, packaged=False). Both controller and service are maintained code.
+        if not target or not _VALID_TARGET.fullmatch(target) or target.lower() in {"plan_server", "planner"}:
             raise ValueError(f"Arthas role requires a valid slot --target name, got {target!r}")
         for raw in paths:
             normalized = _parse_repo_posix_path(raw)

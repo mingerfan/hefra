@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
@@ -14,6 +15,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m arthas.plan_server", description=__doc__)
     parser.add_argument("--workspace", type=Path, help="scratch, derived targets and bundles "
                         "(default: $ARTHAS_PLAN_WORKSPACE or ~/.cache/hefra-arthas-plan)")
+    parser.add_argument("--b3", action="store_true", help="enable the three staged ResNet-20 tools")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="print the tool catalogue (MCP tool descriptions)")
     call = sub.add_parser("call", help="call one tool and print its result envelope")
@@ -25,6 +27,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     server = PlanServer(args.workspace)
+    with ExitStack() as resources:
+        if args.b3:
+            from .b3 import register
+            resources.enter_context(register(server))
+        return dispatch(server, args)
+
+
+def dispatch(server, args):
     if args.command == "serve":
         serve(server)
         return 0

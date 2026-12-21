@@ -101,9 +101,13 @@ class Workspace:
                 "source_digest": self.source_digest(), "builds": builds}
 
 
+def _check_name(name: str) -> None:
+    if not isinstance(name, str) or not NAME.fullmatch(name) or name in {"plan_server", "planner"}:
+        raise SlotError("arguments", f"expected a non-reserved slot name matching {NAME.pattern}", "name")
+
+
 def _root(workspace: Path, name: str) -> Path:
-    if not isinstance(name, str) or not NAME.fullmatch(name) or name == "plan_server":
-        raise SlotError("arguments", f"workspace name must match {NAME.pattern} (and not be plan_server)", "name")
+    _check_name(name)
     return workspace / "slots" / name
 
 
@@ -283,6 +287,7 @@ def build_cuda(ws: Workspace, sm: int, context: dict | None) -> dict:
 
 def stage_into_hefra(ws: Workspace) -> Path:
     """Copy ``src/`` to ``arthas/<name>/`` in the hefra checkout (the opt-in layer); slot.json stays behind."""
+    _check_name(ws.name)  # Also protect against stale workspaces created before a name was reserved.
     dest = HEFRA_ROOT / "arthas" / ws.name
     if dest.is_symlink():
         raise SlotError("build", f"{dest} must not be a symlink")

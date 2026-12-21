@@ -376,6 +376,12 @@ def test_adaptive_loads_and_word_check_before_client_decrypt(server, steps, monk
     args = dict(workload=w["id"], decision=src, primary_only=True, screen=True)
     baseline = server.call("measure", args)["result"]
     assert baseline["passed"] and baseline["samples_ms"] == [2., 2.2]
+    ref_path = Path(w["evk_content_ids"]).parent / "references" / (baseline["digest"] + ".json")
+    ref = native.read(ref_path)
+    native.save(ref_path, dict(ref, uuids=["GPU-previous"], samples=ref["samples"] * 3))
+    current = server.call("measure", args)["result"]
+    new_ref = native.read(ref_path)
+    assert new_ref["uuids"] == ["GPU-A"] and new_ref["directory"].startswith(current["directory"])
     src["json"]["options"]["schedule_policy"] = dict(version=1, scope="inference", prefetch_distance=1)
     assert server.call("measure", args)["errors"][0]["field"] == "reference_digest"
     args["reference_digest"] = baseline["digest"]
