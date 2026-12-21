@@ -30,6 +30,8 @@
 
 每个方向分两篇：**`*-why.md`（说人话讲思路、取舍与踩过的坑）** 与 **`*-spec.md`（可直接开工落地的精确契约）**。
 
+后续提案：[Runtime 统一异构执行队列与调度](../runtime-heterogeneous-execution.md)（CPU / CUDA 共用执行契约、NPU / FPGA 接入边界及设备级 Profiler；不改变下列 v0 规格）。
+
 | 模块 | 上层设计思路（Why） | 具体细节规格（Spec） | 核心内容 |
 | :--- | :--- | :--- | :--- |
 | **1. Dialect 设计** | [01-dialect-why.md](./01-dialect-why.md) | [01-dialect-spec.md](./01-dialect-spec.md) | 6 层 Dialect、唯一 `CryptoContext`（含 `basis_at_level[]` 与并集安全表）、`fhe.nonlinear` 与 `fhe.custom_call`/`rns.opaque_call`、极简 3 字段 `!rns.poly`、统一 `rns.rescale_basis`、多卡分布属性与完整 Op 清单 |

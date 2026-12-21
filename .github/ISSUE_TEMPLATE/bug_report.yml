@@ -1,0 +1,32 @@
+name: Bug 报告
+description: 报告构建失败、运行错误、结果不符、性能回退或文档错误。
+labels: [bug]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 预期结果与实际结果
+      description: 你预期发生什么？实际发生了什么？如果是性能回退，请尽量提供相同条件下的前后耗时。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 如何复现？
+      description: 请提供最短的复现步骤、命令或代码。文档问题只需给出链接和出错的段落。
+      placeholder: |
+        1. 在仓库根目录运行 `uv run --locked hefra examples/cse_demo/run.py`。
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请尽量提供 Hefra 版本或提交号、安装方式（源码或 Wheel）、操作系统和 Python 版本。涉及 GPU 时，请补充显卡型号和 CUDA 版本。
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 请贴出首条错误及其上下文，提交前移除密钥、令牌和私有数据。
+      render: text

@@ -1,0 +1,34 @@
+name: Tracking Issue 开发进度跟踪
+description: 将已计划的功能、重构或研究任务拆成子任务，持续跟踪完成情况。
+title: "[Tracking] "
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与范围
+      description: 这项工作要解决什么问题？本次计划做到哪一步？
+    validations:
+      required: true
+  - type: textarea
+    id: progress
+    attributes:
+      label: 实现进度
+      description: 请将示例替换为实际子任务，每行一项。创建后可直接勾选；需要单独分工或讨论的任务可添加为子 Issue。
+      value: |
+        - [ ] 实现核心功能
+        - [ ] 补充回归测试
+        - [ ] 更新文档与示例
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 满足哪些条件后可以关闭此 Issue？请列出可验证的结果，例如应通过的测试或指定环境下的性能目标。
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: 相关资料与依赖
+      description: 可链接设计文档、前置 Issue 或相关 PR，并注明当前阻塞项。
