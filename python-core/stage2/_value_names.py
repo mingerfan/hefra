@@ -5,7 +5,10 @@ Stage 2 rejects a name it cannot resolve instead of ignoring it. The names are
 a function of the verified ``.s1`` bytecode alone, so the same artifact always
 yields the same names. All are TOML bare keys.
 
-- interface inputs: the names recorded in ``interface.input_names`` (e.g. ``x``);
+- interface inputs: the names recorded in ``interface.input_names`` (e.g. ``x``).
+  A recorded name is never given to another input. One that repeats, is not a
+  bare key or looks like the names below gets ``arg<i>``, or ``arg<i>_<n>`` if
+  that is a recorded name itself;
 - the k-th operation of the host function (0-based, in program order):
   ``v<k>`` for its first result and ``v<k>_<r>`` for result ``r > 0``;
 - function results: ``out<i>``, an alias of the value returned at position i.
@@ -34,20 +37,34 @@ def _port(ty):
     return out
 
 
+def input_aliases(names, count):
+    """One distinct placement key per input. First keep every usable recorded name, then fill the gaps."""
+    names = list(names) if len(names) == count else [None] * count
+    kept = {}
+    for i, name in enumerate(names):
+        if (isinstance(name, str) and _BARE.fullmatch(name) and not _GENERATED.fullmatch(name)
+                and name not in kept.values()):
+            kept[i] = name
+    taken = set(kept.values())
+    for i in range(count):
+        if i not in kept:
+            name, n = f'arg{i}', 0
+            while name in taken:
+                n += 1
+                name = f'arg{i}_{n}'
+            kept[i] = name
+            taken.add(name)
+    return [kept[i] for i in range(count)]
+
+
 def value_table(module, manifest):
     """[{name, role, ...}] in program order: inputs, operation results, then output aliases."""
-    names = list((manifest.get('interface') or {}).get('input_names') or [])
     fn = _host(module)
     block = _block(fn)
     args = list(block.arguments)
-    if len(names) != len(args):
-        names = [f'arg{i}' for i in range(len(args))]
+    names = input_aliases((manifest.get('interface') or {}).get('input_names') or [], len(args))
     rows, where = [], {}
-    for i, (name, arg) in enumerate(zip(names, args)):
-        # Never fail a compile over a name: an unusable or clashing one falls back to arg<i>.
-        if (not isinstance(name, str) or not _BARE.fullmatch(name) or _GENERATED.fullmatch(name)
-                or name in where.values()):
-            name = f'arg{i}'
+    for i, (name, arg) in enumerate(zip(names, args, strict=True)):
         rows.append(dict(name=name, role='input', index=i, **_port(arg.type)))
         where[arg] = name
     ops = list(block.operations)

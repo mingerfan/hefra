@@ -472,11 +472,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
     width, ctx = widths[residue_format], artifact.context
-    try:
+
+    def values():  # scans the whole graph, so only for a query that names values
         with artifact.module.context:
-            values = value_names(artifact.module, artifact.manifest)
-    except ValueError:  # ambiguous names: placement keys stay unresolved, as before
-        values = None
+            return value_names(artifact.module, artifact.manifest)
     target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain,
                            values=values)
     if report is not None:

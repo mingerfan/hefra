@@ -64,6 +64,40 @@ def test_batch_placement_rejections(select, tmp_path, placement, match):
         select(_query(tmp_path, 2, placement), values=VALUES)
 
 
+@pytest.mark.parametrize('given,expected', [
+    (['x', 'y'], ['x', 'y']),
+    (['arg1', 'v0'], ['arg1', 'arg1_1']),          # was a clash: both arg1
+    (['v0', 'arg0'], ['arg0_1', 'arg0']),          # was arg0 for the first input
+    (['x', 'x', 'arg1'], ['x', 'arg1_1', 'arg1']),
+    (['v0', 'arg0', 'arg0_1'], ['arg0_2', 'arg0', 'arg0_1']),
+    (['out0', 'v1_2', 'a b', '', None], ['arg0', 'arg1', 'arg2', 'arg3', 'arg4']),
+    (['a.b', 'é', 'ok-1'], ['arg0', 'arg1', 'ok-1']),
+    ([], ['arg0', 'arg1']),                        # nothing recorded
+])
+def test_input_aliases_never_take_a_recorded_name(given, expected):
+    from hefra.stage2._value_names import input_aliases
+    names = input_aliases(given, len(expected))
+    assert names == expected and len(set(names)) == len(names)
+
+
+def test_values_are_looked_up_only_for_a_placement(select, tmp_path):
+    calls = []
+
+    def table():
+        calls.append(1)
+        return VALUES
+    plain = _query(tmp_path, 1, '')
+    assert select(plain, values=table, device='gpu0').device == 'gpu0' and not calls
+    with pytest.raises(ValueError, match='unknown value'):
+        select(_query(tmp_path, 2, '[placements.y]\ndevice = "gpu0"\n'), values=table, device='gpu0')
+    assert calls == [1]
+
+    def broken():
+        raise ValueError('cannot name the values')
+    with pytest.raises(ValueError, match='cannot name'):  # never skips the check instead
+        select(_query(tmp_path, 2, '[placements.x]\ndevice = "gpu0"\n'), values=broken, device='gpu0')
+
+
 def test_value_placement_is_still_rejected_on_a_mesh(select, tmp_path):
     with pytest.raises(ValueError, match='per-value'):
         select(_query(tmp_path, 2, '[placements.v0]\ndevice = "gpu1"\n'), values=VALUES)
@@ -110,6 +144,40 @@ def test_value_table_names_inputs_ops_and_outputs(tmp_path):
                for r in rows if r['role'] == 'value')
     assert rows[-1]['alias_of'] in names
     assert value_table(artifact.module, artifact.manifest) == rows  # a function of the artifact alone
+
+
+@NATIVE
+def test_placement_on_inputs_with_generated_looking_names(tmp_path):
+    """x + y with inputs named arg1 and v0: both stay addressable, and a wrong name is still an error."""
+    from hefra.dsl.native import fhe, fhe_func
+    from hefra.stage1.native import CryptoContext, compile_stage1, verify_rns_artifact
+    from hefra.stage2 import compile_stage2_cuda
+    from hefra.stage2.native import value_table
+    ctx = CryptoContext(*_catalog(U64), 'single', 'test-only-ternary')
+
+    @fhe_func(logN=3, input_bounds={'arg1': .25, 'v0': .25})
+    def graph(arg1: fhe.Ciphertext, v0: fhe.Ciphertext):
+        return arg1 + v0
+
+    s1 = tmp_path / 'model.s1'
+    compile_stage1(graph, s1, context=ctx)
+    artifact = verify_rns_artifact(s1)
+    rows = value_table(artifact.module, artifact.manifest)
+    assert [(r['name'], r['index']) for r in rows if r['role'] == 'input'] == [('arg1', 0), ('arg1_1', 1)]
+    assert len({r['name'] for r in rows}) == len(rows)
+    path = tmp_path / 'placement.toml'
+    path.write_text('schema_version = 1\n[placements.nope]\ndevice = "gpu0"\n')
+    with pytest.raises(ValueError, match="unknown value.*'nope'"):
+        compile_stage2_cuda(s1, tmp_path / 'x.hefra', hw_query=load_query(TARGET[80], placement_path=path))
+    assert not (tmp_path / 'x.hefra').exists()
+
+
+@NATIVE
+def test_no_placement_builds_no_value_table(tmp_path, monkeypatch):
+    from hefra.stage2 import native
+    _add_model(tmp_path / 'model.s1')
+    monkeypatch.setattr(native, 'value_names', lambda *a: pytest.fail('scanned the graph without a placement'))
+    assert native.compile_stage2_cpu(tmp_path / 'model.s1', tmp_path / 'x.hefra').is_file()
 
 
 def _override(tmp_path, constants=1, entry='arthas_test_add'):

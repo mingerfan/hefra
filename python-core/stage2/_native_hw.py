@@ -115,8 +115,9 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
 
     Without an explicit domain, a multi-GPU topology must identify exactly
     one domain covering every GPU. Never use profile costs to grant legality.
-    ``values`` (stage2._value_names) resolves placement keys; an unknown key is
-    an error. A batch shard of the interface inputs selects replicas: a
+    ``values`` (stage2._value_names, or a function returning it that is called
+    only if the query has placements) resolves placement keys; an unknown key
+    is an error. A batch shard of the interface inputs selects replicas: a
     single-device plan that every replica runs on its own inputs.
     """
     if backend not in (None, 'cpu', 'cuda'):
@@ -131,6 +132,8 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
         raise ValueError('Stage 2 AOT supports only nested single/dual prime drops, not rational rescale')
 
     query, placements, domains = _query_and_placement(hw_query)
+    if callable(values):
+        values = values() if placements else None
     if values is not None:
         unknown = sorted(set(placements) - set(values))
         if unknown:
