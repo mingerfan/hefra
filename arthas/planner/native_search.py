@@ -146,6 +146,11 @@ def check_measure(w, c, m, env, uuids, primary, reference, trace):
     return samples
 
 
+def confirmed(pairs, rounds, gain):
+    return len(pairs) == rounds and all(
+        "speedup" in p and p["candidate_ms"] <= p["baseline_ms"]*(1-gain) for p in pairs)
+
+
 class Experiment:
     def __init__(self, client, state, out, say):
         self.client, self.state, self.out, self.say = client, state, out, say
@@ -356,12 +361,12 @@ class Experiment:
                     break
                 pair["speedup"] = pair["baseline_ms"] / pair["candidate_ms"]
                 self.state.save(self.out)
-        winner = state.best()
-        results = state.confirmation.get(str(winner.index), [])
-        stable = (winner is not control and winner.passed and len(results) == rounds
-                  and all("speedup" in p and p["candidate_ms"] <= p["baseline_ms"]*(1-gain) for p in results))
-        if not stable:
-            state.incumbent = 0
+        # Screening chose whom to measure. Only the complete formal rounds choose whom to recommend.
+        eligible = [t for t in selected if t.passed and confirmed(state.confirmation[str(t.index)], rounds, gain)]
+        # Candidates ran at different times, so rank them by the speedup over their own paired control.
+        winner = max(eligible, default=control, key=lambda t: (
+            median(p["speedup"] for p in state.confirmation[str(t.index)]), -t.index))
+        state.incumbent = winner.index
 
     def complete_control(self):
         """A screen by itself is insufficient evidence to export a fallback."""

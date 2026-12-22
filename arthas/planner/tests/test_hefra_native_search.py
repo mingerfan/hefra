@@ -253,3 +253,74 @@ def test_full_confirmation_or_trace_mismatch_quarantines_candidate(tmp_path):
                     n=2, trace=True)
         assert state.trials[1].failure == "numerical_fail" and state.incumbent == 0
         assert state.recommendation["index"] == 0
+
+
+class Timed(SearchReplay):
+    """Screening and formal times chosen per plan: ``times[label] = (screen ms, [formal ms per round])``."""
+
+    def __init__(self, label, times):
+        super().__init__()
+        self.label, self.times, self.formal = label, times, {}
+
+    def call(self, tool, args):
+        response = super().call(tool, args)
+        if tool != "measure":
+            return response
+        name = self.label(args["decision"]["json"])
+        screen, formal = self.times[name]
+        ms = screen
+        if not args["primary_only"]:
+            done = self.formal[name] = self.formal.get(name, 0) + 1
+            ms = formal[min((done - 1) // 2, len(formal) - 1)]  # two key seeds per round
+        for s in response["result"]["sessions"]:
+            samples = [ms + 1, ms] if args["screen"] else [ms - 1, ms, ms + 1]
+            s.update(steady_samples_ms=[t - 2 for t in samples], steady_end_to_end_samples_ms=samples)
+        return response
+
+
+def _ranks(decision):
+    return len(decision["target"]["gpus"])
+
+
+@pytest.mark.parametrize("phase", ["compare", "p2"])
+def test_formal_rounds_overrule_the_screening_order(tmp_path, phase):
+    from arthas.planner.pipeline import export_selection
+    server = Timed(_ranks, {1: (100, [100]), 2: (101, [90])})
+    if phase == "compare":
+        policy, n = None, 2
+    else:
+        policy = ExternalPolicy(tmp_path/"external", io.StringIO(json.dumps(
+            dict(candidate=dict(gpus=["gpu2", "gpu3"], transport="p2p"))) + "\n"), say=lambda _: None)
+        n = 2
+    state = run(tmp_path, server, policy, phase=phase, n=n, rounds=3)
+    assert [t.score_ms for t in state.trials] == [100, 101]
+    assert [p["speedup"] for p in state.confirmation["1"]] == [pytest.approx(100/90)]*3
+    assert state.incumbent == 1 and state.recommendation["reason"] == "confirmed"
+    data = export_selection(state, tmp_path, tmp_path)
+    assert data["status"] == "confirmed" and data["candidate"]["gpus"] == ["gpu2", "gpu3"]
+    assert json.loads((tmp_path/"selection.json").read_text())["uuids"] == ["id2", "id3"]
+
+
+@pytest.mark.parametrize("formal", [[90, 90, 98], [100]])
+def test_one_round_below_the_threshold_keeps_the_control(tmp_path, formal):
+    state = run(tmp_path, Timed(_ranks, {1: (100, [100]), 2: (90, formal)}), phase="compare", n=2, rounds=3)
+    assert len(state.confirmation["1"]) == 3 and state.incumbent == 0
+    assert state.recommendation["reason"] != "confirmed"
+
+
+def _schedule(decision):
+    policy = decision["options"].get("schedule_policy")
+    return "control" if policy is None else "batch" if set(policy) == {"version", "scope", "batch_limit"} else "other"
+
+
+@pytest.mark.parametrize("batch,other,winner", [
+    ((80, [95]), (90, [85]), "other"),       # the screening favourite is not the formal one
+    ((80, [90, 90, 99]), (90, [96]), "other"),  # the favourite misses one round, the other passes all
+    ((80, [90]), (90, [90]), "batch"),       # tie: the earlier trial
+])
+def test_p3_picks_the_best_fully_confirmed_schedule(tmp_path, batch, other, winner):
+    server = Timed(_schedule, {"control": (100, [100]), "batch": batch, "other": other})
+    state = run(tmp_path, server, phase="p3", base_config=dict(gpus=["gpu2"], options=BASE), n=3, rounds=3)
+    names = [_schedule({"options": dict(t.candidate["options"])}) for t in state.trials]
+    assert names == ["control", "batch", "other"] and set(state.confirmation) == {"1", "2"}
+    assert names[state.incumbent] == winner == names[state.recommendation["index"]]
