@@ -168,7 +168,8 @@ def _apply_lazy_rescale(
     """
     linear = {"add", "sub", "neg", "rotate", "conjugate"}
     by_id = {op.result: op for op in fn.ops}
-    uses = defaultdict(set)
+    # Count operand occurrences.  add(t, t) consumes t twice in one instruction.
+    uses = defaultdict(list)
     depth = {f"x{i}": 0 for i in fn.input_indices}
     pre = {}
     poly_origin: dict[str, str | None] = {f"x{i}": None for i in fn.input_indices}
@@ -181,9 +182,9 @@ def _apply_lazy_rescale(
     for op in fn.ops:
         args = op.args[:1] if op.op.endswith("_plain") else op.args
         for arg in args:
-            uses[arg].add(op.result)
+            uses[arg].append(op.result)
     for value in output_vids:
-        uses[value].add(None)
+        uses[value].append(None)
 
     for op in fn.ops:
         args = op.args[:1] if op.op.endswith("_plain") else op.args
@@ -227,7 +228,7 @@ def _apply_lazy_rescale(
                     leaf_poly_bases.add(base)
             else:
                 stack.extend(by_id[vid].args)
-        if leaves >= 2 and all(len(uses[v]) == 1 and uses[v] <= tree for v in tree if v != root):
+        if leaves >= 2 and all(len(uses[v]) == 1 and uses[v][0] in tree for v in tree if v != root):
             if linear_only and (len(leaf_poly_bases) >= 2 or (leaf_poly_bases and len(leaf_plain_bases) >= 2)):
                 skipped_poly += 1
                 continue
