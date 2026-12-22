@@ -10,6 +10,7 @@ import subprocess
 import sys
 from time import perf_counter
 
+from .artifact import check_param_store
 from .decision import (DEFAULT_OPTIONS, HEFRA_ROOT, SEARCH_SCHEMA, SCHEDULE_SCHEMA,
                        canonical_json, file_sha256, s1_identity, text_sha256)
 from .tools import ToolError, classify, hefra_revision
@@ -258,20 +259,12 @@ def compile_native(server, decision, out, report):
 
 def parameter_digest(store, seed_root):
     """Rehash every mounted blob, including EVKs outside the published plaintext store."""
-    manifest = store / "manifest.json"
     try:
-        params = read(manifest)
+        params = read(store / "manifest.json")
         if params["word_bytes"] != 4 or not params["parameters"]:
             raise ValueError("expected a nonempty u32 store")
-        for entry in params["parameters"]:
-            scope, key = entry["scope"], entry["key"]
-            if not re.fullmatch("[0-9a-f]{64}", key) or not re.fullmatch("[a-z0-9_]+", scope):
-                raise ValueError("invalid parameter reference")
-            path = (seed_root if scope == "evk" else store) / scope / (key + ".bin")
-            if path.stat().st_size != int(entry["byte_length"]) or file_sha256(path) != key:
-                raise ValueError(f"wrong size or digest for {scope}/{key}")
-        return file_sha256(manifest)
-    except (OSError, KeyError, ValueError) as exc:
+        return check_param_store(store, evk_root=seed_root)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
         raise ToolError("artifact", f"invalid native parameter store: {exc}", field="params") from exc
 
 

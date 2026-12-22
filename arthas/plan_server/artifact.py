@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import re
 
-from .decision import s1_identity
+from .decision import file_sha256, s1_identity
 
 _BASIS = re.compile(r"#rns\.basis<\s*ids\s*=\s*\[([0-9,\s]*)\]\s*>")  # printed as `ids = [...]`
 # Operations the cost profile can price (targets/default_profile.toml [kernels.*]).
@@ -51,6 +51,28 @@ def describe_controls(root: Path) -> dict:
         "conditional_status": m.get("conditional_status"),
         "host_pipeline_steps": len(m.get("host_pipeline") or []),
     }
+
+
+def check_param_store(store: Path, evk_root: Path | None = None) -> str:
+    """Rehash every published parameter blob; return the manifest's digest or raise ValueError/OSError.
+
+    The compiler lists EVKs but never publishes them: they are mounted at run
+    time. They are checked only when ``evk_root`` says where they are.
+    """
+    manifest = store / "manifest.json"
+    try:
+        for entry in json.loads(manifest.read_text(encoding="utf-8"))["parameters"]:
+            scope, key, size = entry["scope"], entry["key"], int(entry["byte_length"])
+            if not re.fullmatch("[0-9a-f]{64}", key) or not re.fullmatch("[a-z0-9_]+", scope):
+                raise ValueError("invalid parameter reference")
+            if scope == "evk" and evk_root is None:
+                continue
+            path = (evk_root if scope == "evk" else store) / scope / (key + ".bin")
+            if path.stat().st_size != size or file_sha256(path) != key:
+                raise ValueError(f"wrong size or digest for {scope}/{key}")
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"malformed parameter manifest: {exc!r}") from exc
+    return file_sha256(manifest)
 
 
 def _limbs(text: str) -> int | None:

@@ -21,7 +21,7 @@ import traceback
 from typing import Callable
 
 from . import __version__
-from .artifact import census_ir, describe_controls
+from .artifact import census_ir, check_param_store, describe_controls
 from .decision import (DecisionError, GPU_ONLY_ROUTES, HEFRA_ROOT, ROUTE_ALIASES, SCHEDULE_SCHEMA, canonical_json, file_sha256,
                        load_decision, resolve_path, target_spec_problems, text_sha256)
 from .codetools import CODE_TOOLS
@@ -382,8 +382,19 @@ def _compile(server: PlanServer, args: dict, *, prepared=None) -> dict:
         if (record.get("model_sha256") == file_sha256(out / "model.hefra") and record.get("decision_digest") == digest
                 and record.get("hefra") == revision and record.get("identity") == identity
                 and record.get("model") == str(out / "model.hefra") and record.get("params") == str(out / "params")):
-            if decision.native_workload and record.get("params_sha256") != parameter_digest(out / "params", seed_root):
+            if decision.native_workload:
+                params_sha256 = parameter_digest(out / "params", seed_root)
+            else:
+                try:
+                    params_sha256 = check_param_store(out / "params")
+                except (OSError, ValueError) as exc:
+                    raise ToolError("artifact", f"the cached compile in {out} is incomplete: {exc}. force=true publishes "
+                                    "missing files again; remove a damaged file first, or choose a new out",
+                                    type(exc).__name__, "params") from exc
+            if record.get("params_sha256") != params_sha256:
                 raise ToolError("artifact", "cached parameter manifest changed", field="params")
+            if not (out / "inspect.json").is_file():
+                _summarize_bundle(out / "model.hefra")
             return dict(record, cached=True)
     started = time.monotonic()
     stage2_report = {}
@@ -399,13 +410,15 @@ def _compile(server: PlanServer, args: dict, *, prepared=None) -> dict:
         "model": str(bundle),
         "model_sha256": file_sha256(bundle),
         "params": str(out / "params"),
+        "params_sha256": (parameter_digest(out / "params", seed_root) if decision.native_workload
+                          else check_param_store(out / "params")),
         "inspect": _summarize_bundle(bundle),
         "compile_seconds": seconds,
         "research": decision.research or bool(_s1_imports(decision.s1)),
         "stage2_report": stage2_report,
     }
     if decision.native_workload:
-        record.update(params_sha256=parameter_digest(out / "params", seed_root), workload=decision.native_workload)
+        record["workload"] = decision.native_workload
     record_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return dict(record, cached=False)
 
@@ -790,7 +803,8 @@ TOOLS = (
          _validate),
     Tool("compile",
          "Compile a decision to a .hefra bundle with its parameter store and an inspection summary. Results are "
-         "cached by decision digest and hefra revision unless force=true.",
+         "cached by decision digest and hefra revision unless force=true; a hit rehashes the parameter files and "
+         "is refused (stage artifact) if one is missing or damaged.",
          {"type": "object", "properties": {"decision": _DECISION, "out": {"type": "string"},
                                            "force": {"type": "boolean"}},
           "required": ["decision"], "additionalProperties": False},

@@ -74,6 +74,15 @@ def test_cpu_compile_is_deterministic(server, s1, tmp_path):
     assert Path(a["result"]["model"]).read_bytes() == Path(b["result"]["model"]).read_bytes()
     again = server.call("compile", {"decision": str(root), "out": str(tmp_path / "a")})
     assert again["result"]["cached"] is True
+    # The real store: a lost payload is not a cache hit, and force publishes it again.
+    payload = next(p for p in sorted((tmp_path / "a/params").glob("*/*.bin")))
+    data = payload.read_bytes()
+    payload.unlink()
+    lost = server.call("compile", {"decision": str(root), "out": str(tmp_path / "a")})
+    assert not lost["ok"] and (lost["errors"][0]["stage"], lost["errors"][0]["field"]) == ("artifact", "params")
+    assert server.call("compile", {"decision": str(root), "out": str(tmp_path / "a"), "force": True})["ok"]
+    assert payload.read_bytes() == data
+    assert server.call("compile", {"decision": str(root), "out": str(tmp_path / "a")})["result"]["cached"] is True
 
 
 def test_illegal_transport_is_a_stage2_refusal(server, s1, tmp_path):
