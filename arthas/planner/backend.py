@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from .client import PlanClient, local_command, ssh_command
+from .client import PlanClient, local_client, ssh_command
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -52,14 +52,10 @@ def client_for(remote, log, *, native=False, server_script=None, gpu_count=None,
     if remote != "scnet-gpu9":
         if server_script:
             return PlanClient(["bash", str(Path(server_script).resolve())], log=log, timeout=timeout)
-        command, cwd = local_command(ROOT)
-        if phase == "b3":
-            command.insert(-1, "--b3")
         work = log.resolve().parent
         (work / "tmp").mkdir(exist_ok=True, parents=True)
-        env = dict(PYTHONPATH=str(ROOT), ARTHAS_PLAN_WORKSPACE=str(work / "plan"),
-                   TMPDIR=str(work / "tmp"), PYTHONDONTWRITEBYTECODE="1")
-        return PlanClient(command, cwd=cwd, log=log, timeout=timeout, environment=env)
+        return local_client(ROOT, work / "plan", b3=phase == "b3", log=log, timeout=timeout,
+                            environment=dict(TMPDIR=str(work / "tmp")))
     if phase not in ("generic", "slots", "p1", "p2", "p3", "full", "compare", "apply", "b3"):
         raise ValueError("invalid launch phase")
     n = settings.count(phase)

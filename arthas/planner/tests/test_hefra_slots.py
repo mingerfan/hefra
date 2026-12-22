@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from arthas.planner import slotflow
-from arthas.planner.client import FAILURE_OF_STAGE, PlanClient, local_command
+from arthas.planner.client import FAILURE_OF_STAGE, local_client
 
 ROOT = Path(__file__).resolve().parents[3]
 HEFRA = ROOT
@@ -82,9 +82,7 @@ def test_batch_scenario_places_the_input_on_every_gpu(tmp_path):
 
 def test_real_plan_server_lists_slots_and_opens_a_workspace(tmp_path):
     """The real MCP server (local, no native build): hefra's published slot list and a template workspace."""
-    command, cwd = local_command(HEFRA)
-    command = command[:-1] + ["--workspace", str(tmp_path), command[-1]]
-    with PlanClient(command, cwd=cwd, log=tmp_path / "server.log") as client:
+    with local_client(HEFRA, tmp_path, log=tmp_path / "server.log") as client:
         slots = client.call("list_slots", {})
         assert slots["ok"] and slots["result"]["source"] == "hefra.slots"
         ids = {s["id"] for s in slots["result"]["slots"]}

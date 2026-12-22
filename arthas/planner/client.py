@@ -161,10 +161,17 @@ class PlanClient:
         return line
 
 
-def local_command(hefra_root: Path) -> tuple[list, str]:
-    """Start the server in a local hefra checkout (needs its native build for compile/measure)."""
-    root = Path(hefra_root).resolve()
-    return [sys.executable, "-BP", "-m", "arthas.plan_server", "serve"], str(root)
+def local_client(hefra_root: Path, workspace: Path, *, b3: bool = False, environment: Optional[dict] = None,
+                 **options) -> PlanClient:
+    """A server process in a local hefra checkout (needs its native build for compile/measure).
+
+    ``-P`` keeps the working directory off the child's import path, so the
+    source root is named here. The caller's own PYTHONPATH does not reach the child.
+    """
+    root = str(Path(hefra_root).resolve())
+    command = [sys.executable, "-BP", "-m", "arthas.plan_server", *(["--b3"] if b3 else []), "serve"]
+    env = dict(environment or {}, PYTHONPATH=root, ARTHAS_PLAN_WORKSPACE=str(workspace), PYTHONDONTWRITEBYTECODE="1")
+    return PlanClient(command, cwd=root, environment=env, **options)
 
 
 def ssh_command(host: str, remote_script: str, *, srun: Optional[str] = None) -> list:

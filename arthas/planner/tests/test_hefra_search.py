@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from arthas.planner.client import PlanClient, local_command
+from arthas.planner.client import local_client
 from arthas.planner.search import Candidate, ExternalPolicy, RulePolicy, run_search
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -118,9 +118,13 @@ def test_transport_loss_stops_the_search(tmp_path):
     assert len(state.trials) == 1 and state.stop_reason.startswith("transport_unknown")
 
 
-def test_real_client_against_local_plan_server(tmp_path):
-    command, cwd = local_command(HEFRA)
-    with PlanClient(command, cwd=cwd, log=tmp_path / "server.log", timeout=120) as client:
+def test_real_client_against_local_plan_server(tmp_path, monkeypatch):
+    # The child finds its sources by itself and never picks up a package from the caller's path.
+    (tmp_path / "shadow/arthas").mkdir(parents=True)
+    (tmp_path / "shadow/arthas/__init__.py").write_text("raise ImportError('wrong arthas')")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "shadow"))
+    monkeypatch.chdir(tmp_path)
+    with local_client(HEFRA, tmp_path / "plan", log=tmp_path / "server.log", timeout=120) as client:
         assert client.server_info["serverInfo"]["name"] == "hefra-arthas-plan"
         names = [t["name"] for t in client.list_tools()]
         assert "measure" in names and "prepare_workload" in names

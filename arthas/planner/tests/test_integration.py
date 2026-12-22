@@ -8,7 +8,7 @@ import pytest
 
 from arthas.plan_server import workspace
 from arthas.plan_server.tools import PlanServer
-from arthas.planner.client import PlanClient, local_command
+from arthas.planner.client import local_client
 from arthas.planner.native_policy import MACHINE
 from arthas.planner.search import RulePolicy, run_search
 from test_hefra_native_search import SearchReplay
@@ -66,8 +66,7 @@ def test_reservations_survive_staging(tmp_path, monkeypatch, reserved):
 
 def test_transport_target_equivalence(tmp_path):
     server = PlanServer(tmp_path)
-    cmd, cwd = local_command(Path(__file__).resolve().parents[3])
-    with PlanClient(cmd[:-1] + ["--workspace", str(tmp_path), "serve"], cwd=cwd, timeout=15) as client:
+    with local_client(Path(__file__).resolve().parents[3], tmp_path, timeout=15) as client:
         assert client.list_tools() == server.list_tools()
         base = "hefra:arthas/plan_server/machines/" + MACHINE + ".toml"
         choices = ["hefra:targets/1x_a800_pcie.toml"]
