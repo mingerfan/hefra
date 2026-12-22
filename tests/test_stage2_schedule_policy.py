@@ -6,7 +6,7 @@ import shutil
 import pytest
 
 from hefra.stage2._native_async_schedule import Task, schedule
-from hefra.stage2._schedule_policy import validate_order, validate_policy
+from hefra.stage2._schedule_policy import check_ranges, validate_order, validate_policy
 from test_stage2_async_ranked import A, B, BROADCAST, C, U, kernel, target
 
 POLICY = dict(version=1, scope="inference")
@@ -62,6 +62,18 @@ def test_prefetch_moves_only_after_last_reader(tmp_path):
     assert rows[-2]["waits"] == [1] and rows[-1]["waits"] == [3, 4]
 
 
+def test_batch_limit_counts_sites_per_rank_submission():
+    """The runtime splits one VM range by (rank, queue); the limit is about each of those submissions."""
+    launches = [(True, None, 0, 0)] + [(False, None, rank, 0) for rank in (0, 1, 0, 0, 1)]
+    infer = [("hal.dispatch_range_async", 1, 2, 1, 2), ("param.load_slot_async", 0, 0, 0, 2, 3),
+             ("hal.dispatch_range_async", 3, 3, 3, 1)]
+    assert check_ranges(infer, launches, 2) == dict(vm_ranges=2, vm_range_max_sites=3, cross_rank_ranges=2,
+                                                    rank_submission_max_sites=2)
+    with pytest.raises(ValueError, match="batch_limit 1.*rank 0.*2 sites"):
+        check_ranges(infer, launches, 1)
+    assert check_ranges([], launches, 1)["vm_ranges"] == 0
+
+
 @pytest.mark.skipif(os.getenv("HEFRA_TEST_NATIVE") != "1" or not shutil.which(os.getenv("HEFRA_NVCC", "nvcc")),
                     reason="offline CUDA compiler required")
 @pytest.mark.parametrize("ranks", [1, 2])
@@ -92,6 +104,14 @@ def test_physical_policy_round_trip(tmp_path, ranks):
     changed, after = emit("policy", schedule_policy=dict(POLICY, batch_limit=2, pair_gathers=False,
                                                         collective_lookahead=0, prefetch_distance=0))
     replay, again = emit("replay")
+    # One site per rank and submission, whatever HAL then does with the VM commands.
+    _, single = emit("single", schedule_policy=dict(POLICY, batch_limit=1))
+    stream, ranges = single["schedule"], single["schedule"]["dispatch_ranges"]
+    assert stream["max_batch_sites"] == ranges["rank_submission_max_sites"] == 1
+    assert ranges["vm_range_max_sites"] <= ranks
+    assert ranges["vm_ranges"] + ranges["cross_rank_ranges"] == stream["tasks"]["dispatch"]
+    assert before["schedule"]["dispatch_ranges"]["rank_submission_max_sites"] > 1
+    assert after["schedule"]["dispatch_ranges"]["rank_submission_max_sites"] == 2
     assert base == replay != changed and before == again
     assert after["schedule"]["split_batches"] > 0 and after["schedule"]["changes"]
     assert before["schedule"]["tasks_sha256"] != after["schedule"]["tasks_sha256"]

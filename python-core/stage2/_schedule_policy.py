@@ -69,7 +69,7 @@ def record_schedule(batches, terminal, sites, report, dump_dir):
     """Summarize the physical, post-batching DAG without sending it all over MCP."""
     ids = {None: -1}
     digest = sha256()
-    counts, edges, examples = Counter(), 0, []
+    counts, edges, largest, examples = Counter(), 0, 0, []
     stream = (dump_dir / 'tasks.jsonl').open('w', encoding='utf-8') if dump_dir is not None else None
     try:
         for i, task in enumerate(batches):
@@ -80,6 +80,7 @@ def record_schedule(batches, terminal, sites, report, dump_dir):
             row = dict(id=i, kind=task.kind, rank=task.rank, waits=waits)
             if task.kind == 'dispatch':
                 first, n = task.args
+                largest = max(largest, n)
                 row.update(first=first, count=n, first_kernel=sites[first][1].name, reads=task.slots)
             elif task.kind == 'load':
                 row.update(slot=task.args[0], parameter=task.args[1])
@@ -99,8 +100,32 @@ def record_schedule(batches, terminal, sites, report, dump_dir):
     finally:
         if stream is not None:
             stream.close()
-    report.update(tasks=dict(counts), waits=edges, terminal=[ids[t] for t in terminal],
+    report.update(tasks=dict(counts), waits=edges, max_batch_sites=largest, terminal=[ids[t] for t in terminal],
                   tasks_sha256=digest.hexdigest(), examples=examples)
+
+
+def check_ranges(infer, launches, batch_limit=None):
+    """Measure the final VM dispatch ranges and hold each rank's submission to ``batch_limit``.
+
+    HAL joins the equal-wait batches of different ranks into one VM command, so
+    its count may exceed the limit. The runtime records and submits that range
+    separately per (rank, queue): those submissions are what the limit bounds.
+    """
+    ranges = widest = crossing = largest = 0
+    for op, *args in infer:
+        if op != 'hal.dispatch_range_async':
+            continue
+        first, count = args[:2]
+        submissions = Counter((rank, queue) for _, _, rank, queue in launches[first:first+count])
+        (rank, _), sites = max(submissions.items(), key=lambda item: item[1])
+        if batch_limit is not None and sites > batch_limit:
+            raise ValueError(f'schedule_policy.batch_limit {batch_limit}: rank {rank} submits {sites} sites '
+                             f'in the VM range at {first}')
+        ranges += 1
+        widest, largest = max(widest, count), max(largest, sites)
+        crossing += len({rank for rank, _ in submissions}) > 1
+    return dict(vm_ranges=ranges, vm_range_max_sites=widest, cross_rank_ranges=crossing,
+                rank_submission_max_sites=largest)
 
 
 def cuda_report(target, parameters, caps, init, infer, *, use_async, packed, launches, roots, workspace, persistent):

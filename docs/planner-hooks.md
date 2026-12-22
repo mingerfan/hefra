@@ -31,7 +31,7 @@ compile_stage2_cuda(s1, bundle, hw_query=target, async_queues=True, report=repor
 | `collective_lookahead` | 0–64 | Bound the search for independent work following a collective. Default 32. Zero keeps both sides in program order. |
 | `collective_index` | 0–16383 | Apply the requested lookahead to one collective by HCG ordinal. The ordinal must exist and denote a collective. |
 | `pair_gathers` | boolean | Pair eligible two-rank gathers without changing cyclic limb ownership. Defaults on for P2P and off for host staging. |
-| `batch_limit` | 1–262144 | Bound inference sites per HDS dispatch range. All descriptor, byte and dependency limits still apply. |
+| `batch_limit` | 1–262144 | Bound inference sites in one submission **of one rank**. It does not bound the final VM range: equal-wait submissions of several ranks still share one `hal.dispatch_range_async`, whose `count` is their sum, and the Runtime submits that range separately per rank and queue. All descriptor, byte and dependency limits still apply. |
 
 HEFRA rebuilds transfer and parameter dependencies, validates slot versions,
 collective order, rank intervals, alias hazards, queue capacity, memory and VM limits.
@@ -42,6 +42,9 @@ or change limb ownership via this interface.
 queues, post-packing slots and reserved device memory. `logical_parameter_scopes` records
 the parameter representation before packing. `report["schedule"]` includes changed tasks,
 inactive controls, wait counts, a sample and a SHA-256 digest of the complete task list.
+`max_batch_sites` is the largest per-rank batch in that list. `dispatch_ranges` describes the
+final VM commands: `vm_ranges`, `vm_range_max_sites`, `cross_rank_ranges` and
+`rank_submission_max_sites`, the value that `batch_limit` bounds and the compiler checks.
 With `ir_dump_dir`, the compiler emits `logical.flow.mlir`, `logical.stream.mlir`,
 `scheduled.stream.mlir`, `scheduled.hal.mlir` and `tasks.jsonl`. Each JSON line names a
 submission, its rank and direct waits. Wait ID -1 denotes the input frontier.

@@ -239,6 +239,12 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         if dump_dir is not None:
             (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
         launches = _link_async_schedule(physical_hal, launches, params.parameters, queues, buffers)
+        batch_limit = (schedule_policy or {}).get('batch_limit')
+        if report is not None or batch_limit is not None:
+            from ._schedule_policy import check_ranges
+            ranges = check_ranges(infer, launches, batch_limit)
+            if schedule_report is not None:
+                schedule_report['dispatch_ranges'] = ranges
 
         def shard_size(ty):
             ct = _info(ty)
@@ -441,7 +447,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     to KernelOverride author exports with an identical ABI. Research only: it
     needs ``allow_research=True`` and yields an ``Unknown`` research plan.
     ``schedule_policy`` optionally bounds inference prefetch, collective
-    lookahead, paired gathers and dispatch batches on async CUDA. Omit it
+    lookahead, paired gathers and per-rank dispatch batches on async CUDA. Omit it
     for the original scheduler. ``report`` receives physical plan statistics.
     """
     from ._schedule_policy import validate_policy
