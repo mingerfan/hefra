@@ -406,7 +406,7 @@ def _verify(server, args):
         network = _measure(server, {"decision": _decision(workload, target, kernel_bindings=[{"workspace": ws.name}]),
                                     "workload": workload.id, "repeats": 1, "warmup": 0, "tolerance": tolerance,
                                     **({"devices": devices} if devices else {})})
-        results["network"] = {k: network[k] for k in ("passed", "max_abs_error", "median_ms", "model_sha256",
+        results["network"] = {k: network[k] for k in ("passed", "failed_rounds", "max_abs_error", "median_ms", "model_sha256",
                                                       "research", "tolerance")}
     elif ws.kind == "kernel_override":
         results["bitwise"] = _compare(server, workload, target, {"kernel_overrides": [{"workspace": ws.name}]},

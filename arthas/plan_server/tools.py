@@ -687,7 +687,8 @@ def _measure(server: PlanServer, args: dict) -> dict:
     from benchmarks._ckks_client import CkksClient
     fixture = np.load(workload.fixture)
     client = CkksClient(workload.ctx_spec, workload.residue_format, seed=workload.seed)
-    samples, per_replica, walls, infos, outs = [], [], [], None, None
+    expected = fixture["expected"]
+    samples, per_replica, infos, errors, failed_rounds = [], [], None, None, []
     try:
         ct = client.encrypt(fixture["input"], tuple(workload.input_basis), workload.input_scale, nonce=0)
         for i in range(warmup + repeats):
@@ -697,13 +698,18 @@ def _measure(server: PlanServer, args: dict) -> dict:
                 # One GPU: the invocation. Batch: all replicas start together; the round ends with the last.
                 samples.append(wall)
                 per_replica.append(times)
-                walls.append(wall)
-        decoded = [np.asarray(client.decrypt(w, tuple(workload.output_basis), workload.output_scale,
-                                             ncomp=workload.ncomp_out)) for w in outs]
+            # Check every output here, between the timed intervals: a later correct round excuses nothing.
+            found = [float(np.max(np.abs(np.asarray(client.decrypt(
+                w, tuple(workload.output_basis), workload.output_scale, ncomp=workload.ncomp_out)) - expected)))
+                for w in outs]
+            phase, number = ("warmup", i + 1) if i < warmup else ("timed", i - warmup + 1)
+            failed_rounds.extend(
+                dict(phase=phase, round=number, device=device, max_abs_error=e if np.isfinite(e) else None)
+                for device, e in zip(runner.replicas or [runner.devices[0]], found, strict=True) if not e < tolerance)
+            errors = found if errors is None else [float(np.maximum(a, b)) for a, b in zip(errors, found, strict=True)]
     finally:
         client.close()
-    errors = [float(np.max(np.abs(d - fixture["expected"]))) for d in decoded]
-    error = max(errors)
+    error = float(np.max(errors))  # NaN propagates
     ordered = sorted(samples)
     median = _median(samples)
     info = infos[0]
@@ -716,7 +722,7 @@ def _measure(server: PlanServer, args: dict) -> dict:
         "min_ms": round(ordered[0], 4), "max_ms": round(ordered[-1], 4),
         "spread": round((ordered[-1] - ordered[0]) / median, 4) if median else None,
         "max_abs_error": error if np.isfinite(error) else None, "tolerance": tolerance,
-        "passed": bool(np.isfinite(error) and error < tolerance),
+        "passed": not failed_rounds, "failed_rounds": failed_rounds,
         "reserved_vram_bytes": info.reserved_vram_bytes,
         "traffic_bytes": {k: getattr(info, k) for k in traffic},
         "stage2_report": compiled.get("stage2_report"),
@@ -724,7 +730,7 @@ def _measure(server: PlanServer, args: dict) -> dict:
     }
     if runner.replicas:
         busy = [sum(r) for r in per_replica]
-        out.update(replicas=runner.replicas, per_replica_errors=errors,
+        out.update(replicas=runner.replicas, per_replica_errors=[e if np.isfinite(e) else None for e in errors],
                    per_replica_median_ms=[round(_median([r[i] for r in per_replica]), 4)
                                           for i in range(len(runner.replicas))],
                    overlap=round(_median(busy) / median, 3) if median else None,
@@ -813,7 +819,8 @@ TOOLS = (
     Tool("measure",
          "Compile the decision (cached), encrypt the workload's input, run it on the given physical GPUs "
          "(default: the decision's gpus) with the standalone CUDA runtime, decrypt and compare with the "
-         "reference. Returns per-invocation times, max_abs_error, passed, VRAM and traffic.",
+         "reference. Every output is checked, warmup included. Returns per-invocation times, max_abs_error over "
+         "all rounds, passed, failed_rounds, VRAM and traffic.",
          {"type": "object",
           "properties": {"decision": _DECISION, "workload": {"type": "string"},
                          "devices": {"type": ["array", "null"], "items": {"type": "string"}},
