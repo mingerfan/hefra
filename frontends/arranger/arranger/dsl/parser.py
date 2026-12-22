@@ -1,6 +1,7 @@
 """AST-only PT-DSL parser with static attributes and hygienic macro expansion."""
 
 import ast
+import math
 import re
 
 from .errors import PTDSLError
@@ -234,22 +235,24 @@ class _Parser:
             if not isinstance(value, _Tensor):
                 _fail("E_MACRO", node, "A literal macro parameter cannot be a tensor input")
             inputs.append(value.vid)
+        scalar = name in ("add", "sub", "mul") and any(kw.arg == "scalar" for kw in call.keywords)
         if (spec.inputs == "2+" and len(inputs) < 2
-                or spec.inputs != "2+" and len(inputs)+(constant is not None) != spec.inputs):
+                or spec.inputs != "2+" and len(inputs)+(constant is not None)+scalar != spec.inputs):
             _fail("E_ARITY", statement, f"{name} requires {spec.inputs} inputs")
         supplied = {}
         for kw in call.keywords:
             if kw.arg is None:
                 _fail("E_EXPR", statement, "Expanded keywords are forbidden")
-            if kw.arg not in spec.attrs or kw.arg in supplied:
+            key = "c" if name == "scale" and kw.arg == "s" else kw.arg
+            if key not in spec.attrs or key in supplied:
                 _fail("E_ATTR_UNKNOWN", statement, f"{name}: unknown or duplicate attribute {kw.arg}")
-            if spec.attrs[kw.arg].type == 'tensor' and isinstance(kw.value, ast.Name):
+            if spec.attrs[key].type == 'tensor' and isinstance(kw.value, ast.Name):
                 value = scope.env.get(kw.value.id)
                 if not isinstance(value, _Tensor):
                     _fail('E_ATTR_TYPE', kw.value, 'mask requires a Mask value')
-                supplied[kw.arg] = ValueRef(value.vid)
+                supplied[key] = ValueRef(value.vid)
             else:
-                supplied[kw.arg] = self.literal(kw.value, scope)
+                supplied[key] = self.literal(kw.value, scope)
         attrs = {}
         for key, field in spec.attrs.items():
             if field.required and key not in supplied:
@@ -260,6 +263,10 @@ class _Parser:
         message = spec.validate(attrs)
         if message is not None:
             _fail("E_ATTR_VALUE", statement, message)
+        if name in ("add", "sub", "mul"):
+            if scalar and (attrs["scalar"] is None or not math.isfinite(attrs["scalar"])):
+                _fail("E_ATTR_VALUE", statement, "scalar must be finite")
+            attrs = {k: v for k, v in attrs.items() if v is not None}
         if constant is not None:
             attrs['constant'] = constant
         if isinstance(attrs.get('mask'), ValueRef):

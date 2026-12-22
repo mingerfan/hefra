@@ -124,6 +124,8 @@ def infer(kind: str, in_shapes: list[tuple], attrs: dict,
             raise ShapeError("Scalar reductions are outside PT-DSL v1")
         return [result]
     if kind in ("add", "sub", "mul"):
+        if "scalar" in attrs:
+            return [x]
         if 'constant' in attrs:
             shape = weight(attrs['constant'])
             if len(shape) > rank or any(u not in (1, v) for u, v in zip(shape, x[rank-len(shape):])):

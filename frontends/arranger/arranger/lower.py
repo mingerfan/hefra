@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -11,11 +12,12 @@ from .backends.base import Backend
 from .config import LINEAR_TALL_MIN_RATIO
 from .dsl.ir import Program
 from .search_budget import check_deadline, current_search
-from .kernels import (FlatLayout, KernelError, MuxLayout, act_cheb, add_mux, conv2d_mux,
+from .kernels import (FlatLayout, KernelError, MuxLayout, act_cheb, conv2d_mux,
                       downsample_pad_mux, linear_flat, mean_mux, mux_layout, pack_flat,
                       pack_mux, unpack_flat, unpack_mux)
 from .kernels.conv import fold_bn
 from .kernels.poly import act_minimax
+from .kernels.slots import sum_slots
 from .kernels.layout import (MultiMuxLayout, MultiFlatLayout, SEQUENCE_LAYOUTS, layout_blocks, multi_mux_layout,
                              multi_flat_layout, pack_multi, unpack_multi, TokenLayout, ScoreLayout,
                              multi_token_layout, multi_score_layout, pack_sequence, unpack_sequence)
@@ -108,6 +110,77 @@ def _new_exact_activation(b,value,layout,fn):
     return MockExpr(b,output)
 
 
+def _elementwise(b, op, env, constant):
+    value, layout = env[op.inputs[0]]
+    if not isinstance(layout, (FlatLayout, MuxLayout, *multi.MULTI)):
+        raise KernelError(f"{op.kind} requires a packed flat or mux layout")
+    xs = multi.values_list(value, layout)
+    if len(op.inputs) == 2:
+        other, other_layout = env[op.inputs[1]]
+        if layout != other_layout:
+            raise KernelError(f"{op.kind} requires matching layouts")
+        ys = multi.values_list(other, layout)
+    elif op.kind == "scale" or op.kind == "mul" and "scalar" in op.attrs:
+        ys = [op.attrs.get("c", op.attrs.get("scalar"))]*len(xs)
+    else:
+        # Broadcast in logical coordinates before tiling. An additive scalar
+        # must leave the padding of every ciphertext at zero.
+        flat = isinstance(layout, (FlatLayout, MultiFlatLayout))
+        shape = (layout.size,) if flat else (layout.C, layout.H, layout.W)
+        try:
+            data = np.broadcast_to(op.attrs.get("scalar", constant), (1, *shape))[0]
+        except ValueError as exc:
+            raise KernelError("public operand does not broadcast to the layout") from exc
+        pack = pack_flat if flat else pack_mux
+        ys = [b.const(pack(data[start:end], block)) for start, end, block in layout_blocks(layout)]
+    if op.kind == "add":
+        result = [x+y for x, y in zip(xs, ys)]
+    elif op.kind == "sub":
+        result = [y-x if op.attrs.get("reverse") else x-y for x, y in zip(xs, ys)]
+    else:
+        result = [x*y for x, y in zip(xs, ys)]
+    return result if isinstance(layout, multi.MULTI) else result[0]
+
+
+def _flat_norm(b, op, value, layout, weight, bias, act_mode, observer, frozen):
+    from .kernels import transformer as tr
+
+    if not isinstance(layout, FlatLayout) or 2*(1 << (layout.size-1).bit_length()) > layout.n:
+        raise KernelError("normalization requires a single FlatLayout fitting slots/2")
+    size = layout.size
+    mask = tr.plain(b, size)
+    centered = value*mask
+    if op.kind == "layernorm":
+        mean = sum_slots(b, centered, layout.n, 1)*tr.plain(b, size, coefficient=1/size)
+        centered = centered-mean
+    # A full rotate-and-add fold replicates the same positive variance in
+    # every slot, so padding never sees an out-of-domain reciprocal root.
+    variance = sum_slots(b, centered*centered, layout.n, 1)*(1/size)+op.attrs["eps"]
+    point = op.outputs[0]+"::rsqrt"
+    attrs = tr.approximation(op.attrs, "rsqrt", "rsqrt")
+    if observer is not None:
+        cfg = ("exact",) if act_mode == "exact" else tr.configuration(attrs)
+        sample = SimpleNamespace(value=variance.value[..., :1].reshape(1, -1))
+        observer(point, sample, cnn.DifferenceLayout(), cfg)
+    if act_mode == "exact":
+        inverse = tr.apply(b, variance, attrs, exact=True)
+    else:
+        coefficients = _frozen_coefficients(frozen, point, attrs["method"])
+        inverse = _act_block(b, variance, None, attrs, act_mode, coefficients=coefficients)
+    gamma = mask if weight is None else b.const(pack_flat(weight, layout))
+    result = (centered*gamma)*inverse
+    return result if bias is None else result+b.const(pack_flat(bias, layout))
+
+
+def _frozen_coefficients(frozen, point, method):
+    if frozen is None or method == "exact":
+        return None
+    record = frozen.get(point, {})
+    if record.get("method") != method or "coefficients" not in record:
+        raise KernelError(f"Missing frozen {method} coefficients for {point}")
+    return record["coefficients"]
+
+
 def _forward_bn_target(op, consumers, outputs):
     uses = consumers[op.outputs[0]]
     if op.outputs[0] in outputs or len(uses) != 1:
@@ -178,8 +251,7 @@ def lower(program: Program, weights: Mapping[str, np.ndarray], b: Backend, *,
             if cached is not None:
                 value, layout = cached
             elif (op.kind != 'pack' and (isinstance(layout, SEQUENCE_LAYOUTS)
-                    or op.kind in ('layernorm', 'rmsnorm', 'softmax', 'matmul', 'shuffle', 'select',
-                                   'sub', 'mul', 'scale', 'bias') or 'constant' in a
+                    or op.kind in ('softmax', 'matmul', 'shuffle', 'select', 'bias')
                     or op.kind=='linear' and isinstance(layout,FlatLayout) and a['w'].name in weights
                     and 2*(1<<(layout.size-1).bit_length())<=layout.n
                     and weights[a['w'].name].shape[0]/(1<<(layout.size-1).bit_length())>=LINEAR_TALL_MIN_RATIO)):
@@ -281,27 +353,18 @@ def lower(program: Program, weights: Mapping[str, np.ndarray], b: Backend, *,
                        if a["method"] == "minimax_comp" else ("cheb", a["deg"], *(a["domain"] or ())))
                 if observer is not None:
                     observer(op.inputs[0], value, layout, cfg)
-                coefficients = None
-                if frozen_approximations is not None and a['method'] != 'exact' and act_mode != 'exact':
-                    record = frozen_approximations.get(output, {})
-                    if record.get('method') != a['method'] or 'coefficients' not in record:
-                        raise KernelError(f'Missing frozen {a["method"]} coefficients for {output}')
-                    coefficients = record['coefficients']
+                coefficients = (None if act_mode == 'exact' else
+                                _frozen_coefficients(frozen_approximations, output, a['method']))
                 if isinstance(layout, multi.MULTI):
                     value, layout = multi.act_blocks(b, value, layout,
                         lambda item, block: _act_block(b, item, block, a, act_mode, coefficients=coefficients))
                 else:
                     value = _act_block(b, value, layout, a, act_mode, coefficients=coefficients)
-            elif op.kind == "add":
-                other, other_layout = env[op.inputs[1]]
-                if isinstance(layout, multi.MULTI) or isinstance(other_layout, multi.MULTI):
-                    value, layout = multi.add_blocks(b, value, layout, other, other_layout)
-                elif isinstance(layout, MuxLayout) and isinstance(other_layout, MuxLayout):
-                    value, layout = add_mux(b, value, layout, other, other_layout)
-                elif isinstance(layout, FlatLayout) and layout == other_layout:
-                    value = value+other
-                else:
-                    raise KernelError("add requires compatible mux or identical flat layouts")
+            elif op.kind in ("add", "sub", "mul", "scale"):
+                value = _elementwise(b, op, env, ref("constant"))
+            elif op.kind in ("layernorm", "rmsnorm"):
+                value = _flat_norm(b, op, value, layout, ref("w"), ref("b"),
+                                   act_mode, observer, frozen_approximations)
             elif op.kind == "slice":
                 uses = consumers[output]
                 if (not isinstance(layout, (MuxLayout, MultiMuxLayout)) or a["axis"] != 2 or a["start"] != 0

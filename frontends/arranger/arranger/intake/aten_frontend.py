@@ -1,5 +1,6 @@
 """Real-tensor ATen tracing into the static core vocabulary."""
 
+from collections import Counter
 import copy
 import operator
 
@@ -19,7 +20,7 @@ _ACTS = {f"aten.{name}.default": name for name in
          ("relu", "silu", "sigmoid", "tanh", "hardswish", "exp", "rsqrt", "sqrt", "reciprocal", "erf")}
 _IDENTITIES = {f"aten.{name}.default" for name in
                ("clone", "alias", "detach", "contiguous", "lift_fresh_copy")}
-_BINARIES = {"aten.add.Tensor": "add", "aten.add_.Tensor": "add",
+_BINARIES = {"aten.add.Tensor": "add", "aten.add_.Tensor": "add", "aten.add.Scalar": "add",
              "aten.sub.Tensor": "sub", "aten.mul.Tensor": "mul"}
 
 
@@ -140,6 +141,13 @@ class _AtenMapper(Mapper):
             self.emit(node, "act", [self.activation(x)], dict(fn=fn))
         elif target == 'aten.pow.Tensor_Scalar':
             self.emit(node, 'act', [self.activation(x)], dict(fn='pow', exponent=float(node.args[1])))
+        elif (target == "aten.add_.Scalar" and str(x.target) == "aten.mean.dim"
+              and len(x.users) == 1):
+            # RMSNorm adds eps in-place to a fresh, private reduction even
+            # after functionalization. No other use can observe that mutation.
+            if arg(node, 2, "alpha", 1) != 1:
+                raise Unsupported("add requires alpha=1")
+            self.binary(node, "add", x, node.args[1])
         elif target in _BINARIES:
             if arg(node, 2, "alpha", 1) != 1:
                 raise Unsupported("add/sub requires alpha=1")
@@ -387,9 +395,56 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
                                     reason='output must contain tensors')])
 
         graph.outputs = outputs(output.args[0])
-        graph = decompose.run(graph)
+        graph = decompose.run(_fold_flat_rmsnorm(graph))
         graph.intake_stats = dict(original_nodes=sum(node.op == 'call_function' for node in gm.graph.nodes),
                                  folded_nodes=sum(node.op == 'call_function' and node in mapper.constants
                                                   for node in gm.graph.nodes),
                                  original_unmapped={})
+    return graph
+
+
+def _fold_flat_rmsnorm(graph):
+    """Recognize x * rsqrt(mean(x**2, -1, keepdim=True) + eps) [* gamma]."""
+    producers = {out: node for node in graph.nodes for out in node.outputs}
+    uses = Counter(name for node in graph.nodes for name in node.inputs)
+    uses.update(graph.outputs)
+    removed = set()
+
+    def private(name, kind):
+        node = producers.get(name)
+        return node if node and node.op == kind and uses[name] == 1 else None
+
+    for product in graph.nodes:
+        if product.op != "mul" or len(product.inputs) != 2:
+            continue
+        for x, inverse in (product.inputs, reversed(product.inputs)):
+            shape = graph.tensors[x].shape
+            inv = private(inverse, "act")
+            if len(shape) != 2 or inv is None or inv.attrs["fn"] != "rsqrt":
+                continue
+            add = private(inv.inputs[0], "add")
+            if add is None or not add.attrs.get("scalar", 0) > 0:
+                continue
+            mean = private(add.inputs[0], "mean")
+            if mean is None or not mean.attrs["keepdim"] or tuple(mean.attrs["axes"]) != (1,):
+                continue
+            square = private(mean.inputs[0], "act") or private(mean.inputs[0], "mul")
+            if square is None or not (square.op == "act" and square.inputs == [x]
+                                      and square.attrs == dict(fn="pow", exponent=2)
+                                      or square.op == "mul" and square.inputs == [x, x]):
+                continue
+            removed.update(n.id for n in (inv, add, mean, square))
+            weight = None
+            if uses[product.outputs[0]] == 1 and product.outputs[0] not in graph.outputs:
+                consumer, = graph.consumers(product.outputs[0])
+                key = consumer.attrs.get("const")
+                if consumer.op == "mul" and key is not None and graph.weights[key].shape == shape[1:]:
+                    weight = key
+                    product.outputs = consumer.outputs
+                    removed.add(consumer.id)
+            product.op = "rmsnorm"
+            product.inputs = [x]
+            product.attrs = dict(weight=weight, eps=add.attrs["scalar"])
+            break
+    graph.nodes = [n for n in graph.nodes if n.id not in removed]
     return graph

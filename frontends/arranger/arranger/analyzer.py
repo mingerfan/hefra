@@ -73,6 +73,9 @@ def _evaluate(node, values, batch):
         shape = (1, -1) + (1,)*(x.ndim-2)
         return ((x-weight("mean").reshape(shape))/np.sqrt(weight("var").reshape(shape)+attrs["eps"])
                 * weight("weight").reshape(shape)+weight("bias").reshape(shape))
+    if op == "rmsnorm":
+        result = x/np.sqrt(np.mean(x*x, axis=-1, keepdims=True)+attrs["eps"])
+        return result if weight("weight") is None else result*weight("weight")
     if op == "layernorm":
         axes = tuple(range(x.ndim-len(attrs["normalized_shape"]), x.ndim))
         result = (x-np.mean(x, axis=axes, keepdims=True))/np.sqrt(np.var(x, axis=axes, keepdims=True)+attrs["eps"])
@@ -210,13 +213,22 @@ def calibrate(graph: Graph, inputs: dict[str, np.ndarray], batch: int = 100) -> 
     if batch <= 0:
         raise ValueError("batch must be positive")
     count = len(inputs[graph.inputs[0]])
+    masks = {n.attrs.get("mask") for n in graph.nodes if n.op == "softmax"}
+    masks.update(n.inputs[1] for n in graph.nodes if n.op == "select")
+    # reference_forward promotes inputs to float64, so inspect the original dtype.
+    observed = []
+    for name, tensor in graph.tensors.items():
+        if tensor.kind not in ("act", "input"):
+            continue
+        if name in graph.inputs and (name in masks or name == "mask" or name.endswith("_mask")
+                                     or not np.issubdtype(np.asarray(inputs[name]).dtype, np.floating)):
+            continue
+        observed.append(name)
     result = {}
     softmax_rows = {}
     for start in range(0, count, batch):
         values = reference_forward(graph, {name: array[start:start+batch] for name, array in inputs.items()}, keep=True)
-        for name, tensor in graph.tensors.items():
-            if tensor.kind != "act":
-                continue
+        for name in observed:
             value = values[name]
             low, high = float(np.min(value)), float(np.max(value))
             absolute = float(np.max(np.abs(value)))

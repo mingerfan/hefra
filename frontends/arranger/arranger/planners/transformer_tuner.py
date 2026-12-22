@@ -377,6 +377,9 @@ def _tune_context(program,ctx,cost,result,floors,rule):
 
 def measure_tuning(program, ctx, *args, rule, **kwargs):
     """Measure the classification logit error required by the selected tuner rule."""
+    n = args[0] if args else kwargs.get('n')
+    if n is not None and min(n, len(ctx.val_images)) > 8:
+        kwargs.setdefault('two_stage_screen', True)
     if not accuracy_rule(rule) or ctx.model_info.task != 'classification':
         return validate(program, ctx, *args, **kwargs)
     import numpy as np

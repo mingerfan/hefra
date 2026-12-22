@@ -140,8 +140,10 @@ def _hefra_q43_p11_latency_table() -> dict:
 _estimate_backends = WeakSet()
 
 
-def release_estimate_caches():
+def release_estimate_caches(*, skip_if_empty=False):
     """Release lowering payloads before Mock, retaining cached cost results."""
+    if skip_if_empty and not _estimate_backends:
+        return
     from .kernels.slots import _current
     current = _current.get()
     for backend in list(_estimate_backends):

@@ -1,8 +1,7 @@
 """Held-out structural, arithmetic and cost feedback for the LLM planner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ast
-import gc
 import re
 
 import numpy as np
@@ -16,6 +15,7 @@ from ..dsl.errors import PTDSLError
 from ..dsl.parser import parse
 from ..dsl.printer import print_program
 from ..dsl.typecheck import check
+from ..fast_pipeline import FastBatchedMockBackend, classification_screen_failed, validation_batches
 from ..intake import Graph
 from ..metrics import compare, passes
 from ..models.info import ModelInfo
@@ -60,6 +60,8 @@ class AgentContext:
     tune_search: str = "sweep"
     crypto_catalog: bool = False
     allow_research_crypto: bool = False
+    slots: int | None = None
+    crypto_profile: str | None = None
 
 
 def apply_placement(source, ctx) -> str:
@@ -181,37 +183,50 @@ def _unpack(value, layout):
     return unpack_flat(value.value, layout).copy()
 
 
-def _exact_check(program, ctx, *, engine="mock"):
+def _approximation_ops(program):
+    from ..kernels.transformer import approximation
+    return [replace(op, attrs=approximation(op.attrs, "rsqrt", "rsqrt"))
+            if op.kind in ("layernorm", "rmsnorm") else op
+            for op in program.ops if op.kind in ("act", "maxpool", "layernorm", "rmsnorm")]
+
+
+def _exact_check(program, ctx, *, engine="mock", fast_mock: bool = True):
     from ..transformer_lower import uses_transformer
-    if uses_transformer(program):
+    if uses_transformer(program, include_flat_norm=False):
         from ..transformer_validation import exact_check
-        return exact_check(program,ctx,engine=engine)
-    ops = [op for op in program.ops if op.kind in ("act", "maxpool")]
+        return exact_check(program,ctx,engine=engine,fast_mock=fast_mock)
+    ops = _approximation_ops(program)
     collected = []
 
     def exact_observer(name, value, layout, cfg):
         collected.append(_unpack(value, layout))
 
-    backend = values = None
+    count = len(ctx.probe_images)
+    probe_inputs = getattr(ctx, 'val_inputs', None)
     if engine == "tensor":
         def tensor_exact_observer(name, data, cfg):
             collected.append(np.array(data, copy=True))
-        logits = [run_tensor(program, ctx.weights, ctx.probe_images,
+        inputs = ({k: v[:count] for k, v in probe_inputs.items()}
+                  if len(program.params) > 1 and probe_inputs is not None else ctx.probe_images)
+        logits = [run_tensor(program, ctx.weights, inputs,
             observer=tensor_exact_observer, act_mode="exact", cache=False)]
     else:
-        backend = validation_backend(MockBackend)(program.header.slots, batch=4)
-        probe_inputs = getattr(ctx, 'val_inputs', None)
-        backend.bind(pack_inputs(program, [probe_inputs[name][:4] for name in ctx.graph.inputs]
-                                 if probe_inputs is not None else [ctx.probe_images]))
-        values, layouts = lower(program, ctx.weights, backend, act_mode="exact", observer=exact_observer)
-        logits = decode_outputs([value.value for value in values], layouts)
-    reference = ctx.val_exact_logits[:4]
+        backend = validation_backend(FastBatchedMockBackend if fast_mock else MockBackend)(
+            program.header.slots, batch=count)
+        try:
+            backend.bind(pack_inputs(program, [probe_inputs[name][:count] for name in ctx.graph.inputs]
+                                     if probe_inputs is not None else [ctx.probe_images]))
+            values, layouts = lower(program, ctx.weights, backend, act_mode="exact", observer=exact_observer)
+            logits = decode_outputs([value.value for value in values], layouts)
+        finally:
+            backend.release_batch()
+    reference = ctx.val_exact_logits[:count]
     logit_diff = (float(np.max(np.abs(logits[0]-reference)))
                   if len(logits) == 1 and logits[0].shape == reference.shape else None)
     first = None
     for index, (actual, expected) in enumerate(zip(collected, ctx.probe_act_inputs)):
         difference = float(np.max(np.abs(actual-expected))) if actual.shape == expected.shape else None
-        if difference is None or difference > 1e-6:
+        if difference is None or not np.allclose(actual, expected, atol=1e-12, rtol=1e-12):
             first = dict(act_index=index, graph_tensor=ctx.act_tensors[index],
                          program_line=ops[index].lineno, max_diff=difference)
             break
@@ -219,34 +234,43 @@ def _exact_check(program, ctx, *, engine="mock"):
         index = min(len(collected), len(ctx.act_tensors))
         first = dict(act_index=index, graph_tensor=ctx.act_tensors[index] if index < len(ctx.act_tensors) else None,
                      program_line=ops[index].lineno if index < len(ops) else None, max_diff=None)
-    result = dict(ok=first is None and logit_diff is not None and logit_diff <= 1e-9,
-                       logit_max_diff=logit_diff, first_mismatch=first,
-                       act_count=[len(collected), len(ctx.act_tensors)])
-    del backend, values, logits, collected
-    gc.collect()
-    return result
+    matched = logit_diff is not None and np.allclose(logits[0], reference, atol=1e-12, rtol=1e-12)
+    return dict(ok=first is None and matched, logit_max_diff=logit_diff, first_mismatch=first,
+                act_count=[len(collected), len(ctx.act_tensors)])
 
 
 @timed('validation_s')
 def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
              stop_on_divergence=True, engine: str = "mock", cache: bool = True,
-             output_callback=None) -> dict:
+             output_callback=None, fast_mock: bool = True, two_stage_screen: bool = False,
+             screen_k: int = 8) -> dict:
     """Apply validation checks to the first n held-out images (all by default)."""
     if getattr(ctx, 'prompt_version', 'r8-v4') in ('r8-v8','r8-v9','r8-v10','r8-v11'):
         from ..dsl.interface import require_interface
         require_interface(program, ctx.model_info)
     from ..transformer_lower import uses_transformer
-    if uses_transformer(program):
-        from ..transformer_validation import validate as token_validate
-        return token_validate(program,ctx,n,engine=engine,stop_on_divergence=stop_on_divergence,
-                              output_callback=output_callback)
+    token = uses_transformer(program, include_flat_norm=False)
     images = ctx.val_images if n is None else ctx.val_images[:n]
-    profile = PROFILES[ctx.profile]
+    profile = PROFILES[getattr(ctx, "profile", "qwen48")]
     if engine not in ("mock", "tensor"):
         raise ValueError("engine must be mock or tensor")
-    if engine == "tensor" and (profile['boot_input_bound'] is not None or profile['boot_abs_error'] is not None):
+    monitor = profile['boot_input_bound'] is not None or profile['boot_abs_error'] is not None
+    if engine == "tensor" and monitor:
         raise ValueError("bootstrap input bounds and noise require engine='mock'")
-    ops = [op for op in program.ops if op.kind in ("act", "maxpool")]
+    if engine == "mock" and boot_nodes is None and (not token or monitor):
+        estimator = estimate_normalized if getattr(ctx,'prompt_version','r8-v4') in ('r8-v7','r8-v8','r8-v9','r8-v10','r8-v11') else estimate
+        if getattr(ctx, 'placement', None):
+            estimator = estimate_normalized_fast if estimator is estimate_normalized else estimate_fast
+        boot_nodes = cached_estimate(program, ctx.weights, ctx.profile, estimator, cache=cache)['boot_nodes']
+    noise = (profile['boot_abs_error'], 20261022) if profile['boot_abs_error'] else None
+    if token:
+        from ..transformer_validation import validate as token_validate
+        return token_validate(program, ctx, n, engine=engine, stop_on_divergence=stop_on_divergence,
+                              output_callback=output_callback, fast_mock=fast_mock,
+                              two_stage_screen=two_stage_screen, screen_k=screen_k,
+                              boot_nodes=boot_nodes, noise=noise, boot_input_bound=profile['boot_input_bound'])
+    ops = _approximation_ops(program)
+    screen = screen_k if two_stage_screen and stop_on_divergence else None
     image_id = None
     result_key = None
     if engine == "tensor" and cache and output_callback is None:
@@ -256,15 +280,10 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
                            ctx.profile, tuple(ctx.act_tensors), tuple(op.lineno for op in ops))
         if getattr(ctx, 'prompt_version', None) in ('r8-v10','r8-v11'):
             result_identity += ('r8-v10',)
-        result_key = (print_program(program), result_identity, len(images), stop_on_divergence, engine)
+        result_key = (print_program(program), result_identity, len(images), stop_on_divergence, engine, screen)
         hit, saved = result_cache_get(result_key)
         if hit:
             return saved
-    if engine == "mock" and boot_nodes is None:
-        estimator = estimate_normalized if getattr(ctx,'prompt_version','r8-v4') in ('r8-v7','r8-v8','r8-v9','r8-v10','r8-v11') else estimate
-        if getattr(ctx, 'placement', None):
-            estimator = estimate_normalized_fast if estimator is estimate_normalized else estimate_fast
-        boot_nodes = cached_estimate(program, ctx.weights, ctx.profile, estimator, cache=cache)['boot_nodes']
     rows = [dict(program_line=op.lineno, graph_tensor=ctx.act_tensors[index], max_u=0.0,
                  obs_min=None, obs_max=None,
                  deg=op.attrs["deg"], method=op.attrs["method"], degrees=op.attrs.get("degrees"),
@@ -284,10 +303,14 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
                       **(dict(top1=0.0, exact_top1=float(100*np.mean(ctx.val_exact_logits[:len(images)].argmax(axis=1)
                                                           == labels))) if labelled_classification else {}))
     outputs = np.full_like(ctx.val_exact_logits[:len(images)], np.nan)
-    correct = 0
+    threshold = info.threshold if info is not None else {'acc_drop_pp': MAX_ACC_DROP_PP}
+    reference = ctx.val_exact_logits[:len(images)]
     watch = set(boot_nodes or ())
-    noise = (profile['boot_abs_error'], 20261022) if profile['boot_abs_error'] else None
-    def run_batch(batch, batch_start):
+    batch_size = min(VAL_BATCH, MOCK_VAL_BATCH) if engine == "mock" else VAL_BATCH
+
+    def run_batch(indices):
+        take = indices if screen is not None else slice(int(indices[0]), int(indices[-1])+1)
+        batch = images[take]
         # Keep failed vector-batch observations separate from the per-image retries.
         observations = [dict(obs_min=None, obs_max=None, max_u=0.0) for _ in rows]
         observed = 0
@@ -305,7 +328,9 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
             observed += 1
             row["obs_min"] = float(data.min())
             row["obs_max"] = float(data.max())
-            _, _, lo, hi = cfg
+            if cfg == ("exact",):
+                return
+            lo, hi = cfg[2:4]
             from ..domain_criteria import maximum_u
             row["max_u"] = maximum_u(data, (lo,hi), fn=ops[observed-1].attrs.get('fn'),
                 version=getattr(ctx,'prompt_version','r8-v4'))
@@ -317,16 +342,24 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
                 tensor_observer(name, np.asarray([minimum, maximum], dtype=np.float64), cfg)
 
         tensor_observer.restore = restore
-        backend = validation_backend(MockBackend)(program.header.slots, batch=len(batch), watch=watch, noise=noise) if engine == "mock" else None
+        backend = None
+        if engine == "mock":
+            backend = validation_backend(FastBatchedMockBackend if fast_mock else MockBackend)(
+                program.header.slots, batch=len(batch), watch=watch, noise=noise)
+            if screen is not None and noise is not None:
+                backend.noise_rows = indices % batch_size
         logits, error = None, None
+        inputs = getattr(ctx, 'val_inputs', None)
         try:
             if engine == "tensor":
+                if len(program.params) > 1 and inputs is not None:
+                    batch = {k: v[take] for k, v in inputs.items()}
+                batch_start = tuple(map(int, indices)) if screen is not None else int(indices[0])
                 logits = run_tensor(program, ctx.weights, batch, observer=tensor_observer,
                                     cache=cache, image_id=image_id, batch_start=batch_start)
             else:
-                inputs = getattr(ctx, 'val_inputs', None)
                 backend.bind(pack_inputs(program,
-                    [inputs[name][batch_start:batch_start+len(batch)] for name in ctx.graph.inputs]
+                    [inputs[name][take] for name in ctx.graph.inputs]
                     if inputs is not None else [batch]))
                 values, layouts = lower(program, ctx.weights, backend, observer=observer)
                 logits = decode_outputs([value.value for value in values], layouts)[0]
@@ -334,13 +367,13 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
                 raise BackendError("Mock arithmetic produced a nonfinite value")
         except BackendError as exc:
             logits, error = None, str(exc)
+        finally:
+            if backend is not None:
+                backend.release_batch()
         boot_max = max(backend.watch_max.values(), default=0.0) if backend is not None else None
-        del backend
-        gc.collect()
         return logits, observations, boot_max, error
 
-    def record(logits, observations, boot_max, start, count):
-        nonlocal correct
+    def record(logits, observations, boot_max, indices):
         for row, observation in zip(rows, observations):
             if observation["obs_min"] is not None:
                 row["obs_min"] = (observation["obs_min"] if row["obs_min"] is None
@@ -351,21 +384,36 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
         if engine == "mock":
             validation["boot_input_max_abs"] = max(validation["boot_input_max_abs"], boot_max)
         if logits is not None:
-            outputs[start:start+count] = logits
-        validation["images_done"] = start+count
+            outputs[indices] = logits
+        validation["images_done"] += len(indices)
 
-    batch_size = min(VAL_BATCH, MOCK_VAL_BATCH) if engine == "mock" else VAL_BATCH
-    for start in range(0, len(images), batch_size):
-        batch = images[start:start+batch_size]
-        logits, observations, boot_max, error = run_batch(batch, start)
-        if error is None:
-            record(logits, observations, boot_max, start, len(batch))
+    for first, indices in validation_batches(images, batch_size, screen_k=screen):
+        logits, observations, boot_max, error = run_batch(indices)
+        if first or error is None:
+            record(logits, observations, boot_max, indices)
+            if first:
+                reason = None
+                if error is not None:
+                    validation["error"] = error
+                    validation["diverged_indices"] = indices.tolist()
+                    reason = "diverged"
+                elif any(row["max_u"] > 1 for row in rows):
+                    reason = "max_u"
+                elif profile["boot_input_bound"] is not None and boot_max > profile["boot_input_bound"]:
+                    reason = "boot_input_bound"
+                elif (labelled_classification or info is not None and info.task == "classification") and (
+                        classification_screen_failed(reference, outputs, labels, indices, threshold)):
+                    reason = "classification"
+                if reason is not None:
+                    validation["screen_rejected"] = reason
+                    break
             continue
-        for offset in range(len(batch)):
-            logits, observations, boot_max, error = run_batch(batch[offset:offset+1], start+offset)
-            record(logits, observations, boot_max, start+offset, 1)
+        for index in indices.tolist():
+            single = np.array([index])
+            logits, observations, boot_max, error = run_batch(single)
+            record(logits, observations, boot_max, single)
             if error is not None:
-                validation["diverged_indices"].append(start+offset)
+                validation["diverged_indices"].append(index)
                 validation["error"] = error
                 if stop_on_divergence:
                     break
@@ -379,8 +427,7 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
     validation["worst_acts"] = [row for _, row in ordered[:5]]
     validation["max_u"] = max((row["max_u"] for row in rows), default=0.0)
     validation["rows"] = rows
-    incomplete = validation["diverged"] and stop_on_divergence
-    reference = ctx.val_exact_logits[:len(images)]
+    incomplete = validation["images_done"] < len(images) or validation["diverged"] and stop_on_divergence
     if output_callback is not None:
         output_callback(outputs.copy())
     metric_input = (dict(values=reference, task=info.task) if info is not None else reference)
@@ -390,8 +437,7 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
     validation.update(measured)
     if incomplete and labelled_classification:
         validation.update(top1=None, acc_drop_pp=None)
-    threshold = info.threshold if info is not None else {'acc_drop_pp': MAX_ACC_DROP_PP}
-    validation["feasible"] = (not validation["diverged"] and validation["max_u"] <= FEASIBLE_MAX_U
+    validation["feasible"] = (not incomplete and not validation["diverged"] and validation["max_u"] <= FEASIBLE_MAX_U
                               and passes(validation, threshold)
                               and (validation['boot_input_bound'] is None
                                    or validation['boot_input_max_abs'] <= validation['boot_input_bound']))
@@ -406,7 +452,7 @@ def validate(program, ctx, n: int | None = None, *, boot_nodes=None,
 
 
 def evaluate(source: str, ctx: AgentContext, *, engine: str = "mock", cache: bool = True,
-             engine_profile: str = "mock") -> dict:
+             engine_profile: str = "mock", two_stage_screen: bool = False) -> dict:
     if engine_profile == "tensor":
         engine = "tensor"
     fb = dict(stage="parse", feasible=False, exact=None, cost=None, validation=None)
@@ -488,7 +534,8 @@ def evaluate(source: str, ctx: AgentContext, *, engine: str = "mock", cache: boo
     if errors:
         return dict(fb, errors=errors)
     fb["stage"] = "validation"
-    validation = validate(program, ctx, boot_nodes=cost['boot_nodes'], engine=engine, cache=cache)
+    validation = validate(program, ctx, boot_nodes=cost['boot_nodes'], engine=engine, cache=cache,
+                          two_stage_screen=two_stage_screen)
     fb["validation"] = {key: value for key, value in validation.items() if key not in ("rows", "feasible", "error")}
     fb["feasible"] = fb["exact"]["ok"] and validation["feasible"]
     if version in ('r8-v8','r8-v9','r8-v10','r8-v11') and validation.get('analytic_domain_violation'):

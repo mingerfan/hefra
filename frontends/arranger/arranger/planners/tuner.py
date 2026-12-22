@@ -133,10 +133,11 @@ def tune(program, ctx, *, budget_s: float = 2400, max_sweeps: int = 1,
         return cached_estimate(candidate, ctx.weights, ctx.profile, estimator, cache=cache)
 
     def validation(candidate, n=None, cost=None):
+        screen = n is not None and min(n, len(ctx.val_images)) > 8
         if engine == "mock":
             cost = cost_of(candidate) if cost is None else cost
-            return validate(candidate, ctx, n, boot_nodes=cost['boot_nodes'], engine=engine, cache=cache)
-        return validate(candidate, ctx, n, engine=engine, cache=cache)
+        return validate(candidate, ctx, n, engine=engine, cache=cache, two_stage_screen=screen,
+                        boot_nodes=cost['boot_nodes'] if engine == "mock" else None)
 
     cur = copy.deepcopy(program)
     before = cost_of(cur)
@@ -157,6 +158,7 @@ def tune(program, ctx, *, budget_s: float = 2400, max_sweeps: int = 1,
         entry = dict(phase=phase, latency_pred_us=cost['latency_pred_us'],
                      **precision,
                      accepted=accepted, **details)
+        entry.update({k: result[k] for k in ('max_u_calibrated', 'max_u_analytic') if k in result})
         history.append(entry)
         observed = (f"relative_error={entry['relative_error']}" if regression else
                     f"agree={entry['agree']}/{entry['total']}")

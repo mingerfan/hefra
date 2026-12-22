@@ -48,6 +48,8 @@ EXACT = {
     "relu": lambda x: np.maximum(x, 0),
     "silu": lambda x: x/(1+np.exp(-x)),
     "gelu": _gelu,
+    "gelu_tanh": lambda x: 0.5*x*(1.0+np.tanh(math.sqrt(2.0/math.pi)*(x+0.044715*x**3))),
+    "hardswish": lambda x: x*np.clip(x+3.0, 0.0, 6.0)/6.0,
     "sigmoid": lambda x: 1/(1+np.exp(-x)),
     "tanh": np.tanh,
     "exp": np.exp,
@@ -55,9 +57,12 @@ EXACT = {
 
 
 def cheb_fit(fn: str, deg: int, lo: float, hi: float) -> np.ndarray:
-    if fn not in EXACT or type(deg) is not int or not 1 <= deg <= 255 or not lo < hi:
+    # A variance has a positive lower bound. Keep this restricted target
+    # separate from activations that can run on arbitrary signed slots.
+    target = (lambda x: 1.0/np.sqrt(x)) if fn == "rsqrt" and lo > 0 else EXACT.get(fn)
+    if target is None or type(deg) is not int or not 1 <= deg <= 255 or not lo < hi:
         raise KernelError("Chebyshev fit requires a supported function, degree 1..255 and lo < hi")
-    return np.polynomial.chebyshev.chebinterpolate(lambda u: EXACT[fn](((hi-lo)*u+(hi+lo))/2), deg)
+    return np.polynomial.chebyshev.chebinterpolate(lambda u: target(((hi-lo)*u+(hi+lo))/2), deg)
 
 
 def cheb_fit_even_relu(deg: int, bound: float, *, alpha: float = 0.1) -> np.ndarray:
@@ -136,7 +141,12 @@ def cheb_eval(b, u, coeffs):
         t = G[k]*hq if isinstance(hq, float) else hq*G[k]
         return t+hr if not isinstance(hr, float) or hr != 0.0 else t
 
-    result = rec(coeffs, m-1)
+    try:
+        result = rec(coeffs, m-1)
+    finally:
+        # Break the recursive closure's cycle so its slot arrays are released
+        # immediately even when many validation batches run back-to-back.
+        del rec
     if isinstance(result, float):
         raise KernelError("Chebyshev coefficients reduce to a constant")
     return result

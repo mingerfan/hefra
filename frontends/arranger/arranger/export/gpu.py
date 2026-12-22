@@ -15,6 +15,7 @@ import numpy as np
 
 from ..dsl.parser import parse
 from ..cost import (POSEIDON_GPU32768_S2C_PROFILE, POSEIDON_GPU32768_S2C_Q50P25_PROFILE,
+                    POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE, POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE,
                     POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE,
                     POSEIDON_GPU_NATIVE_PROFILE, POSEIDON_GPU_PROFILE, PROFILES)
 from ..paths import PROFILES_DIR
@@ -30,14 +31,16 @@ class PoseidonGpuProfile:
     def __init__(self, scale_mode='waterline'):
         profiles = {'waterline': POSEIDON_GPU_PROFILE, 'native': POSEIDON_GPU_NATIVE_PROFILE,
                     's2c_v4': POSEIDON_GPU32768_S2C_PROFILE,
+                    's2c_q43dnum4_real': POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE,
                     's2c_q50p25': POSEIDON_GPU32768_S2C_Q50P25_PROFILE,
                     's2c_ladder': POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE}
         if scale_mode not in profiles:
             raise ValueError('Invalid GPU scale mode')
         self.name = profiles[scale_mode]
         self.scale_mode = scale_mode
-        self.s2c = scale_mode in ('s2c_v4', 's2c_q50p25', 's2c_ladder')
-        directory = profiles['s2c_q50p25'] if scale_mode == 's2c_ladder' else self.name
+        self.s2c = scale_mode.startswith('s2c_')
+        directory = {'s2c_ladder': profiles['s2c_q50p25'],
+                     's2c_q43dnum4_real': POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE}.get(scale_mode, self.name)
         self.directory = PROFILES_DIR / (directory if self.s2c else POSEIDON_GPU_PROFILE)
         self.spec_path = self.directory / 'operator-spec.json'
         self.spec = json.loads(self.spec_path.read_text())
@@ -53,7 +56,7 @@ class PoseidonGpuProfile:
             self.p_primes = primes['p_primes']
             if (self.spec['rescale_mode'] != 'lazy' or 'rns_moduli' in self.context
                     or len(self.q_primes) != len(self.context['rns_moduli_log2'])
-                    or len(self.p_primes) != (22 if scale_mode == 's2c_v4' else 25)
+                    or len(self.p_primes) != {'s2c_v4': 22, 's2c_q43dnum4_real': 11}.get(scale_mode, 25)
                     or [q.bit_length() for q in self.q_primes] != self.context['rns_moduli_log2']):
                 raise ValueError('Invalid S2C V4 modulus contract')
         else:

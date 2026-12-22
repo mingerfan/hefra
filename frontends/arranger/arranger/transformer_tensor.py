@@ -55,12 +55,14 @@ def run(program, weights, arrays, *, observer=None, act_mode='program',
         if op.kind in ('pack','relayout','refresh'):
             value=x
         elif op.kind == 'linear':
-            value=x@w('w').T
+            value=(np.einsum("bi,oi->bo", x, w("w"), optimize=False) if x.ndim == 2 else x@w('w').T)
             if w('b') is not None:
                 value=value+w('b')
         elif op.kind in ('add','sub','mul','scale','bias'):
             y=(a['c'] if op.kind=='scale' else w('b') if op.kind=='bias' else
-               w('constant') if 'constant' in a else env[op.inputs[1]])
+               w('constant') if 'constant' in a else a['scalar'] if 'scalar' in a else env[op.inputs[1]])
+            if a.get('reverse'):
+                x,y=y,x
             value=x+y if op.kind in ('add','bias') else x-y if op.kind=='sub' else x*y
         elif op.kind == 'act':
             observe(op,'',x,a)

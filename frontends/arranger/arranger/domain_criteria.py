@@ -61,7 +61,7 @@ class ViolationOrder:
         self.observed = [False] * total
         self.events = 0
 
-    def inverse_result(self, op_id, role, values, inverse, *, start=0):
+    def inverse_result(self, op_id, role, values, inverse, *, start=0, indices=None):
         """Keep only scalar ranges from this engine's actual inverse result."""
         import numpy as np
         point = self.points.get((op_id, role))
@@ -71,7 +71,8 @@ class ViolationOrder:
         sums = data*np.asarray(inverse)
         for local, sample in enumerate(sums):
             x = data[local]
-            self.inverse_outputs[(op_id, role, start+local)] = dict(
+            index = start+local if indices is None else int(indices[local])
+            self.inverse_outputs[(op_id, role, index)] = dict(
                 c_min=float(np.min(sample)), c_max=float(np.max(sample)),
                 obs_min=float(np.min(x)), obs_max=float(np.max(x)))
 
@@ -115,7 +116,7 @@ class ViolationOrder:
             rho=rho, R=interval, max_relative_error=self.relative_errors[key],
             target=point_fields(parent)['target'])
 
-    def observe(self, op_id, role, values, mask=None, *, start=0):
+    def observe(self, op_id, role, values, mask=None, *, start=0, indices=None):
         import numpy as np
         row = self.rows[(op_id, role)]
         data = np.asarray(values)
@@ -126,7 +127,7 @@ class ViolationOrder:
         event_index = self.events
         self.events += 1
         for local, sample in enumerate(data):
-            index = start + local
+            index = start + local if indices is None else int(indices[local])
             self.observed[index] = True
             sample = sample.reshape(-1) if active is None else sample[active[local]]
             if not sample.size:

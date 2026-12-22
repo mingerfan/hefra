@@ -430,16 +430,12 @@ def _metadata(program, weights):
                 if attrs["method"] not in ("cheb", "minimax_comp", *approx.NEW_METHODS) and not (
                         attrs["method"] == "exact" and attrs["fn"] == "square"):
                     raise KernelError("v1 lowering 不支持 this activation")
-            elif op.kind == "add":
-                other = layouts[op.inputs[1]]
-                if isinstance(layout, (MultiMuxLayout, MultiFlatLayout)) or isinstance(other, (MultiMuxLayout, MultiFlatLayout)):
-                    if layout != other:
-                        raise KernelError("residual layouts must match")
-                elif isinstance(layout, MuxLayout) and isinstance(other, MuxLayout):
-                    if layout != other:
-                        raise KernelError("residual layouts must match")
-                elif not (isinstance(layout, FlatLayout) and layout == other):
-                    raise KernelError("add requires compatible mux or identical flat layouts")
+            elif op.kind in ("add", "sub", "mul", "scale"):
+                if len(op.inputs) == 2:
+                    if layout != layouts[op.inputs[1]]:
+                        raise KernelError(f"{op.kind} requires matching layouts")
+                else:
+                    extra = dict(rhs=attrs.get("c", attrs.get("scalar", ref("constant"))))
             elif op.kind == "slice":
                 uses = consumers[output]
                 if (not isinstance(layout, (MuxLayout, MultiMuxLayout)) or attrs["axis"] != 2 or attrs["start"] != 0
@@ -540,7 +536,7 @@ def run_tensor(program, weights, images, *, observer=None, cache=True,
     if act_mode not in ('program', 'exact'):
         raise ValueError('act_mode must be program or exact')
     from .transformer_lower import uses_transformer
-    if uses_transformer(program):
+    if uses_transformer(program) or len(program.params) > 1 and isinstance(images, dict):
         from .transformer_tensor import run
         return run(program, weights, images, observer=observer, act_mode=act_mode)
     if len(program.params) != 1:
@@ -722,8 +718,14 @@ def _run(program, weights, images, observer, cache, image_id, batch_start, act_m
                     if not extra['fold_forward']:
                         shape = (1, -1)+(1,)*(value.ndim-2)
                         value = value*extra['scale'].reshape(shape)+extra['shift'].reshape(shape)
-                elif op.kind == "add":
-                    value = value+env[op.inputs[1]]
+                elif op.kind in ("add", "sub", "mul", "scale"):
+                    rhs = env[op.inputs[1]] if len(op.inputs) == 2 else extra["rhs"]
+                    if op.kind == "add":
+                        value = value+rhs
+                    elif op.kind == "sub":
+                        value = rhs-value if attrs.get("reverse") else value-rhs
+                    else:
+                        value = value*rhs
                 elif op.kind == "slice":
                     pads = extra["pads"]
                     value = np.pad(value[:, :, ::2, ::2],
@@ -733,7 +735,9 @@ def _run(program, weights, images, observer, cache, image_id, batch_start, act_m
                 elif op.kind == "relayout":
                     value = value.reshape(len(value), -1)
                 elif op.kind == "linear":
-                    value = value@extra["weight"].T
+                    # BLAS may switch accumulation order with batch size.
+                    # Keep each dot product independent of screening order.
+                    value = np.einsum("bi,oi->bo", value, extra["weight"], optimize=False)
                     if extra["bias"] is not None:
                         value = value+extra["bias"]
                 # pack and refresh preserve the tensor.

@@ -2,7 +2,7 @@
 
 import json
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import time
 
@@ -11,6 +11,10 @@ from ..quality import quality_fields
 from ..search_budget import budget_from_env, current_search
 from ..dsl.parser import parse
 from ..dsl.printer import print_program
+from ..dsl.errors import PTDSLError
+from ..dsl.ir import ValueRef, WeightRef
+from ..dsl.typecheck import consumed_weights
+from ..fast_pipeline import TemplateWarmStartCache, structural_cache_key
 from .agent_tools import AgentContext, evaluate, apply_placement
 from .confirm import Candidate, confirm_select, confirmation_rule
 from .prompts import build_system_prompt, feedback_message, initial_message
@@ -113,12 +117,111 @@ def _tune_improved(result):
     return result.feasible and (getattr(result, 'search', None) != 'fast' or bool(result.changes))
 
 
+def _evaluate_candidate(source, ctx, engine_profile, *, cache=True):
+    options = dict(engine="tensor", engine_profile="tensor") if engine_profile == "tensor" else {}
+    if len(getattr(ctx, "val_images", ())) > 8:
+        options["two_stage_screen"] = True
+    if not cache:
+        options["cache"] = False
+    return evaluate(source, ctx, **options)
+
+
+def _rebind_template(entry, ctx, metadata):
+    """Bind by graph role only within an identical named weight schema."""
+    if not isinstance(entry, dict) or entry.get("weight_shapes") != metadata["weight_shapes"]:
+        return None
+    old, new = entry.get("roles", metadata["roles"]), metadata["roles"]
+    if not isinstance(old, dict) or old.keys() != new.keys() or not isinstance(entry.get("ptdsl"), str):
+        return None
+    mapping = {}
+    for role, key in old.items():
+        target = new[role]
+        if (not isinstance(key, str) or key not in ctx.weights
+                or ctx.weights[key].shape != ctx.weights[target].shape
+                or mapping.setdefault(key, target) != target):
+            return None
+    if len(set(mapping.values())) != len(mapping):
+        return None
+    try:
+        program = parse(entry["ptdsl"])
+    except PTDSLError:
+        return None
+    if (getattr(ctx, "slots", None) and ctx.slots != program.header.slots
+            or getattr(ctx, "crypto_profile", None) and ctx.crypto_profile != program.header.crypto_profile
+            or [p.shape for p in program.params] != [ctx.graph.tensors[k].shape for k in ctx.graph.inputs]):
+        return None
+    names = {p.name: k for p, k in zip(program.params, ctx.graph.inputs)}
+    if all(a == b for a, b in names.items()) and all(a == b for a, b in mapping.items()):
+        return entry["ptdsl"]
+
+    def bind(value):
+        if isinstance(value, WeightRef):
+            return WeightRef(mapping.get(value.name, value.name))
+        if isinstance(value, ValueRef):
+            return ValueRef(names.get(value.name, value.name))
+        return value
+
+    params = tuple(replace(p, name=names[p.name]) for p in program.params)
+    ops = tuple(replace(op, inputs=tuple(names.get(v, v) for v in op.inputs),
+                        attrs={k: bind(v) for k, v in op.attrs.items()}) for op in program.ops)
+    return print_program(replace(program, params=params, ops=ops))
+
+
+def _warm_start(ctx, cache, engine_profile):
+    if cache is None:
+        return None, None
+    if not isinstance(cache, TemplateWarmStartCache):
+        cache = TemplateWarmStartCache(cache)
+    graph = ctx.graph
+    key = structural_cache_key([node.op for node in graph.nodes],
+                               [graph.tensors[name].shape for name in graph.inputs],
+                               getattr(ctx, "slots", None) or 16384,
+                               getattr(ctx, "crypto_profile", None) or ctx.profile)
+    positions = {node.id: i for i, node in enumerate(graph.nodes)}
+    metadata = dict(weight_shapes={k: list(v.shape) for k, v in ctx.weights.items()},
+                    roles={f"{positions[node.id]}.{role}": key
+                           for key, uses in consumed_weights(graph).items() for node, role in uses})
+    target = cache, key, metadata
+    source = _rebind_template(cache.get(key), ctx, metadata)
+    if source is not None:
+        source = apply_placement(source, ctx)
+        feedback = _evaluate_candidate(source, ctx, engine_profile, cache=False)
+        if feedback.get("feasible") and not feedback.get("stop"):
+            return target, (source, feedback)
+    return target, None
+
+
+def _save_confirmed(result, target, warm):
+    if target is not None:
+        result.update(warm_start_hit=warm is not None, origin=result["best_source"])
+        if warm is not None:
+            result["iterations"] = result["llm_calls"]
+            if result["best_iteration"] == 0:
+                result["origin"] = "warm_start"
+                result["llm_source_lines"] = None
+        if result["status"] == "feasible" and result["confirm"]["selected"] is not None:
+            cache, key, metadata = target
+            cache.put(key, dict(metadata, ptdsl=result["best_program"]))
+    return result
+
+
+def _feedback_messages(reply, source, fb, iteration, best, tuned, numeric_lock):
+    feedback = feedback_message(fb, iteration, best, tuned=tuned)
+    if numeric_lock:
+        feedback += "\n\n"+STRUCTURE_NOTE
+    if iteration == 0:
+        return [dict(role="user", content="Validated template\n"+source+"\n"+feedback)]
+    return [dict(role="assistant", content=reply["content"]), dict(role="user", content=feedback)]
+
+
 def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path: Path,
               tuner: bool = True, tuner_budget_s: float = 2400,
               tune_policy: str = "new_best", engine_profile: str = "mock",
               tune_rule: str | None = None, confirm_rule: str = 'c1', stale_limit: int = 2,
               tune_sweeps: int | None = None, focus_retune: bool = False, pool_states: bool = False,
-              numeric_lock: bool = False) -> dict:
+              numeric_lock: bool = False,
+              warm_start_cache: str | Path | TemplateWarmStartCache | None = None,
+              warm_start_early_exit: bool = False) -> dict:
     """`pool_states` adds every sweep's accepted tuner state to the confirmation pool, as rule c2 does where it
     applies, so a multi-sweep tune keeps its earlier states when the last one fails confirmation. `numeric_lock`
     gives every later reply the best program's tuned settings on the operations whose structure it keeps, and the
@@ -156,11 +259,17 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
     failed = None
     trace_path = Path(trace_path)
     trace_path.parent.mkdir(parents=True, exist_ok=True)
-    for iteration in range(1, max_iters+1):
+    target, warm = _warm_start(ctx, warm_start_cache, engine_profile)
+    if warm and warm_start_early_exit:
+        max_iters = 0
+    for iteration in range(0 if warm else 1, max_iters+1):
         previous = None if best is None else best["latency_pred_us"]
-        calls += 1
         try:
-            reply = client.chat(messages, purpose=f"agent-iter-{iteration}")
+            if iteration == 0:
+                reply = dict(seconds=0)
+            else:
+                calls += 1
+                reply = client.chat(messages, purpose=f"agent-iter-{iteration}")
         except LLMError as exc:
             failed = exc.code
             fb = dict(stage="llm", feasible=False, error=exc.code, diagnostics=exc.diagnostics)
@@ -176,8 +285,7 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
         source = None
         locked_ops = None
         try:
-            response = json.loads(reply["content"])
-            source = response["program"]
+            source = warm[0] if iteration == 0 else json.loads(reply["content"])["program"]
             if not isinstance(source, str):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
@@ -186,7 +294,7 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
                 fb = dict(stage='length', feasible=False, output_limit=65536,
                           error='The previous response reached the output limit (65536 tokens) before writing a program. Shorten the reasoning and output the complete program directly.')
         else:
-            if getattr(ctx, 'placement', None) or getattr(ctx,'prompt_version','r8-v4') in ('r8-v7','r8-v8','r8-v9','r8-v10','r8-v11'):
+            if iteration and (getattr(ctx, 'placement', None) or getattr(ctx,'prompt_version','r8-v4') in ('r8-v7','r8-v8','r8-v9','r8-v10','r8-v11')):
                 # Retain parsed response source before any internal tool runs.
                 response_path=trace_path.parent/'sources'/f'iteration-{iteration}.ptdsl'
                 response_path.parent.mkdir(parents=True,exist_ok=True)
@@ -194,7 +302,7 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
             source = apply_placement(source, ctx)
             if numeric_lock and best_program is not None:
                 source, locked_ops = lock_numeric(source, best_program)
-            fb = evaluate(source, ctx, **(dict(engine="tensor", **profile_args) if profile_args else {}))
+            fb = warm[1] if iteration == 0 else _evaluate_candidate(source, ctx, engine_profile)
             if v8 and not source.strip() and reply.get('finish_reason') == 'length':
                 fb = dict(stage='length', feasible=False, output_limit=65536,
                           error='The previous response reached the output limit (65536 tokens) before writing a program. Shorten the reasoning and output the complete program directly.')
@@ -204,14 +312,16 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
                             **quality_fields(validation), max_u=validation.get("max_u"), tuned=None)
         if locked_ops is not None:
             row['locked_ops'] = locked_ops
-        candidates = [(source, cost, validation, 'llm')] if fb.get('feasible') else []
+        if iteration == 0:
+            row.update(origin="warm_start", warm_start_hit=True)
+        candidates = [(source, cost, validation, 'llm' if iteration else 'warm_start')] if fb.get('feasible') else []
         tuned = None
-        comparable = cost and (not v8 or tune_rule == PRE_TUNE_RULE or fb.get('feasible', False))
+        comparable = iteration and cost and (not v8 or tune_rule == PRE_TUNE_RULE or fb.get('feasible', False))
         new_llm_best = bool(comparable and (llm_min is None or cost['latency_pred_us'] < llm_min))
         if comparable:
             llm_min = cost['latency_pred_us'] if llm_min is None else min(llm_min, cost['latency_pred_us'])
         eligible = (fb.get('exact', {}) and fb['exact']['ok'] and validation
-                    and not validation['diverged'] and fb['stage'] == 'complete'
+                    and not validation['diverged'] and not validation.get("screen_rejected") and fb['stage'] == 'complete'
                     and (validation.get('boot_input_bound') is None
                          or validation['boot_input_max_abs'] <= validation['boot_input_bound']))
         tuned_reused_from = None
@@ -250,7 +360,7 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
                                 full_evals=result.full_evals, seconds=result.seconds)
             if v8:
                 row['tuned'].update({key: confirmation[key] for key in ('max_u_calibrated','max_u_analytic')})
-            if convergent_rule(tune_rule):
+            if convergent_rule(tune_rule) and hasattr(result, "converged"):
                 row['tuned'].update(sweeps=result.sweeps,converged=result.converged)
             if focus is not None:
                 row['tuned']['focus_lines'] = sorted(focus)
@@ -284,12 +394,11 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
         token_agent=getattr(ctx,'prompt_version','r8-v4') in ('r8-v7','r8-v8','r8-v9','r8-v10','r8-v11')
         from .transformer_session import json_safe
         shown_fb,shown_tuned=(json_safe(fb),json_safe(tuned)) if token_agent else (fb,tuned)
-        added = [dict(role="assistant", content=reply["content"]),
-                 dict(role="user", content=feedback_message(shown_fb, iteration, best, tuned=shown_tuned)
-                      + ('\n\n'+STRUCTURE_NOTE if numeric_lock else ''))]
+        added = _feedback_messages(reply, source, shown_fb, iteration, best, shown_tuned, numeric_lock)
         messages.extend(added)
         with trace_path.open("a") as stream:
             stream.write(json.dumps(dict(iteration=iteration, messages=added, fb=shown_fb, usage=usage,
+                                         **(dict(origin="warm_start", warm_start_hit=True) if not iteration else {}),
                                          seconds=reply["seconds"], tuned=shown_tuned,
                                          tuned_reused_from=tuned_reused_from,
                                          **({} if locked_ops is None else dict(locked_ops=locked_ops)),
@@ -311,13 +420,14 @@ def _run_agent_once(ctx: AgentContext, client, *, max_iters: int = 6, trace_path
     else:
         best_program, best_iteration = selected.source, selected.iteration
         best, best_llm_lines = _selected_record(records, selected, confirmation)
-    return dict(status="error" if failed else "feasible" if selected is not None else "confirm_failed",
+    result = dict(status="error" if failed else "feasible" if selected is not None else "confirm_failed",
                 best_program=best_program, best_iteration=best_iteration, first_feasible_iteration=first_feasible,
                 best=best, best_source=best['source'] if best else None, llm_source_lines=best_llm_lines,
                 frozen_source_lines=sum(bool(line.strip()) for line in best_program.splitlines()) if best_program else None,
                 iterations=len(history), llm_calls=calls, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                 seconds=time.monotonic()-started, history=history, error=failed,
                 confirm=confirmation, pool_size=len(pool), tune_policy=tune_policy, **rule_record)
+    return _save_confirmed(result, target, warm)
 
 
 def new_agent_state(ctx, *, max_iters=6, tuner=True, tuner_budget_s=2400,
@@ -361,6 +471,7 @@ def new_agent_state(ctx, *, max_iters=6, tuner=True, tuner_budget_s=2400,
 
 
 def _finish_iteration(state, trace_path):
+    from ..quality import quality_fields
     from .transformer_session import json_safe
     pending = state['pending']
     iteration, source, fb = pending['iteration'], pending['source'], pending['fb']
@@ -385,12 +496,17 @@ def _finish_iteration(state, trace_path):
     state['history'].append(row)
     shown_fb, shown_tuned = json_safe(fb), json_safe(tuned)
     reply = pending['reply']
-    added = [dict(role='assistant', content=reply['content']),
-             dict(role='user', content=feedback_message(shown_fb, iteration, state['best'], tuned=shown_tuned)
-                  + ('\n\n'+STRUCTURE_NOTE if state.get('numeric_lock') else ''))]
+    if iteration == 0:
+        added = _feedback_messages(reply, source, shown_fb, iteration, state['best'], shown_tuned,
+                                   state.get('numeric_lock'))
+    else:
+        added = [dict(role='assistant', content=reply['content']),
+                 dict(role='user', content=feedback_message(shown_fb, iteration, state['best'], tuned=shown_tuned)
+                      + ('\n\n'+STRUCTURE_NOTE if state.get('numeric_lock') else ''))]
     state['messages'].extend(added)
     with Path(trace_path).open('a') as stream:
         stream.write(json.dumps(dict(iteration=iteration, messages=added, fb=shown_fb,
+            **(dict(origin="warm_start", warm_start_hit=True) if not iteration else {}),
             usage=pending['usage'], seconds=reply['seconds'], tuned=shown_tuned,
             tuned_reused_from=pending['tuned_reused_from'], tune_policy=state['tune_policy'],
             **({} if 'locked_ops' not in row else dict(locked_ops=row['locked_ops'])),
@@ -400,7 +516,7 @@ def _finish_iteration(state, trace_path):
             **(dict(placement=state['placement']) if state.get('placement') else {}),
             **(dict(prompt_version=state['prompt_version'],
                     model_call=state.get('model_call_offset', 0)+state['calls'])
-               if state['prompt_version'] in ('r8-v9','r8-v10','r8-v11') else {}),
+               if iteration and state['prompt_version'] in ('r8-v9','r8-v10','r8-v11') else {}),
             **(dict(split_version=state['split_version']) if 'split_version' in state else {})),
             allow_nan=False)+'\n')
     print(f"AGENT iteration={iteration} stage={fb['stage']} feasible={fb.get('feasible', False)}", flush=True)
@@ -434,7 +550,7 @@ def _finish_tune(state, result, trace_path, *, reused_from=None, tune_source=Non
         **quality_fields(confirmation), max_u=confirmation['max_u'], coarse_evals=result.coarse_evals,
         full_evals=result.full_evals, seconds=result.seconds,
         **{key: confirmation[key] for key in ('max_u_calibrated', 'max_u_analytic')})
-    if convergent_rule(state.get('tune_rule')):
+    if convergent_rule(state.get('tune_rule')) and hasattr(result, "converged"):
         pending['row']['tuned'].update(sweeps=result.sweeps,converged=result.converged)
     if pending.get('focus') is not None and reused_from is None:
         pending['row']['tuned']['focus_lines'] = list(pending['focus'])
@@ -448,9 +564,14 @@ def _finish_tune(state, result, trace_path, *, reused_from=None, tune_source=Non
 
 
 def _evaluate_step(ctx, state, client, trace_path, *, reply=None, feedback=None):
+    from ..quality import quality_fields
     iteration = state['iteration']
     previous = None if state['best'] is None else state['best']['latency_pred_us']
-    state['calls'] += 1
+    warm = state.pop('warm_start', None)
+    if warm is not None:
+        reply, feedback = dict(seconds=0), warm[1]
+    else:
+        state['calls'] += 1
     try:
         if reply is None:
             reply = client.chat(state['messages'], purpose=f'agent-iter-{iteration}')
@@ -475,8 +596,7 @@ def _evaluate_step(ctx, state, client, trace_path, *, reply=None, feedback=None)
     source = None
     locked_ops = None
     try:
-        response = json.loads(reply['content'])
-        source = response['program']
+        source = warm[0] if warm else json.loads(reply['content'])['program']
         if not isinstance(source, str):
             raise ValueError
     except (ValueError, KeyError, TypeError):
@@ -485,16 +605,18 @@ def _evaluate_step(ctx, state, client, trace_path, *, reply=None, feedback=None)
             fb = dict(stage='length', feasible=False, output_limit=65536,
                 error='The previous response reached the output limit (65536 tokens) before writing a program. Shorten the reasoning and output the complete program directly.')
     else:
-        response_path = Path(trace_path).parent/'sources'/f'iteration-{iteration}.ptdsl'
-        response_path.parent.mkdir(parents=True, exist_ok=True)
-        with response_path.open('x') as stream:
-            stream.write(source)
+        if not warm:
+            response_path = Path(trace_path).parent/'sources'/f'iteration-{iteration}.ptdsl'
+            response_path.parent.mkdir(parents=True, exist_ok=True)
+            with response_path.open('x') as stream:
+                stream.write(source)
         source = apply_placement(source, ctx)
         if state.get('numeric_lock') and state['best_program'] is not None:
             source, locked_ops = lock_numeric(source, state['best_program'])
-        profile_args = dict(engine_profile='tensor') if state['engine_profile'] == 'tensor' else {}
-        fb = feedback if feedback is not None else evaluate(source, ctx,
-            **(dict(engine='tensor', **profile_args) if profile_args else {}))
+        options = dict(engine='tensor', engine_profile='tensor') if state['engine_profile'] == 'tensor' else {}
+        if len(getattr(ctx, 'val_images', ())) > 8:
+            options['two_stage_screen'] = True
+        fb = feedback if feedback is not None else evaluate(source, ctx, **options)
         if not source.strip() and reply.get('finish_reason') == 'length':
             fb = dict(stage='length', feasible=False, output_limit=65536,
                 error='The previous response reached the output limit (65536 tokens) before writing a program. Shorten the reasoning and output the complete program directly.')
@@ -502,21 +624,23 @@ def _evaluate_step(ctx, state, client, trace_path, *, reply=None, feedback=None)
     row = dict(iteration=iteration, stage=fb['stage'], feasible=fb.get('feasible', False),
         latency_pred_us=cost.get('latency_pred_us'), boots_pred=cost.get('boots_pred'),
         **quality_fields(validation), max_u=validation.get('max_u'), tuned=None)
-    comparable = cost and (state.get('tune_rule', PRE_TUNE_RULE) == PRE_TUNE_RULE or fb.get('feasible', False))
+    if warm:
+        row.update(origin="warm_start", warm_start_hit=True)
+    comparable = not warm and cost and (state.get('tune_rule', PRE_TUNE_RULE) == PRE_TUNE_RULE or fb.get('feasible', False))
     new_llm_best = bool(comparable and (state['llm_min'] is None or cost['latency_pred_us'] < state['llm_min']))
     if comparable:
         state['llm_min'] = (cost['latency_pred_us'] if state['llm_min'] is None
                             else min(state['llm_min'], cost['latency_pred_us']))
     eligible = (fb.get('exact', {}) and fb['exact']['ok'] and validation
-                and not validation['diverged'] and fb['stage'] == 'complete'
+                and not validation['diverged'] and not validation.get("screen_rejected") and fb['stage'] == 'complete'
                 and (validation.get('boot_input_bound') is None
                      or validation['boot_input_max_abs'] <= validation['boot_input_bound']))
     if locked_ops is not None:
         row['locked_ops'] = locked_ops
     state['pending'] = dict(iteration=iteration, previous=previous, reply=reply, source=source,
         fb=fb, usage=usage, row=row, new_llm_best=new_llm_best, tuned=None, tuned_reused_from=None,
-        candidates=[(source, cost, validation, 'llm')] if fb.get('feasible') else [])
-    if state['tuner'] and eligible and not fb.get('stop') and (
+        candidates=[(source, cost, validation, 'warm_start' if warm else 'llm')] if fb.get('feasible') else [])
+    if state['tuner'] and not (warm and state.get('tune_search') == 'llm-select') and eligible and not fb.get('stop') and (
             state['tune_policy'] == 'all' or new_llm_best or not state['has_tuned']):
         state['has_tuned'] = True
         normalized = print_program(parse(source))
@@ -626,7 +750,9 @@ def run_agent(ctx: AgentContext, client, *, max_iters: int = 6, trace_path: Path
               tune_policy: str = 'new_best', engine_profile: str = 'mock',
               tune_rule: str | None = None, confirm_rule: str = 'c1', stale_limit: int = 2,
               tune_sweeps: int | None = None, focus_retune: bool = False, pool_states: bool = False,
-              numeric_lock: bool = False) -> dict:
+              numeric_lock: bool = False,
+              warm_start_cache: str | Path | TemplateWarmStartCache | None = None,
+              warm_start_early_exit: bool = False) -> dict:
     from .transformer_session import validate_tune_search
     validate_tune_search(ctx)
     tune_rule = validate_tune_rule(getattr(ctx, 'prompt_version', 'r8-v4'), tune_rule)
@@ -634,14 +760,22 @@ def run_agent(ctx: AgentContext, client, *, max_iters: int = 6, trace_path: Path
         return _run_agent_once(ctx, client, max_iters=max_iters, trace_path=trace_path, tuner=tuner,
             tuner_budget_s=tuner_budget_s, tune_policy=tune_policy, engine_profile=engine_profile,
             confirm_rule=confirm_rule, stale_limit=stale_limit, tune_sweeps=tune_sweeps, focus_retune=focus_retune,
-            pool_states=pool_states, numeric_lock=numeric_lock)
+            pool_states=pool_states, numeric_lock=numeric_lock, warm_start_cache=warm_start_cache,
+            warm_start_early_exit=warm_start_early_exit)
     if tune_sweeps is not None or pool_states:
         raise ValueError('tune_sweeps and pool_states apply to the r8-v4 loop; the resumable loop uses its rules')
     state = new_agent_state(ctx, max_iters=max_iters, tuner=tuner, tuner_budget_s=tuner_budget_s,
                             tune_policy=tune_policy, engine_profile=engine_profile, tune_rule=tune_rule,
                             confirm_rule=confirm_rule, stale_limit=stale_limit, focus_retune=focus_retune,
                             numeric_lock=numeric_lock)
+    started = time.monotonic()
+    target, warm = _warm_start(ctx, warm_start_cache, engine_profile)
+    if warm:
+        state.update(iteration=0, warm_start=warm, max_iters=0 if warm_start_early_exit else max_iters)
+    elif max_iters == 0:
+        state['phase'] = 'confirm'
+    state['elapsed_s'] += time.monotonic()-started
     budget = current_search() or budget_from_env('model')
     while state['phase'] != 'done':
         agent_step(ctx, state, trace_path=trace_path, client=client, search_budget=budget)
-    return agent_result(state)
+    return _save_confirmed(agent_result(state), target, warm)

@@ -14,16 +14,17 @@ from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
-from .backends.base import BackendError, _Cipher, _Plain
-from .backends.mock import MockBackend
+from .backends.base import BackendError, _Cipher
+from .backends.mock import MockBackend, MockExpr
 from .lower import decode_outputs, lower, pack_inputs
 
 
-class _FastMockCipher(_Cipher):
-    __slots__ = ("value",)
-
+class _FastMockCipher(MockExpr):
     def __init__(self, backend, value: np.ndarray, *, is_input: bool = False):
-        super().__init__(backend, is_input=is_input)
+        # bind() validated the input. Intermediate arrays are private ufunc
+        # results with overflow/invalid trapping in MockBackend._apply.
+        _Cipher.__init__(self, backend, is_input=is_input)
+        value.flags.writeable = False
         self.value = value
 
 
@@ -35,42 +36,8 @@ class FastBatchedMockBackend(MockBackend):
     to MockBackend(slots, batch=B).
     """
 
-    def _make_input(self, index):
-        if self._bound is None or index >= len(self._bound):
-            raise BackendError("Bind an input vector before requesting its index")
-        return self._record_node(_FastMockCipher(self, self._bound[index], is_input=True))
-
-    def _record_node(self, value):
-        nid = self._nid
-        self._nid += 1
-        if nid in self.watch:
-            self.watch_max[nid] = float(np.max(np.abs(value.value)))
-            if self.noise is not None:
-                sigma, seed = self.noise
-                noise = np.random.default_rng(seed + nid).normal(0, sigma, value.value.shape)
-                return _FastMockCipher(self, value.value + noise, is_input=value.is_input)
-        return value
-
-    def _apply(self, kind, left, right=None, *, step=None):
-        x = left.data if isinstance(left, _Plain) else left.value
-        if kind == "add":
-            y = right.data if isinstance(right, _Plain) else right.value
-            out = x + y
-        elif kind == "sub":
-            y = right.data if isinstance(right, _Plain) else right.value
-            out = x - y
-        elif kind in ("mul_cc", "mul_cp"):
-            y = right.data if isinstance(right, _Plain) else right.value
-            out = x * y
-        elif kind == "neg":
-            out = -x
-        elif kind == "rot":
-            out = np.roll(x, -step, axis=-1)
-        elif kind == "boot":
-            out = x.copy()
-        else:
-            raise BackendError(f"Unknown operation {kind}")
-        return self._record_node(_FastMockCipher(self, out))
+    _expression = _FastMockCipher
+    _eager_gc = False
 
     def output(self, values):
         super().output(values)
@@ -125,6 +92,35 @@ def select_extremal_indices(samples: np.ndarray, k: int = 6) -> list[int]:
         if len(chosen) >= k:
             break
     return chosen[:k]
+
+
+def validation_batches(images, batch_size, *, screen_k=None):
+    """Yield (screen, original indices), visiting each sample at most once."""
+    remaining = np.arange(len(images))
+    if screen_k is not None:
+        if type(screen_k) is not int or screen_k < 1:
+            raise ValueError("screen_k must be a positive integer")
+        if len(images) > screen_k:
+            selected = np.asarray(select_extremal_indices(images, k=screen_k))
+            yield True, selected
+            remaining = np.delete(remaining, selected)
+    for start in range(0, len(remaining), batch_size):
+        yield False, remaining[start:start+batch_size]
+
+
+def classification_screen_failed(reference, outputs, labels, indices, threshold):
+    """Reject only when even perfect remaining predictions cannot recover."""
+    total = len(reference)
+    predicted = outputs[indices].argmax(axis=1)
+    expected = reference.argmax(axis=1)
+    if labels is not None and "acc_drop_pp" in threshold:
+        errors = int(np.count_nonzero(predicted != labels[indices]))
+        best_top1 = 100.0*(total-errors)/total
+        return 100.0*np.mean(expected == labels)-best_top1 > threshold["acc_drop_pp"]
+    if labels is None and "agreement_pct" in threshold:
+        errors = int(np.count_nonzero(predicted != expected[indices]))
+        return 100.0*(total-errors)/total < threshold["agreement_pct"]
+    return False
 
 
 @dataclass(frozen=True)
@@ -191,7 +187,9 @@ class TemplateWarmStartCache:
         self._data: dict[str, dict] = {}
         if self.path.is_file():
             try:
-                self._data = json.loads(self.path.read_text(encoding="utf-8"))
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._data = data
             except Exception:
                 self._data = {}
 

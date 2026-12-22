@@ -8,6 +8,7 @@ from .analyzer import reference_forward,approximation_points,approximation_value
 from .kernels import transformer as tr
 from .backends import BackendError, MockBackend
 from .backends.mock import validation_backend
+from .fast_pipeline import FastBatchedMockBackend, classification_screen_failed, validation_batches
 from .lower import lower,pack_inputs,decode_outputs
 from .tensor_sim import run_tensor
 from .metrics import compare,passes
@@ -87,16 +88,17 @@ def context(info,calibration,*,samples,n_val=1000,normalization=None):
         normalization=normalization,model_info=info,samples=samples,val_inputs=inputs,val_split='heldout')
 
 
-def execute(program,weights,inputs,*,engine='tensor',exact=False,observer=None):
+def execute(program,weights,inputs,*,engine='tensor',exact=False,observer=None,fast_mock=True,
+            watch=None,noise=None,noise_rows=None,watch_max=None):
     if engine=='tensor':
         return run_tensor(program,weights,inputs,observer=observer,act_mode='exact' if exact else 'program')
     from .planners.agent_tools import _unpack
     from .search_budget import current_search
     budget = current_search()
-    backend_type = validation_backend(MockBackend)
+    backend_type = validation_backend(FastBatchedMockBackend if fast_mock else MockBackend)
     batch = len(next(iter(inputs.values())))
     arrays = [inputs[p.name] for p in program.params]
-    windowed = budget is not None and budget.windowed_mock
+    windowed = budget is not None and budget.windowed_mock and not watch
     if windowed:
         from .backends.packed_mock import MockSharedState, WindowedPackedMockBackend
         from .plan import immutable_weight_key
@@ -107,7 +109,8 @@ def execute(program,weights,inputs,*,engine='tensor',exact=False,observer=None):
         state = MockSharedState(budget, immutable_weight_key(weights), layout)
         backend = WindowedPackedMockBackend(program.header.slots, batch=batch, shared_state=state)
     else:
-        backend = backend_type(program.header.slots, batch=batch)
+        backend = backend_type(program.header.slots, batch=batch, watch=watch, noise=noise)
+        backend.noise_rows = noise_rows
     try:
         if windowed and all(isinstance(array, np.ndarray) and not array.flags.writeable for array in arrays):
             samples = []
@@ -156,15 +159,18 @@ def execute(program,weights,inputs,*,engine='tensor',exact=False,observer=None):
             outputs = [v.value for v in values]
         return decode_outputs(outputs, layouts)[0]
     finally:
+        if watch_max is not None:
+            for node, peak in backend.watch_max.items():
+                watch_max[node] = max(watch_max.get(node, 0.), peak)
         backend.release_batch()
 
 
-def exact_check(program,ctx,*,engine='mock'):
+def exact_check(program,ctx,*,engine='mock',fast_mock=True):
     from .margin import require_margin
     require_margin(program, ctx)
     inputs={k:v[:4] for k,v in ctx.val_inputs.items()}
     observations=[]
-    actual=execute(program,ctx.weights,inputs,engine=engine,exact=True,
+    actual=execute(program,ctx.weights,inputs,engine=engine,exact=True,fast_mock=fast_mock,
                    observer=lambda name,value,cfg:observations.append(value))
     expected=ctx.val_exact_logits[:4]
     diff=float(np.max(np.abs(actual-expected))) if actual.shape==expected.shape else None
@@ -185,10 +191,11 @@ def exact_check(program,ctx,*,engine='mock'):
             if point.role=='inv' and (shift!=0 or scale!=1):b=np.asarray(b)*np.exp(-shift)/scale
         a=np.sort(np.asarray(a).reshape(-1));b=np.sort(np.asarray(b).reshape(-1))
         difference=float(np.max(np.abs(a-b))) if a.shape==b.shape else None
-        if difference is None or difference>1e-9:
+        if difference is None or not np.allclose(a, b, atol=1e-12, rtol=1e-12):
             first=dict(act_index=i,graph_tensor=names[i],program_line=descriptors[i].op.lineno,max_diff=difference)
             break
-    return dict(ok=diff is not None and diff<=1e-9 and first is None and len(observations)==len(reference),
+    matched = diff is not None and np.allclose(actual, expected, atol=1e-12, rtol=1e-12)
+    return dict(ok=matched and first is None and len(observations)==len(reference),
                 logit_max_diff=diff,first_mismatch=first,act_count=[len(observations),len(reference)])
 
 
@@ -208,7 +215,8 @@ def add_required_logit_error(measured,threshold,exact,approx):
 
 
 def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output_callback=None,
-             diagnostic_callback=None,batch_callback=None,**kwargs):
+             diagnostic_callback=None,batch_callback=None,fast_mock=True,
+             two_stage_screen=False,screen_k=8,boot_nodes=None,noise=None,boot_input_bound=None,**kwargs):
     from .planners.agent_tools import VAL_BATCH,MOCK_VAL_BATCH,FEASIBLE_MAX_U
     total=len(ctx.val_images) if n is None else min(n,len(ctx.val_images))
     roles=points(program)
@@ -234,10 +242,12 @@ def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output
     a1=getattr(ctx,'prompt_version','r8-v4') in ('r8-v7', 'r8-v8')
     from .planners.approximation_failures import NUMERICAL_ERRORS,failure,point_fields
     batch_size=min(VAL_BATCH,MOCK_VAL_BATCH) if engine=='mock' else VAL_BATCH
+    watch = set(boot_nodes or ()) if engine == 'mock' else set()
+    peaks = {}
     from .search_budget import check_deadline, current_search
     budget = current_search()
     grouped = False
-    if (engine == 'mock' and batch_callback is None and batch_size < total <= 20 and
+    if (engine == 'mock' and not watch and batch_callback is None and batch_size < total <= 20 and
             budget is not None and budget.windowed_mock and not kwargs.get('_force_original_mock_batches')):
         from .lower import _pack_layout
         from .kernels.layout import layout_blocks
@@ -251,10 +261,13 @@ def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output
         grouped = total * 8 * (4*active_slots+3*slots) < 256 * 2**20
         if grouped:
             batch_size = total
-    for start in range(0,total,batch_size):
+    screen = screen_k if two_stage_screen and stop_on_divergence else None
+    rejected = None
+    for first, indices in validation_batches(ctx.val_images[:total], batch_size, screen_k=screen):
         check_deadline()
-        stop=min(start+batch_size,total)
-        batch={k:v[start:stop] for k,v in ctx.val_inputs.items()}
+        # Keep contiguous views for the windowed backend's input reuse.
+        take = indices if screen is not None else slice(done, done+len(indices))
+        batch={k:v[take] for k,v in ctx.val_inputs.items()}
         observed=0
         def observer(name,value,cfg):
             nonlocal observed
@@ -267,28 +280,45 @@ def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output
                 version=getattr(ctx,'prompt_version','r8-v4')))
         if violations is not None:
             def sample_event(op_id, role, value, mask=None):
-                violations.observe(op_id, role, value, mask, start=start)
+                violations.observe(op_id, role, value, mask, indices=indices)
             observer.sample_event = sample_event
             def inverse_event(op_id, role, value, inverse):
-                violations.inverse_result(op_id, role, value, inverse, start=start)
+                violations.inverse_result(op_id, role, value, inverse, indices=indices)
             observer.inverse_event = inverse_event
-        try:outputs[start:stop]=execute(program,ctx.weights,batch,engine=engine,observer=observer)
+        try:
+            options = dict(watch=watch, noise=noise, watch_max=peaks,
+                           noise_rows=indices % batch_size if screen is not None else None) if watch else {}
+            outputs[indices]=execute(program,ctx.weights,batch,engine=engine,observer=observer,
+                                     fast_mock=fast_mock, **options)
         except (BackendError,*NUMERICAL_ERRORS) as exc:
             if not a1 and not isinstance(exc,(BackendError,FloatingPointError)):raise
-            error=str(exc);diverged.extend(range(start,stop))
+            error=str(exc);diverged.extend(indices.tolist())
             if a1 and roles and (isinstance(exc,NUMERICAL_ERRORS) or 'nonfinite' in str(exc).lower()):
                 fields=point_fields(roles[max(0,observed-1)])
                 numerical.append(failure(exc,**fields))
+            if first:
+                rejected='diverged'
+                done += len(indices)
             if stop_on_divergence:break
         finally:
-            if engine=='mock':gc.collect()
-        done=stop
+            if engine=='mock' and not fast_mock:gc.collect()
+        done += len(indices)
         if batch_callback is not None:batch_callback(observer)
-    if grouped and diverged:
+        if first:
+            if any(row['max_u'] > 1 for row in rows):
+                rejected = 'max_u'
+            elif boot_input_bound is not None and max(peaks.values(), default=0.) > boot_input_bound:
+                rejected = 'boot_input_bound'
+            elif ctx.model_info.task == 'classification' and classification_screen_failed(
+                    ctx.val_exact_logits[:total], outputs, None if ctx.val_labels is None else ctx.val_labels[:total],
+                    indices, ctx.model_info.threshold):
+                rejected = 'classification'
+            if rejected:break
+    if grouped and diverged and screen is None:
         # Re-run the original batches to preserve which samples diverged first.
         return validate(program, ctx, n, engine=engine, stop_on_divergence=stop_on_divergence,
                         output_callback=output_callback, diagnostic_callback=diagnostic_callback,
-                        batch_callback=batch_callback, _force_original_mock_batches=True)
+                        batch_callback=batch_callback, fast_mock=fast_mock, _force_original_mock_batches=True)
     info=ctx.model_info
     metric=dict(values=ctx.val_exact_logits[:total],task=info.task)
     if info.task=='causal_lm':
@@ -298,8 +328,9 @@ def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output
     add_required_logit_error(measured,info.threshold,ctx.val_exact_logits[:total],outputs)
     max_u=max((r['max_u'] for r in rows),default=0.0)
     result=dict(measured,total=total,rows=rows,max_u=max_u,diverged=bool(diverged),n_diverged=len(diverged),
-                diverged_indices=diverged,images_done=done,boot_input_max_abs=None,
-                boot_input_bound=None,worst_acts=sorted(rows,key=lambda r:-r['max_u'])[:5],
+                diverged_indices=diverged,images_done=done,
+                boot_input_max_abs=max(peaks.values(), default=0.) if watch or boot_input_bound is not None else None,
+                boot_input_bound=boot_input_bound,worst_acts=sorted(rows,key=lambda r:-r['max_u'])[:5],
                 feasible=not diverged and max_u<=FEASIBLE_MAX_U and passes(measured,info.threshold))
     if v8:
         result.update(criteria.summarize(rows))
@@ -309,10 +340,16 @@ def validate(program,ctx,n=None,*,engine='tensor',stop_on_divergence=True,output
         budget = violations.budget_feedback()
         if budget:
             result['budget_violations'] = budget
+    if boot_input_bound is not None and result['boot_input_max_abs'] > boot_input_bound:
+        result['feasible'] = False
+    if rejected:
+        result.update(screen_rejected=rejected, feasible=False)
+        if 'top1' in result:
+            result.update(top1=None, acc_drop_pp=None)
     if error:result['error']=error
     if numerical:result['numerical_errors']=numerical
     if output_callback is not None:output_callback(outputs.copy())
     if violations is not None:
         criteria.record_violations(violations.report(engine=engine, split=ctx.val_split), diagnostic_callback)
-    gc.collect()
+    if not fast_mock:gc.collect()
     return result

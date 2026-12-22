@@ -11,7 +11,7 @@ CORE_OPS = {
     "layernorm": {"inputs": 1, "attrs": {"weight": "weight?", "bias": "weight?", "normalized_shape": "tuple", "eps": float}},
     "act": {"inputs": 1, "attrs": {"fn": str, "exponent": float}},
     "softmax": {"inputs": (1,2), "attrs": {"axis": int,'keep':str,'mask':str}},
-    'rmsnorm': {'inputs':1,'attrs':{'weight':'weight','eps':float}},
+    'rmsnorm': {'inputs':1,'attrs':{'weight':'weight?','eps':float}},
     'shuffle': {'inputs':1,'attrs':{'index':'tuple','sign':'tuple'}},
     'select': {'inputs':2,'attrs':{}},
     "avgpool": {"inputs": 1, "attrs": {"kernel": "pair", "stride": "pair", "padding": "pair"}},

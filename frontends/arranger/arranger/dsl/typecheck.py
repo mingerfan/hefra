@@ -1,7 +1,7 @@
 """R1 kind/layout checks, shape inference and unused-value diagnostics."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 
@@ -16,6 +16,9 @@ class CheckResult:
     diags: list[Diag]
     shapes: dict[str, tuple | None]
     layouts: dict[str, str]
+    # Path cost from elementwise products only. Lowering accounts for the
+    # layout-dependent depths of linear maps and polynomial evaluations.
+    elementwise_depths: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -153,10 +156,13 @@ def check(program: Program, weights: Mapping[str, Sequence[int]], *, graph=None,
         diags.append(Diag(code, "warning" if code.startswith("W_") else "error", op.lineno, op.id, msg,
                           op.call_lines, op.macro_stack))
 
+    depths = {p.name: 0 for p in program.params}
     for op in program.ops:
         if prompt_version in ('r8-v8','r8-v9','r8-v10','r8-v11'):
             from .methods import approximation_roles, supported_methods
             for role, fn, method in approximation_roles(op):
+                if role == "rsqrt" and method == "cheb" and layouts[op.inputs[0]] == "flat":
+                    continue
                 supported = supported_methods(fn)
                 if method not in supported:
                     emit('E_METHOD_UNSUPPORTED', op,
@@ -200,9 +206,15 @@ def check(program: Program, weights: Mapping[str, Sequence[int]], *, graph=None,
                     tag = 'multi_score' if tags[0] == 'multi_token' else 'score'
                 else:
                     tag = 'multi_token' if tags == ['multi_score', 'multi_token'] else 'token'
+        depth = max(depths[vid] for vid in op.inputs) + int(op.kind in ("mul", "scale"))
         for vid in op.outputs:
+            depths[vid] = depth
             layouts[vid] = tag
         input_shapes = [shapes[vid] for vid in op.inputs]
+        if op.kind in ("layernorm", "rmsnorm") and input_shapes[0] and len(input_shapes[0]) == 2:
+            batch, width = input_shapes[0]
+            if batch != 1 or 2*(1 << (width-1).bit_length()) > program.header.slots:
+                emit("E_SHAPE", op, "Flat normalization requires (1,F) padded to at most slots/2")
         if op.kind == "conv2d" and input_shapes[0] is not None:
             channels = input_shapes[0][1]
             groups = op.attrs["groups"]
@@ -242,7 +254,7 @@ def check(program: Program, weights: Mapping[str, Sequence[int]], *, graph=None,
                       d.msg+' '+explanation(d.code, program.ops[d.op_id].kind if d.op_id is not None else '*'),
                       d.call_lines, d.macro_stack)
                  if d.code in ('E_MANAGEMENT', 'W_UNUSED', 'E_WEIGHT_UNUSED') else d for d in diags]
-    return CheckResult(diags, shapes, layouts)
+    return CheckResult(diags, shapes, layouts, depths)
 
 
 def load_weight_shapes(path) -> dict[str, tuple[int, ...]]:

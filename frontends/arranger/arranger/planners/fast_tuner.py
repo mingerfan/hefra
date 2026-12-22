@@ -205,6 +205,7 @@ def tune_bounded(program, ctx, *, baseline_cost, baseline_validation, engine, en
         if transformer:
             return token.measure_tuning(candidate, ctx, n, rule=rule, engine=active_engine)
         return validate(candidate, ctx, n, engine=active_engine, cache=cache,
+                        two_stage_screen=n == COARSE_SAMPLES and min(n, len(ctx.val_images)) > 8,
                         boot_nodes=cost['boot_nodes'] if cost is not None else None)
 
     def accepted(result):

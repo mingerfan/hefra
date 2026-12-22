@@ -15,9 +15,12 @@ class MockExpr(_Cipher):
 
 
 class MockBackend(Backend):
+    _expression = MockExpr
+    _eager_gc = True
+
     def __init__(self, slots, batch=None, *, watch=None, noise=None, stream_constants=True):
         from ..cost import release_estimate_caches
-        release_estimate_caches()
+        release_estimate_caches(skip_if_empty=not self._eager_gc)
         super().__init__(slots)
         if batch is not None and (type(batch) is not int or batch < 1):
             raise BackendError("batch must be a positive integer or None")
@@ -26,6 +29,7 @@ class MockBackend(Backend):
         self._nid = 0
         self.watch = set(watch or ())
         self.noise = noise
+        self.noise_rows = None
         self.watch_max = {}
         self.stream_constants = stream_constants
 
@@ -44,7 +48,13 @@ class MockBackend(Backend):
             self.watch_max[nid] = float(np.max(np.abs(value.value)))
             if self.noise is not None:
                 sigma, seed = self.noise
-                noise = np.random.default_rng(seed+nid).normal(0, sigma, value.value.shape)
+                rng = np.random.default_rng(seed+nid)
+                if self.noise_rows is None:
+                    noise = rng.normal(0, sigma, value.value.shape)
+                else:
+                    # A screened sample must see the same noise as its row in
+                    # the original (contiguous) validation batch.
+                    noise = rng.normal(0, sigma, (max(self.noise_rows)+1, self.slots))[self.noise_rows]
                 return MockExpr(self, value.value+noise, is_input=value.is_input)
         return value
 
@@ -72,12 +82,13 @@ class MockBackend(Backend):
         self._outputs = None
         self._constants.clear()
         self._constant_objects.clear()
-        gc.collect()
+        if self._eager_gc:
+            gc.collect()
 
     def _make_input(self, index):
         if self._bound is None or index >= len(self._bound):
             raise BackendError("Bind an input vector before requesting its index")
-        return self._record_node(MockExpr(self, self._bound[index], is_input=True))
+        return self._record_node(self._expression(self, self._bound[index], is_input=True))
 
     def _apply(self, kind, left, right=None, *, step=None):
         def data(value):
@@ -100,7 +111,7 @@ class MockBackend(Backend):
                     out = x.copy()
                 else:
                     raise BackendError(f"Unknown operation {kind}")
-                return self._record_node(MockExpr(self, out))
+                return self._record_node(self._expression(self, out))
         except FloatingPointError as exc:
             raise BackendError("Mock arithmetic produced a nonfinite value") from exc
 

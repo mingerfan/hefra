@@ -17,13 +17,12 @@ def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.25
         raise ValueError("rule planner requires margin >= 1.1")
     if refresh not in ("compiler", "agent"):
         raise ValueError("refresh must be compiler or agent")
-    param = graph.inputs[0]
-    shape = graph.tensors[param].shape
+    params = ", ".join(f'{p}: Cipher[{", ".join(map(str, graph.tensors[p].shape))}]'
+                       for p in graph.inputs)
     header = (f'@fhe.program(slots={slots}, refresh="agent", placement="depth-dp", l_max=5, boot_out_level=5)'
               if refresh == "agent" else f'@fhe.program(slots={slots}, refresh="compiler", placement={json.dumps(placement)})')
-    lines = [header,
-             f'def {graph.name}({param}: Cipher[{", ".join(map(str, shape))}]):']
-    names, used = {}, {param}
+    lines = [header, f'def {graph.name}({params}):']
+    names, used = {}, set(graph.inputs)
 
     def name(tensor):
         if tensor not in names:
@@ -39,10 +38,9 @@ def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.25
     def wref(key):
         return "W["+json.dumps(key)+"]"
 
-    if len(shape) == 2:
-        lines.append(f'    {name(param)} = pack({param}, layout="flat")')
-    else:
-        lines.append(f'    {name(param)} = pack({param}, layout="mux", gap=1)')
+    for param in graph.inputs:
+        layout = '"flat"' if len(graph.tensors[param].shape) == 2 else '"mux", gap=1'
+        lines.append(f'    {name(param)} = pack({param}, layout={layout})')
     skipped = set()
     for node in graph.nodes:
         if node.id in skipped:
@@ -76,9 +74,26 @@ def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.25
                 expression = (f'act({prev}, fn="relu", method="minimax_comp", '
                               f'degrees=(15, 15, 27), domain={(-bound, bound)!r})')
             else:
-                domain = (float(calibration[node.inputs[0]]["min"])*margin,
-                          float(calibration[node.inputs[0]]["max"])*margin)
+                limits = calibration[node.inputs[0]]
+                domain = (min(0., float(limits["min"]))*margin,
+                          max(0., float(limits["max"]))*margin)
+                if domain == (0., 0.):
+                    domain = (-1., 1.)
                 expression = f'act({prev}, fn={json.dumps(a["fn"])}, method="cheb", deg={deg}, domain={domain!r})'
+        elif node.op in ("layernorm", "rmsnorm"):
+            shape = graph.tensors[node.inputs[0]].shape
+            if (len(shape) != 2 or shape[0] != 1 or 2*(1 << (shape[1]-1).bit_length()) > slots
+                    or tuple(a.get("normalized_shape", shape[1:])) != shape[1:]):
+                raise ValueError(f"{node.id}: normalization requires one flat feature vector fitting slots/2")
+            limits = calibration[output+"::rsqrt"]
+            eps = float(a["eps"])
+            domain = (max(eps, float(limits["min"])*0.85), float(limits["max"])*1.25)
+            args = [prev, f"eps={eps!r}", 'rsqrt_method="cheb"', f"rsqrt_deg={deg}",
+                    f"rsqrt_domain={domain!r}"]
+            for role, key in (("w", "weight"), ("b", "bias")):
+                if a.get(key) is not None:
+                    args.append(role+"="+wref(a[key]))
+            expression = node.op+"("+", ".join(args)+")"
         elif node.op in ('avgpool', 'maxpool'):
             args = [prev, 'k='+repr(tuple(a['kernel'])), 'stride='+repr(tuple(a['stride'])), 'pad='+repr(tuple(a['padding']))]
             if node.op == 'maxpool':
@@ -107,8 +122,15 @@ def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.25
                    (('weight','weight'), ('bias','bias'), ('mean','running_mean'), ('var','running_var'))):
                 raise ValueError(f'{node.id}: inconsistent batchnorm weight names')
             expression = f'batchnorm({prev}, bn={json.dumps(prefix)}, eps={float(a["eps"])!r})'
-        elif node.op == "add":
-            expression = f"add({prev}, {name(node.inputs[1])})"
+        elif node.op in ("add", "sub", "mul"):
+            if len(node.inputs) == 2:
+                rhs = name(node.inputs[1])
+            elif "const" in a:
+                rhs = wref(a["const"])
+            else:
+                rhs = f'scalar={float(a["scalar"])!r}'
+            reverse = ", reverse=True" if a.get("reverse") else ""
+            expression = f"{node.op}({prev}, {rhs}{reverse})"
         elif node.op == "slice":
             expression = (f'slice({prev}, axis={a["axis"]}, start={a["start"]}, '
                           f'end={a["end"]!r}, step={a["step"]})')

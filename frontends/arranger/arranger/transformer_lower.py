@@ -15,8 +15,9 @@ SEQUENCE = SEQUENCE_LAYOUTS
 POINT_OPS = frozenset(('layernorm', 'rmsnorm', 'softmax'))
 
 
-def uses_transformer(program):
-    return any(op.kind in POINT_OPS | {'matmul', 'shuffle', 'select'} or
+def uses_transformer(program, *, include_flat_norm=True):
+    return any(op.kind in {'softmax', 'matmul', 'shuffle', 'select'} or
+               include_flat_norm and op.kind in ('layernorm', 'rmsnorm') or
                op.kind == 'pack' and op.attrs['layout'] in ('token', 'score', 'multi_token', 'multi_score', 'multi_feature')
                for op in program.ops)
 
@@ -139,8 +140,8 @@ def dispatch(op, env, weights, b, *, exact=False, observer=None, consumers=None)
     elif op.kind in ('add', 'sub', 'mul', 'scale', 'bias'):
         if op.kind == 'scale':
             ys = [a['c']]*len(xs)
-        elif op.kind == 'bias' or 'constant' in a:
-            constant = weight('b' if op.kind == 'bias' else 'constant')
+        elif op.kind == 'bias' or 'constant' in a or 'scalar' in a:
+            constant = a['scalar'] if 'scalar' in a else weight('b' if op.kind == 'bias' else 'constant')
             if isinstance(layout, MULTI_SEQUENCE_LAYOUTS):
                 shape = ((layout.L, layout.D) if hasattr(layout, 'D') else (layout.H, layout.L, layout.Lk))
                 constant = np.broadcast_to(constant, (1, *shape))[0]
@@ -162,7 +163,7 @@ def dispatch(op, env, weights, b, *, exact=False, observer=None, consumers=None)
                 raise KernelError('elementwise operands require matching layouts')
             ys = tr.values(other, other_layout)
         fn = (lambda x,y:x+y) if op.kind in ('add', 'bias') else (lambda x,y:x-y) if op.kind == 'sub' else (lambda x,y:x*y)
-        result = [fn(x, y) for x, y in zip(xs, ys)], layout
+        result = [fn(y, x) if a.get('reverse') else fn(x, y) for x, y in zip(xs, ys)], layout
     elif op.kind == 'slice' and isinstance(layout, MultiTokenLayout):
         if layout.feature_major:
             raise KernelError('multi_feature does not support slice')
