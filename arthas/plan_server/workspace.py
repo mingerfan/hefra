@@ -11,11 +11,12 @@ A workspace ``<plan workspace>/slots/<name>/`` holds
 CUDA slots (device-only, external, override) build offline with nvcc exactly as
 hefra builds its own static library (``HEFRA_NVCC``/``HEFRA_PTXAS``) and pass
 hefra's own sidecar and CUBIN audit. C++ slots (passes, host functions) are
-staged into ``arthas/<name>/`` and built by hefra's launcher with
+staged into ``arthas/<name>/`` while hefra's launcher builds them with
 ``--extra-ext arthas/<name>``, which runs hefra's source hygiene and nm audit.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -31,6 +32,7 @@ from .decision import HEFRA_ROOT, canonical_json, file_sha256, text_sha256
 from .slots import CPP_KINDS, CUDA_KINDS, NAME, find, template
 
 MAX_FILE = 1 << 20
+STAGE_MARKER = ".arthas-stage.json"  # who staged arthas/<name>/ and what was copied
 _SUFFIXES = {
     "cuda_kernel": (".cu", ".cuh", ".meta.json", "slot.json", ".md"),
     "external_kernel": (".cu", ".cuh", ".meta.json", "slot.json", ".md"),
@@ -285,36 +287,87 @@ def build_cuda(ws: Workspace, sm: int, context: dict | None) -> dict:
     return dict(record, cached=False)
 
 
-def stage_into_hefra(ws: Workspace) -> Path:
-    """Copy ``src/`` to ``arthas/<name>/`` in the hefra checkout (the opt-in layer); slot.json stays behind."""
+def _staged_files(dest: Path) -> dict:
+    return {p.relative_to(dest).as_posix(): file_sha256(p) for p in sorted(dest.rglob("*"))
+            if not p.is_dir() and p.name != STAGE_MARKER and "__pycache__" not in p.parts}
+
+
+def _check_staged(ws: Workspace, dest: Path) -> None:
+    """Refuse unless ``dest`` holds nothing but what this workspace staged there itself."""
+    try:
+        marker = json.loads((dest / STAGE_MARKER).read_text(encoding="utf-8"))
+        owner, files = marker["workspace"], marker["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        owner, files = None, {}
+    if owner != str(ws.root):
+        raise SlotError("build", f"{dest} already exists and was not staged by this workspace "
+                        f"(staged by: {owner or 'nobody, it may be hand-written'}); move it away, wait for that "
+                        "build, or use another slot name", "name")
+    changed = sorted(rel for rel, digest in _staged_files(dest).items() if files.get(rel) != digest)
+    if changed:
+        raise SlotError("build", f"{dest} changed since this workspace staged it ({', '.join(changed)}); "
+                        "save those files elsewhere and remove the directory", "name")
+
+
+def _stage(ws: Workspace, dest: Path) -> None:
+    """Create ``dest`` (never reuse one) and copy ``src/`` into it; slot.json and notes stay behind."""
+    try:
+        dest.mkdir()  # atomic: of two concurrent builds only one creates the directory
+    except FileExistsError:
+        _check_staged(ws, dest)  # raises unless it appeared from this same workspace
+        raise SlotError("build", f"{dest} is in use by another build of this workspace", "name") from None
+    sources = {p.relative_to(ws.src).as_posix(): p for p in sorted(ws.src.rglob("*"))
+               if p.is_file() and p.name != "slot.json" and not p.name.endswith(".md")}
+    marker = {"workspace": str(ws.root), "files": {rel: file_sha256(p) for rel, p in sources.items()}}
+    (dest / STAGE_MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    for rel, path in sources.items():
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+
+
+@contextmanager
+def staged_in_hefra(ws: Workspace):
+    """Hold ``src/`` at ``arthas/<name>/`` in the hefra checkout (the opt-in layer) for one build.
+
+    hefra only builds extensions found in its own checkout, so the copy cannot
+    live elsewhere. The directory is created for this build and removed after it.
+    One that already exists is replaced only if it is this workspace's own copy,
+    left by an interrupted build and unchanged since; anything else is refused.
+    """
     _check_name(ws.name)  # Also protect against stale workspaces created before a name was reserved.
     dest = HEFRA_ROOT / "arthas" / ws.name
     if dest.is_symlink():
         raise SlotError("build", f"{dest} must not be a symlink")
     if dest.exists():
+        _check_staged(ws, dest)
         shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    for path in ws.src.rglob("*"):
-        if path.is_file() and path.name != "slot.json" and not path.name.endswith(".md"):
-            target = dest / path.relative_to(ws.src)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-    return dest
+    _stage(ws, dest)
+    try:
+        yield dest
+    finally:
+        try:
+            _check_staged(ws, dest)
+        except SlotError as exc:  # somebody edited it meanwhile: keep their files, the next build says why it stops
+            print(f"kept {dest}: {exc}", file=sys.stderr)
+        else:
+            shutil.rmtree(dest)
 
 
 def build_cpp(ws: Workspace, timeout: float = 3600.0) -> dict:
     """``hefra --extra-ext arthas/<name> --build-only``: hefra's own hygiene, nm audit and pass prefix."""
-    stage_into_hefra(ws)
     argv = [sys.executable, "-m", "hefra", "--extra-ext", f"arthas/{ws.name}", "--build-only"]
+    digest = ws.source_digest()
     started = time.monotonic()
-    done = subprocess.run(argv, cwd=HEFRA_ROOT, capture_output=True, text=True, timeout=timeout)
+    with staged_in_hefra(ws):
+        done = subprocess.run(argv, cwd=HEFRA_ROOT, capture_output=True, text=True, timeout=timeout)
     out = ws.root / "build" / "cpp"
     out.mkdir(parents=True, exist_ok=True)
     (out / "build.log").write_text(done.stdout + "\n--- stderr ---\n" + done.stderr, encoding="utf-8")
     if done.returncode:
         raise SlotError("build", f"hefra build of arthas/{ws.name} failed:\n{_tail(done.stdout + done.stderr)}")
     config = ws.config()
-    record = {"ok": True, "slot": ws.slot["id"], "sm": None, "source_digest": ws.source_digest(),
+    record = {"ok": True, "slot": ws.slot["id"], "sm": None, "source_digest": digest,
               "argv": argv, "passes": config.get("passes", []), "host_functions": config.get("host_functions", []),
               "seconds": round(time.monotonic() - started, 3), "log": str(out / "build.log")}
     (out / "build.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -355,7 +408,7 @@ def propose(ws: Workspace, evidence: dict) -> dict:
         new = (ws.src / rel).read_text(encoding="utf-8") if (ws.src / rel).is_file() else ""
         old = template_files.get(rel, "")
         if (ws.src / rel).is_file():
-            # slot.json and notes are Arthas-side metadata, not hefra sources (as in stage_into_hefra).
+            # slot.json and notes are Arthas-side metadata, not hefra sources (as in staged_in_hefra).
             meta = rel == "slot.json" or rel.endswith(".md")
             target = out / rel if meta else out / "arthas" / ws.name / rel
             target.parent.mkdir(parents=True, exist_ok=True)

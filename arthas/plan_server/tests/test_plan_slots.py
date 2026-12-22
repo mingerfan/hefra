@@ -1,9 +1,12 @@
 """Code slots without a native build: catalogue, workspaces, path rules, include checks, identity, proposals."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from arthas.plan_server import workspace
 from arthas.plan_server.decision import DecisionError, load_decision
+from arthas.plan_server.tools import PlanServer
 from arthas.plan_server.workspace import SlotError, _check_cuda_includes, load, primes_header
 from conftest import write_decision
 
@@ -94,3 +97,118 @@ def test_proposal_runs_the_arthas_merge_gate(server):
     proposal = json.loads((server.workspace / "slots/prop/propose/PROPOSAL.json").read_text())
     assert proposal["evidence"]["merge_gate_violations"] == [] and proposal["evidence"]["note"] == "template"
     assert result["ready"] is False  # nothing verified yet
+
+
+# --------------------------------------------------------------------------- staging into the checkout
+
+PASS = "mlir_pass.stage2_flow"
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    (root / "arthas").mkdir(parents=True)
+    monkeypatch.setattr(workspace, "HEFRA_ROOT", root)
+    return root
+
+
+def _pass_workspace(root, name="demo_pass"):
+    server = PlanServer(root)
+    assert server.call("open_workspace", {"name": name, "slot": PASS})["ok"]
+    return load(server.workspace, name)
+
+
+def _build(monkeypatch, during=lambda cwd: None, code=0):
+    def run(argv, cwd, **kw):
+        during(cwd)
+        return SimpleNamespace(returncode=code, stdout="", stderr="boom" if code else "")
+    monkeypatch.setattr(workspace.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("content", ["unfinished.cpp", None])
+def test_staging_never_replaces_a_directory_it_does_not_own(checkout, tmp_path, monkeypatch, content):
+    ws = _pass_workspace(tmp_path / "plan")
+    dest = checkout / "arthas/demo_pass"
+    dest.mkdir()
+    if content:
+        (dest / content).write_text("// a person's uncommitted work\n")
+    _build(monkeypatch, lambda cwd: pytest.fail("must refuse before building"))
+    with pytest.raises(SlotError, match="not staged by this workspace") as exc:
+        workspace.build_cpp(ws)
+    assert exc.value.stage == "build" and exc.value.field == "name"
+    assert [p.name for p in dest.iterdir()] == ([content] if content else [])
+    if content:
+        assert (dest / content).read_text() == "// a person's uncommitted work\n"
+
+
+def test_same_slot_name_in_two_workspaces(checkout, tmp_path, monkeypatch):
+    first, second = _pass_workspace(tmp_path / "one"), _pass_workspace(tmp_path / "two")
+    (second.src / "Pass.cpp").write_text("// second\n")
+    dest = checkout / "arthas/demo_pass"
+    with workspace.staged_in_hefra(first) as staged:
+        assert staged == dest and (dest / "Pass.cpp").read_bytes() == (first.src / "Pass.cpp").read_bytes()
+        assert not (dest / "slot.json").exists()
+        with pytest.raises(SlotError, match=str(first.root)):  # names the owner
+            with workspace.staged_in_hefra(second):
+                pytest.fail("two owners")
+        assert (dest / "Pass.cpp").read_bytes() == (first.src / "Pass.cpp").read_bytes()
+    assert not dest.exists()
+    seen = []
+    _build(monkeypatch, lambda cwd: seen.append((dest / "Pass.cpp").read_text()))
+    assert workspace.build_cpp(second)["ok"] and seen == ["// second\n"]
+    assert not dest.exists()
+
+
+def test_staged_copy_is_removed_after_a_failed_build(checkout, tmp_path, monkeypatch):
+    ws = _pass_workspace(tmp_path / "plan")
+    _build(monkeypatch, code=1)
+    with pytest.raises(SlotError, match="boom"):
+        workspace.build_cpp(ws)
+    assert not (checkout / "arthas/demo_pass").exists()
+
+
+def test_interrupted_staging_recovers_only_while_untouched(checkout, tmp_path):
+    ws = _pass_workspace(tmp_path / "plan")
+    dest = checkout / "arthas/demo_pass"
+    workspace._stage(ws, dest)  # the process died before cleaning up
+    (ws.src / "Pass.cpp").write_text("// newer\n")
+    with workspace.staged_in_hefra(ws):
+        assert (dest / "Pass.cpp").read_text() == "// newer\n"
+    workspace._stage(ws, dest)
+    (dest / "Pass.cpp").write_text("// edited in the checkout\n")
+    with pytest.raises(SlotError, match="changed since"):
+        with workspace.staged_in_hefra(ws):
+            pytest.fail("would lose an edit")
+    assert (dest / "Pass.cpp").read_text() == "// edited in the checkout\n"
+
+
+def test_edits_made_while_staged_are_kept(checkout, tmp_path):
+    ws = _pass_workspace(tmp_path / "plan")
+    with workspace.staged_in_hefra(ws) as dest:
+        (dest / "notes.txt").write_text("added by a person\n")
+    assert (dest / "notes.txt").read_text() == "added by a person\n"
+
+
+def test_child_compile_holds_the_sources_only_while_it_runs(checkout, tmp_path, monkeypatch):
+    from arthas.plan_server import codetools
+    from arthas.plan_server.tools import ToolError
+
+    ws = _pass_workspace(tmp_path / "plan")
+    server = PlanServer(tmp_path / "plan")
+    dest, out = checkout / "arthas/demo_pass", tmp_path / "out"
+    decision = SimpleNamespace(root=tmp_path, stage2_passes=({"workspace": "demo_pass"},))
+    monkeypatch.setattr(codetools, "HEFRA_ROOT", checkout)
+
+    def run(argv, cwd, **kw):
+        assert (dest / "Pass.cpp").is_file() and argv[3:5] == ["--extra-ext", "arthas/demo_pass"]
+        (out / "child.json").write_text('{"ok": true, "report": {}}')
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(codetools.subprocess, "run", run)
+    assert codetools.run_child_compile(server, decision, None, out, {}) == out / "model.hefra"
+    assert not dest.exists() and ws.files()
+
+    dest.mkdir()
+    (dest / "Pass.cpp").write_text("// somebody else's\n")
+    with pytest.raises(ToolError, match="not staged by this workspace") as exc:
+        codetools.run_child_compile(server, decision, None, out, {})
+    assert exc.value.stage == "build" and (dest / "Pass.cpp").read_text() == "// somebody else's\n"

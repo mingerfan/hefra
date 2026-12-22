@@ -8,6 +8,7 @@ a child process started with ``hefra --extra-ext arthas/<name>``.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import importlib
 import json
 import os
@@ -19,7 +20,7 @@ import time
 from .decision import HEFRA_ROOT, SCHEMA, file_sha256
 from .slots import CPP_KINDS, CUDA_KINDS, catalogue, find, template
 from .workspace import (SlotError, build_cpp, build_cuda, latest_build, load, open_workspace, propose,
-                        stage_into_hefra, write_source)
+                        staged_in_hefra, write_source)
 
 
 def _tool_error(exc: SlotError):
@@ -152,8 +153,6 @@ sys.exit(child_main(json.loads(sys.argv[1])))
 def run_child_compile(server, decision, target_path, out: Path, report: dict | None) -> Path:
     from .tools import ToolError
     names = cpp_pass_workspaces(decision)
-    for name in names:
-        stage_into_hefra(_ws(server, name))  # serve.sh's rsync may have removed the staged copy
     driver = server.workspace / "child_compile.py"
     driver.write_text(_DRIVER, encoding="utf-8")
     out.mkdir(parents=True, exist_ok=True)
@@ -166,7 +165,13 @@ def run_child_compile(server, decision, target_path, out: Path, report: dict | N
         argv += ["--extra-ext", f"arthas/{name}"]
     argv += [str(driver), json.dumps(args)]
     env = dict(os.environ, ARTHAS_PLAN_CHILD="1", ARTHAS_PLAN_REGISTER=",".join(names))
-    done = subprocess.run(argv, cwd=HEFRA_ROOT, capture_output=True, text=True, env=env)
+    try:
+        with ExitStack() as stack:
+            for name in names:  # the child rebuilds the profile if needed, so it must see the sources
+                stack.enter_context(staged_in_hefra(_ws(server, name)))
+            done = subprocess.run(argv, cwd=HEFRA_ROOT, capture_output=True, text=True, env=env)
+    except SlotError as exc:
+        raise _tool_error(exc) from exc
     sys.stderr.write(done.stderr[-4000:])
     if not result_path.is_file():
         raise ToolError("environment", f"child compile with {names} produced no result (exit {done.returncode}):\n"

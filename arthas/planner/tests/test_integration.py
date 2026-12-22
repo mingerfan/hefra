@@ -59,7 +59,8 @@ def test_reservations_survive_staging(tmp_path, monkeypatch, reserved):
     with pytest.raises(workspace.SlotError):
         workspace.load(server.workspace, reserved)
     with pytest.raises(workspace.SlotError):
-        workspace.stage_into_hefra(SimpleNamespace(root=tmp_path / "plan", name=reserved))
+        with workspace.staged_in_hefra(SimpleNamespace(root=tmp_path / "plan", name=reserved)):
+            pytest.fail("reserved directory")
     assert sentinel.read_text() == "protected"
 
 
