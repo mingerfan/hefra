@@ -20,6 +20,8 @@
 | 全部 54 次稳态 E2E 中位数 | 5,356.25 ms | 4,838.23 ms |
 | 18 个会话分别求初始化加首调，再取中位数 | 7,728.26 ms | 8,801.58 ms |
 
+**适用范围和口径**　源码为提交基线 `1fad9d7` 加当时尚未提交的本地修改，以作业归档的源码快照为准，不等于该提交本身，也早于本分支后续改动。模型是 B4.7.3 原生整网，**不是 D3 配置**，不能当作当前 D3 路径的收益。稳态 E2E 从输入上传开始，到输出下载结束，含计算和卡间同步，不含编译、会话初始化、每个会话的首次调用、加解密和连接时间。
+
 双卡稳态延迟降低 9.67%，三轮均通过 3% 门槛。只调用一次且计入会话初始化时，单卡用时更少。六个输入各 262,144 个 u32 全部匹配，最大复误差为 `1.65e-6`，尾槽最大模为 `1.10e-7`。编译器数值状态保持 `Unknown`。该结果只覆盖本次配置和卡对。
 
 ## 1. 使用方式
@@ -116,7 +118,7 @@ PlanServer → 绑定工作负载 → Stage 2 编译 → Runtime 执行 → 正�
 
 ### 第 1 批　保护目录，建立独立的源码入口
 
-- [workspace.py](../arthas/plan_server/workspace.py) 的 `stage_into_hefra()` 会删除并重建 `arthas/<name>/`。在创建规划器前，先让 `_root()`、实际拷贝前的检查和 [check_merge_gate.py](../scripts/check_merge_gate.py) 的 `--role arthas` 同时保留 `planner` 和 `plan_server`。保证已有工作区也经过检查。
+- [workspace.py](../arthas/plan_server/workspace.py) 的 `staged_in_hefra()` 只在构建期间占用 `arthas/<name>/`，结束后删除。目录已存在时，只接管本工作区上次中断留下且未改动的副本，其余一律拒绝，不覆盖已有文件。`_root()`、实际拷贝前的检查和 [check_merge_gate.py](../scripts/check_merge_gate.py) 的 `--role arthas` 同时保留 `planner` 和 `plan_server`。保证已有工作区也经过检查。
 - 在 `arthas/planner/` 放纯 Python 控制器，使用源码模块名 `arthas.planner`。保持 [层注册](../python-core/layers.py) 中的 `default_enabled=False`、`packaged=False`、`auto_expose_py=False`。无需为此改 CMake 或注册新扩展层。
 - 从项目根启动，显式把临时目录、服务工作区、日志和结果放入 `work/<运行名>/`。为独立检出补充 Git 忽略规则。调整 [serve_native.sh](../arthas/plan_server/serve_native.sh) 的工作目录来源，避免单仓库运行时默认写到检出目录的上级。
 
@@ -150,12 +152,12 @@ PYTHONPATH="$PWD/hefra" hefra/.venv/bin/python -BP -m arthas.plan_server \
 | P2 配置 | 使用决策 `/2`，从单卡对照开始，搜索一或两张 GPU、卡序、P2P 或经主机中转、驻留、预算、队列、打包和编码 | 实际设备、参数加载、传输、显存和耗时 | 双卡使用同一工作负载的单卡参考。确认后的候选或已验证对照写入 `recommendation.json` |
 | P3 调度 | 使用 `/3`，固定 P2 配置，只修改 `options.schedule_policy` | 默认与候选调度的 IR、任务摘要、生效及未生效的控制项、耗时和可选跟踪 | 同一设备顺序、参数和输入下与默认调度逐字比较。未获稳定改善时沿用 P2 |
 
-P3 的可调项为 `prefetch_distance`、`batch_limit`、`collective_lookahead`、`collective_index`、`pair_gathers`。HEFRA 生成实际分片和依赖图。若 P2 选中同步路径，记录 P3 不适用并保留 P2。默认主机中转曾在离线编译时超过 HCG1 容量，只有分组方案能编译时，记录可行性，不能报告同配置的调度加速。
+P3 的可调项为 `prefetch_distance`、`batch_limit`、`collective_lookahead`、`collective_index`、`pair_gathers`。`batch_limit` 限制每个 rank 的单次提交，不限制跨 rank 合并后的 VM range。HEFRA 生成实际分片和依赖图。若 P2 选中同步路径，记录 P3 不适用并保留 P2。默认主机中转曾在离线编译时超过 HCG1 容量，只有分组方案能编译时，记录可行性，不能报告同配置的调度加速。
 
 **验收**　每张图对齐 262,144 个 u32，前十槽最大复误差和尾槽最大模均小于 `1e-3`。沿用 GPU 推理和独立明文参考，保留编译器的 `numerical_status=Unknown`。P2/P3 按下列规则选优。
 
 - **初筛**用种子 17 的图 0。同一会话排除首调后测两次，差值除以较小值不超过 10% 时取较小值，否则补测一次取三次中位数。保留所有原始样本。
-- **复测**在候选稳态端到端时间至少降低 3% 时立即重测当前最优。正式对照默认交替三轮，每轮每个方案使用密钥种子 17、23，各三张图、每图三次稳态。每轮中位数均达到门槛才确认改善。独立采集的跟踪时间不参与排名。
+- **复测**在候选稳态端到端时间至少降低 3% 时立即重测当前最优。正式对照默认交替三轮，每轮每个方案使用密钥种子 17、23，各三张图、每图三次稳态。每轮中位数均达到门槛才确认改善。推荐从完成全部轮次、输出正确且每轮达标的候选中选，按各轮配对加速比的中位数排序，不沿用初筛名次。没有合格候选时保留对照。独立采集的跟踪时间不参与排名。
 - **导出**前确认选中配置有完整双种子证据，只有初筛结果时补齐对照验证。`--confirm-rounds 0` 仅用于筛选。无有效对照、数值失败或连接状态不明时保留错误和样本，禁止发布未经验证的选择。
 
 ### 第 4 批　接入可选 LLM 与外部回放

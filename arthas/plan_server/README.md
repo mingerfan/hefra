@@ -93,9 +93,9 @@ JSON 结果，成功退出码 0、被拒绝 1；hefra 调用的 nvcc 等工具�
 | `describe_artifact` | `s1`，`ir`（默认 true） | 环的阶、各 level 的 limb 数、接口、EVK、raw 权重；`ir` 时再跑 Gate 1B 并统计算子 | 只读 manifest 不需要；IR 统计需要 |
 | `describe_target` | `target`（三种写法），可选 `profile` | hefra 校验后的设备、链路、通信域；有 profile 时给出每 MiB 的拷贝和集合通信估计 | 不需要 |
 | `validate` | `decision` | 决策摘要，或被拒绝的原因。第一版用完整编译到临时目录代替 dry-run | 需要，且 Stage 2 只能在 Linux |
-| `compile` | `decision`，可选 `out`、`force` | `.hefra`、参数库、`inspect.json` 和摘要（rank、传输方式、调度点数、集合通信组数）；按决策摘要和 hefra 版本缓存 | 同上；CUDA 还要 nvcc |
+| `compile` | `decision`，可选 `out`、`force` | `.hefra`、参数库、`inspect.json` 和摘要（rank、传输方式、调度点数、集合通信组数）；按决策摘要和 hefra 版本缓存。命中时重新核对参数清单和每个参数文件，缺失或损坏时报 `artifact` 错误。`force=true` 补回缺失文件；损坏的文件要先删除，或换新的 `out` | 同上；CUDA 还要 nvcc |
 | `prepare_workload` | `benchmark`（`bsgs_conv_block`、`resnet20_stage`、`resnet20_native`、`custom_double`），可选 `variant`、`catalog`、`seed` | 生成测试数据、参考输出、Stage 1 和测试密钥，返回 workload id、`.s1` 路径和决策要引用的 `evk_content_ids` 路径 | 需要 |
-| `measure` | `decision`、`workload`，可选 `devices`、`repeats`、`warmup`、`tolerance`、`runtime_lib` | 编译（走缓存）、加密、在指定物理卡（默认是决策里的 `gpus`，按 nvidia-smi 编号；批量放置时是全部副本）上运行、解密并比对；返回每次调用的耗时、中位数、误差、是否通过、显存、传输字节和吞吐 | 需要，且要独立的 CUDA 运行库（`HEFRA_RUNTIME_LIB`） |
+| `measure` | `decision`、`workload`，可选 `devices`、`repeats`、`warmup`、`tolerance`、`runtime_lib` | 编译（走缓存）、加密、在指定物理卡（默认是决策里的 `gpus`，按 nvidia-smi 编号；批量放置时是全部副本）上运行、每次调用（含预热）后在计时区间外解密并比对；返回每次调用的耗时、中位数、各轮最大误差、是否通过、`failed_rounds`（出错的阶段、轮次和设备）、显存、传输字节和吞吐 | 需要，且要独立的 CUDA 运行库（`HEFRA_RUNTIME_LIB`） |
 | `estimate` | `decision`（要带 profile） | 用 hefra 的代价表给 NTT 和基转换定价，并列出定不了价的算子。很粗：不含通信、拷贝和主机时间 | 需要 |
 
 <a id="native-p1"></a>
@@ -181,7 +181,9 @@ P4 分支上才有）；没有时退回本目录 `slots.py` 里手写的 v0（`h
 | `propose` | 打包待审：文件、相对模板的 diff、构建记录、最近一次 verify、hefra 合并门禁（arthas 角色）路径检查。不合并 |
 
 工作区在 `<workspace>/slots/<name>/`（`src/` 是 Arthas 写的文件，`build/`、`verify/`、`propose/` 是证据），
-不在 hefra 检出目录里：`serve.sh` 每次启动都会 rsync 覆盖检出目录。C++ 插槽构建前才拷到 `arthas/<name>/`。
+不在 hefra 检出目录里：`serve.sh` 每次启动都会 rsync 覆盖检出目录。C++ 插槽只在构建和子进程编译期间拷到
+`arthas/<name>/`，结束后删除。该目录已存在且不是本工作区留下的未改动副本时，构建以 `build` 错误停止，不覆盖。
+两个工作区用同一个插槽名时须先后构建。
 
 决策文件 `arthas-hefra-decision/1` 新增三个字段（/0 仍可用，但不能带插槽）：
 
@@ -193,7 +195,9 @@ P4 分支上才有）；没有时退回本目录 `slots.py` 里手写的 v0（`h
 
 工作区的源码摘要进决策摘要，改了代码就是新决策。用到 C++ pass 的决策在子进程里编译
 （`python -m hefra --extra-ext arthas/<name> <driver>`），因为每个进程只能加载一个原生 profile。
-带外部 kernel 或 kernel 替换的包是研究计划（`Unknown`、research 位），`measure` 自动带 `allow_research`。
+带外部 kernel、kernel 替换或自定义 pass 的包是研究计划（`Unknown`、research 位），`measure` 自动带 `allow_research`。
+在决策里写上它们就是选择研究态。只有不带选项的 `cse` 和 `canonicalize` 保留原数值状态。自定义 pass 不能与外部
+kernel 或 C2S 区域同用。
 
 `placement` 指向的 TOML 现在按值名解析（`describe_artifact` 的 `values`：接口输入名、`v<k>[_<r>]`、`out<i>`），
 未知的名字由 hefra 拒绝。`axis = "batch"`、`kind = "shard"` 放在接口输入上表示批量副本：编出单卡包，

@@ -57,10 +57,18 @@ MLIR pipelines, as registered names (`cse`) or full `builtin.module(...)` pipeli
 run on the flow module after `hefra-flow-fuse-pointwise` and before stream
 lowering. A pass may rewrite the program but not its interface: the host
 function's name and argument/result types are compared before and after. Stream
-lowering rejects anything it cannot lower. A C++ pass from `arthas/<name>/`
+lowering rejects anything it cannot lower. Neither check covers the arithmetic,
+so only plain `cse` and `canonicalize` (also inside `builtin.module(...)`, without
+options) keep Stage 1's numerical status. Any other pipeline is an author rewrite:
+it needs `allow_research=True` to compile, yields a research plan (`Unknown`
+numerical status, research feature bit) and needs the runtime's own opt-in to run.
+It is rejected together with external kernels or C2S regions, whose call sites are
+bound before the passes. Compare its output words with the plan without it.
+A C++ pass from `arthas/<name>/`
 must be registered in the compiling process (built with
 `--extra-ext arthas/<name>`, then `hefra.arthas.<name>.register_passes()`).
-With `report={}`, `report['extra_passes']` lists what ran.
+With `report={}`, `report['extra_passes']` lists what ran and `report['research_passes']`
+the author pipelines among them.
 
 ## Replacing a static CUDA export: `compile_stage2(kernel_overrides=...)`
 
@@ -90,9 +98,12 @@ report['kernel_overrides']  # {'hefra_poly_add_u64': <launches redirected>}
 
 `stage2.value_table(module, manifest)` names every value of a verified `.s1`:
 interface inputs by their recorded names, the k-th host operation's results
-`v<k>` / `v<k>_<r>`, function results `out<i>`. The names depend on the artifact
-alone. Stage 2 resolves `[placements.<name>]` keys against them and rejects an
-unknown key (previously keys were ignored).
+`v<k>` / `v<k>_<r>`, function results `out<i>`. An input whose recorded name repeats,
+is not a bare TOML key or looks like a generated name gets `arg<i>`, or `arg<i>_<n>`
+if another input is really called that. The names depend on the artifact
+alone. Stage 2 builds the table only for a query with placements, resolves the
+`[placements.<name>]` keys against it and rejects an unknown key (previously keys
+were ignored).
 
 A batch shard of the interface inputs over a collective domain,
 
