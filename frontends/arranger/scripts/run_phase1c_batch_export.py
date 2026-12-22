@@ -241,7 +241,7 @@ class _PlannerClient:
         # No input samples, weight arrays or confirmation results in the prompt.
         request = json.loads(messages[1]["content"])
         request["target"].update(profile=TARGET.name, slots=TARGET.slots, bootstraps=0,
-                                 max_depth=TARGET.max_mult_depth-EXTRA_DEPTH)
+                                 max_depth=TARGET.max_mult_depth)
         request["starting_program"] = source
         request["task"] = ("Return the complete PT-DSL program in JSON for this Hefra batch. "
                            "Keep the starting program's header and weight roles. Preserve its "
@@ -373,7 +373,7 @@ def _verify(case, program, weights, bundle, packed):
                 sim_hefra_max_abs_diff=sim_error, sim_samples=len(ref))
 
 
-def _export_case(case, work, api, max_iters):
+def _export_case(case, work, api, max_iters, *, target=TARGET):
     graph = import_module(case.model, (torch.from_numpy(case.calibration[:1]),), case.name, frontend="aten")
     stats = calibrate(graph, {graph.inputs[0]: case.calibration})
     bound = float(np.ceil(stats[graph.inputs[0]]["absmax"]))
@@ -385,19 +385,19 @@ def _export_case(case, work, api, max_iters):
     if not checked.ok:
         raise ValueError(f"{case.name}: {checked.diags}")
 
-    # Search the two non-boot single catalogs. The batch target is N=65536:
-    # even the shallow depth-11 cases need a twelfth level for Stage 1.
+    # Phase 1C pins the original ring. A comparison run can reuse its exact
+    # plan and confirmation inputs while letting parameter search pick N.
+    validator = None if target is None else lambda p, spec: dict(
+        feasible=spec.name == target.name, reason=f"batch requires N={target.poly_degree}")
     search = search_crypto_params(candidate, graph.weights, candidates=HEFRA_NON_BOOT_128BIT,
-                                  require_128bit=True,
-                                  validator=lambda p, spec: dict(feasible=spec.name == TARGET.name,
-                                                                 reason="batch requires N=65536"))
+                                  require_128bit=True, validator=validator)
     selected = search["selected"]
     if not selected or not selected["budget_ok"] or selected["supports_boot"] or selected["boots_pred"]:
         raise ValueError(f"{case.name}: no eligible 128-bit 0-Boot profile: {search['candidates']}")
     program = parse(search["selected_source"])
     spec = get_crypto_profile(program.header.crypto_profile)
     depth = selected["max_depth"]
-    if spec != TARGET or depth + EXTRA_DEPTH > spec.max_mult_depth:
+    if (target is not None and spec != target) or depth + EXTRA_DEPTH > spec.max_total_depth:
         raise ValueError(f"{case.name}: {depth}+{EXTRA_DEPTH} exceeds {spec.name} depth budget")
     packed = pack_inputs(program, [case.confirm])
     bundle = export_ptdsl_program(search["selected_source"], graph.weights, name=case.name,
@@ -419,6 +419,7 @@ def _export_case(case, work, api, max_iters):
     entry = dict(name=case.name, crypto_profile=spec.name, catalog=spec.hefra_catalog,
                  security_profile="128-bit-ternary", ring_degree=spec.poly_degree, slots=spec.slots,
                  max_depth=depth, max_mult_depth=spec.max_mult_depth, extra_depth=EXTRA_DEPTH,
+                 max_total_depth=spec.max_total_depth,
                  bootstrap_count=fn["bootstrap_count"], lazy_rescale=lazy,
                  rotation_hoisting=fn["rotation_hoisting"], tier0_sim_diff=errors["sim_hefra_max_abs_diff"])
     row = dict(entry, **errors, agent=agent, provenance=case.provenance, broken=prop["broken"],
@@ -457,7 +458,7 @@ def run_suite(out_root="/tmp/hefra-p1c", *, live_api=False, ledger=None, max_ite
                 raise
             batch.append(entry)
             models[case.name] = row
-            print(f"{case.name} depth={entry['max_depth']}+{EXTRA_DEPTH}/{entry['max_mult_depth']} "
+            print(f"{case.name} depth={entry['max_depth']}+{EXTRA_DEPTH}/{entry['max_total_depth']} "
                   f"rel_l2={row['rel_l2']:.3e} sim={entry['tier0_sim_diff']:.3e} broken={row['broken']}",
                   flush=True)
 

@@ -31,6 +31,15 @@ def _edges(adj, n):
     return rows.astype(np.int64), cols.astype(np.int64), data.astype(np.float64)
 
 
+def _diagonal_split(shifts, slots):
+    """Share the exact sparse BSGS rotation count with static planning."""
+    def rotation_count(step):
+        return len({d % step for d in shifts} - {0}) + len({d // step for d in shifts} - {0})
+
+    step = min((1 << i for i in range(slots.bit_length())), key=rotation_count)
+    return step, rotation_count(step)
+
+
 def public_graph_aggregate(backend, x, adj_sparse, *, n_nodes, features):
     """Compute A @ X in node-major order with unused trailing slots zero.
 
@@ -47,10 +56,7 @@ def public_graph_aggregate(backend, x, adj_sparse, *, n_nodes, features):
     offsets = ((cols - rows) * features) % backend.slots
     shifts = np.unique(offsets).tolist()
 
-    def rotation_count(step):
-        return len({d % step for d in shifts} - {0}) + len({d // step for d in shifts} - {0})
-
-    step = min((1 << i for i in range(backend.slots.bit_length())), key=rotation_count)
+    step, _ = _diagonal_split(shifts, backend.slots)
     babies = {d: x.rotate(d) for d in sorted({s % step for s in shifts})}
     groups = defaultdict(list)
     for d in shifts:

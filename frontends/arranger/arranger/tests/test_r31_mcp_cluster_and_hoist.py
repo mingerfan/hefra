@@ -56,6 +56,7 @@ class R31McpClusterHoistTests(unittest.TestCase):
                     "arranger_param_search",
                     "arranger_run_tuner",
                     "arranger_freeze_and_export",
+                    "arranger_plan_hetero",
                 },
             )
             audit = resps[2]["result"]["structuredContent"]["audit"]

@@ -24,6 +24,10 @@ LATTICE_128BIT_PQ_BUDGET: dict[int, float] = {
     65536: 1782.0,
 }
 
+# Hefra Stage 1's native ternary table is distinct from the Q43 catalog.
+HEFRA_NON_BOOT_PQ_BUDGET = {16384: 438.0, 32768: 881.0, 65536: 1770.0}
+HEFRA_EXTRA_DEPTH = 1
+
 # Pinned Q43 prime chain from Poseidon bench/bootstrap_agent22/q43_p22.h.
 Q43_PRIMES: tuple[int, ...] = (
     4255252481, 4255645697, 4258922497, 4260364289, 4261675009,
@@ -177,7 +181,16 @@ class CryptoParamSpec:
 
     @property
     def budget_bits(self) -> float:
+        if self.backend == "hefra" and not self.supports_boot:
+            return HEFRA_NON_BOOT_PQ_BUDGET[self.poly_degree]
         return LATTICE_128BIT_PQ_BUDGET[self.poly_degree]
+
+    @property
+    def max_total_depth(self) -> int | None:
+        """Native non-bootstrap context depth, including Stage 1 repair space."""
+        if self.backend != "hefra" or self.supports_boot:
+            return None
+        return (self.q_count - 3) // 2 if self.hefra_catalog == "dual" else self.q_count - 1
 
     @property
     def is_128bit_compliant(self) -> bool:
@@ -229,6 +242,8 @@ def audit_crypto_profile(spec: CryptoParamSpec) -> dict:
         boot_in_level=spec.boot_in_level,
         boot_out_level=spec.boot_out_level,
         usable_levels=spec.usable_levels,
+        max_mult_depth=spec.max_mult_depth,
+        max_total_depth=spec.max_total_depth,
         layered_summary={
             row["active_q"]: dict(p=row["p_count"], dnum=row["dnum"], log2_pq=row["log2_pq"])
             for row in schedule
@@ -239,13 +254,12 @@ def audit_crypto_profile(spec: CryptoParamSpec) -> dict:
 
 def _build_catalog() -> dict[str, CryptoParamSpec]:
     q50_q, q50_p = _load_q50_moduli()
-    # Non-bootstrap 128-bit-ternary tiers calibrated directly to Hefra make_benchmark_context:
-    #   single (u64): base=55b, scale=45b/level, P=2x55b (110b); reserve ~3 levels for Stage-1 scale repairs.
-    #   dual   (u32): base=3x27b (81b), scale=2x27b (54b/level), P=4x29b (116b).
-    n14_q, n14_p = _synthetic_chain([55] + [45] * 6, [55, 55])          # 435 < 438 -> usable_depth<=5
-    n15_q, n15_p = _synthetic_chain([55] + [45] * 14, [55, 55])         # 795 < 881 -> usable_depth<=11 (w/ repair headroom)
-    n16_s_q, n16_s_p = _synthetic_chain([55] + [45] * 32, [55, 55])     # 1605 < 1782 -> usable_depth<=28
-    n16_d_q, n16_d_p = _synthetic_chain([81] + [54] * 28, [58, 58])     # 1709 < 1782 -> usable_depth<=24
+    # Bit-length representatives for benchmarks/_native_dsl_engine.py.
+    # Include the reserved level in Q, but expose only usable circuit depth.
+    n14_q, n14_p = _synthetic_chain([55] + [45] * 6, [55] * 2)
+    n15_q, n15_p = _synthetic_chain([55] + [45] * 15, [55] * 2)
+    n16_s_q, n16_s_p = _synthetic_chain([55] + [45] * 35, [55] * 2)
+    n16_d_q, n16_d_p = _synthetic_chain([27] * (3 + 2 * 29), [29] * 4)
 
     specs = (
         CryptoParamSpec(
@@ -306,7 +320,7 @@ def _build_catalog() -> dict[str, CryptoParamSpec]:
             cost_profile="poseidon_gpu8192",
             security_tier="128bit_ternary",
             hefra_catalog="single",
-            max_mult_depth=5,
+            max_mult_depth=6 - HEFRA_EXTRA_DEPTH,
             notes="Compact N=16384 shallow non-bootstrap 128-bit-ternary single u64 tier (depth<=5).",
         ),
         CryptoParamSpec(
@@ -327,8 +341,8 @@ def _build_catalog() -> dict[str, CryptoParamSpec]:
             cost_profile="poseidon_gpu32768_s2c_q43dnum4_real",
             security_tier="128bit_ternary",
             hefra_catalog="single",
-            max_mult_depth=11,
-            notes="Medium N=32768 non-bootstrap 128-bit-ternary single u64 tier (depth<=11 w/ Stage-1 repair headroom).",
+            max_mult_depth=15 - HEFRA_EXTRA_DEPTH,
+            notes="Medium N=32768 non-bootstrap single u64 tier, 14 circuit levels plus one for Stage 1.",
         ),
         CryptoParamSpec(
             name="hefra_n16_single_128bit",
@@ -348,8 +362,8 @@ def _build_catalog() -> dict[str, CryptoParamSpec]:
             cost_profile="poseidon_gpu32768_s2c_q43dnum4_real",
             security_tier="128bit_ternary",
             hefra_catalog="single",
-            max_mult_depth=28,
-            notes="Deep non-bootstrap N=65536 128-bit-ternary single u64 tier (depth<=28).",
+            max_mult_depth=35 - HEFRA_EXTRA_DEPTH,
+            notes="Deep N=65536 non-bootstrap single u64 tier, 34 circuit levels plus one for Stage 1.",
         ),
         CryptoParamSpec(
             name="hefra_n16_dual_128bit",
@@ -358,7 +372,7 @@ def _build_catalog() -> dict[str, CryptoParamSpec]:
             scale_bits=54,
             q_primes=n16_d_q,
             p_pool=n16_d_p,
-            peak_p_count=2,
+            peak_p_count=4,
             layered_special=False,
             supports_boot=False,
             boot_profile_id=None,
@@ -369,8 +383,8 @@ def _build_catalog() -> dict[str, CryptoParamSpec]:
             cost_profile="poseidon_gpu32768_s2c_q43dnum4",
             security_tier="128bit_ternary",
             hefra_catalog="dual",
-            max_mult_depth=24,
-            notes="High-precision N=65536 128-bit-ternary dual u32 tier (scale=2^54, depth<=24).",
+            max_mult_depth=29 - HEFRA_EXTRA_DEPTH,
+            notes="High-precision N=65536 dual u32 tier, 28 circuit levels plus one for Stage 1.",
         ),
         CryptoParamSpec(
             name="hefra_q43_p11_boot_real",
@@ -486,7 +500,10 @@ def estimate_crypto_adjusted_cost(base_cost: Mapping, spec: CryptoParamSpec) -> 
 
     n_scale = spec.poly_degree / 65536.0
     # Compute active average Q prefix and corresponding effective keyswitch digit count.
-    active_q = min(spec.q_count, max(2, max_depth + 2))
+    if spec.max_total_depth is not None and spec.hefra_catalog == "dual":
+        active_q = min(spec.q_count, 3 + 2 * (max_depth + HEFRA_EXTRA_DEPTH))
+    else:
+        active_q = min(spec.q_count, max(2, max_depth + 2))
     if spec.supports_boot and spec.boot_out_level is not None:
         active_q = min(spec.q_count, max(active_q, spec.boot_out_level + 1))
     audit = audit_crypto_profile(spec)

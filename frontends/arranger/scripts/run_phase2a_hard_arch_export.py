@@ -7,8 +7,7 @@ fixtures are deterministic synthetic inputs. No model downloads or GPU.
 from __future__ import annotations
 
 import argparse
-import ast
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -27,13 +26,15 @@ from arranger.kernels.private_graph import private_egonet_2layer_batched8, priva
 from arranger.kernels.scan_and_state import (
     affine_scan_kogge_stone, kda_decode_step_compact, kda_prefill_wy_compact,
 )
-from hefra_arranger_bridge import evaluate_exported_module, export_callable
-from hefra_arranger_bridge.runner import _load_inputs
+from hefra_arranger_bridge import export_callable
+from hefra_arranger_bridge.audit import single_pass, verify_export
 
 
 PROFILE = get_crypto_profile("hefra_n16_single_128bit")
 SLOTS = PROFILE.slots
 EXTRA_DEPTH = 1
+# Keep the original Phase 2A batch reproducible under newer catalogs.
+BATCH_DEPTH_LIMIT = 28
 
 
 @dataclass(frozen=True)
@@ -205,67 +206,6 @@ def cases():
     yield _moe(64, 8)
 
 
-def single_pass(source):
-    """Check emitted SSA in source order, then propagate each rescale once.
-
-    The Stage 1 eligibility rule is strengthened here to closed, single-use
-    trees of same-depth plaintext products. Count occurrences, including
-    returns, so add(t, t) cannot hide behind a single consumer instruction.
-    """
-    fn, = (n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
-    linear = {"add", "sub", "neg", "rotate", "conjugate"}
-    depth = {a.arg: 0 for a in fn.args.args}
-    ops, uses, eligible, roots = {}, Counter(), set(), []
-    for stmt in fn.body:
-        if isinstance(stmt, ast.Return):
-            outputs = [n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name)]
-            uses.update(outputs)
-            continue
-        v = stmt.targets[0].id
-        kind = stmt.value.func.attr
-        if kind == "const_raw":
-            continue
-        args = tuple(a.id for a in stmt.value.args if isinstance(a, ast.Name) and a.id in depth)
-        ops[v] = kind, args
-        uses.update(args)
-        depth[v] = max(depth[a] for a in args) + int(kind in ("mul", "square", "mul_plain"))
-        if kind == "rescale_next":
-            roots.append(args[0])
-        elif kind == "mul_plain" or (kind in linear and eligible.issuperset(args)):
-            eligible.add(v)
-
-    owner = {v: v for v in roots}
-    levels, bases, leaves = defaultdict(set), defaultdict(set), Counter()
-    broken = set()
-    for v in reversed(ops):
-        if v not in owner:
-            continue
-        root = owner[v]
-        kind, args = ops[v]
-        if v not in eligible or uses[v] != 1:
-            broken.add(v)
-        elif kind in linear:
-            if any(uses[a] != 1 or a in owner for a in args):
-                broken.add(v)
-            else:
-                owner.update((a, root) for a in args)
-        elif kind == "mul_plain":
-            base = args[0]
-            levels[root].add(depth[base])
-            while base in ops and ops[base][0] in ("rotate", "neg", "conjugate"):
-                base = ops[base][1][0]
-            bases[root].add(base)
-            leaves[root] += 1
-    for root in roots:
-        mixed_poly = len(bases[root]) > 1 and any(
-            b in ops and ops[b][0] in ("mul", "square") for b in bases[root])
-        if leaves[root] < 2 or len(levels[root]) != 1 or mixed_poly:
-            broken.add(root)
-    return dict(roots=len(roots), deferred=sum(leaves.values()), broken=len(broken),
-                max_depth=max(depth[v] for v in outputs),
-                ops=dict(Counter(kind for kind, _ in ops.values())))
-
-
 def _verify_export(bundle, case):
     manifest = bundle.manifest
     fn, = manifest["functions"]
@@ -273,34 +213,9 @@ def _verify_export(bundle, case):
             or fn["input_indices"] != list(range(len(case.inputs)))
             or fn["output_indices"] != list(range(len(case.expected)))
             or not fn["hvm1_limits"]["args_within_64"] or fn["bootstrap_count"]
-            or fn["max_depth"] + EXTRA_DEPTH > PROFILE.max_mult_depth):
+            or fn["max_depth"] + EXTRA_DEPTH > BATCH_DEPTH_LIMIT):
         raise ValueError(f"{case.name} violates the non-bootstrap A800 contract")
-    lazy = fn["lazy_rescale"]
-    audit = single_pass(bundle.module_path.read_text(encoding="utf-8"))
-    if (not lazy["enabled"] or lazy["mode"] != "linear_only" or audit["broken"]
-            or audit["roots"] != lazy["rescale_roots"] or audit["deferred"] != lazy["deferred_mul_plain_count"]
-            or audit["max_depth"] != fn["max_depth"]):
-        raise ValueError(f"{case.name} failed single-pass audit: {audit} vs {lazy}")
-
-    # Require the actual archive. The runner otherwise synthesizes random inputs.
-    if not (bundle.root / "inputs.npz").is_file():
-        raise ValueError(f"{case.name} is missing inputs.npz")
-    inputs = _load_inputs(bundle.root, SLOTS, manifest["total_inputs"], seed=0)
-    outputs, traces = evaluate_exported_module(bundle.root, inputs)
-    trace = traces[case.name]
-    ops = audit["ops"]
-    if (ops != trace["ops"] or fn["rot_steps"] != trace["rot_steps"]
-            or sum(ops.values()) != fn["op_count"] or fn["const_count"] != trace["const_count"]):
-        raise ValueError(f"{case.name} export disagrees with sim_hefra trace")
-    diffs = []
-    for i, (y, ref) in enumerate(zip(outputs, case.expected, strict=True)):
-        if y.shape != (SLOTS,):
-            raise ValueError(f"{case.name} output {i} has shape {y.shape}")
-        diff = float(np.max(np.abs(y - ref.reshape(SLOTS))))
-        if not np.isfinite(diff) or diff > case.tolerance:
-            raise ValueError(f"{case.name} output {i} max error {diff} exceeds {case.tolerance}")
-        diffs.append(diff)
-    return audit, diffs
+    return verify_export(bundle, case.expected, case.tolerance)
 
 
 def _export(case, work):
@@ -317,7 +232,7 @@ def _export(case, work):
     entry = dict(name=case.name, crypto_profile=PROFILE.name, catalog=PROFILE.hefra_catalog,
                  security_profile="128-bit-ternary", encode_route="auto", ring_degree=PROFILE.poly_degree,
                  slots=SLOTS, max_depth=fn["max_depth"], extra_depth=EXTRA_DEPTH,
-                 max_mult_depth=PROFILE.max_mult_depth, bootstrap_count=fn["bootstrap_count"],
+                 max_mult_depth=BATCH_DEPTH_LIMIT, bootstrap_count=fn["bootstrap_count"],
                  inputs=len(xs), outputs=len(diffs), lazy_rescale=fn["lazy_rescale"],
                  broken=audit["broken"], tier0_sim_diff=max(diffs))
     counts = Counter(audit["ops"])
@@ -339,7 +254,7 @@ def run_suite(out_root="/tmp/hefra-p2a"):
     bundles.mkdir(parents=True, exist_ok=True)
     profile = audit_crypto_profile(PROFILE)
     if (not profile["budget_ok"] or PROFILE.supports_boot or PROFILE.hefra_catalog != "single"
-            or PROFILE.poly_degree != 65536 or PROFILE.max_mult_depth != 28):
+            or PROFILE.poly_degree != 65536 or PROFILE.max_total_depth < BATCH_DEPTH_LIMIT):
         raise ValueError("unexpected non-bootstrap crypto profile")
     with TemporaryDirectory(dir=root, prefix=".phase2a-") as tmp:
         work = Path(tmp)

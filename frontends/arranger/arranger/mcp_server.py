@@ -33,6 +33,33 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "arranger-fhe-dsl-mcp", "version": "0.1.0"}
 
 
+def _hetero_schema():
+    dimensions = ("length", "state_dim", "heads", "n_nodes", "features", "batch_graphs", "n_features",
+                  "n_trees", "n_leaves", "bits", "batch_size", "num_experts", "k", "extra_depth")
+    return {
+        "type": "object",
+        "required": ["kind"],
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": ["tree", "ssm", "kda", "gnn", "moe_router"]},
+            "mode": {"type": "string", "enum": ["oblivious", "gbdt", "public", "private", "rank_sum",
+                                                "ling_3_0_tiny", "ling_pack_c", "ling_pack_p", "ling_diag"]},
+            **{key: {"type": "integer", "minimum": 1} for key in dimensions},
+            "depth": {"type": "integer", "minimum": 0},
+            "unique_splits": {"type": "integer", "minimum": 0},
+            "missing": {"type": "boolean"},
+            "fused_extract": {"type": "boolean"},
+            "offsets": {"type": "array", "items": {"type": "integer"}, "maxItems": 65535, "uniqueItems": True,
+                        "description": "Public graph src-dst offsets. Omit for dense support."},
+            "layout": {"type": "string", "enum": ["cyclic", "panel"]},
+            "gap": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 2},
+            "packing": {"type": "string", "enum": ["compact", "server", "logits"]},
+            "catalog": {"type": "string", "enum": ["single", "dual"]},
+            "crypto_profile": {"type": "string", "description": "Pin a non-bootstrap Hefra 128-bit tier."},
+        },
+    }
+
+
 def _tool_definitions() -> list[dict]:
     return [
         {
@@ -57,6 +84,17 @@ def _tool_definitions() -> list[dict]:
                 },
                 "additionalProperties": False,
             },
+        },
+        {
+            "name": "arranger_plan_hetero",
+            "description": (
+                "Statically select a 128-bit Hefra ring and report depth, CC/CP and rotations. "
+                "Tree takes n_features, depth, n_trees and GBDT unique_splits. SSM takes length and state_dim. "
+                "KDA length is 1 or 32. GNN takes mode, n_nodes, features and batch_graphs. "
+                "MoE takes num_experts, k and mode, with packing for ling_3_0_tiny. "
+                "Accepts dimensions only. No files, source code, model execution or export."
+            ),
+            "inputSchema": _hetero_schema(),
         },
         {
             "name": "arranger_intake_model",
@@ -225,6 +263,14 @@ class ArrangerMCPServer:
                 spec = get_crypto_profile(profile_name)
                 return {"profile": profile_name, "audit": audit_crypto_profile(spec)}
             return {"profiles": catalog_prompt_summary(include_research=include_research)}
+
+        if name == "arranger_plan_hetero":
+            from .hetero_plan import plan_hetero
+
+            fields = _hetero_schema()["properties"]
+            if "kind" not in args or any(k not in fields or v is None for k, v in args.items()):
+                raise ValueError("expected kind and public planning parameters only")
+            return plan_hetero(**args)
 
         if name == "arranger_intake_model":
             graph_dir = self._check_path(args.get("graph_dir"))

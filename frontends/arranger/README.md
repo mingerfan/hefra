@@ -122,6 +122,46 @@ To reproduce the fit, pass the [manifest features](results/p2b_a800/model_manife
 
 The P2A-only model overestimated the small errors after linear reductions, especially for 1B and 2. The combined rows describe in-sample residuals. On P2B the estimated graph rescale counts had 3.87% mean absolute percentage error after fitting. Stage 1 recorded 47, 6,572 and 435 for arms 3, 4A and 4B, compared with estimates of 54, 6,538 and 401. The other three counts matched. Transfer to other graphs remains untested.
 
+## Phase 2B · Heterogeneous kernels and depth budgets
+
+`arranger.hetero_frontend.compile_hetero_to_hefra` produces a single-function
+`ExportBundle`. The frontend selects the smallest fitting non-bootstrap
+`single` profile by default. Use `catalog="dual"` or pin a `crypto_profile`
+to constrain the search. The native budget uses the bit lengths of the
+Hefra recipe. `max_mult_depth` already reserves one level for Stage 1.
+
+| Profile | Circuit depth | Total depth with reserve | Representative log2(PQ) / budget |
+| --- | ---: | ---: | ---: |
+| N14 single | 5 | 6 | 435 / 438 |
+| N15 single | 14 | 15 | 840 / 881 |
+| N16 single | 34 | 35 | 1740 / 1770 |
+| N16 dual | 28 | 29 | 1763 / 1770 |
+
+```python
+from arranger.hetero_frontend import compile_hetero_to_hefra
+
+spec = dict(feature_indices=[[0, 1]], thresholds=[[4, 2]], leaf_weights=[[1, 2, 3, 4]], bits=3)
+bundle = compile_hetero_to_hefra("tree", spec, [[0, 4], [4, 7]], output_dir="/tmp/tree")
+print(bundle.manifest["metadata"])
+```
+
+- `tree` accepts a symmetric spec, nested trees, a compiled forest or a fitted numeric XGBoost, LightGBM or RandomForest model. Supply unsigned integer samples in row order and an optional binary `missing_mask` for general forests.
+- `ssm` takes `length`, `state_dim` and matrices `a, u` in time-major order. `kda` selects decode at length 1 and WY prefill at 32. Both accept `q, k, alpha, v` shaped `[time, 2, 128]`, `beta[time, 2]` and optional `state_prev[2, 128, 128]`.
+- `gnn` takes node features `x` and public `adj_sparse` (COO triple or matrix), or private `adj` with one symmetric graph or a batch of eight. Place the private center at node zero.
+- `moe_router` accepts `(num_experts, k, "rank_sum")` and bounded `logits`, or `(128, 8, "ling_3_0_tiny")` with two rows of sigmoid `scores`. Ling selects compact packing for `bias` and server-side addition for `server_bias`. Pass `logits` for the continuous path.
+
+Pass named arrays as keywords or an `inputs` mapping. Omitting all arrays for a
+non-tree example uses deterministic samples or the packaged Ling slice.
+`layout_manifest.json` records the input source, layout, static counts, full-slot
+`sim_hefra` vs MockBackend error, separate application reference error and
+`linear_only` propagation audit. The MCP tool `arranger_plan_hetero` accepts only
+public planning fields, for example `{"kind":"kda","length":32}`.
+
+Run `PYTHONPATH=. python scripts/run_phase2b_n15_speedup_export.py` from
+`frontends/arranger` to repack four Phase 1C cases for N15 offline. The default
+destination is `/tmp/hefra-p2b-n15/bundles/`, including `a800_batch_manifest.json`.
+Only `--live-api` enables the ledger-backed client. GPU measurements are separate.
+
 ## Quick Verification
 
 ```bash
