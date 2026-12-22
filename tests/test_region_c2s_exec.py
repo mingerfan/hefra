@@ -318,6 +318,15 @@ def test_signed_ambiguous_timing_rejected(signed_twice, tmp_path):
         compile_stage2_cpu(signed_twice, tmp_path/'ambiguous.hefra', c2s0_only=True, allow_research=True)
 
 
+def test_author_passes_cannot_rewrite_a_c2s_region(signed_twice, tmp_path):
+    """Refused before lowering: the private QP region is bound to its call sites by then."""
+    from hefra.stage2 import compile_stage2_cpu
+    with pytest.raises(ValueError, match='cannot be combined with C2S'):
+        compile_stage2_cpu(signed_twice, tmp_path/'custom.hefra', extra_passes=('arthas-unregistered',),
+                           allow_research=True, evk_content_ids=_ids)
+    assert not (tmp_path/'custom.hefra').exists()
+
+
 @pytest.mark.parametrize('rows', (54, 53, 52))
 def test_signed_corrupt_qp_payload(signed_twice, tmp_path, rows):
     from hefra.stage1 import Stage1Error, consume_qp_plaintexts, verify_rns_artifact

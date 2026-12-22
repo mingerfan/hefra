@@ -103,7 +103,12 @@ class Decision:
 
     @property
     def research(self) -> bool:
-        return bool(self.native_workload or self.kernel_bindings or self.kernel_overrides)
+        """Naming an author kernel or pass is the opt-in; only trusted upstream passes keep hefra's verdict."""
+        if self.native_workload or self.kernel_bindings or self.kernel_overrides:
+            return True
+        from hefra.stage2._pass_policy import research_passes
+        return bool(any("workspace" in ref for ref in self.stage2_passes)
+                    or research_passes(ref["pipeline"] for ref in self.stage2_passes))
 
 
 def materialize_inline(spec: dict, workspace: Path) -> Path:

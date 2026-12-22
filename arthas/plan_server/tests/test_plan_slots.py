@@ -10,6 +10,7 @@ from arthas.plan_server.tools import PlanServer
 from arthas.plan_server.workspace import SlotError, _check_cuda_includes, load, primes_header
 from conftest import write_decision
 
+PASS = "mlir_pass.stage2_flow"
 SLOTS = ("external_kernel.custom_call", "kernel_override.rns", "mlir_pass.stage2_flow", "cuda_kernel.device_only")
 
 
@@ -86,6 +87,28 @@ def test_slot_references_in_decisions(server, tmp_path, fake_s1):
     assert env["errors"][0]["stage"] == "decision"
 
 
+@pytest.mark.parametrize("passes,research", [
+    ([{"pipeline": "cse"}, {"pipeline": "builtin.module(canonicalize)"}], False),
+    ([{"pipeline": "cse"}, {"pipeline": "arthas-other-mark"}], True),
+    ([{"workspace": "mark"}], True),
+    ([{"workspace": "mark", "pass": "cse"}], True),
+])
+def test_author_passes_make_a_research_decision(server, tmp_path, fake_s1, passes, research):
+    """The opt-in reaches compile_stage2 (allow_research) and, through the compile record, the runtime."""
+    from arthas.plan_server import codetools
+    ws = server.call("open_workspace", {"name": "mark", "slot": PASS})
+    assert ws["ok"]
+    build = server.workspace / "slots/mark/build/cpp"
+    build.mkdir(parents=True)
+    (build / "build.json").write_text(json.dumps({"ok": True, "source_digest": ws["result"]["source_digest"]}))
+    root = write_decision(tmp_path / "d", schema="arthas-hefra-decision/1", s1={"path": str(fake_s1)}, target="cpu",
+                          stage2_passes=passes)
+    decision = server.prepared(str(root))[0]
+    assert decision.research is research
+    arguments = codetools.slot_arguments(server, decision, None)
+    assert arguments.get("allow_research", False) is research and len(arguments["extra_passes"]) == len(passes)
+
+
 def test_proposal_runs_the_arthas_merge_gate(server):
     server.call("open_workspace", {"name": "prop", "slot": SLOTS[1]})
     server.call("write_source", {"name": "prop", "path": "NOTES.md", "content": "why\n"})
@@ -100,9 +123,6 @@ def test_proposal_runs_the_arthas_merge_gate(server):
 
 
 # --------------------------------------------------------------------------- staging into the checkout
-
-PASS = "mlir_pass.stage2_flow"
-
 
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):

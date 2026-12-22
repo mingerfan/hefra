@@ -26,6 +26,7 @@ from ._native_params import ParamPlanner
 from ._native_simplify import cancel_inverse_pairs, contract_multiply_add_rns, materialize_passthrough, simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
+from ._pass_policy import research_passes
 from ._sync_host import LinkedHostEntry, SyncHostFunction
 from ._native_vm import _resolve, build_vm, to_vm
 
@@ -125,7 +126,7 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
                  parameter_residency, parameter_budget_bytes, overrides=None, report=None, schedule_policy=None,
-                 fusion_policy=None):
+                 fusion_policy=None, research=False):
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -329,7 +330,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                             persistent_bytes=persistent, workspace_bytes=workspace, output_spans=output_spans,
                             slot_bytes=caps, parameters=params.parameters,
                             numerical_status='Unknown' if overrides else status,
-                            research=bool(externals or overrides),
+                            research=bool(research or externals or overrides),
                             host_images=_host_images(externals), buffer_sites=buffers, **wire_options)
 
 
@@ -430,6 +431,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     built-in fusion and before stream lowering. They may rewrite the program
     but not its interface: the host function's argument and result types are
     checked afterwards, and stream lowering rejects anything it cannot lower.
+    Neither check sees a changed result. Only plain ``cse`` and ``canonicalize``
+    keep the Stage 1 verdict; any other pipeline needs ``allow_research=True``
+    and yields an ``Unknown`` research plan, which the runtime runs only with
+    its own opt-in. It cannot be combined with external kernels or C2S regions:
+    their call sites are bound before the passes run.
 
     ``kernel_overrides`` maps static CUDA export names (e.g. ``hefra_ntt_rows_u64``)
     to KernelOverride author exports with an identical ABI. Research only: it
@@ -444,6 +450,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     extra_passes = tuple(extra_passes)
     if any(not isinstance(p, str) or not p for p in extra_passes):
         raise ValueError('extra_passes must be MLIR pass pipeline strings')
+    custom_passes = research_passes(extra_passes)
+    if custom_passes and allow_research is not True:
+        raise ValueError(f'extra Stage 2 passes {list(custom_passes)} are not known to preserve the result: '
+                         'they require research opt-in (allow_research=True)')
     kernel_overrides = check_overrides(kernel_overrides)
     if kernel_overrides and allow_research is not True:
         raise ValueError('kernel overrides require research opt-in (allow_research=True)')
@@ -505,7 +515,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             if host_pipeline is not None or artifact.manifest['host_pipeline']:
                 raise ValueError('C2S measurement cannot inherit a host pipeline')
             flow, segments = isolate_c2s(flow, segments)
+        if custom_passes and segments:
+            raise ValueError(f'extra Stage 2 passes {list(custom_passes)} cannot be combined with C2S regions')
         direct = lower_planned(artifact, target, kernel_bindings, allow_research)
+        if custom_passes and (direct or artifact.manifest['imports']):
+            raise ValueError(f'extra Stage 2 passes {list(custom_passes)} cannot be combined with external kernels')
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
         externals, calls = {}, ()
@@ -568,6 +582,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                 raise ValueError(f'extra Stage 2 passes changed the program interface: {before} -> {after}')
             if report is not None:
                 report['extra_passes'] = list(extra_passes)
+                if custom_passes:
+                    report['research_passes'] = list(custom_passes)
         params.stage_packed_plaintexts(flow)
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
@@ -585,13 +601,14 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        status = 'Unknown' if direct else artifact.manifest['numerical_status']
+        status = 'Unknown' if direct or custom_passes else artifact.manifest['numerical_status']
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
                                   parameter_residency, parameter_budget_bytes, overrides=kernel_overrides,
-                                  report=report, schedule_policy=schedule_policy, fusion_policy=fusion_policy)
+                                  report=report, schedule_policy=schedule_policy, fusion_policy=fusion_policy,
+                                  research=bool(custom_passes))
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:
@@ -612,7 +629,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
                                  parameters=params.parameters, loads=loads, numerical_status=status,
-                                 site_images=site_images, output_spans=outputs, research=bool(externals),
+                                 site_images=site_images, output_spans=outputs,
+                                 research=bool(externals or custom_passes),
                                  research_images={e.image for e in externals.values() if isinstance(e, LinkedCpuEntry)},
                                  host_images=_host_images(externals), buffer_sites=buffers)
     params.publish()
