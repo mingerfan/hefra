@@ -1,71 +1,29 @@
 // Derived from: benchmarks/rns_fusion_demo/model.py
 // Move the encoding arithmetic and early/late schedules from the DSL to SSA.
+#include "hefra/Planning.h"
 #include "hefra/Extension.h"
-#include "mlir-c/IR.h"
-#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/raw_ostream.h"
 
-#include <cmath>
 #include <string>
 
 using namespace mlir;
 
 namespace {
-// Extension objects link into HefraPythonCAPI but do not get the generated
-// FHE ODS headers. Use its existing type inspector
-// (src/Bindings/RegistrationCAPI.h) and the registered type parser, not string
-// matching on printed SSA.
-extern "C" MlirAttribute hefraInspectType(MlirType type);
-
-DictionaryAttr inspect(Type type) {
-  auto record = hefraInspectType({type.getAsOpaquePointer()});
-  return dyn_cast_or_null<DictionaryAttr>(
-      Attribute::getFromOpaquePointer(record.ptr));
-}
+using hefra::planning::inspect;
+using hefra::planning::portType;
 
 bool unresolved(DictionaryAttr port) {
   return port && port.getAs<UnitAttr>("level") && port.getAs<UnitAttr>("scale");
 }
 
-// A missing keyset denotes a plaintext. Never inherit a bootstrap input's
-// level/scale as its output, even if the input was fully specified.
-Type portType(StringAttr ctx, StringAttr keyset, int level = -1,
-              FloatAttr scale = {}) {
-  std::string text;
-  llvm::raw_string_ostream os(text);
-  os << (keyset ? "!fhe.ct<ctx=" : "!fhe.pt<ctx=")
-     << FlatSymbolRefAttr::get(ctx);
-  if (keyset)
-    os << ", keyset=" << FlatSymbolRefAttr::get(keyset) << ", ncomp=2";
-  if (level >= 0)
-    os << ", level=" << level;
-  if (scale)
-    os << ", scale=" << scale;
-  os << '>';
-  return parseType(text, ctx.getContext());
-}
-
 DictionaryAttr planning(ModuleOp module) {
-  auto view = module->getAttrOfType<DictionaryAttr>("hefra.planning");
-  auto ladder = view ? view.getAs<ArrayAttr>("ladder") : ArrayAttr{};
-  auto divisors = view ? view.getAs<ArrayAttr>("divisors") : ArrayAttr{};
-  auto valid = [](Attribute a) {
-    auto f = dyn_cast<FloatAttr>(a);
-    return f && f.getType().isF64() && f.getValueAsDouble() > 0 &&
-           std::isfinite(f.getValueAsDouble());
-  };
-  if (!ladder || !divisors || ladder.empty() ||
-      ladder.size() != divisors.size() || !llvm::all_of(ladder, valid) ||
-      !llvm::all_of(divisors, valid) ||
-      cast<FloatAttr>(divisors[0]).getValueAsDouble() != 1.) {
-    module.emitError("expected hefra.planning with f64 ladder and divisors");
-    return {};
-  }
+  auto view = hefra::planning::view(module);
+  if (!view)
+    module.emitError("expected a Stage 1 hefra.planning view");
   return view;
 }
 
@@ -215,7 +173,8 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    if (!planning(module))
+    auto view = planning(module);
+    if (!view)
       return signalPassFailure();
     if (target < -1) {
       module.emitError("expected a nonnegative target level or -1");
@@ -237,6 +196,28 @@ public:
         portType(ct.getAs<StringAttr>("ctx"), ct.getAs<StringAttr>("keyset"));
     if (!bare)
       return signalPassFailure();
+    if (auto boot = view.getAs<DictionaryAttr>("boot")) {
+      if (target > boot.getAs<IntegerAttr>("max_target").getInt())
+        return hefra::planning::decline(module, "refresh exit too high");
+      // Joint example: plan the previously unconstrained input of x*x
+      // backwards from the actual refresh contract, not the catalog top.
+      auto *square = producer(value, "fhe.square");
+      if (square && value.hasOneUse()) {
+        auto arg = dyn_cast<BlockArgument>(square->getOperand(0));
+        if (arg && arg.hasOneUse() && unresolved(inspect(arg.getType()))) {
+          unsigned level = boot.getAs<IntegerAttr>("input_level").getInt() + 1;
+          auto ladder = view.getAs<ArrayAttr>("ladder");
+          if (level >= ladder.size())
+            return hefra::planning::decline(module, "no level for square");
+          Type input = portType(ct.getAs<StringAttr>("ctx"),
+                                ct.getAs<StringAttr>("keyset"), level,
+                                cast<FloatAttr>(ladder[level]));
+          if (!input)
+            return signalPassFailure();
+          arg.setType(input);
+        }
+      }
+    }
     // A terminal x**4 can still be a raw CT3. Match the DSL's ordinary
     // product use on this edge only; the bootstrap itself always sees CT2.
     if (product) {
@@ -252,9 +233,27 @@ private:
       *this, "target", llvm::cl::init(-1),
       llvm::cl::desc("Logical target level, -1 to leave unset")};
 };
+
+// The same product can be returned both before and after normal completion.
+class KeepFirst : public PassWrapper<KeepFirst, OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(KeepFirst)
+  StringRef getArgument() const override { return "bench-planning-demo-keep"; }
+  StringRef getDescription() const override {
+    return "Preserve the raw product on the first of two return edges";
+  }
+  void runOnOperation() override {
+    auto ret = entryReturn(getOperation());
+    if (ret && ret->getNumOperands() == 2 &&
+        ret->getOperand(0) == ret->getOperand(1) &&
+        producer(ret->getOperand(0), "fhe.mul_plain"))
+      hefra::planning::seal(ret->getOpOperand(0));
+  }
+};
 } // namespace
 
 HEFRA_REGISTER_PASSES(registry) {
   registry.add<Scale>();
   registry.add<Refresh>();
+  registry.add<KeepFirst>();
 }
