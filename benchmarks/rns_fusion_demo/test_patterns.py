@@ -32,6 +32,10 @@ def check_patterns():
     from hefra.bench.rns_fusion_demo.model import FIRST, PASS
     from hefra.mlir import ir, passmanager
 
+    # The arguments and operations returned by apply borrow storage from their
+    # modules. Keep the owners alive for all SSA checks in this context.
+    modules = []
+
     def apply(body, pipeline=PASS, *, extra='', unchanged=False):
         m = ir.Module.parse(TYPES + 'module {\n' + extra + '\n' + function(body) + '\n}')
         assert m.operation.verify()
@@ -40,6 +44,7 @@ def check_patterns():
         assert m.operation.verify()
         if unchanged:
             assert bytecode(m) == before, body
+        modules.append(m)
         block = m.body.operations[-1].regions[0].blocks[0]
         return tuple(block.arguments), [v.operation for v in block.operations]
 
