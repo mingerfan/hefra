@@ -35,13 +35,17 @@ SERVER_INFO = {"name": "arranger-fhe-dsl-mcp", "version": "0.1.0"}
 
 def _hetero_schema():
     dimensions = ("length", "state_dim", "heads", "n_nodes", "features", "batch_graphs", "n_features",
-                  "n_trees", "n_leaves", "bits", "batch_size", "num_experts", "k", "extra_depth")
+                  "n_trees", "n_leaves", "bits", "batch_size", "num_experts", "k", "extra_depth",
+                  "n_experts", "hidden_dim", "ffn_dim", "t", "d_model", "n_heads", "d_latent", "d_rope")
     return {
         "type": "object",
         "required": ["kind"],
         "additionalProperties": False,
         "properties": {
-            "kind": {"type": "string", "enum": ["tree", "ssm", "kda", "gnn", "moe_router"]},
+            "kind": {"type": "string", "enum": ["tree", "ssm", "kda", "gnn", "moe_router",
+                                                "moe_parallel", "mla_hybrid"]},
+            "split_down": {"type": "boolean"},
+            "compact_rotations": {"type": "boolean"},
             "mode": {"type": "string", "enum": ["oblivious", "gbdt", "public", "private", "rank_sum",
                                                 "ling_3_0_tiny", "ling_pack_c", "ling_pack_p", "ling_diag"]},
             **{key: {"type": "integer", "minimum": 1} for key in dimensions},
@@ -91,7 +95,9 @@ def _tool_definitions() -> list[dict]:
                 "Statically select a 128-bit Hefra ring and report depth, CC/CP and rotations. "
                 "Tree takes n_features, depth, n_trees and GBDT unique_splits. SSM takes length and state_dim. "
                 "KDA length is 1 or 32. GNN takes mode, n_nodes, features and batch_graphs. "
-                "MoE takes num_experts, k and mode, with packing for ling_3_0_tiny. "
+                "MoE routing takes num_experts, k and mode, with packing for ling_3_0_tiny. "
+                "moe_parallel takes n_experts, hidden_dim, ffn_dim and split_down. "
+                "mla_hybrid takes t, d_model, n_heads, d_latent, d_rope and compact_rotations. "
                 "Accepts dimensions only. No files, source code, model execution or export."
             ),
             "inputSchema": _hetero_schema(),
@@ -431,30 +437,39 @@ class ArrangerMCPServer:
                 (out_dir / "crypto_audit.json").write_text(json.dumps(audit, indent=2) + "\n")
             hefra_info = None
             if args.get("export_hefra", True):
-                hefra_root = Path("/Users/lhohy/Projects/hefra/frontends/arranger")
-                if hefra_root.is_dir():
-                    if str(hefra_root) not in sys.path:
-                        sys.path.insert(0, str(hefra_root))
+                checkout_root = Path(__file__).resolve().parents[1]
+                if str(checkout_root) not in sys.path:
+                    sys.path.insert(0, str(checkout_root))
+                try:
                     from hefra_arranger_bridge.exporter import export_ptdsl_program
+                except ImportError as exc:
+                    raise RuntimeError(
+                        f"export_hefra=True requested, but hefra_arranger_bridge could not be imported "
+                        f"from {checkout_root}: {exc}"
+                    ) from exc
 
-                    bundle_dir = out_dir / "hefra_bundle"
-                    export_ptdsl_program(
-                        source,
-                        weights,
-                        output_dir=bundle_dir,
-                        name=bundle_name,
-                        lazy_rescale=bool(args.get("lazy_rescale", True)),
-                        allow_bootstrap=allow_boot,
-                    )
-                    manifest = json.loads((bundle_dir / "layout_manifest.json").read_text())
-                    hefra_info = {
-                        "exported": True,
-                        "bundle_dir": str(bundle_dir),
-                        "ring_degree": manifest["ring_degree"],
-                        "slots": manifest["slots"],
-                        "total_const_files": manifest["total_const_files"],
-                        "max_depth": manifest["functions"][0]["max_depth"],
-                    }
+                bundle_dir = out_dir / "hefra_bundle"
+                export_ptdsl_program(
+                    source,
+                    weights,
+                    output_dir=bundle_dir,
+                    name=bundle_name,
+                    lazy_rescale=bool(args.get("lazy_rescale", True)),
+                    allow_bootstrap=allow_boot,
+                )
+                manifest_path = bundle_dir / "layout_manifest.json"
+                if not manifest_path.is_file():
+                    raise RuntimeError(f"Hefra export did not generate {manifest_path}")
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                hefra_info = {
+                    "exported": True,
+                    "bundle_dir": str(bundle_dir),
+                    "manifest_path": str(manifest_path),
+                    "ring_degree": manifest["ring_degree"],
+                    "slots": manifest["slots"],
+                    "total_const_files": manifest["total_const_files"],
+                    "max_depth": manifest["functions"][0]["max_depth"],
+                }
             return {
                 "ok": True,
                 "frozen_program": str(out_dir / "frozen_program.ptdsl"),

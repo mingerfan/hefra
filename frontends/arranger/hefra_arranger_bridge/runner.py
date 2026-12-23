@@ -17,6 +17,35 @@ from time import perf_counter
 import numpy as np
 
 
+DEFAULT_CUDA_AUTO_DRIVER_RESERVE_BYTES = 12 << 30
+
+
+def effective_parameter_budget_bytes(backend, parameter_residency, parameter_budget_bytes, target_toml):
+    """Reserve context space only for implicit CUDA auto placement."""
+    if backend != "cuda" or parameter_residency != "auto" or parameter_budget_bytes is not None:
+        return parameter_budget_bytes
+    if target_toml is None:
+        return None
+    import tomllib
+
+    try:
+        with Path(target_toml).open("rb") as stream:
+            target = tomllib.load(stream)
+    except (OSError, tomllib.TOMLDecodeError):
+        # The normal target loader owns validation of missing or malformed targets.
+        return None
+    devices = target.get("devices", [target])
+    sizes = [d.get("limits", {}).get("memory_bytes", d.get("memory_bytes"))
+             for d in devices if isinstance(d, dict) and d.get("backend", "cuda") == "cuda"]
+    sizes = [n for n in sizes if type(n) is int and n > 0]
+    if not sizes:
+        return None
+    available = min(sizes) - DEFAULT_CUDA_AUTO_DRIVER_RESERVE_BYTES
+    if available <= 0:
+        raise ValueError("CUDA target has no parameter space after the driver reserve")
+    return available
+
+
 def _load_exported_module(export_dir: Path):
     manifest = json.loads((export_dir / "layout_manifest.json").read_text(encoding="utf-8"))
     module_path = export_dir / manifest["module_file"]
@@ -68,6 +97,44 @@ def _tensor_check(path, outputs):
     }
 
 
+def _named_tensor_checks(path, outputs, references):
+    """Recover differently shaped tensors from the flat list of ciphertext pages."""
+    decoded, simulated = np.concatenate(outputs), np.concatenate(references)
+    checks = {}
+    with np.load(path, allow_pickle=False) as data:
+        for name in data.files:
+            if name.endswith("_indices"):
+                continue
+            idx, exact = data[name + "_indices"], data[name]
+            if (idx.shape != exact.shape or idx.dtype.kind not in "iu" or not idx.size
+                    or idx.min() < 0 or idx.max() >= decoded.size or not np.isfinite(exact).all()):
+                raise ValueError(f"invalid {name} reference or slot indices")
+            y, approx = decoded[idx], simulated[idx]
+            err = np.abs(y - approx)
+            checks[name] = dict(shape=list(y.shape), max_abs_err_vs_approx=float(err.max()),
+                                original_ckks_tol_pass=bool(np.all(err <= 1e-5 + 1e-4 * np.abs(approx))),
+                                max_abs_err_vs_model=float(np.max(np.abs(y - exact))),
+                                rel_l2_vs_model=float(np.linalg.norm(y - exact) / max(np.linalg.norm(exact), 1e-12)))
+    return checks
+
+
+def _reported_bootstrap_template(artifact, fallback: str | None) -> str | None:
+    """Extract the concrete Stage 1 bootstrap template from the manifest when present."""
+    manifest = getattr(artifact, "manifest", None) or {}
+    for entry in manifest.get("passes", ()):
+        if isinstance(entry, dict) and entry.get("name") == "bootstrap-search-v1":
+            opts = entry.get("options") or {}
+            for key in ("plans", "candidates"):
+                items = opts.get(key) or ()
+                if items and isinstance(items[0], dict):
+                    tpl = items[0].get("template")
+                    if tpl is None and isinstance(items[0].get("proposal"), dict):
+                        tpl = items[0]["proposal"].get("template")
+                    if tpl:
+                        return str(tpl)
+    return fallback
+
+
 def _resolve_stage1_context_and_options(
     *,
     N: int,
@@ -81,7 +148,7 @@ def _resolve_stage1_context_and_options(
     region_candidates=None,
     allow_research: bool = False,
     stage1_cache_dir: str | Path | None = None,
-) -> tuple[object, object, dict, bool]:
+) -> tuple[object, object, dict, bool, str | None, str | None]:
     """Build Stage 1 CryptoContext, Profile, and compile_stage1 keyword options."""
     from benchmarks._native_dsl_engine import make_benchmark_context
 
@@ -89,7 +156,12 @@ def _resolve_stage1_context_and_options(
     eff_boot_mode = bootstrap_mode
     if eff_boot_mode is None and has_boot:
         eff_boot_mode = "q43_real_k17"
-    eff_research = bool(allow_research or eff_boot_mode is not None)
+    if eff_boot_mode is not None and not allow_research:
+        raise ValueError(
+            f"Bootstrap mode {eff_boot_mode!r} uses research Q43 parameters and requires explicit "
+            "allow_research=True (or --allow-research on the CLI)."
+        )
+    eff_research = bool(allow_research)
     s1_opts: dict = {}
     if stage1_cache_dir is not None:
         s1_opts["cache_dir"] = Path(stage1_cache_dir)
@@ -98,7 +170,29 @@ def _resolve_stage1_context_and_options(
         if N != 65536:
             raise ValueError(f"hefra Q43 native bootstrap requires ring_degree=65536, got {N}")
         from hefra.stage1.native import Profile
-        if eff_boot_mode in ("q43_real_k17", "q43_real_k12"):
+        selected_template: str | None = None
+        if eff_boot_mode == "q43_real_k12":
+            if bootstrap_passes is None:
+                raise ValueError(
+                    "bootstrap_mode='q43_real_k12' cannot use the built-in TripleDouble path because "
+                    "Stage 1 selects 's2c_q43_real_k17' when bootstrap_passes is omitted. "
+                    "Pass explicit bootstrap_passes=['bench-ckks-bootstrap-s2c-real{k=12}'] "
+                    "(requires the hefra.bench.ckks_bootstrap extension) or use bootstrap_mode='q43_real_k17'."
+                )
+            passes_list = list(bootstrap_passes)
+            if not any("k=12" in str(p) for p in passes_list):
+                raise ValueError(
+                    f"bootstrap_mode='q43_real_k12' requires a k=12 bootstrap pass, got {passes_list!r}"
+                )
+            from benchmarks.ckks_bootstrap import wide
+            from hefra.bench import ckks_bootstrap
+            ckks_bootstrap.register_passes()
+            ctx = wide.context("q43p11")
+            s1_opts["bootstrap_passes"] = passes_list
+            if region_candidates is not None:
+                s1_opts["region_candidates"] = list(region_candidates)
+            selected_template = "s2c_q43_real_k12"
+        elif eff_boot_mode == "q43_real_k17":
             from benchmarks.ckks_bootstrap import wide
             ctx = wide.context("q43p11")
             if bootstrap_passes is not None:
@@ -114,6 +208,7 @@ def _resolve_stage1_context_and_options(
                 else:
                     from benchmarks.ckks_bootstrap.c2s_layer0_double_region import TripleDouble
                     s1_opts["region_candidates"] = [TripleDouble()]
+            selected_template = "s2c_q43_real_k17"
         elif eff_boot_mode == "resnet20_q43_real_k17":
             from benchmarks.resnet20_native import segments
             segments.register()
@@ -121,12 +216,13 @@ def _resolve_stage1_context_and_options(
             s1_opts["bootstrap_passes"] = list(bootstrap_passes) if bootstrap_passes is not None else [segments.PASS]
             if region_candidates is not None:
                 s1_opts["region_candidates"] = list(region_candidates)
+            selected_template = "s2c_q43_real_k17"
         else:
             raise ValueError(f"Unsupported bootstrap_mode={eff_boot_mode!r}")
         profile = Profile(E_max=1e-8)
         s1_opts["evk_storage"] = "compact" if evk_storage is None else evk_storage
         s1_opts["allow_research"] = True
-        return ctx, profile, s1_opts, True
+        return ctx, profile, s1_opts, True, eff_boot_mode, selected_template
 
     depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
     ctx, profile = make_benchmark_context(
@@ -138,7 +234,13 @@ def _resolve_stage1_context_and_options(
         s1_opts["region_candidates"] = list(region_candidates)
     if eff_research:
         s1_opts["allow_research"] = True
-    return ctx, profile, s1_opts, eff_research
+    return ctx, profile, s1_opts, eff_research, None, None
+
+
+def _formal_security(security_profile, research):
+    if research:
+        return "NOT_MET (research bootstrap)"
+    return "128-bit-ternary" if security_profile == "128-bit-ternary" else "NOT_MET (test-only)"
 
 
 def compile_exported_stage1(
@@ -172,7 +274,7 @@ def compile_exported_stage1(
         fn_name = fn_rec["name"]
         fn_obj = getattr(mod, fn_name)
         depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
-        ctx, profile, s1_opts, eff_research = _resolve_stage1_context_and_options(
+        ctx, profile, s1_opts, eff_research, eff_boot_mode, selected_template = _resolve_stage1_context_and_options(
             N=N, fn_rec=fn_rec, catalog=catalog, security_profile=security_profile,
             extra_depth=extra_depth, bootstrap_mode=bootstrap_mode,
             bootstrap_passes=bootstrap_passes, evk_storage=evk_storage,
@@ -188,12 +290,15 @@ def compile_exported_stage1(
             "depth": depth,
             "catalog": catalog,
             "security_profile": security_profile,
-            "bootstrap_mode": bootstrap_mode,
+            "formal_security": _formal_security(security_profile, eff_research),
+            "bootstrap_mode": eff_boot_mode,
+            "bootstrap_template": _reported_bootstrap_template(artifact, selected_template),
             "allow_research": eff_research,
             "evk_storage": s1_opts.get("evk_storage"),
             "stage1_s": perf_counter() - t0,
             "cache_hit": bool(getattr(artifact, "cache_hit", False)),
             "evk_count": len(artifact.manifest.get("evks", [])),
+            "numerical_status": artifact.manifest.get("numerical_status"),
         }
     return {"export_dir": str(root), "ring_degree": N, "functions": results}
 
@@ -295,6 +400,7 @@ def _persistent_cuda(bundle_path, ciphertexts, options, warmup, runs):
         raise ValueError("HOST_VIEW exceeds 64 MiB")
 
     samples = []
+    measured_outputs = []
     with rt._session(lib, bundle, opts) as session:
         try:
             rt._check_reservations(rt._inspect(lib, session), roots, ranks, transport)
@@ -305,11 +411,12 @@ def _persistent_cuda(bundle_path, ciphertexts, options, warmup, runs):
                 rt._check_reservations(after, roots, ranks, transport)
                 if i >= warmup:
                     samples.append(_sample(after, before))
+                    measured_outputs.append(result)
         finally:
             rt._check(lib.hefra_session_close(session), "hefra_session_close")
             closed = rt._inspect(lib, session)
             rt._check_reservations(closed, roots, ranks, transport, closed=True)
-    return result, closed, samples
+    return measured_outputs, closed, samples
 
 
 def _check_closed(info):
@@ -324,11 +431,12 @@ def _measure_cuda(path, inputs, options, session_mode, warmup, runs):
     from hefra.stage2._native_runtime import run_cuda_bundle
 
     if session_mode == "persistent":
-        words, info, samples = _persistent_cuda(path, inputs, options, warmup, runs)
+        measured_outputs, info, samples = _persistent_cuda(path, inputs, options, warmup, runs)
         _check_closed(info)
         reserved = info.reserved_vram_bytes
     else:
         samples = []
+        measured_outputs = []
         reserved = 0
         for i in range(warmup + runs):
             words, info = run_cuda_bundle(path, *inputs, **options)
@@ -336,13 +444,56 @@ def _measure_cuda(path, inputs, options, session_mode, warmup, runs):
             reserved = max(reserved, info.reserved_vram_bytes)
             if i >= warmup:
                 samples.append(_sample(info))
+                measured_outputs.append(words)
     execution, total, h2d, d2h = map(list, zip(*samples, strict=True))
-    return words, info, {
+    return measured_outputs, info, {
         "exec_ms_runs": total, "exec_ms_median": median(total),
         "steady_exec_ms_runs": execution, "steady_exec_ms_median": median(execution),
         "steady_end_to_end_ms_runs": total, "steady_end_to_end_ms_median": median(total),
         "reserved_vram_bytes": reserved, "h2d_bytes": h2d[-1], "d2h_bytes": d2h[-1],
         "h2d_bytes_runs": h2d, "d2h_bytes_runs": d2h,
+    }
+
+
+def _check_measured_runs(client, indices, ports, runs_words, references, decoded_runs):
+    """Verify every measured invocation outside the timing window and aggregate worst-case metrics."""
+    if not runs_words:
+        raise ValueError("expected at least one measured output run")
+    run_details = []
+    for run_idx, words in enumerate(runs_words):
+        check = _check_outputs(client, indices, ports, words, references, decoded_runs[run_idx])
+        run_details.append(check)
+    per_output = []
+    for pos in range(len(run_details[0]["per_output"])):
+        rows = [check["per_output"][pos] for check in run_details]
+        per_output.append({
+            "output_index": rows[0]["output_index"],
+            "words": rows[0]["words"],
+            "max_abs_err": max(r["max_abs_err"] for r in rows),
+            "max_imag": max(r["max_imag"] for r in rows),
+            "rel_l2_err": max(r["rel_l2_err"] for r in rows),
+            "original_ckks_tol_pass": all(r["original_ckks_tol_pass"] for r in rows),
+        })
+    all_runs_pass = all(c["original_ckks_tol_pass"] for c in run_details)
+    return {
+        "verification_scope": "all_measured_runs",
+        "runs_verified": len(run_details),
+        "all_runs_original_ckks_tol_pass": all_runs_pass,
+        "per_run_checks": [
+            {
+                "run_index": idx,
+                "max_abs_err": c["max_abs_err"],
+                "max_imag": c["max_imag"],
+                "rel_l2_err": c["rel_l2_err"],
+                "original_ckks_tol_pass": c["original_ckks_tol_pass"],
+            }
+            for idx, c in enumerate(run_details)
+        ],
+        "per_output": per_output,
+        "max_abs_err": max(c["max_abs_err"] for c in run_details),
+        "max_imag": max(c["max_imag"] for c in run_details),
+        "rel_l2_err": max(c["rel_l2_err"] for c in run_details),
+        "original_ckks_tol_pass": all_runs_pass,
     }
 
 
@@ -435,6 +586,8 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     from .sim_hefra import evaluate_exported_module
 
     query = None
+    parameter_budget_bytes = effective_parameter_budget_bytes(
+        backend, parameter_residency, parameter_budget_bytes, target_toml)
     if backend == "cuda":
         from hefra.hw import load_query
         query = load_query(Path(target_toml))
@@ -444,11 +597,19 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     N = manifest["ring_degree"]
     fmt = FORMATS[catalog]
     inputs = _load_inputs(root, manifest["slots"], manifest["total_inputs"], seed + 17)
-    ref_outputs, _ = evaluate_exported_module(root, inputs)
+    if len(manifest["functions"]) == 1 and manifest["functions"][0]["op_count"] >= 8192:
+        from .audit import load_liveness_simulator
+        from .exporter import ExportBundle
+        bundle = ExportBundle(root, root / manifest["module_file"], root / "weights",
+                              root / "layout_manifest.json", manifest)
+        ref_outputs, _ = load_liveness_simulator(bundle).evaluate(inputs)
+    else:
+        ref_outputs, _ = evaluate_exported_module(root, inputs)
 
     results = {}
-    decoded_outputs = {}
-    any_research = bool(allow_research or bootstrap_mode is not None)
+    measured_count = runs if backend == "cuda" else 1
+    decoded_runs = [{} for _ in range(measured_count)]
+    any_research = bool(allow_research)
     for fn_rec in manifest["functions"]:
         name = fn_rec["name"]
         fn_root = out_root / name
@@ -456,7 +617,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         bundle_path = fn_root / "model.hefra"
         store_dir = fn_root / "params"
         depth = max(1, int(fn_rec["max_depth"]) + int(extra_depth))
-        ctx, profile, s1_opts, eff_research = _resolve_stage1_context_and_options(
+        ctx, profile, s1_opts, eff_research, eff_boot_mode, selected_template = _resolve_stage1_context_and_options(
             N=N, fn_rec=fn_rec, catalog=catalog, security_profile=security_profile,
             extra_depth=extra_depth, bootstrap_mode=bootstrap_mode,
             bootstrap_passes=bootstrap_passes, evk_storage=evk_storage,
@@ -521,51 +682,100 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         if backend == "cuda":
             options.update(runtime_lib=runtime_lib, allowlist=CUDA_ASYNC_BUILTINS,
                            ncomp_in=in_ports[0]["ncomp"], ncomp_out=out_ports[0]["ncomp"], poly_degree=N)
-            words, info, timing = _measure_cuda(bundle_path, ct_inputs, options, session_mode, warmup, runs)
+            runs_words, info, timing = _measure_cuda(bundle_path, ct_inputs, options, session_mode, warmup, runs)
         else:
             words, _, info = run_cpu_bundle(bundle_path, *ct_inputs, allowlist=CPU_BUILTINS, **options)
             _check_closed(info)
+            runs_words = [words]
             timing = {"exec_ms": info.end_to_end_ns / 1e6, "execution_ms": info.execution_ns / 1e6}
 
         results[name] = {
             "depth": depth, "stage1_s": stage1_s, "stage2_s": stage2_s, "evk_count": len(evk_ids),
             "lazy_rescale": fn_rec.get("lazy_rescale"), "rns_rescale_components": rescale_components,
             "bootstrap_count": fn_rec.get("bootstrap_count", 0),
+            "bootstrap_mode": eff_boot_mode,
+            "bootstrap_template": _reported_bootstrap_template(artifact, selected_template),
             "allow_research": eff_research,
             "evk_storage": s1_opts.get("evk_storage"),
             "parameter_residency": parameter_residency if backend == "cuda" else "streaming",
+            "effective_parameter_budget_bytes": parameter_budget_bytes,
+            "numerical_status": artifact.manifest.get("numerical_status"),
             "pack_slabs": pack_slabs if backend == "cuda" else None,
             "async_queues": async_queues if backend == "cuda" else None,
             "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
             "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
             **timing,
-            **_check_outputs(client, fn_rec["output_indices"], out_ports, words, ref_outputs, decoded_outputs),
+            **_check_measured_runs(client, fn_rec["output_indices"], out_ports, runs_words, ref_outputs, decoded_runs),
         }
 
-    formal_sec = (
-        "NOT_MET (research bootstrap)"
-        if any_research
-        else ("128-bit-ternary" if security_profile == "128-bit-ternary" else "NOT_MET (test-only)")
+    zero_leaks_pass = all(
+        item["live_allocations"] == 0 and item["current_vram_bytes"] == 0 and item["validation_bytes_read"] == 0
+        for item in results.values()
     )
     summary = {
         "export_dir": str(root), "ring_degree": N, "backend": backend, "residue_format": fmt,
         "catalog": catalog, "security_profile": security_profile, "functions": results,
         "encode_route": encode_route, "extra_depth": extra_depth, "seed": seed,
         "bootstrap_mode": bootstrap_mode, "allow_research": any_research,
+        "verification_scope": "all_measured_runs",
+        "runs_verified": measured_count,
         "all_original_ckks_tol_pass": all(item["original_ckks_tol_pass"] for item in results.values()),
-        "formal_security": formal_sec,
+        "zero_leaks_pass": zero_leaks_pass,
+        "formal_security": _formal_security(security_profile, any_research),
     }
     if backend == "cuda":
         summary.update(
             target_toml=str(target_toml), session_mode=session_mode, warmup=warmup, runs=runs,
             parameter_residency=parameter_residency, pack_slabs=pack_slabs, async_queues=async_queues,
+            effective_parameter_budget_bytes=parameter_budget_bytes,
             total_exec_ms_median=sum(item["exec_ms_median"] for item in results.values()),
             max_reserved_vram_bytes=max(item["reserved_vram_bytes"] for item in results.values()),
         )
     fixture = root / "reference_tensor.npz"
+    tensor_check_pass = None
     if fixture.exists():
-        summary["tensor_check"] = _tensor_check(fixture, [decoded_outputs[i] for i in range(manifest["total_outputs"])])
+        t_checks = [
+            _tensor_check(fixture, [run_map[i] for i in range(manifest["total_outputs"])])
+            for run_map in decoded_runs
+        ]
+        summary["tensor_check"] = {
+            "tensor_max_abs_err_vs_approx": max(c["tensor_max_abs_err_vs_approx"] for c in t_checks),
+            "tensor_rel_l2_vs_exact": max(c["tensor_rel_l2_vs_exact"] for c in t_checks),
+            "tensor_original_ckks_tol_pass_vs_approx": all(
+                c["tensor_original_ckks_tol_pass_vs_approx"] for c in t_checks
+            ),
+            "runs_verified": len(t_checks),
+        }
         summary["tensor_rel_l2_vs_exact"] = summary["tensor_check"]["tensor_rel_l2_vs_exact"]
+        tensor_check_pass = summary["tensor_check"]["tensor_original_ckks_tol_pass_vs_approx"]
+    named = root / "model_references.npz"
+    model_checks_pass = None
+    if named.is_file():
+        m_runs = [
+            _named_tensor_checks(named, [run_map[i] for i in range(manifest["total_outputs"])], ref_outputs)
+            for run_map in decoded_runs
+        ]
+        merged = {}
+        for key in m_runs[0]:
+            entries = [m[key] for m in m_runs]
+            merged[key] = {
+                "shape": entries[0]["shape"],
+                "max_abs_err_vs_approx": max(e["max_abs_err_vs_approx"] for e in entries),
+                "original_ckks_tol_pass": all(e["original_ckks_tol_pass"] for e in entries),
+                "max_abs_err_vs_model": max(e["max_abs_err_vs_model"] for e in entries),
+                "rel_l2_vs_model": max(e["rel_l2_vs_model"] for e in entries),
+                "runs_verified": len(entries),
+            }
+        summary["model_checks"] = merged
+        model_checks_pass = all(v["original_ckks_tol_pass"] for v in merged.values())
+    summary["tensor_check_pass"] = tensor_check_pass
+    summary["model_checks_pass"] = model_checks_pass
+    summary["overall_acceptance_pass"] = bool(
+        summary["all_original_ckks_tol_pass"]
+        and summary["zero_leaks_pass"]
+        and (tensor_check_pass is not False)
+        and (model_checks_pass is not False)
+    )
     return summary
 
 
@@ -649,6 +859,8 @@ def main(argv=None) -> int:
             **extra_common,
         )
     print(json.dumps(summary, indent=2))
+    if args.mode in ("cpu", "cuda") and summary.get("overall_acceptance_pass") is False:
+        return 1
     return 0
 
 

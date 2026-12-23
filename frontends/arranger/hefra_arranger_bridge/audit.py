@@ -2,6 +2,8 @@
 
 import ast
 from collections import Counter, defaultdict
+import json
+from types import ModuleType
 
 import numpy as np
 
@@ -82,6 +84,39 @@ def audit_linear_only(bundle):
     return audit
 
 
+def load_liveness_simulator(bundle):
+    """Limit peak memory on very large circuits, leaving the artifact untouched.
+
+    Only the in-memory simulator releases dead SSA locals. The audited source,
+    original arithmetic and all return operands are preserved.
+    """
+    from .sim_hefra import SimFheModule, _patched_hefra_native
+
+    path = str(bundle.module_path)
+    tree = ast.parse(bundle.module_path.read_text(encoding="utf-8"), filename=path)
+    fn, = (node for node in tree.body if isinstance(node, ast.FunctionDef))
+    last = {}
+    for i, stmt in enumerate(fn.body):
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id.startswith(("v", "k", "x")):
+                last[node.id] = i
+    deaths = defaultdict(list)
+    for name, i in last.items():
+        if not isinstance(fn.body[i], ast.Return):
+            deaths[i].append(ast.Name(id=name, ctx=ast.Del()))
+    body = []
+    for i, stmt in enumerate(fn.body):
+        body.append(stmt)
+        if i in deaths:
+            body.append(ast.copy_location(ast.Delete(targets=deaths[i]), stmt))
+    fn.body = body
+    module = ModuleType("_arranger_slot_replay")
+    module.__file__ = path
+    with _patched_hefra_native():
+        exec(compile(ast.fix_missing_locations(tree), path, "exec"), module.__dict__)
+    return SimFheModule(module, bundle.manifest)
+
+
 def replay_export(bundle):
     """Replay the runner's actual input archive, including unused slots and all outputs."""
     manifest = bundle.manifest
@@ -92,7 +127,10 @@ def replay_export(bundle):
     if not (bundle.root / "inputs.npz").is_file():
         raise ValueError(f"{name} is missing inputs.npz")
     inputs = _load_inputs(bundle.root, slots, manifest["total_inputs"], seed=0)
-    outputs, traces = evaluate_exported_module(bundle.root, inputs)
+    if fn["op_count"] >= 8192:
+        outputs, traces = load_liveness_simulator(bundle).evaluate(inputs)
+    else:
+        outputs, traces = evaluate_exported_module(bundle.root, inputs)
     trace = traces[name]
     ops = audit["ops"]
     if (ops != trace["ops"] or fn["rot_steps"] != trace["rot_steps"]
@@ -101,6 +139,14 @@ def replay_export(bundle):
     for i, y in enumerate(outputs):
         if y.shape != (slots,) or not np.isfinite(y).all():
             raise ValueError(f"{name} output {i} must be a finite vector of length {slots}")
+    if len(outputs) != manifest["total_outputs"]:
+        raise ValueError(f"{name} returned the wrong number of outputs")
+    # Observed slot envelopes describe this fixture, independent of Stage 1's interval proof.
+    manifest["output_max_abs"] = [float(np.max(np.abs(y))) for y in outputs]
+    manifest["input_max_abs"] = [float(np.max(np.abs(x))) for x in inputs]
+    if max(manifest["input_max_abs"]) > manifest["input_bound"]:
+        raise ValueError(f"{name} exceeds declared input_bound")
+    bundle.manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return audit, outputs
 
 

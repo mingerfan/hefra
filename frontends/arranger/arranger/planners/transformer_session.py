@@ -12,6 +12,12 @@ from ..llm import LLMError
 OUTPUT_TOKENS = {'r8-v7': 32768, 'r8-v8': 65536}
 
 
+def _write(path, record):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
 
 def validate_tune_search(ctx):
     search=getattr(ctx,'tune_search','sweep')
@@ -76,7 +82,6 @@ class ModelBudgetClient:
         return self.offset+len(list(self.directory.glob('call-*.request.json')))
 
     def chat(self,messages,*,purpose):
-        from ..run import _write
         with (self.directory/'client.lock').open('a') as lock:
             fcntl.flock(lock.fileno(),fcntl.LOCK_EX)
             if self.calls>=self.limit:raise LLMError('budget_exhausted')
@@ -95,7 +100,6 @@ def run_session(info,calibration,samples,client,directory,*,max_iters=8,tuner=Tr
                 tune_rule=None,placement=None,confirm_rule='c1'):
     from ..planners.agent_tools import build_context
     from .agent import run_agent
-    from ..run import _write
     if not 1<=max_iters<=(10 if prompt_version=='r8-v11' else 8):
         raise ValueError('A1 session iteration limit exceeded')
     directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
@@ -113,7 +117,6 @@ def run_session(info,calibration,samples,client,directory,*,max_iters=8,tuner=Tr
 
 
 def write_session_result(result,directory,*,prompt_version='r8-v8',tune_policy='new_best'):
-    from ..run import _write
     directory=Path(directory)
     selected=result['confirm']['selected']
     record=dict(result,confirm=dict(result['confirm'],selected=asdict(selected) if selected is not None else None))
@@ -213,7 +216,6 @@ def session_step(ctx,directory,*,client=None,reply=None,max_iters=8,tune_rule=No
 
 def recover_session(ctx,original,directory):
     """Reconstruct seven committed rows, reusing their stored feedback and tune."""
-    from ..run import _write
     from .agent import new_agent_state,agent_step
     from .agent_tools import evaluate
     from .tuner import TuneResult
@@ -265,7 +267,6 @@ def recover_second_session(ctx,original,directory,rows):
     from .agent import new_agent_state,agent_step
     from .tuner import TuneResult
     from ..dsl.parser import parse
-    from ..run import _write
     retained=load_state(original/'SESSION.json')
     if retained['calls']!=6 or rows[-1]['iteration']!=6:
         raise ValueError('A1 §6.9 requires the retained second-session six calls')
@@ -342,7 +343,6 @@ def recover_budget_session(ctx,original,directory,rows):
     from .agent import new_agent_state,agent_step
     from .tuner import TuneResult
     from ..dsl.parser import parse
-    from ..run import _write
     retained=load_state(original/'SESSION.json')
     if (retained['calls']!=5 or retained['failed']!='analytic_domain_violation'
             or retained['tune_rule']!='v8-6.11' or rows[-1]['iteration']!=5):

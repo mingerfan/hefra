@@ -1,3 +1,0 @@
-# expect: E_NO_ENTRY
-def mlp(x):
-    return x

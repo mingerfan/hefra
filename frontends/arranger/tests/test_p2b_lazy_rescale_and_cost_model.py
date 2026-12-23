@@ -14,16 +14,23 @@ from hefra_arranger_bridge.cost_model import HefraA800Profile, estimate_bundle_c
 from scripts import export_p2b_real_bert_l0 as p2b
 
 RESULTS = Path(__file__).resolve().parents[1] / "results"
+HAS_REAL_BERT_CACHE = (p2b.CACHE / "split_manifest.json").is_file()
 
 
-class P2BTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        tmp = TemporaryDirectory()
-        cls.addClassCleanup(tmp.cleanup)
-        cls.root = Path(tmp.name)
-        cls.report = p2b.export_fixtures(cls.root)
-        cls.cases = cls.report["fixtures"]
+def _expected_lazy_stats(enabled: bool, roots: int, leaves: int, *, mode: str = "all", skipped_poly_trees: int = 0):
+    if not enabled:
+        return dict(enabled=False, rescale_roots=0, deferred_mul_plain_count=0)
+    return dict(
+        enabled=True,
+        mode=mode,
+        rescale_roots=roots,
+        deferred_mul_plain_count=leaves,
+        skipped_poly_trees=skipped_poly_trees,
+    )
+
+
+class P2BUnitTests(unittest.TestCase):
+    """Weight-free unit tests that run without external BERT-base SST-2 caches."""
 
     def test_t1_closed_reductions(self):
         def reductions(b, x):
@@ -42,18 +49,64 @@ class P2BTests(unittest.TestCase):
         def mixed_depth(b, x):
             return x * 2.0 + (x * x) * 3.0
 
-        for trace, roots, leaves in ((reductions, 2, 5), (fork, 0, 0), (split_root, 1, 2), (mixed_depth, 0, 0)):
-            with self.subTest(trace=trace.__name__):
-                values = []
-                for lazy in (False, True):
-                    bundle = export_callable(trace, slots=8, n_inputs=1, output_dir=self.root / trace.__name__,
-                                             name=trace.__name__, lazy_rescale=lazy)
-                    fn, = bundle.manifest["functions"]
-                    self.assertEqual(fn["lazy_rescale"], dict(enabled=lazy, rescale_roots=roots if lazy else 0,
-                                                             deferred_mul_plain_count=leaves if lazy else 0))
-                    self.assertEqual(bundle.module_path.read_text().count("fhe.rescale_next("), roots if lazy else 0)
-                    values.append(evaluate_exported_module(bundle.root, [np.arange(8) / 8])[0])
-                np.testing.assert_allclose(*values, rtol=0, atol=1e-12)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for trace, roots, leaves in ((reductions, 2, 5), (fork, 0, 0), (split_root, 1, 2), (mixed_depth, 0, 0)):
+                with self.subTest(trace=trace.__name__):
+                    values = []
+                    for lazy in (False, True):
+                        bundle = export_callable(trace, slots=8, n_inputs=1, output_dir=root / f"{trace.__name__}_{lazy}",
+                                                 name=trace.__name__, lazy_rescale=lazy)
+                        fn, = bundle.manifest["functions"]
+                        self.assertEqual(fn["lazy_rescale"], _expected_lazy_stats(lazy, roots, leaves))
+                        self.assertEqual(bundle.module_path.read_text().count("fhe.rescale_next("), roots if lazy else 0)
+                        values.append(evaluate_exported_module(bundle.root, [np.arange(8) / 8])[0])
+                    np.testing.assert_allclose(*values, rtol=0, atol=1e-12)
+
+    def test_t5_cost_profile_fit_from_repo_results(self):
+        manifests = json.loads((RESULTS / "p2b_a800/model_manifests.json").read_text())
+        reports = [json.loads(p.read_text()) for p in sorted((RESULTS / "p2a_a800").glob("arm*persistent.json"))]
+        self.assertEqual(len(reports), 10)
+        profile = HefraA800Profile.fit(manifests, reports)
+        for report in reports:
+            (name, row), = report["functions"].items()
+            manifest = manifests[name]
+            catalog = report["catalog"]
+            for estimate in (profile.estimate(manifest, catalog), estimate_bundle_cost(manifest, catalog=catalog)):
+                self.assertTrue(all(np.isfinite(v) and v >= 0 for v in estimate.values()))
+                for key, actual, tolerance in (("exec_ms", row["steady_exec_ms_median"], .2),
+                                               ("h2d_mib", row["h2d_bytes"] / 2**20, .02),
+                                               ("reserved_vram_gib", row["reserved_vram_bytes"] / 2**30, .25),
+                                               ("expected_max_abs_err", row["max_abs_err"], .5)):
+                    self.assertLess(abs(estimate[key] / actual - 1), tolerance)
+
+    def test_t6_rejects_unauthorized_split_manifest_without_loading_weights(self):
+        valid_audit = {
+            "model_id": "textattack/bert-base-uncased-SST-2",
+            "dataset": "nyu-mll/glue:sst2",
+            "calibration_split": "train[0:256]",
+            "heldout_split": "train[256:512]",
+            "confirm_sample_reads": 0,
+            "report_sample_reads": 0,
+        }
+        for key, bad in (("confirm_sample_reads", 1), ("report_sample_reads", 1),
+                         ("calibration_split", "other"), ("heldout_split", "other")):
+            with (patch.object(Path, "read_text", return_value=json.dumps({**valid_audit, key: bad})),
+                  patch.object(np, "load") as load):
+                with self.assertRaises(ValueError):
+                    p2b._read_cache()
+                load.assert_not_called()
+
+
+@unittest.skipUnless(HAS_REAL_BERT_CACHE, "Real BERT-base SST-2 local cache (split_manifest.json) not present")
+class P2BRealBertIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.report = p2b.export_fixtures(cls.root)
+        cls.cases = cls.report["fixtures"]
 
     def test_t2_relayout(self):
         stats = self.cases[p2b.TOKEN]
@@ -68,9 +121,8 @@ class P2BTests(unittest.TestCase):
             self.assertLessEqual(stats[f"slot_max_abs_diff_vs_{ref}"], 1e-12)
 
     def _check_pair(self, eager, lazy, roots, leaves):
-        self.assertFalse(self.cases[eager]["lazy_rescale"]["enabled"])
-        self.assertEqual(self.cases[lazy]["lazy_rescale"],
-                         dict(enabled=True, rescale_roots=roots, deferred_mul_plain_count=leaves))
+        self.assertEqual(self.cases[eager]["lazy_rescale"], _expected_lazy_stats(False, 0, 0))
+        self.assertEqual(self.cases[lazy]["lazy_rescale"], _expected_lazy_stats(True, roots, leaves))
         self.assertLessEqual(self.cases[lazy]["slot_max_abs_diff_vs_eager"], 1e-12)
         for name in (eager, lazy):
             self.assertLessEqual(self.cases[name]["slot_max_abs_diff_vs_mock"], 1e-12)
@@ -91,22 +143,7 @@ class P2BTests(unittest.TestCase):
         for name in (p2b.RES_LN, p2b.FFN_EAGER, p2b.FFN_LAZY):
             self.assertLessEqual(self.cases[name]["approx_rel_l2_vs_exact"], 1e-3)
 
-    def test_t5_cost_and_selection(self):
-        manifests = json.loads((RESULTS / "p2b_a800/model_manifests.json").read_text())
-        reports = [json.loads(p.read_text()) for p in sorted((RESULTS / "p2a_a800").glob("arm*persistent.json"))]
-        self.assertEqual(len(reports), 10)
-        profile = HefraA800Profile.fit(manifests, reports)
-        for report in reports:
-            (name, row), = report["functions"].items()
-            manifest = manifests[name]
-            catalog = report["catalog"]
-            for estimate in (profile.estimate(manifest, catalog), estimate_bundle_cost(manifest, catalog=catalog)):
-                self.assertTrue(all(np.isfinite(v) and v >= 0 for v in estimate.values()))
-                for key, actual, tolerance in (("exec_ms", row["steady_exec_ms_median"], .2),
-                                               ("h2d_mib", row["h2d_bytes"] / 2**20, .02),
-                                               ("reserved_vram_gib", row["reserved_vram_bytes"] / 2**30, .25),
-                                               ("expected_max_abs_err", row["max_abs_err"], .5)):
-                    self.assertLess(abs(estimate[key] / actual - 1), tolerance)
+    def test_t5_real_bert_cost_recommendation(self):
         for eager, lazy, saved in ((p2b.Q_EAGER, p2b.Q_LAZY, 2301), (p2b.FFN_EAGER, p2b.FFN_LAZY, 6137)):
             manifest = json.loads((self.root / eager / "layout_manifest.json").read_text())
             for budget, expected in ((1e-7, "single"), (1e-9, "dual")):
@@ -119,7 +156,7 @@ class P2BTests(unittest.TestCase):
             if eager == p2b.Q_EAGER:
                 self.assertLess(new["expected_max_abs_err"], old["expected_max_abs_err"])
 
-    def test_t6_authorized_splits(self):
+    def test_t6_authorized_splits_real_cache(self):
         with patch.object(np, "load", wraps=np.load) as opened:
             audit, _, _ = p2b._read_cache()
         self.assertEqual([c.args[0].relative_to(p2b.CACHE).as_posix() for c in opened.call_args_list],
@@ -127,13 +164,6 @@ class P2BTests(unittest.TestCase):
         self.assertEqual((audit["calibration_split"], audit["heldout_split"]), ("train[0:256]", "train[256:512]"))
         for key in ("confirm_sample_reads", "report_sample_reads"):
             self.assertEqual(audit[key], 0)
-        for key, bad in (("confirm_sample_reads", 1), ("report_sample_reads", 1),
-                         ("calibration_split", "other"), ("heldout_split", "other")):
-            with (patch.object(Path, "read_text", return_value=json.dumps({**audit, key: bad})),
-                  patch.object(np, "load") as load):
-                with self.assertRaises(ValueError):
-                    p2b._read_cache()
-                load.assert_not_called()
 
 
 if __name__ == "__main__":

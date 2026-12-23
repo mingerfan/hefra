@@ -354,6 +354,8 @@ def _export_recorded(
 ) -> ExportBundle:
     if backend._outputs is None:
         raise BackendError("Backend outputs must be declared before exporting")
+    if not math.isfinite(input_bound) or input_bound <= 0:
+        raise ValueError("input_bound must be positive and finite")
     _validate_ident(name)
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -453,6 +455,7 @@ def _export_recorded(
         "slots": backend.slots,
         "logN": backend.logN,
         "ring_degree": 1 << backend.logN,
+        "input_bound": float(input_bound),
         "single_output_split": bool(single_output_split and n_out > 1),
         "total_inputs": len(backend._inputs),
         "total_outputs": n_out,

@@ -204,7 +204,49 @@ def _router(slots, *, num_experts, k, mode="rank_sum", batch_size=None, layout="
     return required, mode, cost
 
 
-_PLANNERS = {"tree": _tree, "ssm": _ssm, "kda": _kda, "gnn": _gnn, "moe_router": _router}
+def _moe_parallel(slots, *, n_experts=128, hidden_dim=1536, ffn_dim=512, split_down=True):
+    from .kernels.moe_parallel import MoEShape, moe_cost
+
+    if type(split_down) is not bool:
+        raise ValueError("split_down must be boolean")
+    shape = MoEShape(n_experts, hidden_dim, ffn_dim)
+    return SLOTS, "split" if split_down else "joint", dict(
+        kernel="moe_parallel_split_layer", **moe_cost(shape, split_down))
+
+
+@lru_cache(maxsize=32)
+def _mla_cost(shape, compact, balanced, rounds):
+    from .kernels.mla_hybrid import rotation_report
+
+    report = rotation_report(shape, compact_rotations=compact, balanced=balanced, rounds=rounds)
+    return {k: v for k, v in report.items() if k not in ("sources", "substitutions", "baby")}
+
+
+def _mla_hybrid(slots, *, t=32, d_model=1536, n_heads=16, d_latent=512, d_rope=64,
+                compact_rotations=True, balanced=True, rounds=10):
+    from .kernels.mla_hybrid import MLAShape
+
+    if type(compact_rotations) is not bool or type(balanced) is not bool:
+        raise ValueError("expected boolean compact_rotations and balanced")
+    _integer(rounds, "rounds", 1, 10)
+    shape = MLAShape(t, d_model, n_heads, d_latent, d_rope)
+    return SLOTS, "compact" if compact_rotations else "direct", dict(
+        kernel="mla_hybrid", **_mla_cost(shape, compact_rotations, balanced, rounds))
+
+
+def _memory_plan(cost, depth):
+    # A800 Round 3 observed ~0.46 GiB per full-depth key at d=35. Include
+    # the relinearization key. This estimate is not a runtime allocation.
+    keys = cost["unique_rot_keys"] + 1
+    per_key = 0.46 * (depth + 3) * ((depth + 2) // 2) / (38 * 18)
+    evk = round(keys * per_key, 5)
+    total = round(evk + cost["estimated_slab_gib"], 5)
+    return dict(evk_count=keys, estimated_evk_gib=evk, estimated_parameter_gib=total,
+                parameter_residency="resident" if total < 68 else "auto")
+
+
+_PLANNERS = {"tree": _tree, "ssm": _ssm, "kda": _kda, "gnn": _gnn, "moe_router": _router,
+             "mla_hybrid": _mla_hybrid, "moe_parallel": _moe_parallel}
 
 
 def plan_hetero(kind, *, catalog=None, crypto_profile=None, extra_depth=HEFRA_EXTRA_DEPTH, **config):
@@ -219,6 +261,8 @@ def plan_hetero(kind, *, catalog=None, crypto_profile=None, extra_depth=HEFRA_EX
                 or (crypto_profile is not None and spec.name != crypto_profile)
                 or (catalog is not None and spec.hefra_catalog != catalog)):
             continue
+        if kind in ("mla_hybrid", "moe_parallel") and (spec.slots != SLOTS or spec.hefra_catalog != "single"):
+            continue
         required, mode, cost = _PLANNERS[kind](spec.slots, **config)
         total = cost["max_depth"] + extra_depth
         if required > spec.slots or total > spec.max_total_depth or cost["inputs"] > 64:
@@ -226,6 +270,8 @@ def plan_hetero(kind, *, catalog=None, crypto_profile=None, extra_depth=HEFRA_EX
         audit = audit_crypto_profile(spec)
         if not audit["budget_ok"] or audit["max_log2_pq"] >= audit["budget_bits"]:
             continue
+        if "unique_rot_keys" in cost:
+            cost.update(recommended_profile=spec.name, **_memory_plan(cost, total))
         return dict(kind=kind, mode=mode, **cost, crypto_profile=spec.name, catalog=spec.hefra_catalog,
                     security_profile="128-bit-ternary", encode_route="auto", ring_degree=spec.poly_degree,
                     slots=spec.slots, required_slots=required, extra_depth=extra_depth, depth_with_extra=total,

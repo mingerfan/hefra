@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
+import gc
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,6 +54,7 @@ class _Case:
     reference: list
     layout: dict
     source: str = "provided"
+    decode: Callable | None = None
 
 
 def _array(value, shape, label):
@@ -354,6 +356,55 @@ def _kda(plan, *, length, state_dim=128, heads=2, q=None, k=None, alpha=None, v=
                  "synthetic" if sample else "provided")
 
 
+def _moe_parallel(plan, *, n_experts=128, hidden_dim=1536, ffn_dim=512,
+                  split_down=True, weights=None, x=None):
+    from .kernels.moe_parallel import (
+        MoEShape, moe_parallel_reference, moe_parallel_split_layer, pack_moe_hidden, synthetic_moe,
+    )
+
+    shape = MoEShape(n_experts, hidden_dim, ffn_dim)
+    cfg = dict(**vars(shape), split_down=split_down)
+    info = plan(**cfg)
+    source = "provided"
+    if weights is None and x is None:
+        weights, x = synthetic_moe(shape)
+        source = "synthetic"
+    if not isinstance(weights, Mapping) or x is None:
+        raise ValueError("supply both MoE weights and hidden inputs")
+    circuit = partial(moe_parallel_split_layer, weights=weights, **cfg)
+    packed = pack_moe_hidden(x, shape=shape)
+    ref = moe_parallel_reference(x, weights, shape=shape, packed=True)
+    return _Case(info, circuit, [packed], ref, dict(**cfg, tokens=2, width=shape.width,
+                 output_column=0, groups=8 if n_experts == 128 else 1), source)
+
+
+def _mla_hybrid(plan, *, t=32, d_model=1536, n_heads=16, d_latent=512, d_rope=64,
+                compact_rotations=True, scale=None, den_bounds=None, shift=0.5, rounds=10,
+                balanced=True, weights=None, x=None):
+    from .kernels.mla_hybrid import (
+        MODEL_SCALE, TIGHT_DEN, Hybrid, MLAShape, mla_hybrid_reference, pack_mla_inputs,
+        synthetic_mla, unpack_mla_outputs,
+    )
+
+    shape = MLAShape(t, d_model, n_heads, d_latent, d_rope)
+    opts = dict(scale=MODEL_SCALE if scale is None else scale, den_bounds=TIGHT_DEN if den_bounds is None
+                else tuple(den_bounds), shift=shift, rounds=rounds, balanced=balanced)
+    info = plan(**vars(shape), compact_rotations=compact_rotations, balanced=balanced, rounds=rounds)
+    source = "provided"
+    if weights is None and x is None:
+        weights, x = synthetic_mla(shape)
+        source = "synthetic"
+    if not isinstance(weights, Mapping) or x is None:
+        raise ValueError("supply both MLA weights and input sequence")
+    circuit = Hybrid(weights, **vars(shape), compact_rotations=compact_rotations, **opts)
+    packed = pack_mla_inputs(x, shape=shape)
+    ref = mla_hybrid_reference(x, weights, shape=shape, **opts)
+    layout = dict(**vars(shape), **opts, compact_rotations=compact_rotations,
+                  tensors=["prefill", "decode", "latent_cache"])
+    return _Case(info, circuit, packed, [ref["y"][:-1], ref["y"][-1:], ref["cache"]], layout,
+                 source, partial(unpack_mla_outputs, shape=shape))
+
+
 def _prepare(kind, plan, model, inputs, config):
     def merge(values):
         if config.keys() & values.keys():
@@ -365,13 +416,16 @@ def _prepare(kind, plan, model, inputs, config):
             model = dict(zip(("num_experts", "k", "mode"), model, strict=True))
         if not isinstance(model, Mapping):
             raise ValueError("expected a configuration mapping or (num_experts, k, mode)")
-        merge(model)
+        if (kind == "mla_hybrid" and "q_a_proj" in model) or (kind == "moe_parallel" and "gate_proj" in model):
+            merge({"weights": model})
+        else:
+            merge(model)
     if inputs is not None:
         if isinstance(inputs, Mapping):
             merge(inputs)
         elif kind == "tree":
             merge({"X_int": inputs})
-        elif kind == "gnn":
+        elif kind in ("gnn", "moe_parallel", "mla_hybrid"):
             merge({"x": inputs})
         elif kind == "moe_router":
             mode = config.get("mode", "rank_sum")
@@ -383,7 +437,8 @@ def _prepare(kind, plan, model, inputs, config):
         if model is None or "X_int" not in config:
             raise ValueError("supply a numeric tree ensemble and X_int")
         return _tree(plan, model, **config)
-    builders = {"ssm": _ssm, "kda": _kda, "gnn": _gnn, "moe_router": _router}
+    builders = {"ssm": _ssm, "kda": _kda, "gnn": _gnn, "moe_router": _router,
+                "moe_parallel": _moe_parallel, "mla_hybrid": _mla_hybrid}
     if kind not in builders:
         raise ValueError("unknown hetero kind")
     return builders[kind](plan, **config)
@@ -406,6 +461,11 @@ def _verify(case, bundle, xs):
             or fn["max_depth"] != info["max_depth"]
             or fn["max_depth"] + info["extra_depth"] > info["max_total_depth"]):
         raise ValueError("export disagrees with the non-bootstrap plan")
+    if "unique_rot_keys" in info:
+        if fn["rot_key_count"] != info["unique_rot_keys"]:
+            raise ValueError("exported rotation key set disagrees with plan")
+        # Release the exporter constant pool before replaying a large graph.
+        gc.collect()
     audit, outputs = replay_export(bundle)
     ops = Counter(audit["ops"])
     counts = (ops["mul"] + ops["square"], ops["mul_plain"], ops["rotate"])
@@ -422,12 +482,25 @@ def _verify(case, bundle, xs):
     # Keep the export error separate from the kernel's approximation to hard routing.
     mode = info["mode"]
     sim_errors, ref_errors = [], []
-    for i, (y, expected, ref) in enumerate(zip(outputs, mock, case.reference, strict=True)):
+    for i, (y, expected) in enumerate(zip(outputs, mock, strict=True)):
         diff = float(np.max(np.abs(y - expected)))
         if not np.isfinite(diff) or diff > 1e-11:
             raise ValueError(f"output {i} sim_hefra vs MockBackend error {diff}")
         sim_errors.append(diff)
-        ref = ref.reshape(slots)
+    tensors = case.decode(outputs) if case.decode else outputs
+    if case.decode:
+        manifest["tensor_output_max_abs"] = {
+            name: float(np.max(np.abs(value)))
+            for name, value in zip(case.layout["tensors"], tensors, strict=True)
+        }
+    elif info["kind"] == "moe_parallel":
+        from .kernels.moe_parallel import MoEShape, unpack_moe_outputs
+        shape = MoEShape(*(case.layout[k] for k in ("n_experts", "hidden_dim", "ffn_dim")))
+        manifest["tensor_output_max_abs"] = {
+            "moe": float(np.max(np.abs(unpack_moe_outputs(outputs, shape=shape))))
+        }
+    for i, (y, ref) in enumerate(zip(tensors, case.reference, strict=True)):
+        ref = ref.reshape(y.shape)
         error = np.abs(y - ref)
         if mode == "ling_diag" and i == 0:
             matches = np.array_equal(y > 0.5, ref > 0)
@@ -436,6 +509,8 @@ def _verify(case, bundle, xs):
             matches = np.all(error <= tol[mode])
         else:
             matches = np.all(error <= 1e-12 + 1e-12 * np.abs(ref))
+        if "unique_rot_keys" in info:
+            matches = matches and error.max() < 1e-10
         if not np.isfinite(error).all() or not matches:
             raise ValueError(f"output {i} failed {mode} reference check, max error {error.max()}")
         ref_errors.append(float(error.max()))
@@ -445,13 +520,15 @@ def _verify(case, bundle, xs):
 
 
 def compile_hetero_to_hefra(kind, model=None, inputs=None, *, output_dir, name=None,
-                            crypto_profile=None, catalog=None, extra_depth=HEFRA_EXTRA_DEPTH,
+                            crypto_profile=None, catalog=None, extra_depth=HEFRA_EXTRA_DEPTH, input_bound=None,
                             **config) -> ExportBundle:
     """Select a native non-bootstrap profile, export, and replay all packed outputs.
 
     For tree pass a fitted model, CompiledForest or ObliviousTreeSpec and X_int.
-    For other families pass dimensions in a mapping or as keywords. MoE also
-    accepts a (num_experts, k, mode) tuple. Use a mapping for named input arrays.
+    For other families pass dimensions in a mapping or as keywords. The MoE
+    router also accepts a (num_experts, k, mode) tuple. For moe_parallel and
+    mla_hybrid, pass the weight dictionary as model and a matrix as inputs.
+    input_bound may be fixed from a separate calibration partition.
     With dimensions alone the non-tree examples use reproducible fixtures.
     The returned bundle's manifest["metadata"] includes the plan and both checks.
     """
@@ -459,7 +536,10 @@ def compile_hetero_to_hefra(kind, model=None, inputs=None, *, output_dir, name=N
     case = _prepare(kind, plan, model, inputs, config)
     info = case.plan
     xs = [np.asarray(x, dtype=np.float64).reshape(info["slots"]) for x in case.inputs]
-    bound = max(2.0, *(float(np.max(np.abs(x))) for x in xs))
+    observed = max(float(np.max(np.abs(x))) for x in xs)
+    bound = max(2.0, observed) if input_bound is None else float(input_bound)
+    if not np.isfinite(bound) or bound <= 0 or bound < observed:
+        raise ValueError("input_bound must cover every packed input")
     name = name or f"hetero_{kind}_{info['mode']}"
     target = Path(output_dir)
     target.parent.mkdir(parents=True, exist_ok=True)

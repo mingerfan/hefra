@@ -10,6 +10,7 @@ import unittest
 
 import numpy as np
 
+from arranger.dsl.ir import WeightRef
 from arranger.dsl.parser import parse
 from arranger.dsl.typecheck import check
 from arranger.mcp_server import ArrangerMCPServer
@@ -18,6 +19,7 @@ from arranger.template_cluster import (
     block_structural_signature,
     cluster_isomorphic_blocks,
     plan_with_template_clusters,
+    rebind_program_weights,
 )
 
 
@@ -120,14 +122,44 @@ class R31McpClusterHoistTests(unittest.TestCase):
                             "weights_npz": str(weights_path),
                             "output_dir": str(root / "exported"),
                             "name": "mcp_demo",
-                            "export_hefra": False,
+                            "export_hefra": True,
                         },
                     },
                 }
             )
-            self.assertTrue(exp_resp["result"]["structuredContent"]["ok"])
+            self.assertFalse(exp_resp["result"]["isError"])
+            exp_data = exp_resp["result"]["structuredContent"]
+            self.assertTrue(exp_data["ok"])
             self.assertTrue((root / "exported" / "frozen_program.ptdsl").is_file())
             self.assertTrue((root / "exported" / "crypto_audit.json").is_file())
+            self.assertIsNotNone(exp_data["hefra_export"])
+            self.assertTrue(exp_data["hefra_export"]["exported"])
+            manifest_path = Path(exp_data["hefra_export"]["bundle_dir"]) / "layout_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["format"], "hefra-arranger-bridge-v1")
+
+            # 3b. Requested export_hefra=True must error if the bridge import fails (never silent None).
+            from unittest.mock import patch
+            with patch.dict(sys.modules, {"hefra_arranger_bridge.exporter": None}):
+                fail_resp = server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 61,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "arranger_freeze_and_export",
+                            "arguments": {
+                                "program": ps_data["selected_source"],
+                                "weights_npz": str(weights_path),
+                                "output_dir": str(root / "exported_fail"),
+                                "name": "mcp_demo_fail",
+                                "export_hefra": True,
+                            },
+                        },
+                    }
+                )
+            self.assertTrue(fail_resp["result"]["isError"])
 
             # 4. Path outside allowed_roots is rejected
             esc_resp = server.handle_request(
@@ -231,10 +263,57 @@ class R31McpClusterHoistTests(unittest.TestCase):
         self.assertEqual(act11.attrs["domain"], (-3.0, 3.0))
         self.assertIn('W["layer11.w1"]', report["programs"]["bert_l11_ffn"])
 
+    def test_t2b_shared_representative_weight_splitting_refuses_silent_overwrite(self):
+        """When representative shares w1=w2=shared but member uses w1=A, w2=B, never overwrite A with B."""
+        ops = [("linear", {"w": "w1"}), ("linear", {"w": "w2"})]
+        sig = block_structural_signature(ops, {"w1": (8, 8), "w2": (8, 8)}, input_shapes=[(1, 8)])
+        rep = BlockSpec(
+            block_id="blk_rep",
+            signature=sig,
+            weight_map={"w1": "shared", "w2": "shared"},
+            weight_shapes={"shared": (8, 8)},
+        )
+        mem = BlockSpec(
+            block_id="blk_mem",
+            signature=sig,
+            weight_map={"w1": "A", "w2": "B"},
+            weight_shapes={"A": (8, 8), "B": (8, 8)},
+        )
+
+        synth_calls = []
+
+        def synth(spec: BlockSpec) -> str:
+            synth_calls.append(spec.block_id)
+            return (
+                '@fhe.program(slots=8192, refresh="compiler", placement="depth-dp", crypto_profile="hefra_n14_single_128bit")\n'
+                f'def {spec.block_id}(x: Cipher[1, 8]):\n'
+                '    h = pack(x, layout="flat")\n'
+                f'    h = linear(h, w=W["{spec.weight_map["w1"]}"], algo="diag")\n'
+                f'    y = linear(h, w=W["{spec.weight_map["w2"]}"], algo="diag")\n'
+                '    return y\n'
+            )
+
+        with self.assertRaises(ValueError):
+            rebind_program_weights(synth(rep), rep.weight_map, mem.weight_map)
+
+        synth_calls.clear()
+        report = plan_with_template_clusters([rep, mem], synth)
+        self.assertEqual(report["representative_syntheses"], 2)
+        self.assertEqual(report["zero_llm_rebinds"], 0)
+        self.assertEqual(synth_calls, ["blk_rep", "blk_mem"])
+        self.assertEqual(report["clusters"][0]["members"][1]["mode"], "synthesized_sharing_mismatch")
+
+        mem_prog = parse(report["programs"]["blk_mem"])
+        used_weights = [
+            op.attrs["w"].name
+            for op in mem_prog.ops
+            if op.kind == "linear" and isinstance(op.attrs.get("w"), WeightRef)
+        ]
+        self.assertEqual(used_weights, ["A", "B"])
+
     def test_t3_hefra_qkv_hoisted_rotation_fusion_exact_parity_and_reduction(self):
-        hefra_root = Path("/Users/lhohy/Projects/hefra/frontends/arranger")
-        if not hefra_root.is_dir():
-            self.skipTest("hefra bridge not present")
+        hefra_root = Path(__file__).resolve().parents[2]
+        self.assertTrue((hefra_root / "hefra_arranger_bridge").is_dir())
         if str(hefra_root) not in sys.path:
             sys.path.insert(0, str(hefra_root))
         from hefra_arranger_bridge.exporter import export_ptdsl_program

@@ -1,5 +1,5 @@
-"""Export parsed PT-DSL as a self-contained structured Hecate package."""
+"""Calibration point extraction helpers for transformer PT-DSL export."""
 
-from .package import export_package
+from .transformer_package import points
 
-__all__ = ["export_package"]
+__all__ = ["points"]

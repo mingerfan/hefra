@@ -86,6 +86,46 @@ def cluster_isomorphic_blocks(blocks: Sequence[BlockSpec]) -> list[dict]:
     return clusters
 
 
+def _build_concrete_weight_map(
+    rep_weight_map: Mapping[str, str],
+    member_weight_map: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build concrete rep -> member weight and BN prefix maps, rejecting one-to-many splits."""
+    if set(rep_weight_map.keys()) != set(member_weight_map.keys()):
+        raise ValueError("Representative and member weight role maps must share identical keys")
+
+    concrete_map: dict[str, str] = {}
+    conflicts: dict[str, set[str]] = defaultdict(set)
+    for role in sorted(rep_weight_map):
+        rep_w = rep_weight_map[role]
+        mem_w = member_weight_map[role]
+        if rep_w in concrete_map and concrete_map[rep_w] != mem_w:
+            conflicts[rep_w].update((concrete_map[rep_w], mem_w))
+        else:
+            concrete_map[rep_w] = mem_w
+    if conflicts:
+        detail = ", ".join(f"{src!r} -> {sorted(dsts)!r}" for src, dsts in sorted(conflicts.items()))
+        raise ValueError(
+            f"Ambiguous weight rebinding (shared representative weight splits across member roles): {detail}"
+        )
+
+    bn_prefix_map: dict[str, str] = {}
+    bn_conflicts: dict[str, set[str]] = defaultdict(set)
+    for rep_w, mem_w in concrete_map.items():
+        if rep_w.endswith(".weight") and mem_w.endswith(".weight"):
+            rep_prefix = rep_w.removesuffix(".weight")
+            mem_prefix = mem_w.removesuffix(".weight")
+            if rep_prefix in bn_prefix_map and bn_prefix_map[rep_prefix] != mem_prefix:
+                bn_conflicts[rep_prefix].update((bn_prefix_map[rep_prefix], mem_prefix))
+            else:
+                bn_prefix_map[rep_prefix] = mem_prefix
+    if bn_conflicts:
+        detail = ", ".join(f"{src!r} -> {sorted(dsts)!r}" for src, dsts in sorted(bn_conflicts.items()))
+        raise ValueError(f"Ambiguous fused BN prefix rebinding: {detail}")
+
+    return concrete_map, bn_prefix_map
+
+
 def rebind_program_weights(
     template_program: Program | str,
     rep_weight_map: Mapping[str, str],
@@ -96,15 +136,7 @@ def rebind_program_weights(
 ) -> Program:
     """Deterministically rebind all WeightRef and fused BN prefixes from representative to member."""
     prog = parse(template_program) if isinstance(template_program, str) else template_program
-    if set(rep_weight_map.keys()) != set(member_weight_map.keys()):
-        raise ValueError("Representative and member weight role maps must share identical keys")
-
-    # Build concrete-name -> concrete-name mapping and BN prefix mapping.
-    concrete_map = {rep_weight_map[role]: member_weight_map[role] for role in rep_weight_map}
-    bn_prefix_map: dict[str, str] = {}
-    for rep_w, mem_w in concrete_map.items():
-        if rep_w.endswith(".weight") and mem_w.endswith(".weight"):
-            bn_prefix_map[rep_w.removesuffix(".weight")] = mem_w.removesuffix(".weight")
+    concrete_map, bn_prefix_map = _build_concrete_weight_map(rep_weight_map, member_weight_map)
 
     def remap_value(val):
         if isinstance(val, WeightRef):
@@ -233,6 +265,29 @@ def plan_with_template_clusters(
 
         for member in specs[1:]:
             t_mem = time.monotonic()
+            try:
+                _build_concrete_weight_map(rep.weight_map, member.weight_map)
+            except ValueError:
+                # Representative weight sharing splits across distinct roles in this member;
+                # refuse template reuse and synthesize this member independently.
+                mem_source = synthesize_representative(member)
+                synth_calls += 1
+                mem_prog = parse(mem_source)
+                chk = check(mem_prog, member.weight_shapes, allow_research_crypto=allow_research_crypto)
+                if not chk.ok:
+                    raise ValueError(f"Synthesized member {member.block_id} failed TypeCheck: {chk.diags}")
+                programs[member.block_id] = print_program(mem_prog)
+                member_rows.append(
+                    dict(
+                        block_id=member.block_id,
+                        mode="synthesized_sharing_mismatch",
+                        seconds=round(time.monotonic() - t_mem, 6),
+                        domain_widened=False,
+                        typecheck_ok=True,
+                    )
+                )
+                continue
+
             cov = check_member_domain_coverage(rep_prog, member.calibration)
             rebound = rebind_program_weights(
                 rep_prog,

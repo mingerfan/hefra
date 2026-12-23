@@ -33,7 +33,7 @@ def _parse_hefra_dsl_api(path: Path) -> tuple[dict[str, ast.FunctionDef], ast.Fu
     return fhe_methods, fhe_func_def
 
 
-@unittest.skipUnless(HEFRA_DSL_PATH.exists(), "Local /Users/lhohy/Projects/hefra clone required")
+@unittest.skipUnless(HEFRA_DSL_PATH.exists(), "Hefra repository checkout required")
 class TestPhase1HefraApiContract(unittest.TestCase):
     def test_emitted_ast_matches_real_hefra_dsl_native(self):
         fhe_methods, fhe_func_def = _parse_hefra_dsl_api(HEFRA_DSL_PATH)

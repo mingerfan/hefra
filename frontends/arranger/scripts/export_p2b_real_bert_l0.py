@@ -222,7 +222,14 @@ def export_fixtures(root):
     for lazy, eager, roots, leaves in ((Q_LAZY, Q_EAGER, 3, 2304), (FFN_LAZY, FFN_EAGER, 7, 6144)):
         stats = fixtures[lazy]
         stats["slot_max_abs_diff_vs_eager"] = _error(outputs[lazy], outputs[eager])
-        if stats["lazy_rescale"] != dict(enabled=True, rescale_roots=roots, deferred_mul_plain_count=leaves):
+        expected_lazy = dict(
+            enabled=True,
+            mode="all",
+            rescale_roots=roots,
+            deferred_mul_plain_count=leaves,
+            skipped_poly_trees=0,
+        )
+        if stats["lazy_rescale"] != expected_lazy:
             raise ValueError(f"Unexpected lazy reduction for {lazy}: {stats}")
     return {"calibration": data[0], "fixtures": fixtures}
 
