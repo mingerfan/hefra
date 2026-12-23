@@ -119,12 +119,13 @@ class AuthorPipeline:
                 require(type(i) is int and i in remaining, 'invalid or duplicate planning source pin')
                 remaining.remove(i)
                 name, attrs, ports = self.pins[i]
-                require(op.name == name and all(a.get(k) == v for k, v in attrs.items()) and
+                require(op.name == name and all(k in a and a[k] == v for k, v in attrs.items()) and
                         len(ports) == len(op.results) and
                         all(_matches(p, v.type) for p, v in zip(ports, op.results, strict=True)),
                         f'planning pass changed a fixed {name} decision')
-                if name == 'fhe.bootstrap':
-                    require(a.get('real_projection') == attrs.get('real_projection'), 'bootstrap projection changed')
+                if name == 'fhe.bootstrap' and 'real_projection' not in attrs:
+                    require('real_projection' not in a or unpack(a['real_projection']) is False,
+                            'bootstrap projection changed')
             else:
                 require(op.name not in _RESOURCES, 'planning pass introduced a new raw source or custom call')
                 if op.name == 'fhe.bootstrap':
