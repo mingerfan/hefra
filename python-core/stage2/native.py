@@ -392,7 +392,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
                    parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
                    stage2_fusions=None, expected_stage1_sha256=None,
-                   extra_passes=(), kernel_overrides=None, report=None, schedule_policy=None):
+                   rns_passes=(), extra_passes=(), kernel_overrides=None, report=None, schedule_policy=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     expected_stage1_sha256 pins an independently approved root. Reopen the
@@ -432,6 +432,13 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
 
+    ``rns_passes`` is a list or tuple of trusted MLIR pipelines on simplified
+    v1 RNS, before EVK provisioning and built-in fusions. Only ordinary CPU or
+    single-device CUDA programs without external bindings, bootstrap, keys or
+    kernel overrides are supported. Every nonempty request, even ``cse``, needs
+    ``allow_research=True`` and produces an Unknown research plan. Only the
+    interface and resource boundary are checked, not arithmetic equivalence.
+
     ``extra_passes`` are MLIR pass pipelines (registered names or full
     ``builtin.module(...)`` pipelines) run on the flow module after the
     built-in fusion and before stream lowering. They may rewrite the program
@@ -453,6 +460,16 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     from ._schedule_policy import validate_policy
     validate_policy(schedule_policy)
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
+    if type(rns_passes) not in (list, tuple):
+        raise ValueError('rns_passes must be a list or tuple of MLIR pass pipeline strings')
+    rns_passes = tuple(rns_passes)
+    if rns_passes:
+        if any(not isinstance(p, str) or not p.strip() for p in rns_passes):
+            raise ValueError('rns_passes must contain nonempty MLIR pass pipeline strings')
+        if allow_research is not True:
+            raise ValueError('rns_passes require research opt-in (allow_research=True)')
+        if kernel_bindings is not None or kernel_overrides is not None:
+            raise ValueError('rns_passes cannot be combined with kernel_bindings or kernel_overrides')
     extra_passes = tuple(extra_passes)
     if any(not isinstance(p, str) or not p for p in extra_passes):
         raise ValueError('extra_passes must be MLIR pass pipeline strings')
@@ -478,6 +495,11 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             return value_names(artifact.module, artifact.manifest)
     target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain,
                            values=values)
+    if rns_passes:
+        from . import _rns_passes
+        _rns_passes.check_scope(artifact, target, out_hefra_path, ir_dump_dir, c2s0_only=c2s0_only,
+                                host_pipeline=host_pipeline, host_view_contracts=host_view_contracts,
+                                summary=include_host_summary)
     if report is not None:
         report.update(device=target.device, devices=list(target.devices), replicas=list(target.replicas))
     cuda = target.backend == 'cuda'
@@ -555,6 +577,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             params.stage_qp_plaintexts()
         with cse_boundary(flow, segments):
             simplify_rns(flow, params)
+        if rns_passes:
+            _rns_passes.run(artifact, rns_passes, dump_dir)
+            if report is not None:
+                report['rns_passes'] = list(rns_passes)
         if callable(evk_content_ids):
             from ._native_fhe import requirements
             request = requirements(artifact, target, calls, externals, flow=flow)
@@ -606,14 +632,15 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        status = 'Unknown' if direct or custom_passes else artifact.manifest['numerical_status']
+        research = bool(rns_passes or custom_passes)
+        status = 'Unknown' if direct or research else artifact.manifest['numerical_status']
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
                                   parameter_residency, parameter_budget_bytes, overrides=kernel_overrides,
                                   report=report, schedule_policy=schedule_policy, fusion_policy=fusion_policy,
-                                  research=bool(custom_passes))
+                                  research=research)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:
@@ -635,7 +662,7 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
                                  parameters=params.parameters, loads=loads, numerical_status=status,
                                  site_images=site_images, output_spans=outputs,
-                                 research=bool(externals or custom_passes),
+                                 research=bool(externals or research),
                                  research_images={e.image for e in externals.values() if isinstance(e, LinkedCpuEntry)},
                                  host_images=_host_images(externals), buffer_sites=buffers)
     params.publish()
