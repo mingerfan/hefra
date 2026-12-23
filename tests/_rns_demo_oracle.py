@@ -201,7 +201,7 @@ def snapshot(artifact):
 def check_stage1(artifact, case):
     m = artifact.manifest
     assert m['version'] == 1 and not m['evks'] and not m['imports'] and not m['research']
-    assert m['numerical_status'] == 'Proven Safe' and artifact.context.N == 8
+    assert m['numerical_status'] == 'Verified' and artifact.context.N == 8
     assert artifact.context.security_profile == 'test-only-ternary'
     assert sorted(b['sha256'] for b in m['raw_blobs']) == sorted(
         sha256(struct.pack('<4d', *w)).hexdigest() for w in (A, B))
