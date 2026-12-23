@@ -34,4 +34,11 @@ uv run --locked hefra benchmarks/planning_demo/run.py --allow-research
 planning = Planning(passes=('bench-planning-demo-refresh{target=1}',), boot='strict')
 ```
 
-`target` 是逻辑层；省略或 `-1` 时不写 `target_level`，可用 `boot='assist'` 搜索出口。该 Pass 不选择分解或实部投影；加权和的小上下文不用于此实验，`run.py` 也不隐式运行它。
+`target` 是逻辑层；省略或 `-1` 时不写 `target_level`，可用 `boot='assist'` 搜索出口。该 Pass 不选择分解或实部投影；加权和的小上下文不用于此实验，`run.py` 也不隐式运行它。对直接返回 `x*x` 且输入未固定的单用平方，Pass 从刷新合同倒推输入层与倍率，显式安排 Relin、Rescale 和刷新。`bench-planning-demo-keep` 另示范在同一明文乘积 `return p, p` 时只封闭第一个返回操作数。
+
+[Stage 1 规划指南](../../docs/stage1-planning.md)说明候选、手写模式和验证边界。运行包含 Boot 整数参考、联合规划和共享消费边的专项测试：
+
+```sh
+HEFRA_TEST_NATIVE=1 uv run --locked --with pytest hefra --extra-ext benchmarks/planning_demo \
+    tests/test_planning_passes.py --allow-research
+```
