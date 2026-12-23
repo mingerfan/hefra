@@ -1,0 +1,589 @@
+# SCNet gpu9 (partition dzagexclu12): 8x NVIDIA A800 80GB PCIe LC, no NVLink, PCIe Gen4 x16.
+# GPU0-3 share one PCIe switch (NUMA 3), GPU4-7 another (NUMA 7); pairs across the groups cross the
+# CPUs (nvidia-smi topo: SYS). `topo -p2p r` reports peer access for every pair (capability only;
+# bandwidth not measured), so every GPU pair is a p2p link here. Cross-group links reuse pcie4_x16
+# costs until measured. Host: 2x Hygon C86 7375 (64 cores), about 2 TB memory (rounded down).
+schema_version = 1
+name = "scnet_gpu9_8x_a800_pcie"
+spmd_multi_node = false
+
+[[devices]]
+id = "cpu"
+backend = "cpu"
+exec_targets = ["llvm-cpu"]
+node_id = 0
+profile = "hygon_c86_7375"
+limits = { memory_bytes = 2000000000000, compute_units = 64, queues = 2 }
+
+[[devices]]
+id = "gpu0"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu1"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu2"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu3"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu4"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu5"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu6"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[devices]]
+id = "gpu7"
+backend = "cuda"
+exec_targets = ["cuda-sm80"]
+node_id = 0
+profile = "a800_pcie"
+limits = { memory_bytes = 85899345920, compute_units = 108, shared_mem_per_block = 167936, queues = 3 }
+
+[[collective_domains]]
+id = "gpu_mesh"
+ordered_members = ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5", "gpu6", "gpu7"]
+transport = "p2p"
+
+[[links]]
+src = "gpu0"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "gpu7"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu0"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu1"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu2"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu3"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu4"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu5"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "gpu6"
+transport = "pcie"
+peer_access = true
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu0"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu0"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu1"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu1"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu2"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu2"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu3"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu3"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu4"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu4"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu5"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu5"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu6"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu6"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "gpu7"
+dst = "cpu"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"
+
+[[links]]
+src = "cpu"
+dst = "gpu7"
+transport = "pcie"
+peer_access = false
+profile_key = "pcie4_x16"

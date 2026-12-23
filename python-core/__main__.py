@@ -20,9 +20,22 @@ def main(argv: list[str] | None = None) -> int:
 
         return aot_main(argv)
     packaged = is_packaged_install()
+    if argv and argv[0] == "arthas":
+        if packaged:
+            print("[hefra] Arthas requires a source checkout.", file=sys.stderr)
+            return 1
+        import os
+        import subprocess
+
+        root = Path(__file__).resolve().parents[1]
+        # A parent project can have its own top-level arthas package. Keep the
+        # caller's cwd for relative inputs/outputs but exclude it from imports.
+        env = dict(os.environ, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+        return subprocess.run([sys.executable, "-BP", "-m", "arthas.planner", *argv[1:]], env=env).returncode
     dev_help = argparse.SUPPRESS if packaged else None
     parser = argparse.ArgumentParser(
-        epilog="Use 'hefra profile --help' to trace Runtime execution and render offline reports.",
+        epilog="Use 'hefra profile --help' to trace Runtime execution and render offline reports."
+               + ("" if packaged else " Use 'hefra arthas --help' to plan and measure Stage 2 configurations."),
         description=(
             "Run a Python script with the prebuilt Hefra MLIR runtime."
             if packaged

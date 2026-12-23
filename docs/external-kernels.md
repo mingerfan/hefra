@@ -180,7 +180,8 @@ runtime dependency of the wheel.
   for each call. The link step audits the CUBIN and sidecar against the target;
   it does not invoke nvcc on the provider. Other built-in kernels in the same
   Plan still use their usual offline compilation path. Device-only single-GPU
-  external Plans use the single-queue path.
+  external Plans use the single-queue path unless `async_queues=True` or
+  `pack_slabs=True` is passed.
 
 ## Multi-GPU Plans: check placement, do not change it
 

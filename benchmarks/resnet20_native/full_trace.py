@@ -23,7 +23,7 @@ This checks lowering shape and launch coverage, not values or accuracy.
 # Adapted for a multi-refresh DAG, residual skips, coefficient slabs and NVPTX.
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -103,7 +103,7 @@ def _site(d, width):
     return Site(ordinal, d.name, d.name[6:-len(suffix)], q, const[1:], tuple(ports))
 
 
-def _plan(bundle):
+def _plan(bundle, *, dynamic=False):
     from tests.test_m2_multigpu_golden import _async_hds, _m2_calls
     _require(__debug__, 'wire decoders require Python without -O')
     info = inspect_bundle(bundle)
@@ -142,8 +142,9 @@ def _plan(bundle):
                      int(entries[index]['slot_bytes']) <= int(caps[slot]), 'unexpected resident load')
             slots[slot+2] = entries[index]
             loaded.add(index)
-    _require(len(slots) == len(entries) == len(caps), 'expected dedicated resident slots')
-    keys = [e for e in slots.values() if e['scope'] == 'evk']
+    if not dynamic:
+        _require(len(slots) == len(entries) == len(caps), 'expected dedicated resident slots')
+    keys = [e for e in entries if e['scope'] == 'evk']
     _require(keys and all(e['context_id'] == CONTEXT and e['residue_format'] == meta['residue_format'] for e in keys),
              'expected Q43/P11 EVKs')
     cross = {sha256(json.dumps(['hefra:wire-cross:v1', src, dst], separators=(',', ':')).encode()).hexdigest(): ids
@@ -155,12 +156,31 @@ def _plan(bundle):
     _require(up == 'hal.upload_rank' and down == 'hal.download_like_rank' and src[:2] == dst[:2] == (0, 0),
              'expected one upload and one download')
     sites = {}
+    # Rebase each physical reader to its actual immutable parameter ordinal
+    # before graph reconstruction. One streaming slot can hold many EVKs.
+    ordinals = {id(e): i for i, e in enumerate(entries)}
+    occupants = {r: ordinals[id(e)] for r, e in slots.items()}
     for op, args in dispatches:
+        if dynamic and op == 'hal.fence_join':
+            continue
+        if dynamic and op == 'param.load_slot_async_on':
+            rank, index, slot = args[:3]
+            _require(rank == 0 and 0 <= index < len(entries) and 0 <= slot < len(caps)
+                     and slot+2 not in slots and int(entries[index]['slot_bytes']) <= int(caps[slot]),
+                     'invalid streaming slot load')
+            occupants[slot+2] = index
+            continue
         _require(op == 'hal.dispatch_range_async' and args[0] == first and 0 < args[1] <= len(order)-first,
                  'unexpected inference command, range or parameter load')
         for i in range(first, first+args[1]):
-            sites[i] = pool[order[i]]  # expand v4 before filtering initializer positions
+            site = pool[order[i]]  # expand v4 before filtering initializer positions
+            if dynamic and site and any(r >= 2 for r, _, _ in site.ports):
+                site = replace(site, ports=tuple((2+occupants[r] if r >= 2 else r, off, n)
+                                                 for r, off, n in site.ports))
+            sites[i] = site
         first += args[1]
+    if dynamic:
+        slots = {i+2: e for i, e in enumerate(entries)}
     _require(first == len(order) and sites and all(sites.values()), 'HVM1/HDS1 coverage mismatch')
     return Plan(ident, sha256(image).hexdigest(), width, sites, slots, (0, src[2], 50*N*width), (0, dst[2], 4*N*width))
 
@@ -306,7 +326,7 @@ def _check_stage(plan, phase, n, ids):
              f'wrong {phase} {n} reductions: singles={drops}, basis={basis}, projections={projections}, raises={raises}')
 
 
-def classify(plan, *, detail=False):
+def classify(plan, *, numbered=False, detail=False):
     sites = plan.sites
     parents, users, depth, output = _graph(plan)
     d3 = any(s.op == 'embed_p' for s in sites.values())
@@ -472,7 +492,8 @@ def classify(plan, *, detail=False):
     if d3:
         _require(parts.keys() == {i for i in sites if phases[i] == 'boot'} and
                  sum(s.op == 'embed_p' for s in sites.values()) == 108, 'incomplete D3 coverage')
-    return (phases, parts) if detail else phases
+    result = labels if numbered else phases
+    return (result, parts) if detail else result
 
 
 def _join(data, plan):

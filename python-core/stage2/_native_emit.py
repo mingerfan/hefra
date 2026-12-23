@@ -379,7 +379,9 @@ def emit_bundle(vm, elf, sites, *, residue_format, target_hash, arena_bytes, wor
         sections.append((wire.DISPATCH_TABLE, wire.DISPATCH_TABLE, _dispatch_table(sites, target_hash, site_exec_ids)))
     marked = (set(images) if research and research_images is None and host_images is None
               else set(research_images or ()))
-    _require(marked <= images.keys() and (bool(marked) or host_images is not None) == research,
+    # A research plan may consist of built-in kernels only (author passes): then
+    # no executable is marked, since the runtime holds marked ones to the external unary ABI.
+    _require(marked <= images.keys() and (research or not marked and host_images is None),
              'incorrect external CPU executable set')
     for image, (exec_id, image_id) in images.items():
         bits = wire.features(residue_format, research=image in marked)
