@@ -222,7 +222,7 @@ def test_requires_explicit_boolean_true(experiment, tmp_path, case, passes, perm
     ('late', (FIRST, 'missing-rns-pipeline'), r'missing-rns-pipeline|does not refer to a registered pass'),
     # This real native pass outlines both early adds, creating executable
     # definitions, casts and Flow dispatches outside the supported subset.
-    ('early', ('hefra-flow-fuse-pointwise',), r'(?i)rns|flow|module|function|host|whitelist|executable'),
+    ('early', ('hefra-flow-fuse-pointwise',), r'^expected one single-block Stage 1 entry point$'),
     # Native adapter reporting writes hefra.c3_counts to the module or host.
     # These are refusal probes only: even without arithmetic matches, reject
     # the first pipeline's attribute change *before* the failing second one.
