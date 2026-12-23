@@ -467,16 +467,16 @@ class _Plan:
             self.pending[v] = raw, ctx, l, s
         return self.encode(raw, l, s, ctx)
 
-    def custom_inputs(self, c, vs):
+    def custom_inputs(self, c, vs, op):
         # Select the actual edge before resolving references: a shared product
         # can have both a raw CT3 and a managed CT2 version in this call.
         require(len(vs) == len(c.inputs), 'custom call input count mismatch')
         xs = []
-        for v, kind in zip(vs, c.inputs, strict=True):
+        for i, (v, kind) in enumerate(zip(vs, c.inputs, strict=True)):
             if kind == 'ct3' and v in self.products:
                 xs.append(self.products[v])
             else:
-                xs.append(None if v in self.pending else self.get(v))
+                xs.append(None if v in self.pending else self._operand(op, i, v))
         if all(x is not None for x in xs):
             return xs
 
@@ -566,8 +566,7 @@ class _Plan:
         self.site += 1
         return symbol + '_' if symbol == _field(self.fn, 'sym_name') else symbol
 
-    def _operand(self, op, i):
-        v = op.operands[i]
+    def _operand(self, op, i, v):
         if self.planning is not None and (op, i) in self.direct and v in self.products:
             return self.products[v]
         return self.get(v)
@@ -575,13 +574,13 @@ class _Plan:
     def _align_to(self, x, fixed):
         """Only the non-sealed operand may be changed at this join."""
         t, goal = info(x.type), info(fixed.type)
-        l, s = goal['level'], goal['scale']
-        feasible(t['level'] >= l, 'cannot raise the other operand to a sealed level')
-        if t['level'] > l and (not self.subset(t['level'], l) or t['scale'] > s or
-                               not _close(t['scale'], s, self.p.rel_tol)):
-            x = self.repair(self.to_level(x, l + 1), s)
+        level, s = goal['level'], goal['scale']
+        feasible(t['level'] >= level, 'cannot raise the other operand to a sealed level')
+        if t['level'] > level and (not self.subset(t['level'], level) or t['scale'] > s or
+                                   not _close(t['scale'], s, self.p.rel_tol)):
+            x = self.repair(self.to_level(x, level + 1), s)
         else:
-            x = self.to_level(x, l)
+            x = self.to_level(x, level)
         feasible(info(x.type)['scale'] <= s, 'cannot adjust a sealed scale')
         return self.tiny(x, fixed)[0]
 
@@ -604,7 +603,7 @@ class _Plan:
             self.pending[op.result] = (self.get(vs[0]), t['ctx'], l, s)
             return
         elif name.endswith('_plain'):
-            x = self._operand(op, 0)
+            x = self._operand(op, 0, vs[0])
             t = info(x.type)
             l = t['level']
             auto = not self.strict and name == 'mul_plain' and op.result not in explicit
@@ -629,7 +628,7 @@ class _Plan:
             target = _field(op, 'target_level', port['level'])
             if self.planning is not None and self.planning.boot == 'strict':
                 require(target is not None, 'strict boot: specify target_level for each bootstrap')
-            x = self._operand(op, 0)
+            x = self._operand(op, 0, vs[0])
             if type(self.bootstrap) is BootstrapTrial:
                 v = self.bootstrap.emit(self, x, target, real_projection=project)
             else:
@@ -651,7 +650,7 @@ class _Plan:
             require(len(op.results) == len(c.outputs) and
                     all((info(a.type) or {}).get('kind') == ('fhe.pt' if rule.ncomp == 1 else 'fhe.ct')
                         for a, rule in zip(op.results, c.outputs, strict=True)), 'custom call result kind mismatch')
-            xs = self.custom_inputs(c, vs)
+            xs = self.custom_inputs(c, vs, op)
             types = c.infer(tuple(x.type for x in xs), self.ctx, planning=True)
             if call.route == 'A' and isinstance(call.template, SelfAddTemplate):
                 v, = xs
@@ -668,7 +667,7 @@ class _Plan:
                 ys = list(_op(op.name, xs, types, attrs).results)
         else:
             require(name in _BASIC, f'unsupported or unexpanded source op {op.name}')
-            xs = [self._operand(op, i) for i in range(len(vs))]
+            xs = [self._operand(op, i, v) for i, v in enumerate(vs)]
             if name in ('add', 'sub', 'mul'):
                 locked = self.sealed.get(op, ()) if self.planning is not None else ()
                 if self.strict or len(locked) == 2:
@@ -686,8 +685,8 @@ class _Plan:
                 elif name in ('add', 'sub'):
                     xs = self.align(*xs)
                 else:
-                    l = min(info(x.type)['level'] for x in xs)
-                    xs = [self.to_level(x, l) for x in xs]
+                    level = min(info(x.type)['level'] for x in xs)
+                    xs = [self.to_level(x, level) for x in xs]
             fields = {k: _field(op, k) for k in ('step', 'target_level', 'target_scale') if k in op.attributes}
             v = self.emit(name, xs, **fields)
             if name == 'mod_drop' and self.planning is not None:
@@ -732,7 +731,7 @@ class _Plan:
             for op in ops:
                 with op.location:
                     self.visit(op, explicit, rescales)
-            ys = [self._operand(ret, i) for i in range(len(ret.operands))]
+            ys = [self._operand(ret, i, v) for i, v in enumerate(ret.operands)]
             _op('func.return', ys, [])
         new.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get(types, [v.type for v in ys]))
         return new
@@ -749,10 +748,11 @@ class _Plan:
         for op in (*ops, ret):
             if SEAL in op.attributes:
                 indices = unpack(op.attributes[SEAL])
+                del op.attributes[SEAL]
                 require(type(indices) is list and all(type(i) is int and 0 <= i < len(op.operands) for i in indices),
                         'hefra.seal must list operand indices')
                 self.sealed[op] = set(indices)
-            if op.name in products | {'fhe.relin'} or (op.name in linear and all(v in pre for v in op.operands)):
+            if op.name in products or op.name == 'fhe.relin' or (op.name in linear and all(v in pre for v in op.operands)):
                 pre.add(op.result)
             if op.name == 'fhe.rescale_next':
                 rescales.add(op.operands[0])

@@ -157,11 +157,16 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                  planning=None, author=None):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
-    if candidates[0] is not None or len(contexts) > 1:
+    if (len(contexts) > 1 or len(candidates) > 1 or len(region_candidates) > 1 or
+            (author is None and candidates[0] is not None)):
         snapshot = _snapshot(module)
     failures = []
     for index, ctx in enumerate(contexts):
         ctx.security_check()
+        if author is not None:
+            # Already expanded and checked: one entry block and no declarations.
+            args = module.body.operations[0].regions[0].blocks[0].arguments
+            records = _input_records(args, ctx, profile, bounds)
         for proposal, region in product(candidates, region_candidates):
             choices = ()
             try:
@@ -169,11 +174,10 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                 trial_graph = snapshot
                 if author is not None:
                     prepared = ir.Module.parse(snapshot) if snapshot is not None else module
-                    args = _function(prepared).regions[0].blocks[0].arguments
-                    contract = author.run(prepared, ctx, profile, _input_records(args, ctx, profile, bounds), contract)
+                    contract, automatic = author.run(prepared, ctx, profile, records, contract)
                     # Only target search needs a second snapshot. Never rerun
                     # author placement or carry SSA handles into a retry.
-                    trial_graph = _snapshot(prepared) if contract and planning.boot == 'assist' else None
+                    trial_graph = _snapshot(prepared) if automatic and planning.boot == 'assist' else None
                 if contract and contract.lift:
                     feasible(not has_opaque, 'SSE cannot be combined with opaque imports')
                 for _ in range(128):

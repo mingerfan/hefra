@@ -46,11 +46,16 @@ _MANAGEMENT = {'fhe.mod_drop', 'fhe.rescale_next', 'fhe.relin', 'fhe.reinterpret
 _RESOURCES = {'fhe.const_raw', 'fhe.custom_call'}
 
 
-def _port(ty, *, argument=False):
+def _port(ty, *, output=False):
     t = info(ty)
     if not t or t['kind'] not in ('fhe.ct', 'fhe.pt'):
         return ty
-    fields = ('kind', 'ctx', 'keyset', 'level', 'scale') + (('ncomp',) if argument else ())
+    # A planned return may acquire a different level, scale or component
+    # count (e.g. refreshing a fixed input). The defining explicit operations
+    # are pinned separately; input commitments must never be relaxed.
+    fields = ('kind', 'ctx', 'keyset')
+    if not output:
+        fields += ('ncomp', 'level', 'scale')
     return {k: t[k] for k in fields if t.get(k) is not None}
 
 
@@ -75,20 +80,20 @@ class AuthorPipeline:
         require(not self.attrs.keys() & {_VIEW, _DECLINE}, 'reserved planning metadata on source')
         self.name = fn.attributes['sym_name']
         inputs, outputs = _ports(fn)
-        self.inputs = [_port(t, argument=True) for t in inputs]
-        self.outputs = [_port(t) for t in outputs]
+        self.inputs = [_port(t) for t in inputs]
+        self.outputs = [_port(t, output=True) for t in outputs]
         self.pins = []
 
     def capture(self, op, inferred):
         if op in inferred:
             op.attributes[_INFERRED] = ir.UnitAttr.get()
             return
-        if op.name not in _RESOURCES | _MANAGEMENT and op.name != 'fhe.encode':
+        if op.name not in _RESOURCES and op.name not in _MANAGEMENT and op.name != 'fhe.encode':
             return
         attrs = dict(op.attributes.items())
-        if op.name == 'fhe.encode' and not attrs and len(_port(op.result.type)) == 2:
-            return  # unconstrained encode may be split by consumer
         ports = [_port(v.type) for v in op.results]
+        if op.name == 'fhe.encode' and not attrs and not {'level', 'scale'}.intersection(ports[0]):
+            return  # unconstrained encode may be split by consumer
         op.attributes[_PIN] = attr(len(self.pins))
         self.pins.append((op.name, attrs, ports))
 
@@ -100,12 +105,14 @@ class AuthorPipeline:
                 all(_matches(p, t) for p, t in zip(self.inputs + self.outputs, inputs + outputs, strict=True)),
                 'planning pass changed a fixed entry port')
         remaining = set(range(len(self.pins)))
-        boots = 0
+        boots = automatic = 0
         for view in fn.regions[0].blocks[0].operations:
             op = view.operation
             a = op.attributes
             if _INFERRED in a:
                 del a[_INFERRED]
+            if self.planning.scale == 'strict' and SEAL in a:
+                del a[SEAL]  # all uses are already sealed
             if _PIN in a:
                 i = unpack(a[_PIN])
                 del a[_PIN]
@@ -123,9 +130,11 @@ class AuthorPipeline:
                 if op.name == 'fhe.bootstrap':
                     require('real_projection' not in a or unpack(a['real_projection']) is False,
                             'planning cannot introduce a real projection')
-            boots += op.name == 'fhe.bootstrap'
+            if op.name == 'fhe.bootstrap':
+                boots += 1
+                automatic += 'target_level' not in a and info(op.result.type)['level'] is None
         require(not remaining, 'planning pass removed an explicit source decision or resource')
-        return boots
+        return boots, automatic
 
     def run(self, module, ctx, profile, bounds, contract):
         spec = dict(version=1, scale=self.planning.scale, boot_mode=self.planning.boot,
@@ -157,8 +166,8 @@ class AuthorPipeline:
             del a[_DECLINE]
             require(type(reason) is str and reason.strip(), 'expected a nonempty hefra.decline reason')
         require(dict(a.items()) == self.attrs, 'planning pass changed module contracts')
-        boots = self._check(module)
+        boots, automatic = self._check(module)
         if reason is not None:
             raise PlanningUnsat(f'planning candidate declined: {reason}')
         require(not boots or contract is not None, 'planning inserted bootstrap without a decomposition strategy')
-        return contract if boots else None
+        return (contract if boots else None), bool(automatic)

@@ -145,6 +145,65 @@ def test_authorization_and_identity(tmp_path):
         assert str(original[0]) == source
 
 
+def test_assist_keeps_fixed_encode_and_splits_only_free_encodes(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, PlanningUnsat, compile_stage1
+    ctx, _ = _catalog()
+    s = ctx.ladder(2.**40)[-1]
+
+    @fhe_func(logN=3, input_types=[_port(ctx), 'fhe.Plaintext'])
+    def two_levels(x, weights):
+        p = fhe.encode(weights)
+        return x+p, fhe.mod_drop(x, 1)+p
+
+    a = compile_stage1(two_levels, tmp_path/'split', context=ctx, planning=Planning())
+    assert len(_ops(a.module, 'rns.encode_ckks')) == 2
+    with pytest.raises(PlanningUnsat, match='explicit encode conflicts'):
+        compile_stage1(two_levels, tmp_path/'conflict', context=ctx, planning=Planning(scale='strict'))
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def fixed(x):
+        return x * fhe.encode(.25, scale=s / 2)
+
+    a = compile_stage1(fixed, tmp_path/'fixed', context=ctx, planning=Planning())
+    from hefra.stage1 import scale_bits
+    assert a.manifest['interface']['outputs'][0]['scale_bits'] == scale_bits((s*(s/2))/ctx.divisor(2))
+
+
+@pytest.mark.parametrize('fault', ['erase_pin', 'projection', 'change_target', 'bad_pin'])
+def test_author_handoff_rejects_invalid_commitments(tmp_path, monkeypatch, fault):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.mlir import ir
+    from hefra.stage1 import Planning, Stage1Error, compile_stage1
+    from hefra.stage1._planning import AuthorPipeline
+    from test_bootstrap_strategy import DENSE, _options
+
+    @fhe_func(logN=3, input_bounds={'x': .5})
+    def graph(x: fhe.Ciphertext):
+        return fhe.bootstrap(x, target_level=1)
+
+    check = AuthorPipeline._check
+
+    def inject(self, module):
+        op, = _ops(module, 'fhe.bootstrap')
+        if fault == 'erase_pin':
+            del op.attributes['hefra.pin']
+        elif fault == 'projection':
+            op.attributes['real_projection'] = ir.BoolAttr.get(True)
+        elif fault == 'change_target':
+            op.attributes['target_level'] = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2)
+        else:
+            op.attributes['hefra.pin'] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 123)
+        assert module.operation.verify()  # all four mutations are MLIR-legal
+        return check(self, module)
+
+    monkeypatch.setattr(AuthorPipeline, '_check', inject)
+    out = tmp_path/'denied'
+    with pytest.raises(Stage1Error, match='projection changed|fixed fhe.bootstrap|explicit source|source pin'):
+        compile_stage1(graph, out, planning=Planning(passes=['cse']), allow_research=True, **_options(DENSE))
+    assert not out.exists()
+
+
 def test_target_search_does_not_replay_planning_passes(tmp_path, monkeypatch):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import Planning, NumericWarning, compile_stage1
