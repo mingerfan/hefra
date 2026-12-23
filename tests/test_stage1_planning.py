@@ -131,8 +131,9 @@ def test_shared_ct3_and_managed_return_use_the_same_product(tmp_path):
     sk = ckks.keygen(reference, 13)
     rk = ckks.evk_gen_relin(sk, reference, 14)
     x = ckks.encrypt(SLOTS, reference.basis_at_level[2], ctx.ladder(2.**40)[2], sk, reference, 15)
-    key, = loaded.manifest['evks']
-    delayed, ordinary = _evaluate(loaded, [x], {key['key_name']: rk})
+    # Both Relin sites bind the same logical key, not necessarily one EVK record.
+    assert {e['key_name'] for e in loaded.manifest['evks']} == {'ks0.relin'}
+    delayed, ordinary = _evaluate(loaded, [x], {'ks0.relin': rk})
     p = ckks.mul(x, x)
     _exact(delayed, ckks.rescale_next(ckks.relin(ckks.add(p, p), rk)))
     _exact(ordinary, ckks.rescale_next(ckks.relin(p, rk)))
