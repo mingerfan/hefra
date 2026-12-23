@@ -322,11 +322,18 @@ class Experiment:
 
 @pytest.fixture(name='experiment', scope='session')
 def demo_fixture(request):
+    yield from demo_experiment(request)
+
+
+def demo_experiment(request, *, subdir=None):
     options = getattr(request.config, 'rns_demo', None)
     if options is None:
         pytest.skip('dedicated profile only: tests/run_rns_demo_tests.py --allow-research')
     assert options.allow_research is True
     run = Experiment(options)
+    if subdir:
+        run.out = run.out / subdir
+        run.out.mkdir()
     run.prepare()
     original = {case: snapshot(a) for case, a in run.artifacts.items()}
     yield run

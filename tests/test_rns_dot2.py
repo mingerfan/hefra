@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from _rns_demo_oracle import U64, block, demo_fixture as demo_fixture, files, ops, read_ir, trace
+from _rns_demo_oracle import U64, block, demo_experiment, files, ops, read_ir, trace
 from test_stage2_cuda import PERSISTENT, _wire_contract
 
 DEMO = Path(__file__).resolve().parents[1] / 'benchmarks/rns_fusion_demo'
@@ -23,6 +23,12 @@ def build_dot2(directory):
     subprocess.run([os.environ.get('HEFRA_NVCC', 'nvcc'), '-std=c++17', '--cubin', '-arch=sm_80',
                     'dot2.cu', '-o', image], cwd=DEMO, check=True)
     return KernelOverride(image, ENTRY, DEMO / 'dot2.meta.json')
+
+
+@pytest.fixture(scope='module')
+def experiment(request):
+    # Do not collide with the static override matrix when collected together.
+    yield from demo_experiment(request, subdir='dot2')
 
 
 @pytest.fixture(scope='module')
