@@ -108,7 +108,7 @@ def test_slot_list_shape():
     data = json.loads(json.dumps(slots.manifest('abc')))
     ids = [s['id'] for s in data['slots']]
     assert data['schema'] == 'hefra-slots/1' and len(ids) == len(set(ids))
-    assert {'kernel_override.rns', 'mlir_pass.stage2_flow', 'placement.batch'} <= set(ids)
+    assert {'kernel_override.rns', 'kernel_override.flow', 'mlir_pass.stage2_flow', 'placement.batch'} <= set(ids)
     assert all(s['status'] in ('available', 'research', 'proposed') for s in data['slots'])
 
 
@@ -201,14 +201,15 @@ def test_kernel_override_redirects_every_launch(tmp_path, options):
     _add_model(tmp_path / 'model.s1')
     report = {}
     bundle = compile_stage2_cuda(tmp_path / 'model.s1', tmp_path / 'model.hefra', hw_query=TARGET[80],
-                                 allow_research=True, report=report,
+                                 allow_research=True, report=report, fuse_pointwise_nvptx=False,
                                  kernel_overrides={'hefra_poly_add_u64': _override(tmp_path)}, **options)
     assert report['kernel_overrides']['hefra_poly_add_u64'] == 2
     if options:
         assert report['rns_passes'] == ['cse'] and 'schedule' in report
     plan, = inspect_bundle(bundle)['plans'].values()
     assert plan['metadata']['numerical_status'] == 'Unknown' and int(plan['metadata']['feature_bits']) & (1 << 2)
-    baseline = compile_stage2_cuda(tmp_path / 'model.s1', tmp_path / 'base.hefra', hw_query=TARGET[80])
+    baseline = compile_stage2_cuda(tmp_path / 'model.s1', tmp_path / 'base.hefra', hw_query=TARGET[80],
+                                   fuse_pointwise_nvptx=False)
     assert bundle.read_bytes() != baseline.read_bytes()
 
 

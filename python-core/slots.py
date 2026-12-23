@@ -37,7 +37,7 @@ SLOTS = (
          hook='ExtensionSpec(cuda_kernels=...) (aot-cuda profile) or an offline nvcc build',
          abi='cuda-sidecar/1', targets=['sm70', 'sm80'],
          gates=['sidecar_schema', 'cubin_audit'],
-         limits=['an image alone does not enter a model: bind it with external_kernel or kernel_override']),
+         limits=['an image alone does not enter a model: bind it with external_kernel or a kernel_override slot']),
     dict(id='external_kernel.custom_call', kind='external_kernel', status='research',
          requires=['allow_research'],
          writable=['arthas/<name>/*.cu', 'arthas/<name>/*.meta.json', 'arthas/<name>/*.py'],
@@ -55,6 +55,15 @@ SLOTS = (
          gates=['sidecar_schema', 'cubin_audit', 'abi_identical', 'used_by_plan', 'bitwise_vs_builtin'],
          limits=['CUDA only', 'research plan (Unknown numerical status)',
                  'bitwise_vs_builtin is run by the caller: compile with and without, compare output words']),
+    dict(id='kernel_override.flow', kind='kernel_override', status='research',
+         requires=['allow_research'],
+         writable=['arthas/<name>/*.cu', 'arthas/<name>/*.cuh', 'arthas/<name>/*.meta.json'],
+         hook='hefra.stage2.compile_stage2(flow_overrides={flow_symbol: KernelOverride})',
+         abi='cuda-sidecar/1: K RO polynomials, RO Mod table, RW polynomial, u64 N',
+         gates=['sidecar_schema', 'cubin_audit', 'flow_signature', 'used_by_plan', 'bitwise_vs_builtin'],
+         limits=['single CUDA device', 'all dispatches of the named pointwise executable after extra_passes',
+                 'same polynomial type on every port, no aliases, no reindexing',
+                 'caller compares output words against the region without replacement']),
     dict(id='host_function', kind='host_function', status='available',
          writable=['arthas/<name>/*.cpp', 'arthas/<name>/hefra_ext.py'],
          hook="ExtensionSpec(registration_kinds=('host_funcs',))",
@@ -85,7 +94,8 @@ def check_hooks():
     missing = []
     for slot, needed in (('mlir_pass.stage1_fhe', 'extra_passes'), ('mlir_pass.stage2_flow', 'stage2:extra_passes'),
                          ('external_kernel.custom_call', 'stage2:kernel_bindings'),
-                         ('kernel_override.rns', 'stage2:kernel_overrides')):
+                         ('kernel_override.rns', 'stage2:kernel_overrides'),
+                         ('kernel_override.flow', 'stage2:flow_overrides')):
         if needed not in have:
             missing.append(slot)
     return missing

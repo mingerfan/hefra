@@ -4,6 +4,8 @@ from hefra.stage1 import CryptoContext, Profile
 
 PASS = 'bench-rns-fusion-demo-contract'
 FIRST = 'bench-rns-fusion-demo-first'
+DOT2 = 'bench-rns-fusion-demo-dot2'
+NAME_DOT2 = 'bench-rns-fusion-demo-name-dot2'
 CASES = ('late', 'late_low', 'early')
 A = (.25, -.5, .125, .75)
 B = (-.125, .5, .25, -.25)

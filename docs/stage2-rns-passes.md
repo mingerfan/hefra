@@ -30,11 +30,13 @@ compile_stage2_cpu(
 
 `rns_passes` 决定融合哪些边，[`kernel_overrides`](planner-hooks.md#replacing-a-static-cuda-export-compile_stage2kernel_overrides) 则在调度后按**静态导出名**替换所有匹配的 launch（包括初始化）。二者可同时使用，但替换不区分作者和内置融合，也不按 SSA 站点选择。NVPTX 生成的区域不是静态导出。即使作者没有改动 IR，只要最终计划仍使用目标静态导出，替换就会生效；反之，任一请求的导出未命中均报错。
 
+要把多个算术操作变成一次自写核发射，可在 `rns_passes` 中整理单用边，让内置 outline 建立区域，再用 `extra_passes` 按实际函数体命名。`flow_overrides` 按该 **Flow 符号**绑定等型多输入、单输出逐点实现，发生在调度前；共享符号的所有 dispatch 一起生效。未绑定区域仍走原路径。见 [DOT2](../benchmarks/rns_fusion_demo/README.md#四输入-dot2-区域) 和 [区域 ABI](planner-hooks.md#binding-a-pointwise-flow-region-compile_stage2flow_overrides)。
+
 `report['kernel_overrides']` 记录各导出的重定向次数，不是作者 Pass 命中次数。见[双站点示例](../benchmarks/rns_fusion_demo/README.md#在内置融合前改写并替换-cuda-核)。镜像、目标 SM、sidecar 与同 ABI 检查沿用原路径；它们发生在供给回调和调度之后，失败不会发布包或参数清单，但不能撤销已发生的回调。运行前还须独立审查新 CUBIN、部署包及参数，不能沿用旧包批准。
 
 ## 适用边界
 
-只支持普通 v1 RNS、CPU 或单张 CUDA。不得有 batch 副本、Bootstrap、私有 Region、EVK/KeySwitch、导入或外部 host 调用。不要传 `kernel_bindings` 或 `host_view_contracts`（即便是空映射），也不支持动态 host trace 或 host summary。`kernel_overrides` 为空相当于未请求替换；非空仅限 CUDA。所有输出须放在不可变 `.s1` 之外。没有 RNS 请求时不加这些限制。
+只支持普通 v1 RNS、CPU 或单张 CUDA。不得有 batch 副本、Bootstrap、私有 Region、EVK/KeySwitch、导入或外部 host 调用。不要传 `kernel_bindings` 或 `host_view_contracts`（即便是空映射），也不支持动态 host trace 或 host summary。`kernel_overrides`、`flow_overrides` 为空相当于未请求替换；非空仅限 CUDA。所有输出须放在不可变 `.s1` 之外。没有 RNS 请求时不加这些限制。
 
 每项 pipeline 前后均检查同一个边界；相邻项共用中间检查点，后项不能修补前项的越界。检查包括：
 

@@ -330,7 +330,8 @@ def _wire_contract(path, sm, fmt, *, expected_images=None):
             initialized.append([start, end])
     for start, end in readers:
         assert any(a <= start <= end <= b for a, b in initialized), 'read of uninitialized persistent table'
-    return res, report_plan['param_index']['entries'], section(plan['imports_id'], 'IMPORTS'), sites
+    entries = report_plan['param_index']['entries'] if report_plan['param_index'] is not None else []
+    return res, entries, section(plan['imports_id'], 'IMPORTS'), sites
 
 
 @pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR, no CUDA toolkit')

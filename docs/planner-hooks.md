@@ -97,6 +97,52 @@ report['kernel_overrides']  # {'hefra_poly_add_u64': <launches redirected>}
   `allow_research=True` to compile and to run.
 - CUDA only.
 
+## Binding a pointwise Flow region: `compile_stage2(flow_overrides=...)`
+
+```python
+from hefra.stage2 import KernelOverride, compile_stage2_cuda
+
+compile_stage2_cuda(
+    s1, out / 'model.hefra', expected_stage1_sha256=approved_root,
+    hw_query='targets/1x_a800_pcie.toml', param_store_dir=out / 'params',
+    flow_overrides={'my_sum': KernelOverride('sum.cubin', 'my_sum_u64', 'sum.meta.json')},
+    allow_research=True, report=(report := {}),
+)
+```
+
+The key is the exact `flow.executable` symbol **without `@`**, after `extra_passes`.
+Use a registered Flow pass to recognize the body and assign a stable symbol;
+generated names like `pointwise_0` can change. All dispatches sharing a symbol
+share its implementation. To change one site, split the symbol and retarget
+that dispatch in the pass. An absent or unused target is an error. `None` and
+`{}` request no replacement. See the [DOT2 example](../benchmarks/rns_fusion_demo/README.md#四输入-dot2-区域).
+
+- This is a single-CUDA-device research hook (no batch replicas). The region
+  must have K ≥ 1 inputs and one result, all the **same** RNS polynomial type
+  (including domain and ordered basis). Ordinary boxing casts and pointwise
+  add, sub, neg, mul and madd are supported. No reindexing, limb changes,
+  MAC4/8 or NTT-CRT specializations. The original body remains in Flow.
+- Use a schema-v1 CUDA sidecar and a CUBIN for the target SM. In order: K RO
+  polynomial pointers in entry argument order, one RO `raw_bytes` modulus
+  table pointer, one RW polynomial pointer, then one **u64** constant `N`.
+  Polynomial data is `canonical_u32_le` or `canonical_u64_le` according to
+  `residue_format`, limb-major `[limb][j]`. All pointers have word alignment.
+  Table row `limb` is four residue words `(q, neg_inv, r2, inv_n)` as in
+  [the static SDK](../runtime/cuda/rns_dispatch_kernels.cu). Hefra initializes
+  the table and supplies its ordered slice. No in-place pairs, no dynamic
+  shared memory. Block `(256,1,1)`, grid `(ceil(N/256),limbs,1)`; guard `j < N`.
+  No stream argument, host callback, private allocation or new runtime ABI.
+- A binding selects one physical launch per dispatch **before** scheduling.
+  It works without NVPTX. Unbound regions keep their usual NVPTX or static
+  lowering. Generated NVPTX uses a different ABI (data pointers only).
+  `kernel_overrides` can still redirect remaining static exports, including
+  initializers, but cannot redirect operations hidden inside the region.
+  `report['flow_overrides']` counts launches per symbol, even for a shared CUBIN.
+- As with static overrides, compile and execution require independent research
+  opt-in. The plan is `Unknown` with the research bit. Review the image, bundle
+  and parameters independently before execution. Compare **all** output words
+  with the unreplaced region: a valid ABI does not establish semantic equivalence.
+
 ## Value names and batch placement
 
 `stage2.value_table(module, manifest)` names every value of a verified `.s1`:

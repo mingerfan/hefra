@@ -23,7 +23,7 @@ uv run --locked hefra benchmarks/rns_fusion_demo/test_patterns.py --allow-resear
 
 ## 改写与可见性
 
-`hefra_ext.py` 声明 `model.py`；脚本从 `hefra.bench.rns_fusion_demo` 调用 `register_passes()`。`Fuse.cpp` 的两个 Module Pass 只扫描唯一公开的顶层单块 `func.func`，不进入私有函数、嵌套区域或 `flow.executable`，不把乘法移过调度、调用或其他非 RNS 边界。只认无额外属性、类型完全一致的原生 `rns.poly_mul → rns.poly_add` 直接边。乘积须单用；在加法处插入 `rns.poly_madd`，重定向加法的所有消费者。
+`hefra_ext.py` 声明 `model.py`；脚本从 `hefra.bench.rns_fusion_demo` 调用 `register_passes()`。`Fuse.cpp` 的三个宿主算术 Pass 只扫描唯一公开的顶层单块 `func.func`，不进入私有函数、嵌套区域或 `flow.executable`，不把乘法移过调度、调用或其他非 RNS 边界。只认无额外属性、类型完全一致的原生 `rns.poly_mul → rns.poly_add` 直接边。乘积须单用；在加法处插入 `rns.poly_madd`，重定向加法的所有消费者。
 
 - `bench-rns-fusion-demo-contract` 先试右乘积，不合格再试左乘积。`bench-rns-fusion-demo-first` 在首个合法站点后停止。`test_patterns.py` 使用真实 PassManager 检验方向、回退、分叉/多用、属性、类型转换、宿主及调度边界；不是发布编译的替代品。
 - `run.py` 只接现有 Flow `extra_passes=(PASS,)`，此时内置融合与 outline **已完成**。两位分别表示分量 0、1，沿 SSA 回溯 `ct_unpack` 到输入 `x`（L）或 `y`（R），`-` 表示未融合。late 两组即使 MADD 数量相同，吸收的边也不同。early 的两个 host add 已变成两次 dispatch，不能按共享函数体中的 add 定义数推断执行次数。
@@ -67,6 +67,49 @@ HEFRA_TEST_NATIVE=1 HEFRA_COMPILER_BACKEND=native uv run --locked --with pytest 
 ```
 
 实际部署还须独立批准包、镜像和参数，并在同一输入密文上逐字对拍。ABI 一致不能证明算术正确。详见 [RNS Pass 契约](../../docs/stage2-rns-passes.md)。
+
+## 四输入 DOT2 区域
+
+对 `late` 或 `late_low` 而言，每个密文分量都有 `xᵢ*A + yᵢ*B`。`DOT2` 只在两个直接乘积都单用且恰有四个不同输入时，把左乘下沉到加法前，右乘和加法收缩为 MADD。相邻的 `MUL → MADD` 会被内置 Flow Pass 一起 outline。`NAME_DOT2` 检查函数体和操作数顺序，将唯一匹配的私有 executable 和引用改名为 `demo_dot2`。两个分量各 dispatch 一次，后面的跨 limb Rescale 保持原样。
+
+在仓库根目录单独编译（`OUT` 为新目录）：
+
+```sh
+nvcc -std=c++17 --cubin -arch=sm_80 benchmarks/rns_fusion_demo/dot2.cu -o "$OUT/dot2.cubin"
+```
+
+和上例一样，先批准 `s1` 并为这次研究编译授权。在以 `--extra-ext benchmarks/rns_fusion_demo` 构建的新进程中：
+
+```python
+from hefra.bench.rns_fusion_demo import register_passes
+from hefra.bench.rns_fusion_demo.model import DOT2, NAME_DOT2
+from hefra.stage2 import KernelOverride, compile_stage2_cuda
+
+register_passes()
+report = {}
+compile_stage2_cuda(
+    s1, out / 'model.hefra', expected_stage1_sha256=approved_root,
+    hw_query='targets/1x_a800_pcie.toml', encode_route='coeff',
+    param_store_dir=out / 'params', ir_dump_dir=out / 'ir',
+    rns_passes=(DOT2,), extra_passes=(NAME_DOT2,),
+    flow_overrides={'demo_dot2': KernelOverride(
+        out / 'dot2.cubin', 'demo_dot2_u64', 'benchmarks/rns_fusion_demo/dot2.meta.json')},
+    async_queues=False, pack_slabs=False, allow_research=True, report=report,
+)
+assert report['flow_overrides'] == {'demo_dot2': 2}
+```
+
+[区域 ABI](../../docs/planner-hooks.md#binding-a-pointwise-flow-region-compile_stage2flow_overrides) 为 `(x, A, y, B, mods, out; N)`。前五个指针只读，输出不与输入重叠。每线程处理一个 limb 中的一个系数。`dot2.cu` 先相加两个未完全约减的 Montgomery 乘积，再一起转回规范表示；依赖 u64 模数 `< 2^60`，不能拿去处理 u32。
+
+去掉 `flow_overrides` 即可复用同一函数体作对照。这个配置下，关闭 `fuse_pointwise_nvptx` 时仍展开成两个 MUL 和两个 MADD（共 19 次非初始化发射）；启用且构建支持 NVPTX 时为两次 `demo_dot2`（共 17 次）。手写实现不要求 NVPTX，发射两次 `demo_dot2_u64`（共 17 次）。这是本夹具的计划计数，不是加速比。`early` 没有这种区域，请求绑定会报错。
+
+以下离线测试从源代码编译并检查 SSA、真实包中各站点的镜像、模数表和输入输出绑定，不执行候选部署。用已初始化的 `HEFRA_PROFILE=aot-cuda` 可同时覆盖 NVPTX 对照：
+
+```sh
+HEFRA_TEST_NATIVE=1 HEFRA_COMPILER_BACKEND=native uv run --locked --with pytest hefra \
+  --extra-ext benchmarks/rns_fusion_demo tests/run_rns_demo_tests.py \
+  --allow-research -q tests/test_rns_dot2.py
+```
 
 ## 输出检查与独立批准
 
