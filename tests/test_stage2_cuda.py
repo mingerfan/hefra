@@ -266,7 +266,7 @@ def test_initializer_is_private_and_separate_from_inference():
     assert b'hal.dispatch' in imports
 
 
-def _wire_contract(path, sm, fmt):
+def _wire_contract(path, sm, fmt, *, expected_images=None):
     from hefra.stage2 import inspect_bundle
     image = path.read_bytes()
     report = inspect_bundle(path)
@@ -299,6 +299,8 @@ def _wire_contract(path, sm, fmt):
         assert elf.startswith(b'\x7fELF\x02\x01') and struct.unpack_from('<HH', elf, 16) == (2, 190)
         entries = execs[eid] = _hck(section(meta['cuda_meta_id'], 'RODATA'), sm)
         for k in entries:
+            if expected_images and k['name'] in expected_images:
+                assert elf == expected_images[k['name']]
             if k['name'] in declarations:
                 d = declarations[k['name']]
                 assert k['constants'] == d['constant_count']

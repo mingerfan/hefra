@@ -434,8 +434,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
 
     ``rns_passes`` is a list or tuple of trusted MLIR pipelines on simplified
     v1 RNS, before EVK provisioning and built-in fusions. Only ordinary CPU or
-    single-device CUDA programs without external bindings, bootstrap, keys or
-    kernel overrides are supported. Every nonempty request, even ``cse``, needs
+    single-device CUDA programs without external bindings, bootstrap or keys
+    are supported. Every nonempty request, even ``cse``, needs
     ``allow_research=True`` and produces an Unknown research plan. Only the
     interface and resource boundary are checked, not arithmetic equivalence.
 
@@ -451,8 +451,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     their call sites are bound before the passes run.
 
     ``kernel_overrides`` maps static CUDA export names (e.g. ``hefra_ntt_rows_u64``)
-    to KernelOverride author exports with an identical ABI. Research only: it
-    needs ``allow_research=True`` and yields an ``Unknown`` research plan.
+    to KernelOverride author exports with an identical ABI. With or without
+    ``rns_passes``, this redirects every matching static launch in the final
+    plan, not just author-fused sites. No match is an error. Research only:
+    it needs ``allow_research=True`` and yields an ``Unknown`` research plan.
     ``schedule_policy`` optionally bounds inference prefetch, collective
     lookahead, paired gathers and per-rank dispatch batches on async CUDA. Omit it
     for the original scheduler. ``report`` receives physical plan statistics.
@@ -468,8 +470,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             raise ValueError('rns_passes must contain nonempty MLIR pass pipeline strings')
         if allow_research is not True:
             raise ValueError('rns_passes require research opt-in (allow_research=True)')
-        if kernel_bindings is not None or kernel_overrides is not None:
-            raise ValueError('rns_passes cannot be combined with kernel_bindings or kernel_overrides')
+        if kernel_bindings is not None:
+            raise ValueError('rns_passes cannot be combined with kernel_bindings')
     extra_passes = tuple(extra_passes)
     if any(not isinstance(p, str) or not p for p in extra_passes):
         raise ValueError('extra_passes must be MLIR pass pipeline strings')

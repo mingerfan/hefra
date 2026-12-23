@@ -43,11 +43,17 @@ def test_even_cse_requires_explicit_permission(permission):
         compile_stage2_cpu(None, None, rns_passes=['cse'], allow_research=permission)
 
 
-@pytest.mark.parametrize('option', ['kernel_bindings', 'kernel_overrides'])
-def test_no_external_selectors_or_overrides(option):
+def test_external_selectors_still_excluded_with_overrides():
     from hefra.stage2 import compile_stage2_cuda
-    with pytest.raises(ValueError, match=option):
-        compile_stage2_cuda(None, None, rns_passes=['cse'], allow_research=True, **{option: {}})
+    with pytest.raises(ValueError, match='kernel_bindings'):
+        compile_stage2_cuda(None, None, rns_passes=['cse'], allow_research=True, kernel_bindings={}, kernel_overrides={})
+
+
+def test_override_validation_still_runs_with_rns_passes():
+    from hefra.stage2 import compile_stage2_cuda
+    with pytest.raises(ValueError, match='expected a KernelOverride'):
+        compile_stage2_cuda(None, None, rns_passes=['cse'], allow_research=True,
+                            kernel_overrides={'hefra_poly_madd_u64': 'madd.cubin'})
 
 
 @pytest.mark.parametrize('manifest,devices,replicas', [

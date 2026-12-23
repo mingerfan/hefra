@@ -26,8 +26,47 @@ uv run --locked hefra benchmarks/rns_fusion_demo/test_patterns.py --allow-resear
 `hefra_ext.py` 声明 `model.py`；脚本从 `hefra.bench.rns_fusion_demo` 调用 `register_passes()`。`Fuse.cpp` 的两个 Module Pass 只扫描唯一公开的顶层单块 `func.func`，不进入私有函数、嵌套区域或 `flow.executable`，不把乘法移过调度、调用或其他非 RNS 边界。只认无额外属性、类型完全一致的原生 `rns.poly_mul → rns.poly_add` 直接边。乘积须单用；在加法处插入 `rns.poly_madd`，重定向加法的所有消费者。
 
 - `bench-rns-fusion-demo-contract` 先试右乘积，不合格再试左乘积。`bench-rns-fusion-demo-first` 在首个合法站点后停止。`test_patterns.py` 使用真实 PassManager 检验方向、回退、分叉/多用、属性、类型转换、宿主及调度边界；不是发布编译的替代品。
-- 只接现有 Flow `extra_passes=(PASS,)`，此时内置融合与 outline **已完成**。两位分别表示分量 0、1，沿 SSA 回溯 `ct_unpack` 到输入 `x`（L）或 `y`（R），`-` 表示未融合。late 两组即使 MADD 数量相同，吸收的边也不同。early 的两个 host add 已变成两次 dispatch，不能按共享函数体中的 add 定义数推断执行次数。
+- `run.py` 只接现有 Flow `extra_passes=(PASS,)`，此时内置融合与 outline **已完成**。两位分别表示分量 0、1，沿 SSA 回溯 `ct_unpack` 到输入 `x`（L）或 `y`（R），`-` 表示未融合。late 两组即使 MADD 数量相同，吸收的边也不同。early 的两个 host add 已变成两次 dispatch，不能按共享函数体中的 add 定义数推断执行次数。
 - 作者路径即使没有命中也必须是 `Unknown` 且带研究标志。原生扩展是可信代码，不是沙箱。研究授权不等于部署批准。
+
+## 在内置融合前改写并替换 CUDA 核
+
+`madd.cu` 是一个独立的 u64 乘加实现，沿用静态库的模数表和原位别名约定。`madd.meta.json` 只声明 ABI，不是融合计划。它不参与默认扩展构建；在仓库根目录，用可信工具链单独为目标 GPU 编译：
+
+```sh
+nvcc -std=c++17 --cubin -arch=sm_80 benchmarks/rns_fusion_demo/madd.cu -o "$OUT/madd.cubin"
+```
+
+假设 `out` 指向上述新目录，`s1` 为已批准的 `late` 交接，当前进程以 `--extra-ext benchmarks/rns_fusion_demo` 构建，且已获本次研究编译许可：
+
+```python
+from hefra.bench.rns_fusion_demo import register_passes
+from hefra.bench.rns_fusion_demo.model import FIRST
+from hefra.stage2.native import KernelOverride, compile_stage2_cuda
+
+register_passes()
+report = {}
+compile_stage2_cuda(
+    s1, out / 'model.hefra', expected_stage1_sha256=approved_root,
+    hw_query='targets/1x_a800_pcie.toml', encode_route='coeff',
+    param_store_dir=out / 'params', ir_dump_dir=out / 'ir',
+    rns_passes=(FIRST,), kernel_overrides={
+        'hefra_poly_madd_u64': KernelOverride(
+            out / 'madd.cubin', 'demo_madd_u64', 'benchmarks/rns_fusion_demo/madd.meta.json'),
+    }, allow_research=True, report=report,
+)
+assert report['kernel_overrides'] == {'hefra_poly_madd_u64': 2}
+```
+
+`FIRST` 只改一个分量，内置融合补齐另一个：`-- → R- → RL`。两处最终都使用同一静态导出，故都换核。`early` 没有该导出，指定替换会报错。以下离线测试自行编译 CUBIN，交叉比较内置/作者融合与内置/作者核四组真实包，解码调度和镜像，但不执行 GPU 程序：
+
+```sh
+HEFRA_TEST_NATIVE=1 HEFRA_COMPILER_BACKEND=native uv run --locked --with pytest hefra \
+  --extra-ext benchmarks/rns_fusion_demo tests/run_rns_demo_tests.py \
+  --allow-research -q tests/test_rns_kernel_override.py
+```
+
+实际部署还须独立批准包、镜像和参数，并在同一输入密文上逐字对拍。ABI 一致不能证明算术正确。详见 [RNS Pass 契约](../../docs/stage2-rns-passes.md)。
 
 ## 输出检查与独立批准
 

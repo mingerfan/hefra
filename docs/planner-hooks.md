@@ -86,7 +86,10 @@ report['kernel_overrides']  # {'hefra_poly_add_u64': <launches redirected>}
   dynamic shared memory and in-place pairs (only the entry name may differ).
   The image passes the usual CUBIN audit for the target SM.
 - Every launch of that export in the plan, initializers included, uses the
-  author image. An override that matches no launch is an error.
+  author image. An override that matches no launch is an error. On single-device
+  CUDA this also works with [pre-fusion RNS passes](stage2-rns-passes.md): the
+  final static launch list determines the matches, regardless of which pass
+  produced them. Generated NVPTX regions are not static exports.
 - The compiler checks the ABI, not the arithmetic. RNS arithmetic is exact, so
   the caller compares the plan with and without the override on the same input
   ciphertext, word for word. A plan with an override is a research plan

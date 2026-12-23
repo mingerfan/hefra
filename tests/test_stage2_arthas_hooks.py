@@ -194,15 +194,18 @@ def _override(tmp_path, constants=1, entry='arthas_test_add'):
 
 
 @OFFLINE
-def test_kernel_override_redirects_every_launch(tmp_path):
+@pytest.mark.parametrize('options', [{}, dict(rns_passes=['cse'], async_queues=True)])
+def test_kernel_override_redirects_every_launch(tmp_path, options):
     from hefra.stage2 import inspect_bundle
     from hefra.stage2.native import compile_stage2_cuda
     _add_model(tmp_path / 'model.s1')
     report = {}
     bundle = compile_stage2_cuda(tmp_path / 'model.s1', tmp_path / 'model.hefra', hw_query=TARGET[80],
                                  allow_research=True, report=report,
-                                 kernel_overrides={'hefra_poly_add_u64': _override(tmp_path)})
-    assert report['kernel_overrides']['hefra_poly_add_u64'] > 0
+                                 kernel_overrides={'hefra_poly_add_u64': _override(tmp_path)}, **options)
+    assert report['kernel_overrides']['hefra_poly_add_u64'] == 2
+    if options:
+        assert report['rns_passes'] == ['cse'] and 'schedule' in report
     plan, = inspect_bundle(bundle)['plans'].values()
     assert plan['metadata']['numerical_status'] == 'Unknown' and int(plan['metadata']['feature_bits']) & (1 << 2)
     baseline = compile_stage2_cuda(tmp_path / 'model.s1', tmp_path / 'base.hefra', hw_query=TARGET[80])

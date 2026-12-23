@@ -241,15 +241,15 @@ def test_real_pipeline_refusals(experiment, tmp_path, backend, case, pipelines, 
 
 
 @pytest.mark.parametrize('kind', ['planned', 'evk', 'boot', 'region', 'imports', 'binding',
-                                  'mesh', 'batch', 'override'])
+                                  'mesh', 'batch', 'cpu-override'])
 def test_unsupported_before_authors_and_supply(experiment, tmp_path, kind):
     from hefra.stage1 import compile_stage1, verify_stage1_artifact
     from hefra.stage2.native import KernelOverride
-    from test_stage2_cuda import TARGET
     source = experiment.artifacts['late']
     path = tmp_path/'other.s1'
     options = {}
-    cuda = kind in ('mesh', 'batch', 'override')
+    cuda = kind in ('mesh', 'batch')
+    reason = r'(?is)^(?!.*fhe\.crypto_context).*(rns|hook)'
     if kind == 'planned':
         from hefra.dsl import fhe, fhe_func
 
@@ -293,14 +293,14 @@ def test_unsupported_before_authors_and_supply(experiment, tmp_path, kind):
         assert len(target.replicas if kind == 'batch' else target.devices) == 2
         options['hw_query'] = query
     else:
-        options['hw_query'] = TARGET[80]
+        reason = 'kernel overrides.*CPU'
         # A well-shaped request; rejection must precede kernel image lookup.
         options['kernel_overrides'] = {'hefra_poly_mul_u64': KernelOverride(tmp_path/'never.cubin', 'unused',
                                                                           tmp_path/'never.json')}
     # A registered pass guaranteed to fail on ordinary RNS. Its own diagnostic
     # would prove it was allowed to run, rather than the combination rejected.
     _reject(experiment, tmp_path, source, ('convert-fhe-to-rns',), cuda=cuda, allow_research=True,
-            errors=ValueError, match=r'(?is)^(?!.*fhe\.crypto_context).*(rns|hook)', **options)
+            errors=ValueError, match=reason, **options)
     assert not (tmp_path/'ir/rns.after.mlir').exists()
 
 
