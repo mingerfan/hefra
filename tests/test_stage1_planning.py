@@ -111,6 +111,82 @@ def test_mixed_uses_do_not_steal_the_shared_product(tmp_path, monkeypatch):
     assert left['scale_bits'] == right['scale_bits']
 
 
+def test_shared_ct3_and_managed_return_use_the_same_product(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1, verify_rns_artifact
+    from oracle import ckks
+    from test_stage1_native import _evaluate, _exact, SLOTS
+    ctx, reference = _catalog()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)], input_bounds={'x': .5})
+    def split(x):
+        p = fhe.square(x)
+        return fhe.rescale_next(fhe.relin(p+p)), p
+
+    # Give the pass the two raw uses, before ordinary DSL normalization.
+    graph = split.trace(manual=True)
+    a = compile_stage1(graph, tmp_path/'mixed', context=ctx, input_bounds={0: .5},
+                       planning=Planning(passes=['cse']), allow_research=True)
+    loaded = verify_rns_artifact(a.root)
+    sk = ckks.keygen(reference, 13)
+    rk = ckks.evk_gen_relin(sk, reference, 14)
+    x = ckks.encrypt(SLOTS, reference.basis_at_level[2], ctx.ladder(2.**40)[2], sk, reference, 15)
+    key, = loaded.manifest['evks']
+    delayed, ordinary = _evaluate(loaded, [x], {key['key_name']: rk})
+    p = ckks.mul(x, x)
+    _exact(delayed, ckks.rescale_next(ckks.relin(ckks.add(p, p), rk)))
+    _exact(ordinary, ckks.rescale_next(ckks.relin(p, rk)))
+
+
+def test_explicit_drop_is_not_an_alignment_shortcut(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    ctx, _ = _catalog()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def join(x):
+        # Same level, deliberately different scales. Both sides need repair
+        # at level 0; rewinding the explicit drop would instead end at 1.
+        left = fhe.mod_drop(x, 1)
+        right = fhe.rescale_next(x * fhe.encode(.25, scale=2.**39))
+        return left + right
+
+    ops = _inspect(monkeypatch)
+    result = compile_stage1(join, tmp_path/'residual', context=ctx, planning=Planning())
+    assert ops['fhe.mod_drop'] == 1 and ops['fhe.rescale_next'] == 3
+    assert len(result.manifest['interface']['outputs'][0]['basis']) == 1
+
+
+def test_trace_and_expansion_mark_only_inferred_management(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    from hefra.stage1._planning import AuthorPipeline
+    ctx, _ = _catalog()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def graph(x):
+        p = x*x
+        return p+p, p, fhe.poly_eval(x, (0., 0., 1.)), fhe.rescale_next(fhe.relin(x*x))
+
+    with pytest.raises(ValueError, match='explicit expansion'):
+        compile_stage1(graph, tmp_path/'manual', context=ctx, planning=Planning(scale='strict'))
+    handoff = AuthorPipeline._check
+
+    def inspect(self, module):
+        for name in ('fhe.relin', 'fhe.rescale_next'):
+            ops = _ops(module, name)
+            assert ['hefra.inferred' in op.attributes for op in ops] == [True, True, False]
+            assert ['hefra.pin' in op.attributes for op in ops] == [False, False, True]
+        ret, = _ops(module, 'func.return')
+        assert ret.operands[1] == _ops(module, 'fhe.rescale_next')[0].result
+        return handoff(self, module)
+
+    monkeypatch.setattr(AuthorPipeline, '_check', inspect)
+    a = compile_stage1(graph, tmp_path/'author', context=ctx, allow_research=True,
+                       planning=Planning(passes=['canonicalize'], scale='strict'))
+    assert len(a.manifest['interface']['outputs']) == 4
+
+
 def test_authorization_and_identity(tmp_path):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import Planning, compile_stage1
@@ -204,19 +280,39 @@ def test_author_handoff_rejects_invalid_commitments(tmp_path, monkeypatch, fault
     assert not out.exists()
 
 
+def test_zero_hit_does_not_manufacture_bootstrap_or_keys(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    from test_bootstrap_strategy import DENSE, _options
+
+    @fhe_func(logN=3)
+    def identity(x: fhe.Ciphertext):
+        return x
+
+    opts = _options(DENSE)
+    a = compile_stage1(identity, tmp_path/'nohit', planning=Planning(passes=['cse'], boot='strict'),
+                       allow_research=True, **opts)
+    baseline = compile_stage1(identity, tmp_path/'base', **opts)
+    assert not a.manifest['evks'] and not a.manifest.get('bootstrap')
+    assert a.root_digest == baseline.root_digest
+
+
 def test_target_search_does_not_replay_planning_passes(tmp_path, monkeypatch):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import Planning, NumericWarning, compile_stage1
     from hefra.stage1._planning import AuthorPipeline
     from test_bootstrap_strategy import DENSE, _options, _plans
 
-    @fhe_func(logN=3, input_bounds={'x': .5})
-    def model(x: fhe.Ciphertext):
+    opts = _options(DENSE, remaining=3)
+    scale = opts['profile'].bottom_scale
+    port = f'!fhe.ct<ctx=@ctx0, keyset=@ks0, ncomp=2, level=0, scale={scale:.17e}:f64>'
+
+    @fhe_func(logN=3, input_types=[port], input_bounds={'x': .5})
+    def model(x):
         y = fhe.bootstrap(x)
         w = y**4
         return y, w, fhe.bootstrap(w, target_level=1)
 
-    opts = _options(DENSE, remaining=3)
     with pytest.raises(ValueError, match='strict boot'):
         compile_stage1(model, tmp_path/'missing', planning=Planning(boot='strict'), **opts)
     calls = []
@@ -228,7 +324,7 @@ def test_target_search_does_not_replay_planning_passes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(AuthorPipeline, 'run', record)
     with pytest.warns(NumericWarning, match='bootstrap'):
-        a = compile_stage1(model, tmp_path/'auto', planning=Planning(passes=('builtin.module(cse)',)),
+        a = compile_stage1(model, tmp_path/'auto', planning=Planning(passes=('builtin.module(cse)',), scale='strict'),
                            allow_research=True, **opts)
     assert calls == [1]
     assert [p['target_level'] for p in _plans(a)] == [2, 1]

@@ -47,6 +47,40 @@ def test_scale_pass_matches_independent_hand_plan(tmp_path, case):
     assert str(source[0]) == before
 
 
+def test_integer_reference_detects_arithmetic_change_after_planning(tmp_path, monkeypatch):
+    from hefra.bench.planning_demo.model import build, SCALE as pipeline
+    from hefra.mlir import ir
+    from hefra.stage1 import Planning, compile_stage1
+    from hefra.stage1._planning import AuthorPipeline
+    from _rns_demo_oracle import CTX, Q, TOP, inputs, slot_error
+    from oracle import ckks
+    graph, ctx, profile = build()
+    check = AuthorPipeline._check
+
+    def subtract(self, module):
+        # A legal new program, but not the author's claimed weighted sum.
+        add, = _ops(module, 'fhe.add')
+        with ir.InsertionPoint(add):
+            sub = ir.Operation.create('fhe.sub', operands=list(add.operands), results=[add.result.type])
+        add.result.replace_all_uses_with(sub.result)
+        add.erase()
+        assert module.operation.verify()
+        return check(self, module)
+
+    monkeypatch.setattr(AuthorPipeline, '_check', subtract)
+    a = compile_stage1(graph, tmp_path/'different', context=ctx, profile=profile, allow_research=True,
+                       planning=Planning(passes=[pipeline], scale='strict'))
+    assert a.manifest['numerical_status'] == 'Verified'
+    _, expected, plain, sk = inputs('late', 0)
+    x = ckks.encrypt((.125, .25, -.375, -.0625), Q, TOP, sk, CTX, 23)
+    y = ckks.encrypt((-.3125, .375, .25, .1875), Q, TOP, sk, CTX, 29)
+    got, = _evaluate(a, [x, y])
+    with pytest.raises(AssertionError):
+        _exact(got, expected)
+    with pytest.raises(AssertionError, match='slot errors'):
+        slot_error(ckks.decrypt(got, sk, CTX), plain)
+
+
 def test_pass_failure_is_not_unsat_or_default_fallback(tmp_path):
     from hefra.bench.planning_demo.model import build, SCALE as pipeline
     from hefra.stage1 import Planning, PlanningUnsat, compile_stage1
