@@ -37,7 +37,8 @@ from ._native_keyswitch_plan import plan_keyswitches, source_anchors
 from ._native_keyswitch_strategy import candidates as keyswitch_candidates
 from ._native_mlir import info, unpack
 from ._native_planned import serialize_planned_artifact, verify_planned_artifact, verify_stage1_artifact
-from ._native_plan import _function, fhe_expand_and_inline, fhe_level_and_scale_plan
+from ._native_plan import _function, _materialize, fhe_expand_and_inline, fhe_level_and_scale_plan
+from ._planning import AuthorPipeline, Planning
 from ._native_templates import finish_templates
 
 
@@ -139,14 +140,25 @@ def _check_cached(artifact, key, storage, switches, plans, regions=None):
             'cached artifact key mismatch')
 
 
+def _snapshot(module):
+    source = BytesIO()
+    module.operation.write_bytecode(source)
+    return source.getvalue()
+
+
+def _input_records(arguments, ctx, profile, bounds):
+    inputs = _bounds_for_args(arguments, ctx, profile, bounds)
+    return [(dict(real_interval=[b.lo, b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
+            dict(error=b.error) for b in inputs.values()]
+
+
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
-                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None):
+                 ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None,
+                 planning=None, author=None):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if candidates[0] is not None or len(contexts) > 1:
-        source = BytesIO()
-        module.operation.write_bytecode(source)
-        snapshot = source.getvalue()
+        snapshot = _snapshot(module)
     failures = []
     for index, ctx in enumerate(contexts):
         ctx.security_check()
@@ -154,15 +166,29 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
             choices = ()
             try:
                 contract = proposal.contract(ctx) if proposal else None
+                trial_graph = snapshot
+                if author is not None:
+                    prepared = ir.Module.parse(snapshot) if snapshot is not None else module
+                    args = _function(prepared).regions[0].blocks[0].arguments
+                    contract = author.run(prepared, ctx, profile, _input_records(args, ctx, profile, bounds), contract)
+                    # Only target search needs a second snapshot. Never rerun
+                    # author placement or carry SSA handles into a retry.
+                    trial_graph = _snapshot(prepared) if contract and planning.boot == 'assist' else None
                 if contract and contract.lift:
                     feasible(not has_opaque, 'SSE cannot be combined with opaque imports')
                 for _ in range(128):
-                    scratch = ir.Module.parse(snapshot) if snapshot is not None else module
+                    if author is not None and not choices:
+                        scratch = prepared
+                    else:
+                        scratch = ir.Module.parse(trial_graph) if trial_graph is not None else module
                     sources = dict(raw)
                     trial = BootstrapTrial(contract, choices) if contract else None
                     try:
-                        fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
-                                                 allow_research=allow_research, bootstrap_profile=trial)
+                        if planning is None:
+                            fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
+                                                     allow_research=allow_research, bootstrap_profile=trial)
+                        else:
+                            _materialize(scratch, ctx, profile, calls, sources, allow_research, trial, planning)
                         if not trial:
                             # Drift and other port constraints are candidate-specific,
                             # including when v2 defers all physical switch choices.
@@ -215,8 +241,14 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
                    host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None,
                    keyswitch_passes=None, evk_storage=None, preserve_fhe=False, prelower_neg=False,
-                   region_candidates=None):
+                   region_candidates=None, planning=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
+
+    planning=Planning(...) runs registered application-planning pipelines
+    before scale completion, once per candidate (not per automatic target).
+    Nonempty pipelines require allow_research=True and trusted native code.
+    They are distinct from bootstrap_passes (decomposition) and extra_passes
+    (post-plan). Without a pipeline strict scale also disables DSL management.
 
     Destination must not already exist. The optional local cache and destination
     must be on the same filesystem for zero-copy publication. The physical
@@ -254,6 +286,11 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     root = Path(root)
     require(not root.exists() and not root.is_symlink(), 'artifact destination already exists')
     require(type(allow_research) is bool, 'research authorization must be boolean')
+    require(planning is None or type(planning) is Planning, 'expected a Planning policy')
+    author = inferred = None
+    if planning is not None and planning.passes:
+        require(allow_research, 'planning passes require research opt-in')
+        inferred = set()
     ks_passes, storage = keyswitch_candidates(keyswitch_passes, evk_storage, allow_research)
     contexts = catalog_candidates(context)
     first = contexts[0]
@@ -284,7 +321,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             # Only this trace owns a persistent source table. Host functions
             # and all later planning/collection use the ordinary writer.
             with store._stage_raw(_limits()) if isinstance(store, PackWriter) else nullcontext():
-                module, raw = source.trace(stat_index=index, store=store)
+                if planning is None:
+                    module, raw = source.trace(stat_index=index, store=store)
+                else:
+                    module, raw = source.trace(stat_index=index, store=store, manual=planning.manual, _inferred=inferred)
         else:
             original, raw = source if isinstance(source, tuple) else (source, {})
             require(isinstance(original, ir.Module), 'expected an @fhe_func or native MLIR trace')
@@ -305,9 +345,13 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     all(c is not None for c in region_candidates) and allow_research and not preserve_fhe and
                     bootstrap_profile is None and not extra_passes and len(contexts) == 1,
                     'C2S requires research opt-in, one context and no extra_passes or planned artifacts')
-        fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw)
+        fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw,
+                              _manual=planning is not None and planning.manual, _inferred=inferred)
         with module.context, ir.Location.unknown():
-            block = _function(module).regions[0].blocks[0]
+            fn = _function(module)
+            block = fn.regions[0].blocks[0]
+            if inferred is not None:
+                author = AuthorPipeline(module, fn, planning)
             names = source.input_names if is_dsl else tuple(f'arg{i}' for i in range(len(block.arguments)))
             bounds = (source.input_bounds if is_dsl else {}) | (input_bounds or {})
             bounds = {names.index(k) if type(k) is str and k in names else k: v for k,v in bounds.items()}
@@ -315,6 +359,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             boot_count = 0
             for op in block.operations:
                 name = op.operation.name
+                if author is not None:
+                    author.capture(op.operation, inferred)
                 if name == 'fhe.const_raw':
                     a = op.attributes
                     key, digest = unpack(a['raw_id']), unpack(a['sha256'])
@@ -335,6 +381,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     callees.add(ir.FlatSymbolRefAttr(op.attributes['callee']).value)
                 elif name == 'fhe.bootstrap':
                     boot_count += 1
+            inferred = None  # release trace-only handles before author rewrites
+            # A placement pass may create the first site. Only prepare templates
+            # when supplied, not for every graph with a planning pipeline.
+            need_boot = boot_count or (author is not None and (bootstrap_profile is not None or bool(bootstrap_passes)))
             calls = [custom_calls.resolve(k) for k in sorted(callees)]
             contracts = [dict(fingerprint=c.fingerprint(allow_research), contract=c.contract.manifest()) for c in calls]
             fingerprints = unpack(module.operation.attributes['hefra.recipes'])
@@ -342,24 +392,25 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 require(not boot_count, 'unverified bootstrap: planned artifacts do not support bootstrap')
                 require(not fingerprints, 'planned artifacts do not support nonlinear recipes')
                 require(all(c.route == 'B' for c in calls), 'planned artifacts do not support Route A templates')
-            if cache_dir is not None or boot_count or ks_passes:
+            if cache_dir is not None or need_boot or ks_passes:
                 build, extensions = _native_identity()
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
-            implementation = sha256(canonical_json([build, extensions])).hexdigest() if boot_count or ks_passes else None
+            implementation = sha256(canonical_json([build, extensions])).hexdigest() if need_boot or ks_passes else None
             if region_candidates is not None:
                 require(boot_count and not calls, 'C2S requires refreshes and no custom calls')
             if region_candidates is not None and bootstrap_passes is None:
                 template = {64: 's2c_n64_real_k17', 512: 's2c_signed512'}.get(first.N, 's2c_q43_real_k17')
                 candidates = (BootstrapProposal(C2S_BASE, template, 1., implementation, input_level=3),)
             else:
-                candidates = proposals(bootstrap_profile, bootstrap_passes, boot_count, first.N, allow_research, implementation)
-            reuse = _gate_reuse.Trial() if boot_count and not calls and not extra_passes else None
+                candidates = proposals(bootstrap_profile, bootstrap_passes, need_boot, first.N, allow_research, implementation)
+            reuse = _gate_reuse.Trial() if need_boot and not calls and not extra_passes else None
             ctx, module, raw, bindings, switches = _select_plan(module, raw, contexts, candidates, profile, bounds,
                                                                 recipes, custom_calls, allow_research,
                                                                 ks_passes, implementation, preserve_fhe,
                                                                 has_opaque=any(c.route == 'B' for c in calls),
-                                                                region_candidates=region_candidates or (None,), reuse=reuse)
+                                                                region_candidates=region_candidates or (None,), reuse=reuse,
+                                                                planning=planning, author=author)
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -376,9 +427,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 if regions:
                     planning_version = 'native-v1-explicit-regions-1'
                     passes.append(dict(name='c2s-double-explicit-v1', options=regions))
-            inputs = _bounds_for_args(block.arguments, ctx, profile, bounds)
-            records = [(dict(real_interval=[b.lo,b.hi]) if b.lo is not None else dict(max_abs_bound=b.hi)) |
-                       dict(error=b.error) for b in inputs.values()]
+            records = _input_records(block.arguments, ctx, profile, bounds)
             if extra_passes:
                 if switches is not None:
                     anchors = source_anchors(block, ctx)
@@ -391,6 +440,14 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                                                   replay=switches, allow_research=allow_research))
             key = None
             if cache_dir is not None:
+                if planning is not None:
+                    options = asdict(planning)
+                    if author is not None:
+                        # The pipeline may read candidate-specific information.
+                        # Bind the actual result, not just its registered name.
+                        result_ir = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
+                        options['result_sha256'] = sha256(result_ir.encode()).hexdigest()
+                    passes.insert(0, dict(name='application-planning-v1', options=options))
                 switch_plan = switches.manifest() if switches is not None else None
                 if switches is not None:
                     passes.append(dict(name='keyswitch-search-v2', options=dict(candidates=ks_passes, storage=storage,

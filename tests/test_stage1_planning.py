@@ -1,0 +1,176 @@
+"""Application planning on real native FHE graphs, without an L2 extension."""
+from collections import Counter
+import os
+
+import pytest
+
+from test_stage1_native import _block, _catalog, _ops
+
+pytestmark = pytest.mark.skipif(os.environ.get('HEFRA_TEST_NATIVE') != '1', reason='requires native MLIR')
+
+
+def _port(ctx, level=2):
+    scale = ctx.ladder(2.**40)[level]
+    return f'!fhe.ct<ctx=@ctx0, keyset=@ks0, ncomp=2, level={level}, scale={scale:.17e}:f64>'
+
+
+def _inspect(monkeypatch):
+    """Keep ordinary data, not borrowed wrappers over the subsequently lowered module."""
+    from hefra.stage1 import native
+    before = native.convert_fhe_to_rns
+    ops = Counter()
+
+    def record(module, *args, **kw):
+        assert module.operation.verify()
+        ops.update(op.operation.name for op in _block(module).operations)
+        return before(module, *args, **kw)
+
+    monkeypatch.setattr(native, 'convert_fhe_to_rns', record)
+    return ops
+
+
+def test_no_implicit_management_in_manual_trace(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1, verify_rns_artifact
+    ctx, _ = _catalog()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def chain(x):
+        return (x*x)*x
+
+    m, _ = chain.trace()
+    assert m.operation.verify() and len(_ops(m, 'fhe.relin')) == 1
+    with pytest.raises(ValueError, match='explicit fhe.relin'):
+        compile_stage1(chain, tmp_path/'missing', context=ctx, planning=Planning(scale='strict'))
+    assert not (tmp_path/'missing').exists()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def delayed(x):
+        p = fhe.square(x)
+        return fhe.rescale_next(fhe.relin(p + p))
+
+    m, _ = delayed.trace(manual=True)
+    assert m.operation.verify()
+    assert [o.operation.name for o in _block(m).operations] == [
+        'fhe.square', 'fhe.add', 'fhe.relin', 'fhe.rescale_next', 'func.return']
+    result = compile_stage1(delayed, tmp_path/'full', context=ctx, planning=Planning(scale='strict', boot='strict'))
+    assert verify_rns_artifact(result.root).root_digest == result.root_digest
+    assert len(result.manifest['interface']['outputs'][0]['basis']) == 2
+
+
+def test_types_are_derived_not_guessed(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    ctx, _ = _catalog()
+    strict = Planning(scale='strict')
+
+    @fhe_func(logN=3)
+    def no_input(x: fhe.Ciphertext):
+        return x
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def no_scale(x):
+        return fhe.rescale_next(x * fhe.encode(.375))
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def bad_join(x):
+        return x + fhe.mod_drop(x, 1)
+
+    for i, (graph, reason) in enumerate(((no_input, 'input level'), (no_scale, 'encode needs'),
+                                          (bad_join, 'automatic alignment disabled'))):
+        path = tmp_path/f'bad-{i}'
+        with pytest.raises(ValueError, match=reason):
+            compile_stage1(graph, path, context=ctx, planning=strict)
+        assert not path.exists()
+
+    @fhe_func(logN=3, input_types=[_port(ctx)])
+    def precise(x):
+        # No choice of encoding level, since x has a fixed level. No trailing rescale requested.
+        return x * fhe.encode(.375, scale=2.**40)
+
+    ops = _inspect(monkeypatch)
+    compile_stage1(precise, tmp_path/'precise', context=ctx, planning=strict)
+    assert ops['fhe.rescale_next'] == 0 and ops['fhe.encode'] == 1
+
+
+def test_mixed_uses_do_not_steal_the_shared_product(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    ctx, _ = _catalog()
+
+    @fhe_func(logN=3)
+    def mixed(x: fhe.Ciphertext, y: fhe.Ciphertext):
+        left, right = x * .25, y * .5
+        return fhe.rescale_next(left + right), left
+
+    ops = _inspect(monkeypatch)
+    a = compile_stage1(mixed, tmp_path/'mixed', context=ctx, planning=Planning())
+    assert ops['fhe.rescale_next'] == 2 and ops['fhe.mul_plain'] == 2
+    left, right = a.manifest['interface']['outputs']
+    assert left['basis'] == right['basis'] and len(left['basis']) == 2
+    assert left['scale_bits'] == right['scale_bits']
+
+
+def test_authorization_and_identity(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, compile_stage1
+    ctx, _ = _catalog()
+    for kw in (dict(scale='manual'), dict(boot=True), dict(passes='cse'), dict(passes=[' ']), dict(passes=[None])):
+        with pytest.raises(ValueError):
+            Planning(**kw)
+
+    @fhe_func(logN=3)
+    def graph(x: fhe.Ciphertext):
+        return x * .25
+
+    opts = dict(context=ctx, cache_dir=tmp_path/'cache')
+    passes = ['cse']
+    p = Planning(passes=passes)
+    passes.clear()
+    assert p.passes == ('cse',)
+    with pytest.raises(ValueError, match='research opt-in'):
+        compile_stage1(graph, tmp_path/'denied', planning=p, **opts)
+    with pytest.raises(ValueError, match='Planning'):
+        compile_stage1(graph, tmp_path/'invalid', planning={'passes': ['cse']}, **opts)
+    assert not (tmp_path/'cache').exists()
+    original = graph.trace()
+    source = str(original[0])
+    seen = set()
+    for i, policy in enumerate((None, Planning(), p, Planning(passes=('cse',), boot='strict'))):
+        a, b = [compile_stage1(original, tmp_path/f'{i}-{j}', planning=policy, allow_research=True, **opts)
+                for j in range(2)]
+        assert not a.cache_hit and b.cache_hit and a.root_digest == b.root_digest
+        assert a.manifest['cache_key'] not in seen
+        seen.add(a.manifest['cache_key'])
+        assert str(original[0]) == source
+
+
+def test_target_search_does_not_replay_planning_passes(tmp_path, monkeypatch):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import Planning, NumericWarning, compile_stage1
+    from hefra.stage1._planning import AuthorPipeline
+    from test_bootstrap_strategy import DENSE, _options, _plans
+
+    @fhe_func(logN=3, input_bounds={'x': .5})
+    def model(x: fhe.Ciphertext):
+        y = fhe.bootstrap(x)
+        w = y**4
+        return y, w, fhe.bootstrap(w, target_level=1)
+
+    opts = _options(DENSE, remaining=3)
+    with pytest.raises(ValueError, match='strict boot'):
+        compile_stage1(model, tmp_path/'missing', planning=Planning(boot='strict'), **opts)
+    calls = []
+    run = AuthorPipeline.run
+
+    def record(self, *args):
+        calls.append(1)
+        return run(self, *args)
+
+    monkeypatch.setattr(AuthorPipeline, 'run', record)
+    with pytest.warns(NumericWarning, match='bootstrap'):
+        a = compile_stage1(model, tmp_path/'auto', planning=Planning(passes=('builtin.module(cse)',)),
+                           allow_research=True, **opts)
+    assert calls == [1]
+    assert [p['target_level'] for p in _plans(a)] == [2, 1]
+    assert a.manifest['numerical_status'] == a.manifest['conditional_status'] == 'Unknown'
