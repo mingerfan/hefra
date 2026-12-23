@@ -134,13 +134,72 @@ def test_native_parse_execution_and_outlining_rejections(handoff, tmp_path, pipe
     _reject(handoff, tmp_path, (pipeline,), reason)
 
 
+def _reject_mutation(handoff, tmp_path, monkeypatch, mutate, reason):
+    """Inject one MLIR-valid edit. A following cleanup must never get to hide it."""
+    from hefra.stage2 import _rns_passes
+    verified = []
+
+    def run(module):
+        mutate(module)
+        assert module.verify()
+        verified.append(True)
+
+    def parse(text):
+        assert text == 'builtin.module(inject-fault)'
+        return SimpleNamespace(run=run)
+
+    monkeypatch.setattr(_rns_passes, 'passmanager', SimpleNamespace(PassManager=SimpleNamespace(parse=parse)))
+    _reject(handoff, tmp_path, ('inject-fault', 'cse'), reason)
+    assert verified == [True]
+
+
+@pytest.mark.parametrize('fault,reason', [
+    ('func.func', 'expected one single-block Stage 1 entry point'),
+    ('func.call', r'rns_passes do not support func\.call'),
+    ('rns.opaque_call', r'rns_passes do not support rns\.opaque_call'),
+    ('rns.evk_ref', r'rns_passes do not support rns\.evk_ref'),
+])
+def test_author_cannot_add_functions_calls_or_keys(handoff, tmp_path, monkeypatch, fault, reason):
+    from hefra.mlir import dialect_module, inspect_type, ir
+
+    def mutate(module):
+        body = module.regions[0].blocks[0]
+        fn = body.operations[0].operation
+        if fault == 'func.func':
+            with ir.InsertionPoint(body):
+                extra = fn.clone()
+                extra.attributes['sym_name'] = ir.StringAttr.get('extra')
+            return
+
+        block = fn.regions[0].blocks[0]
+        arg, = block.arguments
+        ret = block.operations[-1].operation
+        with ir.InsertionPoint(ret):
+            if fault == 'func.call':
+                # Reuse the host symbol so the call is the only forbidden edit.
+                callee = ir.FlatSymbolRefAttr.get(fn.attributes['sym_name'].value)
+                ir.Operation.create('func.call', operands=[arg], results=[ret.operands[0].type],
+                                    attributes={'callee': callee})
+            elif fault == 'rns.opaque_call':
+                ir.Operation.create('rns.opaque_call', operands=[arg], results=[arg.type], attributes={
+                    'callee': ir.StringAttr.get('external'), 'contract_sha256': ir.StringAttr.get('a' * 64)})
+            else:
+                # Even an unused key reference must be rejected before the next pipeline.
+                ctx = handoff.context
+                q = tuple(inspect_type(arg.type)['basis'])
+                basis = ir.Attribute.parse(f'#rns.basis<ids={list(q + ctx.ordered_P)}>')
+                digits = list(ctx.active_digits(q))
+                evk = ir.Type.parse('!rns.evk<ctx=@ctx0, keyset=@ks0, kind=relin, src="s^2", dst="s", '
+                                    f'basis={basis}, active_digits={digits}>')
+                dialect_module('rns').evk_ref(evk, 'ks0.relin', 'relin', 's^2->s', digits, basis)
+
+    _reject_mutation(handoff, tmp_path, monkeypatch, mutate, reason)
+
+
 @pytest.mark.parametrize('fault', ['context', 'affinity', 'symbol', 'port', 'raw', 'duplicate', 'encode',
                                    'scale', 'binding', 'unpack', 'arithmetic-attribute'])
 def test_each_pipeline_must_preserve_the_boundary(handoff, tmp_path, monkeypatch, fault):
-    """Inject an MLIR-valid edit. A following cleanup must never get to hide it."""
     from hefra.mlir import ir
-    from hefra.stage2 import _rns_passes
-    ran = []
 
     def mutate(module):
         fn = module.regions[0].blocks[0].operations[0].operation
@@ -180,16 +239,8 @@ def test_each_pipeline_must_preserve_the_boundary(handoff, tmp_path, monkeypatch
             unpack[1].operands[0] = unpack[0].operands[0]
         else:
             next(op for op in ops if op.name == 'rns.poly_add').attributes['hefra.unexpected'] = ir.UnitAttr.get()
-        assert module.verify()
-        ran.append(fault)
 
-    def parse(text):
-        assert text == 'builtin.module(inject-fault)'
-        return SimpleNamespace(run=mutate)
-
-    monkeypatch.setattr(_rns_passes, 'passmanager', SimpleNamespace(PassManager=SimpleNamespace(parse=parse)))
-    _reject(handoff, tmp_path, ('inject-fault', 'cse'), 'rns_passes|unexpected Stage 1 operation')
-    assert ran == [fault]
+    _reject_mutation(handoff, tmp_path, monkeypatch, mutate, 'rns_passes|unexpected Stage 1 operation')
 
 
 def test_actual_equal_type_swap_and_pt_ref_identity(handoff):
