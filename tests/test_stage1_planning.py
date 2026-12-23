@@ -298,6 +298,33 @@ def test_zero_hit_does_not_manufacture_bootstrap_or_keys(tmp_path):
     assert a.root_digest == baseline.root_digest
 
 
+def test_automatic_exit_obeys_preencoded_plaintext_in_strict_scale(tmp_path):
+    from hefra.dsl import fhe, fhe_func
+    from hefra.stage1 import NumericWarning, Planning, compile_stage1, scale_from_bits
+    from test_bootstrap_strategy import DENSE, _options, _plans
+    opts = _options(DENSE, remaining=2)
+    scale = opts['profile'].bottom_scale
+    ct = f'!fhe.ct<ctx=@ctx0, keyset=@ks0, ncomp=2, level=0, scale={scale:.17e}:f64>'
+
+    @fhe_func(logN=3, input_types=[ct], input_bounds={'x': .5})
+    def reference(x):
+        return fhe.bootstrap(x, target_level=1)
+
+    with pytest.warns(NumericWarning):
+        a = compile_stage1(reference, tmp_path/'fixed', **opts)
+    actual = scale_from_bits(a.manifest['interface']['outputs'][0]['scale_bits'])
+    pt = f'!fhe.pt<ctx=@ctx0, level=1, scale={actual:.17e}:f64>'
+
+    @fhe_func(logN=3, input_types=[ct, pt], input_bounds={'x': .5, 'bias': .125})
+    def graph(x, bias):
+        return fhe.bootstrap(x) + bias
+
+    with pytest.warns(NumericWarning):
+        b = compile_stage1(graph, tmp_path/'auto', planning=Planning(scale='strict'), **opts)
+    assert _plans(b)[0]['target_level'] == 1
+    assert a.manifest['interface']['outputs'] == b.manifest['interface']['outputs']
+
+
 def test_target_search_does_not_replay_planning_passes(tmp_path, monkeypatch):
     from hefra.dsl import fhe, fhe_func
     from hefra.stage1 import Planning, NumericWarning, compile_stage1

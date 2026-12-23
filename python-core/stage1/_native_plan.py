@@ -447,15 +447,17 @@ class _Plan:
         return self.encodes[key]
 
     def get(self, v, l=None, s=None):
+        # A downstream PT, whether pre-encoded or deferred, can constrain
+        # the selected exit of an upstream automatic bootstrap.
+        check = feasible if self.planning is not None else require
         if v not in self.pending:
             x = self.values[v]
             if l is not None or s is not None:
                 t = info(x.type)
-                require(t and t['kind'] == 'fhe.pt' and (l is None or t['level'] == l) and (s is None or t['scale'] == s),
-                        'externally encoded PT conflicts with consumer')
+                check(t and t['kind'] == 'fhe.pt' and (l is None or t['level'] == l) and (s is None or t['scale'] == s),
+                      'externally encoded PT conflicts with consumer')
             return x
         raw, ctx, fixed_l, fixed_s = self.pending[v]
-        check = feasible if self.planning is not None else require
         check((l is None or fixed_l is None or fixed_l == l) and (s is None or fixed_s is None or fixed_s == s),
               'explicit encode conflicts with its consumer')
         l = fixed_l if l is None else l
