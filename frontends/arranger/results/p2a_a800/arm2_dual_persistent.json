@@ -1,0 +1,145 @@
+{
+  "export_dir": "/tmp/hefra-p2a-6902463-4mw510h7/fixtures/bert_base_l0_res_ln2_multiout",
+  "ring_degree": 65536,
+  "backend": "cuda",
+  "residue_format": "canonical_u32_le",
+  "catalog": "dual",
+  "security_profile": "128-bit-ternary",
+  "functions": {
+    "bert_base_l0_res_ln2_multiout": {
+      "depth": 9,
+      "stage1_s": 0.49186679802369326,
+      "stage2_s": 4.742501731961966,
+      "evk_count": 8,
+      "source_ops": 122,
+      "live_allocations": 0,
+      "current_vram_bytes": 0,
+      "validation_bytes_read": 0,
+      "exec_ms_runs": [
+        172.899293,
+        172.970034,
+        172.996914,
+        174.859677,
+        172.559513
+      ],
+      "exec_ms_median": 172.970034,
+      "steady_exec_ms_runs": [
+        169.616987,
+        169.656907,
+        169.779807,
+        169.537587,
+        169.256157
+      ],
+      "steady_exec_ms_median": 169.616987,
+      "steady_end_to_end_ms_runs": [
+        172.899293,
+        172.970034,
+        172.996914,
+        174.859677,
+        172.559513
+      ],
+      "steady_end_to_end_ms_median": 172.970034,
+      "reserved_vram_bytes": 966285900,
+      "h2d_bytes": 781189120,
+      "d2h_bytes": 15728640,
+      "h2d_bytes_runs": [
+        781189120,
+        781189120,
+        781189120,
+        781189120,
+        781189120
+      ],
+      "d2h_bytes_runs": [
+        15728640,
+        15728640,
+        15728640,
+        15728640,
+        15728640
+      ],
+      "per_output": [
+        {
+          "output_index": 0,
+          "words": 655360,
+          "max_abs_err": 4.8699266841367717e-11,
+          "max_imag": 2.9031313306586543e-11,
+          "rel_l2_err": 3.6729467230202306e-12,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 1,
+          "words": 655360,
+          "max_abs_err": 3.198330489340151e-11,
+          "max_imag": 3.253121063048726e-11,
+          "rel_l2_err": 3.5714196580341815e-12,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 2,
+          "words": 655360,
+          "max_abs_err": 3.6993963448139766e-11,
+          "max_imag": 2.741370261246826e-11,
+          "rel_l2_err": 3.640185354498304e-12,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 3,
+          "words": 655360,
+          "max_abs_err": 3.68602925959749e-11,
+          "max_imag": 3.2795018967113864e-11,
+          "rel_l2_err": 3.616866829308934e-12,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 4,
+          "words": 655360,
+          "max_abs_err": 3.0003777240494856e-11,
+          "max_imag": 3.573427719066159e-11,
+          "rel_l2_err": 3.672498136348255e-12,
+          "original_ckks_tol_pass": true
+        },
+        {
+          "output_index": 5,
+          "words": 655360,
+          "max_abs_err": 3.418598737425782e-11,
+          "max_imag": 3.255275454167525e-11,
+          "rel_l2_err": 3.673907449331004e-12,
+          "original_ckks_tol_pass": true
+        }
+      ],
+      "max_abs_err": 4.8699266841367717e-11,
+      "max_imag": 3.573427719066159e-11,
+      "rel_l2_err": 3.641309222643717e-12,
+      "original_ckks_tol_pass": true
+    }
+  },
+  "encode_route": "auto",
+  "extra_depth": 1,
+  "seed": 0,
+  "all_original_ckks_tol_pass": true,
+  "formal_security": "128-bit-ternary",
+  "target_toml": "/work/home/lihaoyu26/hefra-tier1/hefra/targets/1x_a800_pcie.toml",
+  "session_mode": "persistent",
+  "warmup": 1,
+  "runs": 5,
+  "total_exec_ms_median": 172.970034,
+  "max_reserved_vram_bytes": 966285900,
+  "tensor_check": {
+    "tensor_max_abs_err_vs_approx": 4.8699266841367717e-11,
+    "tensor_rel_l2_vs_exact": 0.0002624531670416328,
+    "tensor_original_ckks_tol_pass_vs_approx": true
+  },
+  "job_id": "6902463",
+  "node": "gpu9",
+  "partition": "dzagexclu12",
+  "bundle_count": 1,
+  "stage1_context": {
+    "N": 65536,
+    "catalog": "dual",
+    "security_profile": "128-bit-ternary",
+    "qp_bits": 680,
+    "budget_bits": 1770,
+    "numerical_status": "Unknown",
+    "inputs": 12,
+    "outputs": 6
+  }
+}
