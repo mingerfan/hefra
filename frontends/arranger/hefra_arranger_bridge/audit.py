@@ -21,7 +21,7 @@ def single_pass(source):
     fn, = (n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
     linear = {"add", "sub", "neg", "rotate", "conjugate"}
     depth = {a.arg: 0 for a in fn.args.args}
-    ops, uses, eligible, roots = {}, Counter(), set(), []
+    ops, uses, eligible, explicit_pt_scale, roots, explicit_rescales = {}, Counter(), set(), set(), [], []
     for stmt in fn.body:
         if isinstance(stmt, ast.Return):
             outputs = [n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name)]
@@ -37,13 +37,30 @@ def single_pass(source):
         depth[v] = (0 if kind == "bootstrap" else
                     max(depth[a] for a in args) + int(kind in ("mul", "square", "mul_plain")))
         if kind == "rescale_next":
-            roots.append(args[0])
-        elif kind == "mul_plain" or (kind in linear and eligible.issuperset(args)):
+            if args and args[0] in explicit_pt_scale:
+                explicit_rescales.append(args[0])
+            else:
+                roots.append(args[0])
+        elif kind == "mul_plain":
+            is_explicit_encode = (
+                len(stmt.value.args) >= 2
+                and isinstance(stmt.value.args[1], ast.Call)
+                and isinstance(stmt.value.args[1].func, ast.Attribute)
+                and stmt.value.args[1].func.attr == "encode"
+            )
+            if is_explicit_encode:
+                explicit_pt_scale.add(v)
+            else:
+                eligible.add(v)
+        elif kind in linear and eligible.issuperset(args):
             eligible.add(v)
 
     owner = {v: v for v in roots}
     levels, bases, leaves = defaultdict(set), defaultdict(set), Counter()
     broken = set()
+    for v in explicit_rescales:
+        if uses[v] != 1:
+            broken.add(v)
     for v in reversed(ops):
         if v not in owner:
             continue

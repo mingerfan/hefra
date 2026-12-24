@@ -42,6 +42,7 @@ class HefraOp:
     step: int | None = None
     target_level: int | None = None
     real_projection: bool = False
+    pt_scale: float | None = None
 
 
 @dataclass(frozen=True)

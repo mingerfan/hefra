@@ -6,7 +6,7 @@ import re
 from ..intake import Graph
 
 
-def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.25,
+def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.4,
          slots: int = 16384, placement: str = "depth-dp", refresh: str = "compiler",
          act_method: str = "cheb") -> str:
     if getattr(graph,'intake_stats',{}).get('transformer_normalized'):

@@ -293,8 +293,33 @@ def select_softmax_budget(exp_calibration, input_shape, *, keep='all', mask_shap
     return dict(selected=selected,candidates=candidates)
 
 
+def _can_use_multi_token(graph, shape, slots):
+    if len(shape) != 3 or shape[0] != 1 or shape[1] <= 1:
+        return False
+    stride = 1 << (max(1, shape[2]) - 1).bit_length()
+    if stride > slots:
+        return False
+    for node in graph.nodes:
+        if node.op == 'slice':
+            a = node.attrs
+            if a.get('axis') != 1 or a.get('step', 1) != 1:
+                return False
+            s_shape = graph.tensors[node.inputs[0]].shape
+            start, stop, _ = slice(a.get('start'), a.get('end'), a.get('step', 1)).indices(s_shape[1])
+            if stop - start != 1:
+                return False
+        elif node.op == 'rmsnorm' and node.attrs.get('group_size') is not None:
+            gs = int(node.attrs['group_size'])
+            if gs <= 0 or (gs & (gs - 1)) != 0 or stride % gs != 0:
+                return False
+    return True
+
+
 def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budget=False,
-         profile='qwen48', softmax_reports=None, center_softmax=None):
+         profile='qwen48', softmax_reports=None, center_softmax=None,
+         token_layout='auto', norm_margin=1.5, act_margin=1.5):
+    if token_layout not in ('auto', 'token', 'multi_token'):
+        raise ValueError(f'token_layout must be auto, token, or multi_token, got {token_layout!r}')
     names={};used=set(graph.inputs);issues=[]
     def name(v):
         if v not in names:
@@ -304,11 +329,11 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
             names[v]=result;used.add(result)
         return names[v]
     def w(v):return 'W['+json.dumps(v)+']'
-    def point(key,role,domain=None,*,fn=None,target=RELATIVE_TARGET,exp_ladder=False):
+    def point(key,role,domain=None,*,fn=None,target=RELATIVE_TARGET,exp_ladder=False,margin=1.5):
         if domain is None:
             lo,hi=(float(calibration[key][v]) for v in ('min','max'))
             if lo<=0 or hi<=lo:raise ValueError(f'{key}: positive nondegenerate calibration is required')
-            domain=(lo/1.5,hi*1.5)
+            domain=(lo/margin,hi*margin)
         report=select_approximation(fn or role,domain,target=target,exp_ladder=exp_ladder)
         if report['selected'] is None:
             issues.append(dict(key=key,report=report))
@@ -325,7 +350,13 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
            f'def {graph.name}({", ".join(params)}):']
     for v in graph.inputs:
         shape=graph.tensors[v].shape
-        layout='token' if len(shape)==3 else 'flat'
+        if len(shape)==3:
+            if token_layout == 'auto':
+                layout = 'multi_token' if _can_use_multi_token(graph, shape, slots) else 'token'
+            else:
+                layout = token_layout
+        else:
+            layout='flat'
         lines.append(f'    {name(v)} = pack({v}, layout="{layout}")')
     for node in graph.nodes:
         a=node.attrs;out=node.outputs[0];x=name(node.inputs[0]);kind=node.op
@@ -334,7 +365,7 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
             if a.get('bias') is not None:expr+=', b='+w(a['bias'])
             expr+=')'
         elif kind in ('layernorm','rmsnorm'):
-            args=[x,'eps='+repr(float(a['eps'])),point(out+'::rsqrt','rsqrt')]
+            args=[x,'eps='+repr(float(a['eps'])),point(out+'::rsqrt','rsqrt',margin=norm_margin)]
             if kind == 'rmsnorm' and a.get('group_size') is not None:
                 args.append('group_size=' + repr(int(a['group_size'])))
             for src,dst in (('weight','w'),('bias','b')):
@@ -398,8 +429,8 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
             expr=f'{kind}({x}, {rhs}{rev})'
         elif kind=='act':
             lo_raw,hi_raw=(float(calibration[node.inputs[0]][v]) for v in ('min','max'))
-            lo=lo_raw*1.5 if lo_raw<0 else (lo_raw/1.5 if lo_raw>0 else -0.5)
-            hi=hi_raw*1.5 if hi_raw>0 else (hi_raw/1.5 if hi_raw<0 else 0.5)
+            lo=lo_raw*act_margin if lo_raw<0 else (lo_raw/act_margin if lo_raw>0 else -0.5)
+            hi=hi_raw*act_margin if hi_raw>0 else (hi_raw/act_margin if hi_raw<0 else 0.5)
             if not lo<hi:
                 lo,hi=lo_raw-0.5,hi_raw+0.5
             expr=f'act({x}, fn={json.dumps(a["fn"])}, method="cheb", deg=127, domain={(lo,hi)!r})'

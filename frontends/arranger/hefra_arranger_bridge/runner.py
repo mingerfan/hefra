@@ -245,7 +245,12 @@ def _resolve_stage1_context_and_options(
             selected_template = "s2c_q43_real_k17"
         else:
             raise ValueError(f"Unsupported bootstrap_mode={eff_boot_mode!r}")
-        profile = Profile(E_max=1e-8)
+        if fn_rec.get("q43_bootstrap_aligned"):
+            q_info = fn_rec.get("q43_alignment") or {}
+            drift = float(q_info.get("drift_band", 12.0))
+            profile = Profile(bottom_scale=float(2**40), drift_band=drift, E_max=1e-8)
+        else:
+            profile = Profile(E_max=1e-8)
         s1_opts["evk_storage"] = "compact" if evk_storage is None else evk_storage
         s1_opts["allow_research"] = True
         return ctx, profile, s1_opts, True, eff_boot_mode, selected_template

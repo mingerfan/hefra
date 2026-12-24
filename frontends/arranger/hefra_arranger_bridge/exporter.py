@@ -273,6 +273,8 @@ def _format_op(op: HefraOp) -> str:
     if op.op == "sub_plain":
         return f"    {op.result} = fhe.sub_plain({op.args[0]}, {op.args[1]})"
     if op.op == "mul_plain":
+        if op.pt_scale is not None:
+            return f"    {op.result} = fhe.mul_plain({op.args[0]}, fhe.encode({op.args[1]}, scale={op.pt_scale:.17e}))"
         return f"    {op.result} = fhe.mul_plain({op.args[0]}, {op.args[1]})"
     if op.op == "rotate":
         return f"    {op.result} = fhe.rotate({op.args[0]}, {op.step})"
@@ -352,6 +354,8 @@ def _export_recorded(
     hoist_rotations: bool = False,
     input_bound: float = 2.0,
     input_types: list[str] | dict[str, str] | None = None,
+    bootstrap_q43_align: bool = False,
+    bootstrap_scales: list[float] | tuple[float, ...] | None = None,
     extra_metadata: dict | None = None,
 ) -> ExportBundle:
     if backend._outputs is None:
@@ -376,6 +380,7 @@ def _export_recorded(
     output_vids = [c.vid for c in backend._outputs]
     hoist_stats = {}
     lazy_stats = {}
+    q43_stats = {}
     for index, fn in enumerate(functions):
         h_stats = {"enabled": False, "hoisted_rotations_saved": 0, "hoisted_linear_ops_saved": 0}
         if hoist_rotations:
@@ -396,6 +401,17 @@ def _export_recorded(
             for i, vid in zip(fn.output_indices, returns, strict=True):
                 output_vids[i] = vid
         lazy_stats[fn.name] = stats
+        if bootstrap_q43_align:
+            from .q43_align import apply_q43_bootstrap_alignment
+
+            returns = [output_vids[i] for i in fn.output_indices]
+            functions[index], input_types, q_info = apply_q43_bootstrap_alignment(
+                functions[index], returns, backend,
+                boot_scales=bootstrap_scales, input_types=input_types,
+            )
+            q43_stats[fn.name] = q_info
+        else:
+            q43_stats[fn.name] = {"enabled": False}
 
     live_const_names: set[str] = set()
     for fn in functions:
@@ -433,6 +449,8 @@ def _export_recorded(
                 "max_depth": fn.max_depth,
                 "bootstrap_count": sum(1 for op in fn.ops if op.op == "bootstrap"),
                 "bootstrap_real_projection": any(op.op == "bootstrap" and op.real_projection for op in fn.ops),
+                "q43_bootstrap_aligned": bool(q43_stats[fn.name].get("enabled", False)),
+                "q43_alignment": q43_stats[fn.name],
                 "lazy_rescale": lazy_stats[fn.name],
                 "rotation_hoisting": hoist_stats[fn.name],
                 "hvm1_checks": {
@@ -502,6 +520,8 @@ def export_callable(
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
     bootstrap_real_projection: bool = False,
+    bootstrap_q43_align: bool = False,
+    bootstrap_scales: list[float] | tuple[float, ...] | None = None,
     input_bound: float = 2.0,
     input_types: list[str] | dict[str, str] | None = None,
     extra_metadata: dict | None = None,
@@ -529,6 +549,8 @@ def export_callable(
         hoist_rotations=hoist_rotations,
         input_bound=input_bound,
         input_types=input_types,
+        bootstrap_q43_align=bootstrap_q43_align,
+        bootstrap_scales=bootstrap_scales,
         extra_metadata=extra_metadata,
     )
 
@@ -548,6 +570,8 @@ def export_ptdsl_program(
     bootstrap_target_level: int | None = None,
     bootstrap_real_projection: bool = False,
     bootstrap_input_level: int | None = None,
+    bootstrap_q43_align: bool = False,
+    bootstrap_scales: list[float] | tuple[float, ...] | None = None,
     refresh_plan: dict | None = None,
     input_bound: float = 2.0,
     input_types: list[str] | dict[str, str] | None = None,
@@ -555,11 +579,16 @@ def export_ptdsl_program(
     """Lower PT-DSL, optionally replaying an Arranger plan on the same program.
 
     Setting bootstrap_input_level requests a strict mod_drop before each refresh.
-    Stage 1 checks that the source level, scale and input bounds permit it.
+    Setting bootstrap_q43_align inserts Q43/P11 real-projection scale alignment
+    (level 4 -> 3 at exact 2^40 scale, |x| <= 1 via bootstrap_scales) and post-boot
+    landing onto Q43_WORK_LEVEL (level 18).
     """
     from arranger.dsl.parser import parse
     from arranger.dsl.typecheck import check
     from arranger.lower import _pack_layout, lower
+
+    if bootstrap_q43_align and bootstrap_input_level not in (None, 3):
+        raise ValueError("bootstrap_q43_align requires bootstrap_input_level=None or 3")
 
     program = parse(program_text)
     checked = check(program, {k: v.shape for k, v in weights.items()})
@@ -580,7 +609,7 @@ def export_ptdsl_program(
         allow_bootstrap=allow_bootstrap,
         bootstrap_target_level=bootstrap_target_level,
         bootstrap_real_projection=bootstrap_real_projection,
-        bootstrap_input_level=bootstrap_input_level,
+        bootstrap_input_level=None if bootstrap_q43_align else bootstrap_input_level,
     )
     active = backend
     if refresh_plan is not None:
@@ -604,5 +633,7 @@ def export_ptdsl_program(
         hoist_rotations=hoist_rotations,
         input_bound=input_bound,
         input_types=input_types,
+        bootstrap_q43_align=bootstrap_q43_align,
+        bootstrap_scales=bootstrap_scales,
         extra_metadata={"ptdsl_name": program.name, "ptdsl_slots": program.header.slots},
     )
