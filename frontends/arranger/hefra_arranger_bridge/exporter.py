@@ -252,6 +252,8 @@ def _apply_lazy_rescale(
 
 
 def _format_op(op: HefraOp) -> str:
+    if op.op == "mod_drop":
+        return f"    {op.result} = fhe.mod_drop({op.args[0]}, target_level={op.target_level})"
     if op.op == "rescale_next":
         return f"    {op.result} = fhe.rescale_next({op.args[0]})"
     if op.op == "conjugate":
@@ -545,10 +547,16 @@ def export_ptdsl_program(
     allow_bootstrap: bool = False,
     bootstrap_target_level: int | None = None,
     bootstrap_real_projection: bool = False,
+    bootstrap_input_level: int | None = None,
+    refresh_plan: dict | None = None,
     input_bound: float = 2.0,
     input_types: list[str] | dict[str, str] | None = None,
 ) -> ExportBundle:
-    """Parse, typecheck, and lower a .ptdsl program through arranger.lower into hefra DSL."""
+    """Lower PT-DSL, optionally replaying an Arranger plan on the same program.
+
+    Setting bootstrap_input_level requests a strict mod_drop before each refresh.
+    Stage 1 checks that the source level, scale and input bounds permit it.
+    """
     from arranger.dsl.parser import parse
     from arranger.dsl.typecheck import check
     from arranger.lower import _pack_layout, lower
@@ -572,8 +580,16 @@ def export_ptdsl_program(
         allow_bootstrap=allow_bootstrap,
         bootstrap_target_level=bootstrap_target_level,
         bootstrap_real_projection=bootstrap_real_projection,
+        bootstrap_input_level=bootstrap_input_level,
     )
-    _, out_layouts = lower(program, weights, backend, frozen_approximations=approximations)
+    active = backend
+    if refresh_plan is not None:
+        from arranger.backends import RefreshBackend
+
+        active = RefreshBackend(backend, policy="plan", plan=refresh_plan, **refresh_plan["levels"])
+    _, out_layouts = lower(program, weights, active, frozen_approximations=approximations)
+    if refresh_plan is not None and active.stats()["boots"] != refresh_plan["boots"]:
+        raise BackendError("Refresh count differs from the Arranger plan")
     out_lay = out_layouts[0] if len(out_layouts) == 1 else out_layouts
 
     return _export_recorded(

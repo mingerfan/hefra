@@ -178,7 +178,8 @@ class RefreshBackend:
                                                 default_scale_log2, boot_scale_log2)
         elif scale_mode == 's2c_ladder':
             self.scale_model = LadderScaleModel(boot_in_level, boot_out_level)
-        elif scale_mode not in ('waterline', 's2c_v4'):
+        # Hefra plans the physical scales in Stage 1. Replay its level costs here.
+        elif scale_mode not in ('waterline', 's2c_v4', 'hefra_q43_p11'):
             raise BackendError('Invalid GPU scale mode')
         self.planned_boot_input_levels = {}
         self.planned_boot_input_scales = {}

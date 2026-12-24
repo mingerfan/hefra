@@ -34,7 +34,8 @@ def single_pass(source):
         args = tuple(a.id for a in stmt.value.args if isinstance(a, ast.Name) and a.id in depth)
         ops[v] = kind, args
         uses.update(args)
-        depth[v] = max(depth[a] for a in args) + int(kind in ("mul", "square", "mul_plain"))
+        depth[v] = (0 if kind == "bootstrap" else
+                    max(depth[a] for a in args) + int(kind in ("mul", "square", "mul_plain")))
         if kind == "rescale_next":
             roots.append(args[0])
         elif kind == "mul_plain" or (kind in linear and eligible.issuperset(args)):
