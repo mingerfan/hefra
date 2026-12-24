@@ -28,6 +28,8 @@ def forward(graph, inputs, *, keep=False):
         op = node.op
         if op == 'conv2d':
             result = F.conv2d(x, w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
+        elif op == 'conv1d':
+            result = F.conv1d(x, w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
         elif op == 'linear':
             result = F.linear(x, w('weight'), w('bias'))
         elif op == 'matmul':
@@ -52,7 +54,20 @@ def forward(graph, inputs, *, keep=False):
         elif op == 'layernorm':
             result = F.layer_norm(x, a['normalized_shape'], w('weight'), w('bias'), a['eps'])
         elif op == 'rmsnorm':
-            result=x*torch.rsqrt((x*x).mean(-1,keepdim=True)+a['eps'])*w('weight')
+            group_size = a.get('group_size')
+            if group_size is not None and group_size != x.shape[-1]:
+                if x.shape[-1] % group_size != 0:
+                    raise ValueError(f'{node.id}: rmsnorm group_size={group_size} does not divide {x.shape[-1]}')
+                grouped = x.reshape(*x.shape[:-1], x.shape[-1] // group_size, group_size)
+                inv_rms = torch.rsqrt((grouped * grouped).mean(-1, keepdim=True) + a['eps'])
+                out = grouped * inv_rms
+                if w('weight') is not None:
+                    out = out * w('weight')
+                result = out.reshape(x.shape)
+            else:
+                result = x * torch.rsqrt((x * x).mean(-1, keepdim=True) + a['eps'])
+                if w('weight') is not None:
+                    result = result * w('weight')
         elif op == 'shuffle':
             result=x[...,a['index']]*torch.tensor(a['sign'],dtype=torch.float64)
         elif op == 'select':
@@ -64,6 +79,8 @@ def forward(graph, inputs, *, keep=False):
                              sqrt=torch.sqrt, reciprocal=torch.reciprocal, erf=torch.erf)
             if fn in functions:
                 result = functions[fn](x)
+            elif fn == 'softplus':
+                result = F.softplus(x, beta=a.get('beta', 1.0), threshold=a.get('threshold', 20.0))
             elif fn in ('gelu', 'gelu_tanh'):
                 result = F.gelu(x, approximate='tanh' if fn == 'gelu_tanh' else 'none')
             elif fn == 'pow':
@@ -111,6 +128,20 @@ def forward(graph, inputs, *, keep=False):
         elif op in ('mean', 'sum'):
             function = torch.mean if op == 'mean' else torch.sum
             result = function(x, dim=a['axes'], keepdim=a['keepdim'])
+        elif op == 'cumsum':
+            result = torch.cumsum(x, dim=a['axis'])
+        elif op == 'clamp':
+            result = torch.clamp(x, min=a.get('min'), max=a.get('max'))
+        elif op == 'bitwise_and':
+            y = args[1] if len(args) > 1 else w('const') if 'const' in a else a['scalar']
+            result = (x.bool() & torch.as_tensor(y).bool()).to(dtype=x.dtype)
+        elif op == 'index':
+            idx = tuple(
+                slice(None) if item is None
+                else (values[item].bool() if values[item].dtype == torch.bool else values[item].long())
+                for item in a['indices']
+            )
+            result = x[idx]
         elif op == 'identity':
             result = x
         elif op == 'cast':

@@ -51,6 +51,7 @@ EXACT = {
     "gelu_tanh": lambda x: 0.5*x*(1.0+np.tanh(math.sqrt(2.0/math.pi)*(x+0.044715*x**3))),
     "hardswish": lambda x: x*np.clip(x+3.0, 0.0, 6.0)/6.0,
     "sigmoid": lambda x: 1/(1+np.exp(-x)),
+    "softplus": lambda x: np.logaddexp(0.0, x),
     "tanh": np.tanh,
     "exp": np.exp,
 }

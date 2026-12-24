@@ -145,9 +145,13 @@ def infer(kind: str, in_shapes: list[tuple], attrs: dict,
     if kind in ('layernorm', 'rmsnorm'):
         if rank < 1:
             raise ShapeError("layernorm requires rank >= 1")
+        group_size = a.get("group_size") if kind == "rmsnorm" else None
+        norm_width = x[-1] if group_size is None else group_size
+        if norm_width <= 0 or x[-1] % norm_width != 0:
+            raise ShapeError(f"rmsnorm group_size={norm_width} must divide last dimension {x[-1]}")
         for key in ("w", "b"):
             if a.get(key) is not None:
-                expected(a[key], (x[-1],))
+                expected(a[key], (norm_width,))
         return [x]
     if kind == 'shuffle':
         if rank != 3 or len(a['index']) != x[-1] or max(a['index']) >= x[-1]:
@@ -160,6 +164,30 @@ def infer(kind: str, in_shapes: list[tuple], attrs: dict,
     if kind == "flatten":
         start = _axis(a["start_dim"], rank)
         return [x[:start] + (prod(x[start:]),)]
+    if kind == "conv1d":
+        if rank != 3:
+            raise ShapeError("conv1d expects rank-3 [N, C, L] input")
+        n, c, l_in = x
+        g = a["groups"]
+        if g <= 0 or c % g != 0:
+            raise ShapeError("conv1d groups must divide input channels")
+        wshape = weights.get(a["w"].name)
+        if wshape is None or len(wshape) != 3 or wshape[1] != c // g or wshape[0] % g != 0:
+            raise ShapeError(f"conv1d weight {a['w'].name} shape mismatch for input {x} and groups={g}")
+        c_out, _, k = wshape
+        if a.get("b") is not None:
+            expected(a["b"], (c_out,))
+        l_out = (l_in + 2 * a["pad"] - a["dilation"] * (k - 1) - 1) // a["stride"] + 1
+        if l_out <= 0:
+            raise ShapeError("conv1d output length must be positive")
+        return [(n, c_out, l_out)]
+    if kind == "cumsum":
+        _axis(a["axis"], rank)
+        return [x]
+    if kind == "clamp":
+        if a.get("min") is not None and a.get("max") is not None and a["min"] > a["max"]:
+            raise ShapeError("clamp min must not exceed max")
+        return [x]
     if kind == "reshape":
         target = list(a["shape"])
         if target.count(-1) > 1 or any(n < 1 and n != -1 for n in target):

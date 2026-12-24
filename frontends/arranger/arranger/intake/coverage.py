@@ -21,19 +21,42 @@ def _pool_reason(node):
     return None
 
 
-def _supported(node):
+def _norm_reason(graph, node):
+    if node.op not in ('rmsnorm', 'layernorm'):
+        return None
+    in_info = graph.tensors.get(node.inputs[0])
+    if in_info is None or not in_info.shape:
+        return None
+    width = int(in_info.shape[-1])
+    group_size = node.attrs.get('group_size')
+    expected_w = width if group_size is None else int(group_size)
+    if expected_w <= 0 or width % expected_w != 0:
+        return (f'{node.op}: group_size={expected_w} does not divide feature width {width}')
+    for key in ('weight', 'bias'):
+        wname = node.attrs.get(key)
+        if wname is not None and wname in graph.weights:
+            wshape = tuple(graph.weights[wname].shape)
+            if wshape != (expected_w,):
+                return (f'{node.op}: {key} {wname!r} has shape {wshape}, expected ({expected_w},) '
+                        f'for feature width {width} (group_size={group_size})')
+    return None
+
+
+def _supported(node, graph=None):
+    if graph is not None and _norm_reason(graph, node) is not None:
+        return False
     return _pool_reason(node) is None and node.op in KERNEL_OPS and not (node.op == 'act' and node.attrs['fn'] in
                                          ('rsqrt', 'sqrt', 'reciprocal', 'erf', 'pow'))
 
 
 def report(graph) -> dict:
     counts = dict(Counter(node.op for node in graph.nodes))
-    supported = sum(_supported(node) for node in graph.nodes)
+    supported = sum(_supported(node, graph) for node in graph.nodes)
     total = len(graph.nodes)
     mapped = sum(node.op in CORE_OPS for node in graph.nodes)
     original = getattr(graph, 'intake_stats', {})
     return dict(total=total, supported=supported, needs_composition=total-supported,
-                by_op=counts, needs_composition_ops=sorted({node.op for node in graph.nodes if not _supported(node)}),
+                by_op=counts, needs_composition_ops=sorted({node.op for node in graph.nodes if not _supported(node, graph)}),
                 original_nodes=original.get('original_nodes', total), folded_nodes=original.get('folded_nodes'), mapped=mapped,
                 mapped_ratio=mapped/total if total else 1.0,
                 lowering_ratio=supported/total if total else 1.0,
@@ -48,9 +71,10 @@ def check(graph, *, slots=16384):
     listing (not to an invented DSL program or to the original Python source).
     """
     diags = list(getattr(graph, 'lowering_errors', ()))+[dict(op_id=node.id, lineno=index+1, source=node.src,
-                  reason=_pool_reason(node) or f'{node.op}: no lowering implementation', severity='error')
+                  reason=_pool_reason(node) or _norm_reason(graph, node) or f'{node.op}: no lowering implementation',
+                  severity='error')
              for index, node in enumerate(graph.nodes)
-             if not _supported(node)]
+             if not _supported(node, graph)]
     for name in graph.inputs:
         shape = graph.tensors[name].shape
         if len(shape) == 4 and shape[0] == 1 and shape[2]*shape[3] > slots:

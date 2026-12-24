@@ -103,7 +103,7 @@ def dispatch(op, env, weights, b, *, exact=False, observer=None, consumers=None)
     elif op.kind in ('layernorm', 'rmsnorm'):
         attrs = tr.approximation(a, 'rsqrt', 'rsqrt')
         result = tr.normalize(b, xs, layout, weight('w'), weight('b'), a['eps'], attrs,
-                              rms=op.kind == 'rmsnorm', exact=exact,
+                              rms=op.kind == 'rmsnorm', group_size=a.get('group_size'), exact=exact,
                               observe=None if observer is None else
                               (lambda item, lay, cfg: observe('rsqrt', item, lay, cfg)))
     elif op.kind == 'softmax':
@@ -113,6 +113,7 @@ def dispatch(op, env, weights, b, *, exact=False, observer=None, consumers=None)
             mask = tr.values(mask_value, mask_layout)
         result = tr.softmax(b, xs, layout, tr.approximation(a, 'exp', 'exp'),
                             tr.approximation(a, 'inv', 'inv'), keep=a['keep'], mask=mask, mask_layout=mask_layout,
+                            center=a.get('center'),
                             shift=a.get('shift', 0.0), inv_scale=a.get('inv_scale', 1.0),
                             steps=a.get('steps', 0),
                             row_scale=a.get('row_scale'),

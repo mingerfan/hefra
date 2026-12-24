@@ -29,7 +29,25 @@ def _conv2d(x, weight, bias, stride, padding, dilation, groups):
     return result if bias is None else result + bias.reshape(1, -1, 1, 1)
 
 
-def _act(x, fn):
+def _conv1d(x, weight, bias, stride, padding, dilation, groups):
+    n, cin, _ = x.shape
+    cout, _, kw = weight.shape
+    padded = np.pad(x, ((0, 0), (0, 0), (padding, padding)))
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (kw - 1) * dilation + 1, axis=2)
+    windows = windows[:, :, ::stride, ::dilation]
+    lo = windows.shape[2]
+    cg, og = cin // groups, cout // groups
+    parts = []
+    for group in range(groups):
+        columns = windows[:, group * cg:(group + 1) * cg].transpose(0, 2, 1, 3).reshape(n * lo, cg * kw)
+        kernel = weight[group * og:(group + 1) * og].reshape(og, cg * kw)
+        result = (columns @ kernel.T).reshape(n, lo, og).transpose(0, 2, 1)
+        parts.append(result)
+    result = parts[0] if groups == 1 else np.concatenate(parts, axis=1)
+    return result if bias is None else result + bias.reshape(1, -1, 1)
+
+
+def _act(x, fn, *, beta=1.0, threshold=20.0):
     if fn == "relu":
         return np.maximum(x, 0)
     if fn == "gelu":
@@ -40,6 +58,9 @@ def _act(x, fn):
         return 1/(1+np.exp(-x))
     if fn == "silu":
         return x/(1+np.exp(-x))
+    if fn == "softplus":
+        bx = beta * x
+        return np.where(bx > threshold, x, np.logaddexp(0.0, bx) / beta)
     if fn == "hardswish":
         return x*np.clip(x+3, 0, 6)/6
     if fn == "tanh":
@@ -57,6 +78,8 @@ def _evaluate(node, values, batch):
     weight = lambda key: values[attrs[key]] if attrs.get(key) is not None else None
     if op == "conv2d":
         return _conv2d(x, weight("weight"), weight("bias"), attrs["stride"], attrs["padding"], attrs["dilation"], attrs["groups"])
+    if op == "conv1d":
+        return _conv1d(x, weight("weight"), weight("bias"), attrs["stride"], attrs["padding"], attrs["dilation"], attrs["groups"])
     if op == "linear":
         result = x @ weight("weight").T
         return result if weight("bias") is None else result + weight("bias")
@@ -74,6 +97,13 @@ def _evaluate(node, values, batch):
         return ((x-weight("mean").reshape(shape))/np.sqrt(weight("var").reshape(shape)+attrs["eps"])
                 * weight("weight").reshape(shape)+weight("bias").reshape(shape))
     if op == "rmsnorm":
+        g = attrs.get("group_size")
+        if g is not None and g != x.shape[-1]:
+            grouped = x.reshape(*x.shape[:-1], x.shape[-1] // g, g)
+            out = grouped / np.sqrt(np.mean(grouped * grouped, axis=-1, keepdims=True) + attrs["eps"])
+            if weight("weight") is not None:
+                out = out * weight("weight")
+            return out.reshape(x.shape)
         result = x/np.sqrt(np.mean(x*x, axis=-1, keepdims=True)+attrs["eps"])
         return result if weight("weight") is None else result*weight("weight")
     if op == "layernorm":
@@ -85,7 +115,7 @@ def _evaluate(node, values, batch):
             result = result+weight("bias")
         return result
     if op == "act":
-        return _act(x, attrs["fn"])
+        return _act(x, attrs["fn"], beta=attrs.get("beta", 1.0), threshold=attrs.get("threshold", 20.0))
     if op == "softmax":
         result = np.exp(x-np.max(x, axis=attrs["axis"], keepdims=True))
         return result/np.sum(result, axis=attrs["axis"], keepdims=True)
@@ -134,6 +164,24 @@ def _evaluate(node, values, batch):
     if op in ("mean", "sum"):
         function = np.mean if op == "mean" else np.sum
         return function(x, axis=attrs["axes"], keepdims=attrs["keepdim"])
+    if op == "cumsum":
+        return np.cumsum(x, axis=attrs["axis"])
+    if op == "clamp":
+        return np.clip(x, attrs.get("min"), attrs.get("max"))
+    if op == "bitwise_and":
+        y = args[1] if len(args) == 2 else (values[attrs["const"]] if "const" in attrs else attrs["scalar"])
+        return np.bitwise_and(np.asarray(x, dtype=bool), np.asarray(y, dtype=bool)).astype(x.dtype)
+    if op == "index":
+        idx = tuple(
+            slice(None) if item is None
+            else (values[item].astype(bool) if values[item].dtype == bool else values[item].astype(np.int64))
+            for item in attrs["indices"]
+        )
+        return x[idx]
+    if op == "cast":
+        dtype_name = attrs["dtype"].removeprefix("torch.")
+        np_map = {"float64": np.float64, "float32": np.float32, "bool": bool, "int64": np.int64, "int32": np.int32}
+        return x.astype(np_map.get(dtype_name, np.float64))
     if op == "identity":
         return x
     raise ValueError(f"Unknown core op {op}")
@@ -187,6 +235,9 @@ def approximation_values(graph, values, *, include_softmax_inverse=True):
             result[name] = values[node.inputs[0]]
         elif node.op in ('layernorm','rmsnorm'):
             x=values[node.inputs[0]]
+            group_size=node.attrs.get('group_size') if node.op=='rmsnorm' else None
+            if group_size is not None and group_size != x.shape[-1]:
+                x = x.reshape(*x.shape[:-1], x.shape[-1] // group_size, group_size)
             centered=x if node.op=='rmsnorm' else x-x.mean(-1,keepdims=True)
             result[name]=((centered*centered).mean(-1,keepdims=True)+node.attrs['eps']).reshape(1,-1)
         elif node.op=='softmax':
@@ -261,7 +312,7 @@ def calibrate(graph: Graph, inputs: dict[str, np.ndarray], batch: int = 100) -> 
                 softmax_rows.setdefault(node.id, []).append((np.array(x, copy=True),
                     None if mask is None else np.array(mask, copy=True)))
     if softmax_rows:
-        from .planners.transformer_rule import squared_softmax_adjustments
+        from .planners.transformer_rule import centered_softmax_adjustments, squared_softmax_adjustments
         for node in graph.nodes:
             if node.op != 'softmax':
                 continue
@@ -273,12 +324,32 @@ def calibrate(graph: Graph, inputs: dict[str, np.ndarray], batch: int = 100) -> 
             shift, steps, scale = (config[key] for key in ('shift', 'steps', 'inv_scale'))
             if not math.isfinite(shift) or not math.isfinite(scale) or scale <= 0:
                 raise ValueError('Softmax calibration requires finite public shift and positive inverse scale')
+            centered_exp_name = node.outputs[0] + '::exp_centered'
+            centered_inv_name = node.outputs[0] + '::inv_centered'
+            centered_batches = []
             for x, mask in softmax_rows[node.id]:
                 keep = np.ones(x.shape, dtype=bool)
                 if node.attrs.get('keep') == 'causal':
                     keep &= np.arange(x.shape[-1])[None, :] <= np.arange(x.shape[-2])[:, None]
+                    row_div = np.minimum(x.shape[-1], np.arange(1, x.shape[-2] + 1, dtype=np.float64)).reshape(
+                        (1,) * (x.ndim - 2) + (x.shape[-2], 1))
+                else:
+                    row_div = float(x.shape[-1])
                 if mask is not None:
                     keep &= mask.reshape((len(x),)+(1,)*(x.ndim-2)+(x.shape[-1],)).astype(bool)
+                # Row-mean centered calibration scores (public divisor per row, zero extra inverse).
+                row_mean = (x * keep).sum(-1, keepdims=True) / row_div
+                x_centered = x - row_mean
+                centered_active = x_centered[keep]
+                if centered_active.size:
+                    clo, chi = float(centered_active.min()), float(centered_active.max())
+                    if centered_exp_name not in result:
+                        result[centered_exp_name] = dict(min=clo, max=chi, absmax=max(abs(clo), abs(chi)))
+                    else:
+                        old = result[centered_exp_name]
+                        old.update(min=min(old['min'], clo), max=max(old['max'], chi),
+                                   absmax=max(old['absmax'], abs(clo), abs(chi)))
+                centered_batches.append((x_centered, keep))
                 # This is exactly the kernel's initial inverse input:
                 # sum(exp((scores-shift)*2**(-steps))*mask)/inv_scale.
                 # Exclude masked entries before exp, avoiding inf*0.
@@ -296,4 +367,20 @@ def calibrate(graph: Graph, inputs: dict[str, np.ndarray], batch: int = 100) -> 
             result[name]['normalization'] = dict(shift=shift, steps=steps, inv_scale=scale,
                 scope='Initial inverse input of the declared public R0 kernel normalization; candidate kernels retain their own analytical inverse bounds',
                 source='All calibration scores only; no heldout, confirmation or report data')
+            if centered_exp_name in result:
+                ccfg = centered_softmax_adjustments(result[centered_exp_name], None, key_count)
+                cshift, csteps = ccfg['shift'], ccfg['steps']
+                for x_centered, keep in centered_batches:
+                    zc = np.where(keep, (x_centered - cshift) * (2.0 ** (-csteps)), -np.inf)
+                    raw_sum = np.exp(zc).sum(-1, keepdims=True)
+                    if not np.isfinite(raw_sum).all():
+                        continue
+                    rlo, rhi = float(raw_sum.min()), float(raw_sum.max())
+                    if centered_inv_name not in result:
+                        result[centered_inv_name] = dict(min=rlo, max=rhi, absmax=max(abs(rlo), abs(rhi)),
+                                                         shift=cshift, steps=csteps)
+                    else:
+                        old = result[centered_inv_name]
+                        old.update(min=min(old['min'], rlo), max=max(old['max'], rhi),
+                                   absmax=max(old['absmax'], abs(rlo), abs(rhi)))
     return result

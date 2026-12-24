@@ -104,7 +104,9 @@ class Mapper:
             return None
         if isinstance(value, torch.fx.Node) and value in self.static:
             raise Unsupported("size value used as tensor")
-        if not isinstance(value, torch.fx.Node) or value.op != "get_attr":
+        if not isinstance(value, torch.fx.Node):
+            raise Unsupported("functional weights must come from get_attr")
+        if value.op != "get_attr" and value not in getattr(self, "constants", ()):
             raise Unsupported("functional weights must come from get_attr")
         name = self.ref(value)
         if name not in self.graph.weights:

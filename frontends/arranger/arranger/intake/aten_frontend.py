@@ -1,8 +1,11 @@
 """Real-tensor ATen tracing into the static core vocabulary."""
 
 from collections import Counter
+from contextlib import contextmanager
 import copy
 import operator
+import sys
+import traceback
 
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -17,15 +20,44 @@ from .torch_mapping import Mapper, Unsupported, arg, axis, pair
 
 CONTROL_FLOW_REASON = "data-dependent control flow: traced graph differs from module on other inputs"
 _ACTS = {f"aten.{name}.default": name for name in
-         ("relu", "silu", "sigmoid", "tanh", "hardswish", "exp", "rsqrt", "sqrt", "reciprocal", "erf")}
+         ("relu", "silu", "sigmoid", "softplus", "tanh", "hardswish", "exp", "rsqrt", "sqrt", "reciprocal", "erf")}
 _IDENTITIES = {f"aten.{name}.default" for name in
                ("clone", "alias", "detach", "contiguous", "lift_fresh_copy")}
 _BINARIES = {"aten.add.Tensor": "add", "aten.add_.Tensor": "add", "aten.add.Scalar": "add",
              "aten.sub.Tensor": "sub", "aten.mul.Tensor": "mul"}
 
 
-def _trace_error(module, reason):
-    return IntakeError([dict(fx_node="<trace>", op="trace", target=type(module).__name__, reason=reason)])
+@contextmanager
+def _transformers_tracing_guard():
+    """Let Transformers' is_tracing() recognize make_fx(..., tracing_mode='real').
+
+    Prevents create_recurrent_attention_mask from calling torch.all(attention_mask == 1)
+    and dropping the tensor mask during real-mode FX tracing.
+    """
+    patched = []
+    always_true = lambda *args, **kwargs: True
+    for mod_name in ("transformers.utils.generic", "transformers.masking_utils"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "is_tracing"):
+            orig = getattr(mod, "is_tracing")
+            setattr(mod, "is_tracing", always_true)
+            patched.append((mod, orig))
+    try:
+        yield
+    finally:
+        for mod, orig in reversed(patched):
+            setattr(mod, "is_tracing", orig)
+
+
+def _trace_error(module, reason, *, stage=None, exc_type=None, location=None):
+    record = dict(fx_node="<trace>", op="trace", target=type(module).__name__, reason=reason)
+    if stage is not None:
+        record["stage"] = stage
+    if exc_type is not None:
+        record["exc_type"] = exc_type
+    if location is not None:
+        record["location"] = location
+    return IntakeError([record])
 
 
 def _different(actual, expected):
@@ -124,11 +156,26 @@ class _AtenMapper(Mapper):
         if target == "aten.convolution.default":
             if arg(node, 6, "transposed"):
                 raise Unsupported("transposed convolution")
-            attrs = dict(weight=self.get_weight(node.args[1]), stride=pair(node.args[3]),
-                         padding=pair(node.args[4]), dilation=pair(node.args[5]), groups=int(node.args[8]))
-            if node.args[2] is not None:
-                attrs['bias'] = self.get_weight(node.args[2])
-            self.emit(node, "conv2d", [self.activation(x)], attrs)
+            stride_raw = node.args[3]
+            is_1d = (isinstance(stride_raw, (tuple, list)) and len(stride_raw) == 1) or len(self.shape(x)) == 3
+            if is_1d:
+                def _single(v):
+                    if isinstance(v, int):
+                        return int(v)
+                    if isinstance(v, (tuple, list)) and len(v) == 1 and isinstance(v[0], int):
+                        return int(v[0])
+                    raise Unsupported("conv1d expects static 1D integer stride/padding/dilation")
+                attrs = dict(weight=self.get_weight(node.args[1]), stride=_single(stride_raw),
+                             padding=_single(node.args[4]), dilation=_single(node.args[5]), groups=int(node.args[8]))
+                if node.args[2] is not None:
+                    attrs['bias'] = self.get_weight(node.args[2])
+                self.emit(node, "conv1d", [self.activation(x)], attrs)
+            else:
+                attrs = dict(weight=self.get_weight(node.args[1]), stride=pair(stride_raw),
+                             padding=pair(node.args[4]), dilation=pair(node.args[5]), groups=int(node.args[8]))
+                if node.args[2] is not None:
+                    attrs['bias'] = self.get_weight(node.args[2])
+                self.emit(node, "conv2d", [self.activation(x)], attrs)
         elif target in ("aten.native_batch_norm.default", "aten._native_batch_norm_legit_no_training.default"):
             if target == "aten.native_batch_norm.default" and node.args[5]:
                 raise Unsupported("BatchNorm requires training=False")
@@ -136,9 +183,46 @@ class _AtenMapper(Mapper):
                          mean=self.get_weight(node.args[3]), var=self.get_weight(node.args[4]),
                          eps=float(node.args[7 if target == "aten.native_batch_norm.default" else 6]))
             self.tuple_result(node, "batchnorm", attrs)
+        elif target == "aten.softplus.default":
+            beta = float(arg(node, 1, "beta", 1.0))
+            threshold = float(arg(node, 2, "threshold", 20.0))
+            attrs = dict(fn="softplus")
+            if beta != 1.0:
+                attrs["beta"] = beta
+            if threshold != 20.0:
+                attrs["threshold"] = threshold
+            self.emit(node, "act", [self.activation(x)], attrs)
         elif target in _ACTS or target == "aten.gelu.default":
             fn = _ACTS.get(target, "gelu_tanh" if node.kwargs.get("approximate", "none") == "tanh" else "gelu")
             self.emit(node, "act", [self.activation(x)], dict(fn=fn))
+        elif target in ("aten.clamp.default", "aten.clamp_min.default", "aten.clamp_max.default"):
+            if target == "aten.clamp_min.default":
+                min_v, max_v = arg(node, 1, "min"), None
+            elif target == "aten.clamp_max.default":
+                min_v, max_v = None, arg(node, 1, "max")
+            else:
+                min_v = arg(node, 1, "min", None)
+                max_v = arg(node, 2, "max", None)
+            if isinstance(min_v, torch.fx.Node) or isinstance(max_v, torch.fx.Node):
+                raise Unsupported("clamp requires static scalar bounds")
+            attrs = {}
+            if min_v is not None:
+                attrs["min"] = float(min_v)
+            if max_v is not None:
+                attrs["max"] = float(max_v)
+            self.emit(node, "clamp", [self.activation(x)], attrs)
+        elif target == "aten.cumsum.default":
+            dim = axis(node.args[1], len(self.shape(x)))
+            self.emit(node, "cumsum", [self.activation(x)], dict(axis=dim))
+        elif target == "aten.zeros_like.default":
+            meta = node.meta.get("tensor_meta")
+            if meta is None or not hasattr(meta, "shape"):
+                raise Unsupported("zeros_like requires static tensor_meta shape")
+            shape = tuple(int(v) for v in meta.shape)
+            dtype = getattr(meta, "dtype", torch.float64)
+            zeros = torch.zeros(shape, dtype=dtype)
+            self.constants[node] = zeros
+            self.aliases[node] = self.constant(node, zeros)
         elif target == 'aten.pow.Tensor_Scalar':
             self.emit(node, 'act', [self.activation(x)], dict(fn='pow', exponent=float(node.args[1])))
         elif (target == "aten.add_.Scalar" and str(x.target) == "aten.mean.dim"
@@ -278,6 +362,23 @@ class _AtenMapper(Mapper):
                         'aten.gt.Scalar', 'aten.ge.Scalar', 'aten.eq.Tensor', 'aten.ne.Tensor'):
             self.binary(node, 'compare', x, node.args[1])
             self.graph.nodes[-1].attrs['predicate'] = target.split('.')[1]
+        elif target == 'aten.bitwise_and.Tensor':
+            self.binary(node, 'bitwise_and', x, node.args[1])
+        elif target == 'aten.index.Tensor':
+            idx_list = node.args[1]
+            if not isinstance(idx_list, (list, tuple)):
+                raise Unsupported("index.Tensor expects a list of index tensors or None")
+            resolved_indices = []
+            for item in idx_list:
+                if item is None:
+                    resolved_indices.append(None)
+                elif isinstance(item, torch.fx.Node) and item in self.constants:
+                    resolved_indices.append(self.ref(item))
+                elif isinstance(item, torch.fx.Node) and self.ref(item) in self.graph.weights:
+                    resolved_indices.append(self.ref(item))
+                else:
+                    raise Unsupported("data-dependent tensor indexing is unsupported")
+            self.emit(node, 'index', [self.ref(x)], dict(indices=tuple(resolved_indices)))
         elif target == 'aten.where.self':
             inputs = []
             for value in node.args:
@@ -326,9 +427,10 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
     with observe(observer, 'intake.deepcopy'):
         m = copy.deepcopy(module).eval().double()
         inputs = tuple(value.to(dtype=torch.float64) for value in example_inputs)
+    stage = "intake.make_fx"
     try:
         with torch.no_grad():
-            with observe(observer, 'intake.make_fx'):
+            with observe(observer, 'intake.make_fx'), _transformers_tracing_guard():
                 gm = make_fx(m, tracing_mode="real")(*inputs)
             # Effect-only writes (e.g. writing a computed value into a view)
             # cannot be discarded just because their returned tensor is dead.
@@ -337,29 +439,35 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
             if any(getattr(getattr(node.target, '_schema', None), 'is_mutable', False)
                    and (not node.users or str(node.target) not in _BINARIES)
                    for node in gm.graph.nodes if node.op == 'call_function'):
-                with observe(observer, 'intake.functionalize'):
+                stage = "intake.functionalize"
+                with observe(observer, 'intake.functionalize'), _transformers_tracing_guard():
                     gm = make_fx(torch.func.functionalize(m), tracing_mode='real')(*inputs)
             if probes is None:
+                stage = "intake.legacy_probes"
                 with observe(observer, 'intake.legacy_probes'):
                     generator = torch.Generator().manual_seed(20261022)
                     for _ in range(3):
                         samples = tuple(torch.randn(value.shape, generator=generator, dtype=torch.float64)
                                         for value in inputs)
                         if _different(gm(*samples), m(*samples)):
-                            raise _trace_error(m, CONTROL_FLOW_REASON)
+                            raise _trace_error(m, CONTROL_FLOW_REASON, stage=stage)
             else:
+                stage = "intake.real_probes"
                 with observe(observer, 'intake.real_probes', probe_count=len(probes)):
                     for index, samples in enumerate(probes):
                         with observe(observer, 'intake.real_probe', probe_index=index):
                             if _different(gm(*samples), m(*samples)):
-                                raise _trace_error(m, CONTROL_FLOW_REASON)
+                                raise _trace_error(m, CONTROL_FLOW_REASON, stage=stage)
+            stage = "intake.shape_prop"
             with observe(observer, 'intake.shape_prop'):
                 ShapeProp(gm).propagate(*inputs)
     except IntakeError:
         raise
     except Exception as exc:
-        reason = CONTROL_FLOW_REASON if 'data-dependent control flow' in str(exc) else str(exc)
-        raise _trace_error(m, reason) from exc
+        frames = traceback.extract_tb(exc.__traceback__)
+        loc = f"{frames[-1].filename}:{frames[-1].lineno} ({frames[-1].name})" if frames else None
+        reason = f"{stage}: {type(exc).__name__}: {exc}"
+        raise _trace_error(m, reason, stage=stage, exc_type=type(exc).__name__, location=loc) from exc
     with observe(observer, 'intake.map_weights'):
         names = {}
         for key, value in list(m.named_parameters())+list(m.named_buffers()):

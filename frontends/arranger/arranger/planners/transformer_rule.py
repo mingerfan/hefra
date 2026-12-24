@@ -9,6 +9,7 @@ from functools import lru_cache
 RELATIVE_TARGET = 1e-3
 NEWTON_DEGREES = (7,15,31)
 MAX_NEWTON_ITERS = 5
+EXTENDED_MAX_NEWTON_ITERS = 10
 INV_BUDGETS = (0.5, 0.25, 0.1)
 
 
@@ -93,7 +94,7 @@ def _select_approximation(fn,domain,target,exp_ladder,reject_degenerate=False):
     from ..kernels import approx
     from .approximation_failures import NUMERICAL_ERRORS,failure as numerical_failure
     degrees=(15,31,63) if fn=='exp' and not exp_ladder else tuple(sorted(d for d in LADDER if d<=63))
-    candidates=[];profiles={}
+    candidates=[];extended_candidates=[];profiles={}
     for fit in ('absolute','relative'):
         for degree in degrees:
             try:profile,z=_relative_profile(fn,degree,domain,fit)
@@ -135,8 +136,12 @@ def _select_approximation(fn,domain,target,exp_ladder,reject_degenerate=False):
                             candidate.update(numerical_failure(FloatingPointError('nonfinite Newton error'),
                                                                domain=domain))
                         candidates.append(candidate)
+                    elif iteration<=EXTENDED_MAX_NEWTON_ITERS and positive and math.isfinite(error) and error<=target:
+                        extended_candidates.append(dict(method='newton',fit=fit,deg0=degree,iters=iteration,
+                            depth=profile['depth']+(2 if fn=='inv' else 3)*iteration,
+                            relative_error=error,feasible=True,extended_newton=True,profile=profile))
                     # Always record all 1..5 legal iterations. Beyond five,
-                    # continue only to diagnose the required iteration count.
+                    # continue to collect 6..10 extended candidates and diagnose required_iters.
                     if iteration>=MAX_NEWTON_ITERS and (not math.isfinite(error) or error<=target):break
                 required=next((i for i,e in enumerate(history) if math.isfinite(e) and e<=target and positive),None)
                 profile['newton_model']=dict(history=history,required_iters=required,
@@ -145,6 +150,11 @@ def _select_approximation(fn,domain,target,exp_ladder,reject_degenerate=False):
                             'outside the convergence region' if not math.isfinite(history[-1]) or not positive
                             else 'target not reached within 64 diagnostic iterations'))
     accepted=[c for c in candidates if c['feasible']]
+    extended_used=False
+    if not accepted and extended_candidates:
+        accepted=extended_candidates
+        candidates.extend(extended_candidates)
+        extended_used=True
     choice=min(accepted,key=lambda c:(c['depth'],c['relative_error'],c['method'],c.get('deg',c.get('deg0',0)),c.get('iters',0),c['fit'])) if accepted else None
     settings=({key:choice[key] for key in ('method','deg','deg0','iters','fit') if key in choice}
               if choice is not None else None)
@@ -152,6 +162,7 @@ def _select_approximation(fn,domain,target,exp_ladder,reject_degenerate=False):
     return dict(fn=fn,domain=domain,domain_ratio=domain[1]/domain[0] if domain[0]>0 else None,
                 target=target,selected=settings,selected_depth=None if choice is None else choice['depth'],
                 status='selected' if choice is not None else 'infeasible',required=required,
+                extended_newton=extended_used,
                 candidates=candidates,grid_note='endpoints, real stationary points and uniform/geometric diagnostic samples')
 
 
@@ -182,11 +193,36 @@ def softmax_adjustments(exp_calibration,inv_calibration):
 def squared_softmax_adjustments(exp_calibration,key_count):
     lo,hi=(float(exp_calibration[k]) for k in ('min','max'))
     shift=hi;a0,b0=lo*1.5-shift,hi*1.5-shift
-    steps=min(max(0,math.ceil(math.log2(b0-a0))),8)
+    steps=min(max(0,math.ceil(math.log2(max(b0-a0, 1e-12)))),8)
     a,b=a0/(2**steps),b0/(2**steps)
     upper=key_count*math.exp(b)
     return dict(shift=shift,steps=steps,inv_scale=upper,exp_domain=(a,b),
                 inv_domain=(math.exp(a)/upper,1.0),step_inv_domain=(1/(1.5*key_count),1.5))
+
+
+def centered_softmax_adjustments(exp_centered_calibration, inv_centered_calibration, key_count, *, inv_margin=1.5):
+    """Tight row-mean-centered Softmax domain using calibrated denominator bounds when available."""
+    lo, hi = (float(exp_centered_calibration[k]) for k in ('min', 'max'))
+    shift = hi
+    span = max(hi - lo, 1e-6)
+    pad = 0.25 * span
+    a0, b0 = (lo - pad) - shift, (hi + pad) - shift
+    steps = min(max(0, math.ceil(math.log2(max(b0 - a0, 1e-12)))), 8)
+    a, b = a0 / (2 ** steps), b0 / (2 ** steps)
+    analytical_upper = key_count * math.exp(b)
+    analytical_lower = math.exp(a)
+    if inv_centered_calibration is not None and inv_centered_calibration.get('min', 0.0) > 0:
+        inv_lo = float(inv_centered_calibration['min'])
+        inv_hi = float(inv_centered_calibration['max'])
+        inv_scale = min(analytical_upper, max(inv_hi * inv_margin, inv_lo * inv_margin, 1e-12))
+        raw_lo = max(1e-12, min(inv_lo / inv_margin, inv_scale * 0.99))
+        inv_lo_norm = min(raw_lo / inv_scale, 0.99)
+    else:
+        inv_scale = analytical_upper
+        inv_lo_norm = min(analytical_lower / inv_scale, 0.99)
+    return dict(center='row_mean', shift=shift, steps=steps, inv_scale=inv_scale,
+                exp_domain=(a, b), inv_domain=(inv_lo_norm, 1.0),
+                step_inv_domain=(1.0 / (1.5 * key_count), 1.5))
 
 
 def budget_softmax_adjustments(exp_calibration, key_count, steps, rho):
@@ -258,7 +294,7 @@ def select_softmax_budget(exp_calibration, input_shape, *, keep='all', mask_shap
 
 
 def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budget=False,
-         profile='qwen48', softmax_reports=None):
+         profile='qwen48', softmax_reports=None, center_softmax=None):
     names={};used=set(graph.inputs);issues=[]
     def name(v):
         if v not in names:
@@ -299,6 +335,8 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
             expr+=')'
         elif kind in ('layernorm','rmsnorm'):
             args=[x,'eps='+repr(float(a['eps'])),point(out+'::rsqrt','rsqrt')]
+            if kind == 'rmsnorm' and a.get('group_size') is not None:
+                args.append('group_size=' + repr(int(a['group_size'])))
             for src,dst in (('weight','w'),('bias','b')):
                 if a.get(src) is not None:args.append(dst+'='+w(a[src]))
             expr=kind+'('+', '.join(args)+')'
@@ -318,14 +356,36 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
                 args.extend(key+'='+repr(value) for key,value in fields.items())
                 lines.append(f'    {name(out)} = softmax('+', '.join(args)+')')
                 continue
-            adjusted=squared_softmax_adjustments(calibration[out+'::exp'],key_count)
+            use_centered = (
+                center_softmax is True
+                and (out + '::exp_centered') in calibration
+            )
+            if not use_centered:
+                adjusted = squared_softmax_adjustments(calibration[out+'::exp'], key_count)
+                # Fall back to row-mean centering + calibrated denominator bounds if uncentered fails.
+                if center_softmax is not False and (out + '::exp_centered') in calibration:
+                    inv_probe = select_approximation('inv', adjusted['inv_domain'])
+                    exp_probe = select_approximation('exp', adjusted['exp_domain'],
+                                                     target=RELATIVE_TARGET/(2**adjusted['steps']), exp_ladder=True)
+                    if (inv_probe['selected'] is None or inv_probe.get('extended_newton')
+                            or exp_probe['selected'] is None):
+                        use_centered = True
+            if use_centered:
+                adjusted = centered_softmax_adjustments(
+                    calibration[out + '::exp_centered'],
+                    calibration.get(out + '::inv_centered'),
+                    key_count,
+                )
             args=[x,'axis=-1','keep='+json.dumps(a['keep']),
-                  'mask='+(name(a['mask']) if a.get('mask') else 'None'),
+                  'mask='+(name(a['mask']) if a.get('mask') else 'None')]
+            if adjusted.get('center') is not None:
+                args.append('center='+json.dumps(adjusted['center']))
+            args.extend([
                   'shift='+repr(adjusted['shift']),'inv_scale='+repr(adjusted['inv_scale']),
                   'steps='+repr(adjusted['steps']),
                   point(out+'::exp','exp',adjusted['exp_domain'],
                         target=RELATIVE_TARGET/(2**adjusted['steps']),exp_ladder=True),
-                  point(out+'::inv','inv',adjusted['inv_domain'])]
+                  point(out+'::inv','inv',adjusted['inv_domain'])])
             if adjusted['steps']:
                 args.append(point(out+'::step_inv','step_inv',adjusted['step_inv_domain'],fn='inv'))
             expr='softmax('+', '.join(args)+')'

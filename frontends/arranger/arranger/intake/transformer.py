@@ -145,7 +145,8 @@ class Normalizer:
             if square is None or square.op!='act' or square.attrs.get('fn')!='pow' or square.attrs.get('exponent')!=2:continue
             if self.strip_cast(square.inputs[0])!=self.strip_cast(source):continue
             if tuple(mean.attrs['axes'])!=(len(self.shape(square.inputs[0]))-1,):continue
-            return self.strip_cast(source),node.attrs['const'],add.attrs['scalar']
+            group_size=int(self.shape(square.inputs[0])[-1])
+            return self.strip_cast(source),node.attrs['const'],add.attrs['scalar'],group_size
         return None
 
     def get(self, name):
@@ -156,9 +157,27 @@ class Normalizer:
         a=node.attrs;shape=self.shape(name)
         rms=self.rms_pattern(node)
         if rms is not None:
-            source,w,eps=rms
-            root,L,D=self.materialize(self.get(source),node)
-            out=self.emit(node,'rmsnorm',[root],dict(weight=w,eps=eps),(1,L,D))
+            source,w,eps,group_size=rms
+            src_view=self.get(source)
+            root,L,D=self.materialize(src_view,node)
+            if group_size<=0 or D%group_size!=0:
+                raise Unsupported(f'rmsnorm group_size={group_size} does not divide width {D}')
+            w_arr=self.original.weights.get(w)
+            if w_arr is not None and tuple(w_arr.shape)!=(group_size,):
+                raise Unsupported(f'rmsnorm weight shape {tuple(w_arr.shape)} != ({group_size},)')
+            attrs=dict(weight=w,eps=eps)
+            if group_size!=D:
+                # Verify that each logical group of length group_size stays contiguous in the materialized row.
+                index,_=self.canonical_map(src_view)
+                expected=np.arange(L*D).reshape(L,D)
+                if not np.array_equal(index,expected):
+                    # Check per-group contiguity inside the source view's trailing axis.
+                    src_idx=src_view.index.reshape(-1,group_size)
+                    diffs=np.diff(src_idx,axis=-1)
+                    if not (np.all(diffs==1) and np.all(src_idx[:,0]%group_size==0)):
+                        raise Unsupported('暂不支持 non-contiguous grouped rmsnorm view')
+                attrs['group_size']=group_size
+            out=self.emit(node,'rmsnorm',[root],attrs,(1,L,D))
             result=self.view(out,L,D,shape)
         elif node.op in ('reshape','permute','broadcast','slice','cast','identity'):
             x=self.get(node.inputs[0]);index=x.index;sign=x.sign
@@ -189,7 +208,10 @@ class Normalizer:
             x=self.get(node.inputs[0]);root,L,D=self.materialize(x,node)
             if node.op=='layernorm' and tuple(a['normalized_shape'])!=(D,):
                 raise Unsupported('暂不支持 normalization outside the last token dimension')
-            out=self.emit(node,node.op,[root],dict(a),(1,L,D))
+            if node.op=='act' and a.get('fn')=='pow' and a.get('exponent')==2.0:
+                out=self.emit(node,'mul',[root,root],{},(1,L,D))
+            else:
+                out=self.emit(node,node.op,[root],dict(a),(1,L,D))
             result=self.materialized_view(out,x,L,D,shape)
         elif node.op in ('add','sub','mul'):
             x=self.get(node.inputs[0])
@@ -254,6 +276,17 @@ class Normalizer:
                     i=candidates[0];source=add.inputs[1-i]
                     x=self.get(source);s=self.graph.tensors[x.root].shape
                     keep,mask=recognize(self.original,add.inputs[i],self.masks,length=s[-2],keys=s[-1])
+            elif add is not None and add.op=='add' and len(add.inputs)==1 and 'const' in add.attrs:
+                cval=np.asarray(self.original.weights[add.attrs['const']],dtype=np.float64)
+                x_cand=self.get(add.inputs[0])
+                if x_cand.score:
+                    s=self.graph.tensors[x_cand.root].shape
+                    L_q,L_k=s[-2],s[-1]
+                    bcast=np.broadcast_to(cval,s)
+                    tri_keep=np.arange(L_k)[None,:]<=np.arange(L_q)[:,None]
+                    if np.all(bcast[...,tri_keep]==0.0) and np.all(bcast[...,~tri_keep]<=-1e4):
+                        source=add.inputs[0]
+                        keep='causal'
             x=self.get(source)
             if not x.score:raise Unsupported('暂不支持 non-attention frontend softmax')
             s=self.graph.tensors[x.root].shape

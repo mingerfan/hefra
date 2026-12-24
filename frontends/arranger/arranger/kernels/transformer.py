@@ -412,12 +412,21 @@ def activation(b, xs, layout, a, *, exact=False):
 
 
 @scope
-def normalize(b, xs, layout, weight, bias, eps, a, *, rms=False, exact=False, observe=None):
+def normalize(b, xs, layout, weight, bias, eps, a, *, rms=False, group_size=None, exact=False, observe=None):
+    if group_size is not None:
+        if not rms:
+            raise KernelError('grouped normalization is only supported for rmsnorm')
+        if group_size <= 0 or layout.D % group_size != 0:
+            raise KernelError(f'rmsnorm group_size={group_size} must divide layout.D={layout.D}')
+        if group_size == layout.D:
+            group_size = None
     if isinstance(layout, MultiTokenLayout):
-        return _multi_normalize(b, xs, layout, weight, bias, eps, a, rms, exact, observe)
+        return _multi_normalize(b, xs, layout, weight, bias, eps, a, rms, exact, observe, group_size=group_size)
     if not isinstance(layout, TokenLayout):
         raise KernelError('normalization requires TokenLayout')
     blocks = layout_blocks(layout.token)
+    if group_size is not None:
+        return _token_grouped_rmsnorm(b, xs, layout, blocks, weight, eps, a, group_size, exact, observe)
     result = []
     for t in range(layout.L):
         chunk = xs[t*len(blocks):(t+1)*len(blocks)]
@@ -459,9 +468,180 @@ def normalize(b, xs, layout, weight, bias, eps, a, *, rms=False, exact=False, ob
     return result, layout
 
 
-def _multi_normalize(b, xs, layout, weight, bias, eps, a, rms, exact, observe):
+def _token_grouped_rmsnorm(b, xs, layout, blocks, weight, eps, a, group_size, exact, observe):
+    """Per-head/grouped RMSNorm on TokenLayout with strict group boundary isolation."""
+    result = []
+    safe_pad = _safe_domain_pad(a['domain'])
+    for t in range(layout.L):
+        chunk = xs[t*len(blocks):(t+1)*len(blocks)]
+        for x, (lo, hi, block) in zip(chunk, blocks):
+            if lo % group_size != 0 or block.size % group_size != 0:
+                raise KernelError(
+                    f'TokenLayout block [{lo}:{hi}] is not aligned to rmsnorm group_size={group_size}'
+                )
+            n_groups = block.size // group_size
+            x_sq = x * x
+            b.stage('variance')
+            if (group_size & (group_size - 1)) == 0:
+                heads = np.arange(n_groups) * group_size
+                slot0 = np.zeros(b.slots)
+                slot0[heads] = 1.0 / group_size
+                variance = _lanes(b, x_sq, group_size, 1) * b.const(slot0)
+                variance = _lanes(b, variance, group_size, -1)
+            else:
+                group_vars = []
+                for g in range(n_groups):
+                    start = g * group_size
+                    g_mask = np.zeros(b.slots)
+                    g_mask[start:start + group_size] = 1.0
+                    seg = (x_sq * b.const(g_mask)).rotate(start) if start else (x_sq * b.const(g_mask))
+                    s = scalar_sum(b, seg, 0, group_size) * (1.0 / group_size)
+                    bcast = broadcast(b, s, group_size)
+                    group_vars.append(bcast.rotate(-start) if start else bcast)
+                variance = accumulate(group_vars)
+            active = np.zeros(b.slots, dtype=bool)
+            active[:block.size] = True
+            safe = variance + b.const(np.where(active, eps, safe_pad))
+            if observe is not None:
+                observe(safe, FlatLayout(b.slots, block.size), a)
+            b.stage('rsqrt')
+            inverse = apply(b, safe, a, exact=exact)
+            b.stage('scale')
+            value = x * inverse
+            if weight is not None:
+                mask = np.zeros(b.slots)
+                mask[:block.size] = np.tile(weight, n_groups)
+                value = value * b.const(mask)
+            else:
+                value = value * plain(b, block.size)
+            result.append(value)
+    return result, layout
+
+
+def _multi_grouped_rmsnorm(b, xs, layout, weight, eps, a, group_size, exact, observe):
+    """Per-head/grouped RMSNorm on token-major MultiTokenLayout."""
+    if group_size > layout.stride or layout.stride % group_size != 0 or (group_size & (group_size - 1)) != 0:
+        raise KernelError(
+            f'MultiTokenLayout stride={layout.stride} requires power-of-two group_size dividing stride, got {group_size}'
+        )
+    can_fuse = not exact and observe is None and a['method'] in ('cheb', 'remez')
+    if can_fuse:
+        lo, hi = a['domain']
+        act_off = (2.0 * eps - (hi + lo)) / (hi - lo)
+        pad_u = (2.0 * _safe_domain_pad(a['domain']) - (hi + lo)) / (hi - lo)
+    result = []
+    for group in range(layout.token_groups):
+        start = group * layout.feature_chunks
+        n_tok = layout.tokens_in_group(group)
+        tok_offsets = np.arange(n_tok) * layout.stride
+        for i in range(layout.feature_chunks):
+            idx = start + i
+            x = xs[idx]
+            feature = i * layout.stride
+            chunk_w = min(layout.stride, layout.D - feature)
+            if chunk_w % group_size != 0:
+                raise KernelError(f'chunk width {chunk_w} not divisible by rmsnorm group_size={group_size}')
+            n_grp = chunk_w // group_size
+            heads = (tok_offsets[:, None] + np.arange(n_grp)[None, :] * group_size).reshape(-1)
+            fuse_affine = can_fuse and _sparse_encode_safe(2.0 / ((hi - lo) * group_size), heads.size, b.slots)
+            slot0 = np.zeros(b.slots)
+            slot0[heads] = 2.0 / ((hi - lo) * group_size) if fuse_affine else 1.0 / group_size
+            active = _slot_mask(b, layout, idx)
+            b.stage('variance')
+            variance = _lanes(b, x * x, group_size, 1) * b.const(slot0)
+            variance = _lanes(b, variance, group_size, -1)
+            if fuse_affine:
+                safe = variance + b.const(np.where(active, act_off, pad_u))
+                b.stage('rsqrt')
+                inverse = _eval_unit_poly(b, safe, a)
+            else:
+                safe = variance + b.const(np.where(active, eps, _safe_domain_pad(a['domain'])))
+                if observe is not None:
+                    observe(safe, FlatLayout(b.slots, b.slots), a)
+                b.stage('rsqrt')
+                inverse = apply(b, safe, a, exact=exact)
+            b.stage('scale')
+            pos = layout.slot_indices(idx)
+            scale_vec = active.copy()
+            if weight is not None:
+                tiled = np.tile(weight, n_grp)
+                scale_vec[pos] = tiled[:chunk_w]
+            result.append((x * inverse) * b.const(scale_vec))
+    return result, layout
+
+
+def _fm_grouped_rmsnorm(b, xs, layout, weight, eps, a, group_size, exact, observe):
+    """Per-head/grouped RMSNorm on feature-major MultiTokenLayout."""
+    stride, row_stride = layout.stride, layout.row_stride
+    if group_size > stride or stride % group_size != 0 or (group_size & (group_size - 1)) != 0:
+        raise KernelError(
+            f'feature-major stride={stride} requires power-of-two group_size dividing stride, got {group_size}'
+        )
+    can_fuse = not exact and observe is None and a['method'] in ('cheb', 'remez')
+    if can_fuse:
+        lo, hi = a['domain']
+        scale = 2.0 / ((hi - lo) * group_size)
+        act_off = (2.0 * eps - (hi + lo)) / (hi - lo)
+        pad_u = (2.0 * _safe_domain_pad(a['domain']) - (hi + lo)) / (hi - lo)
+    result = []
+    for group in range(layout.token_groups):
+        start = group * layout.feature_chunks
+        tokens = layout.tokens_in_group(group)
+        tok_valid = np.arange(row_stride) < tokens
+        for i in range(layout.feature_chunks):
+            idx = start + i
+            x = xs[idx]
+            feature = i * stride
+            chunk_w = min(stride, layout.D - feature)
+            if chunk_w % group_size != 0:
+                raise KernelError(f'feature-major chunk width {chunk_w} not divisible by group_size={group_size}')
+            n_grp = chunk_w // group_size
+            # Non-wrapping binary sum to group head slots (f % group_size == 0).
+            b.stage('variance')
+            s = x * x
+            step = 1
+            while step < group_size:
+                s = s + s.rotate(step * row_stride)
+                step *= 2
+            fuse_affine = can_fuse and _sparse_encode_safe(scale, tokens * n_grp, b.slots)
+            head_mask = np.zeros(b.slots)
+            coeff = scale if fuse_affine else (1.0 / group_size)
+            for g in range(n_grp):
+                slot_start = g * group_size * row_stride
+                head_mask[slot_start:slot_start + tokens] = coeff
+            v = s * b.const(head_mask)
+            step = 1
+            while step < group_size:
+                v = v + v.rotate(-step * row_stride)
+                step *= 2
+            active = _slot_mask(b, layout, idx)
+            if fuse_affine:
+                safe = v + b.const(np.where(active, act_off, pad_u))
+                b.stage('rsqrt')
+                inverse = _eval_unit_poly(b, safe, a)
+            else:
+                safe = v + b.const(np.where(active, eps, _safe_domain_pad(a['domain'])))
+                if observe is not None:
+                    observe(safe, FlatLayout(b.slots, b.slots), a)
+                b.stage('rsqrt')
+                inverse = apply(b, safe, a, exact=exact)
+            b.stage('scale')
+            pos = layout.slot_indices(idx)
+            scale_vec = active.copy()
+            if weight is not None:
+                tiled = np.tile(weight, n_grp)
+                scale_vec[pos] = tiled[:chunk_w]
+            result.append((x * b.const(scale_vec)) * inverse)
+    return result, layout
+
+
+def _multi_normalize(b, xs, layout, weight, bias, eps, a, rms, exact, observe, *, group_size=None):
     if isinstance(layout, MultiTokenLayout) and layout.feature_major:
+        if group_size is not None:
+            return _fm_grouped_rmsnorm(b, xs, layout, weight, eps, a, group_size, exact, observe)
         return _fm_normalize(b, xs, layout, weight, bias, eps, a, rms, exact, observe)
+    if group_size is not None:
+        return _multi_grouped_rmsnorm(b, xs, layout, weight, eps, a, group_size, exact, observe)
     width = min(layout.stride, 1 << (layout.D - 1).bit_length())
     can_fuse = not exact and observe is None and a['method'] in ('cheb', 'remez')
     if can_fuse:
@@ -1058,11 +1238,11 @@ def _square_normalize(b, probabilities, widths, steps, step_inv, exact, observe,
 
 @scope
 def softmax(b, xs, layout, exp, inv, *, keep='all', mask=None, mask_layout=None,
-            shift=0.0, inv_scale=1.0, steps=0, step_inv=None, final_inv=None, exact=False, observe=None,
+            center=None, shift=0.0, inv_scale=1.0, steps=0, step_inv=None, final_inv=None, exact=False, observe=None,
             row_scale=None):
     if isinstance(layout, MultiScoreLayout):
         return _multi_softmax(b, xs, layout, exp, inv, keep=keep, mask=mask, mask_layout=mask_layout,
-                              shift=shift, inv_scale=inv_scale, steps=steps, step_inv=step_inv,
+                              center=center, shift=shift, inv_scale=inv_scale, steps=steps, step_inv=step_inv,
                               final_inv=final_inv, exact=exact, observe=observe, row_scale=row_scale)
     if isinstance(layout, TokenLayout) and len(layout_blocks(layout.token)) > 1:
         blocks = layout_blocks(layout.token)
@@ -1070,17 +1250,35 @@ def softmax(b, xs, layout, exp, inv, *, keep='all', mask=None, mask_layout=None,
         for i in range(layout.L):
             exponentials = []
             active = min(layout.D, i+1) if keep == 'causal' else layout.D
+            keys = []
+            for c, (lo, hi, block) in enumerate(blocks):
+                keys.append(gather(b, mask, mask_layout, range(lo, hi), output=block)[0] if mask is not None else None)
+            row_mean = None
+            if center == 'row_mean':
+                b.stage('center')
+                summed = accumulate(
+                    scalar_sum(
+                        b,
+                        (xs[i*len(blocks)+c] * plain(b, max(0, min(hi, active)-lo)))
+                        if keys[c] is None
+                        else (xs[i*len(blocks)+c] * plain(b, max(0, min(hi, active)-lo))) * keys[c],
+                        0, block.size,
+                    )
+                    for c, (lo, hi, block) in enumerate(blocks)
+                    if max(0, min(hi, active)-lo) > 0
+                )
+                row_mean = broadcast(b, summed * (1.0 / float(active)), b.slots)
             b.stage('exp')
             for c, (lo, hi, block) in enumerate(blocks):
                 width = max(0, min(hi, active)-lo)
                 x = xs[i*len(blocks)+c]
+                if row_mean is not None:
+                    x = x - row_mean
                 if shift != 0:
                     x = x-shift
                 if steps:
                     x = x*(2.0**-steps)
-                key = None
-                if mask is not None:
-                    key = gather(b, mask, mask_layout, range(lo, hi), output=block)[0]
+                key = keys[c]
                 if observe is not None and width:
                     observe('exp', x, FlatLayout(b.slots, width), exp, key)
                 e = apply(b, x, exp, exact=exact)*plain(b, width)
@@ -1120,12 +1318,20 @@ def softmax(b, xs, layout, exp, inv, *, keep='all', mask=None, mask_layout=None,
         terms = []
         for h in range(heads):
             active = min(width, i+1) if keep == 'causal' else width
+            raw_seg = xs[i].rotate(h*width)
+            if center == 'row_mean':
+                b.stage('center')
+                masked_seg = raw_seg * plain(b, active)
+                if key is not None:
+                    masked_seg = masked_seg * key
+                mean_h = broadcast(b, scalar_sum(b, masked_seg, 0, active) * (1.0 / float(active)), active)
+                raw_seg = raw_seg - mean_h
             b.stage('exp')
             if steps:
                 # Fold the public 2^-k into the existing head mask multiply.
-                segment = (xs[i].rotate(h*width)-shift)*plain(b, active, coefficient=2.0**-steps)
+                segment = (raw_seg-shift)*plain(b, active, coefficient=2.0**-steps)
             else:
-                segment = xs[i].rotate(h*width)*plain(b, active)
+                segment = raw_seg*plain(b, active)
                 if shift != 0:
                     segment = segment-shift
             if observe is not None:
@@ -1199,29 +1405,42 @@ def _multi_attention_mask(b, layout, group, mask, mask_layout, *, bsgs: bool = T
 
 
 def _multi_softmax(b, xs, layout, exp, inv, *, keep, mask, mask_layout, shift, inv_scale,
-                   steps, step_inv, final_inv, exact, observe, row_scale=None):
+                   steps, step_inv, final_inv, exact, observe, row_scale=None, center=None):
     if row_scale is not None:
         if row_scale != 'sqrt' or keep != 'causal' or steps <= 0:
             raise KernelError('softmax row_scale requires sqrt, keep="causal" and steps>0')
         if not exact:
             return _multi_softmax_sqrt(b, xs, layout, exp, inv, mask, mask_layout, shift,
-                                       inv_scale, steps, step_inv, final_inv, observe)
+                                       inv_scale, steps, step_inv, final_inv, observe, center=center)
     can_fuse = not exact and observe is None
     result = []
     for group in range(layout.token_groups):
         key = _multi_attention_mask(b, layout, group, mask, mask_layout) if mask is not None else None
+        n_tok = layout.tokens_in_group(group)
+        tok_ids = group * layout.tokens_per_ct + np.arange(n_tok)
+        row_div = np.minimum(layout.Lk, tok_ids + 1).astype(np.float64) if keep == 'causal' else np.full(n_tok, float(layout.Lk))
         for h_chunk in range(layout.head_chunks):
             value = xs[group * layout.head_chunks + h_chunk]
             n_heads = len(layout.head_indices(h_chunk))
             live = np.zeros(b.slots)
             lanes = np.zeros(b.slots)
-            heads = (np.arange(layout.tokens_in_group(group))[:, None] * layout.stride
+            heads = (np.arange(n_tok)[:, None] * layout.stride
                      + np.arange(n_heads) * layout.head_stride)
             lanes[heads[..., None] + np.arange(layout.head_stride)] = 1.0
             for key_group in range(layout.token_groups):
                 for diagonal in range(layout.ring):
                     q = _score_keys(layout, group, key_group, diagonal, keep)
                     live[heads[q] + key_group * layout.ring + diagonal] = 1.0
+            if center == 'row_mean':
+                b.stage('center')
+                masked_val = value * b.const(live)
+                if key is not None:
+                    masked_val = masked_val * key
+                mean_first = np.zeros(b.slots)
+                mean_first[heads] = (1.0 / row_div)[:, None]
+                row_mean = _lanes(b, _lanes(b, masked_val, layout.head_stride, 1) * b.const(mean_first),
+                                  layout.head_stride, -1)
+                value = value - row_mean
             b.stage('exp')
             factor = 2.0**-steps
             safe_exp = _safe_domain_pad(exp['domain'])
@@ -1293,7 +1512,7 @@ def _multi_softmax(b, xs, layout, exp, inv, *, keep, mask, mask_layout, shift, i
 
 
 def _multi_softmax_sqrt(b, xs, layout, exp, inv, mask, mask_layout, shift, inv_scale,
-                        steps, step_inv, final_inv, observe):
+                        steps, step_inv, final_inv, observe, *, center=None):
     w_max = math.sqrt(float(layout.L))
     w_max_sq = float(layout.L)
     switch_step = max(1, steps // 2)
@@ -1318,6 +1537,17 @@ def _multi_softmax_sqrt(b, xs, layout, exp, inv, mask, mask_layout, shift, inv_s
                     positions = heads[q] + key_group * layout.ring + diagonal
                     live[positions] = True
                     live_w[positions] = w_tok[q, None]
+            if center == 'row_mean':
+                b.stage('center')
+                masked_val = value * b.const(live.astype(np.float64))
+                if key is not None:
+                    masked_val = masked_val * key
+                row_div = np.minimum(layout.Lk, tok_ids + 1).astype(np.float64)
+                mean_first = np.zeros(b.slots)
+                mean_first[heads] = (1.0 / row_div)[:, None]
+                row_mean = _lanes(b, _lanes(b, masked_val, layout.head_stride, 1) * b.const(mean_first),
+                                  layout.head_stride, -1)
+                value = value - row_mean
             b.stage('exp')
             factor = 2.0**-steps
             safe_exp = _safe_domain_pad(exp['domain'])

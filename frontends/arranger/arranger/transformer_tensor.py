@@ -68,13 +68,24 @@ def run(program, weights, arrays, *, observer=None, act_mode='program',
             observe(op,'',x,a)
             value=apply_point(op,'act',x,a)
         elif op.kind in ('layernorm','rmsnorm'):
-            centered=x if op.kind=='rmsnorm' else x-x.mean(axis=-1,keepdims=True)
-            variance=(centered*centered).mean(axis=-1,keepdims=True)+a['eps']
-            attrs=tr.approximation(a,'rsqrt','rsqrt')
-            observe(op,'rsqrt',variance,attrs)
-            value=centered*apply_point(op,'rsqrt',variance,attrs)
-            if w('w') is not None:value=value*w('w')
-            if w('b') is not None:value=value+w('b')
+            group_size = a.get('group_size') if op.kind == 'rmsnorm' else None
+            if group_size is not None and group_size != x.shape[-1]:
+                grouped = x.reshape(*x.shape[:-1], x.shape[-1] // group_size, group_size)
+                variance = (grouped * grouped).mean(axis=-1, keepdims=True) + a['eps']
+                attrs = tr.approximation(a, 'rsqrt', 'rsqrt')
+                observe(op, 'rsqrt', variance, attrs)
+                value = grouped * apply_point(op, 'rsqrt', variance, attrs)
+                if w('w') is not None:
+                    value = value * w('w')
+                value = value.reshape(x.shape)
+            else:
+                centered=x if op.kind=='rmsnorm' else x-x.mean(axis=-1,keepdims=True)
+                variance=(centered*centered).mean(axis=-1,keepdims=True)+a['eps']
+                attrs=tr.approximation(a,'rsqrt','rsqrt')
+                observe(op,'rsqrt',variance,attrs)
+                value=centered*apply_point(op,'rsqrt',variance,attrs)
+                if w('w') is not None:value=value*w('w')
+                if w('b') is not None:value=value+w('b')
         elif op.kind == 'matmul':
             y=env[op.inputs[1]];H,Hkv=a['heads'],a['kv_heads']
             if a['transpose_b']:
@@ -99,7 +110,16 @@ def run(program, weights, arrays, *, observer=None, act_mode='program',
                 if raw_cb is not None:
                     raw_cb(op.id, x, keep)
             exp=tr.approximation(a,'exp','exp');inv=tr.approximation(a,'inv','inv')
-            shifted=x if a.get('shift',0.0)==0 else x-a['shift']
+            base_x = x
+            if a.get('center') == 'row_mean':
+                key_len = x.shape[-1]
+                if a['keep'] == 'causal':
+                    row_div = np.minimum(key_len, np.arange(1, x.shape[-2] + 1, dtype=np.float64)).reshape(
+                        (1,) * (x.ndim - 2) + (x.shape[-2], 1))
+                else:
+                    row_div = float(key_len)
+                base_x = x - (x * keep).sum(axis=-1, keepdims=True) / row_div
+            shifted=base_x if a.get('shift',0.0)==0 else base_x-a['shift']
             if a.get('steps',0):
                 shifted=shifted*(2.0**-a['steps'])
             observe(op,'exp',shifted,exp,keep)
@@ -154,6 +174,10 @@ def run(program, weights, arrays, *, observer=None, act_mode='program',
             slices=[slice(None)]*x.ndim
             slices[a['axis']]=slice(a['start'],a['end'],a['step'])
             value=x[tuple(slices)]
+        elif op.kind == 'cumsum':
+            value = np.cumsum(x, axis=a['axis'])
+        elif op.kind == 'clamp':
+            value = np.clip(x, a.get('min'), a.get('max'))
         elif op.kind == 'flatten':
             value=x.reshape(x.shape[:a['start_dim']]+(-1,))
         else:

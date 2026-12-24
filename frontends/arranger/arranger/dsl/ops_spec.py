@@ -163,6 +163,8 @@ def _softmax(a):
 def _layernorm(a):
     if not a['eps'] > 0:
         return 'normalization requires eps>0'
+    if a.get('group_size') is not None and a['group_size'] <= 0:
+        return 'rmsnorm group_size must be positive'
     return _point(a, 'rsqrt', 'rsqrt')
 
 
@@ -250,7 +252,7 @@ OPS = {
     "batchnorm": _spec("batchnorm", 1, "same", dict(bn=AttrSpec("str", True), eps=AttrSpec("float", default=1e-5)),
                        lambda a: None if a["eps"] > 0 else "eps must be positive"),
     "act": _spec("act", 1, "same", dict(
-        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "sigmoid", "tanh", "exp", "inv", "rsqrt", "hardswish", "square")),
+        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "sigmoid", "softplus", "tanh", "exp", "inv", "rsqrt", "hardswish", "square")),
         method=AttrSpec("str", True, choices=("minimax_comp", "cheb", "exact", "remez", "composite", "newton")),
         degrees=AttrSpec("int_tuple"), deg=AttrSpec("int"), domain=AttrSpec("float_pair"),
         eps=AttrSpec("float"),deg0=AttrSpec("int"),iters=AttrSpec("int")), _act),
@@ -258,6 +260,7 @@ OPS = {
         basis=AttrSpec("str", default="power", choices=("power", "cheb")), domain=AttrSpec("float_pair")), _poly),
     "softmax": _spec("softmax", 1, "same", dict(axis=AttrSpec("int", default=-1),
         keep=AttrSpec('str', default='all', choices=('all', 'causal')), mask=AttrSpec('tensor'),
+        center=AttrSpec('str', choices=('row_mean',)),
         shift=AttrSpec('float', default=0.0), inv_scale=AttrSpec('float', default=1.0),
         steps=AttrSpec('int', default=0), row_scale=AttrSpec('str', choices=('sqrt',)),
         **_point_fields('step_inv', required=False),
@@ -266,7 +269,7 @@ OPS = {
     "layernorm": _spec("layernorm", 1, "same", dict(w=AttrSpec("weight"), b=AttrSpec("weight"),
         eps=AttrSpec("float", True), **_point_fields('rsqrt')), _layernorm),
     'rmsnorm': _spec('rmsnorm', 1, 'same', dict(w=AttrSpec('weight'),
-        eps=AttrSpec('float', True), **_point_fields('rsqrt')), _layernorm),
+        eps=AttrSpec('float', True), group_size=AttrSpec('int'), **_point_fields('rsqrt')), _layernorm),
     'shuffle': _spec('shuffle', 1, 'same', dict(index=AttrSpec('int_tuple', True),
         sign=AttrSpec('int_tuple', True)), _shuffle),
     'select': _spec('select', 2, 'same'),
@@ -277,6 +280,12 @@ OPS = {
     "slice": _spec("slice", 1, "same", dict(axis=AttrSpec("int", True), start=AttrSpec("int", default=0),
         end=AttrSpec("int"), step=AttrSpec("int", default=1)),
         lambda a: None if a["step"] >= 1 else "step must be positive"),
+    "conv1d": _spec("conv1d", 1, "same", dict(
+        w=AttrSpec("weight", True), b=AttrSpec("weight"),
+        stride=AttrSpec("int", default=1), pad=AttrSpec("int", default=0),
+        dilation=AttrSpec("int", default=1), groups=AttrSpec("int", default=1))),
+    "cumsum": _spec("cumsum", 1, "same", dict(axis=AttrSpec("int", True))),
+    "clamp": _spec("clamp", 1, "same", dict(min=AttrSpec("float"), max=AttrSpec("float"))),
     "split": _spec("split", 1, "same", dict(axis=AttrSpec("int", True), sizes=AttrSpec("int_tuple", True)),
         lambda a: None if min(a["sizes"]) >= 1 else "sizes must be positive", outputs="split"),
     "pad": _spec("pad", 1, "same", dict(pads=AttrSpec("int_tuple", True)), _pad),

@@ -2,6 +2,7 @@
 
 CORE_OPS = {
     "conv2d": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?", "stride": "pair", "padding": "pair", "dilation": "pair", "groups": int}},
+    "conv1d": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?", "stride": int, "padding": int, "dilation": int, "groups": int}},
     "linear": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?"}},
     "matmul": {"inputs": 2, "attrs": {'transpose_b':bool,'heads':int,'kv_heads':int,'scale':float}},
     "add": {"inputs": (1, 2), "attrs": {"scalar": float, "const": "weight"}},
@@ -11,7 +12,7 @@ CORE_OPS = {
     "layernorm": {"inputs": 1, "attrs": {"weight": "weight?", "bias": "weight?", "normalized_shape": "tuple", "eps": float}},
     "act": {"inputs": 1, "attrs": {"fn": str, "exponent": float}},
     "softmax": {"inputs": (1,2), "attrs": {"axis": int,'keep':str,'mask':str}},
-    'rmsnorm': {'inputs':1,'attrs':{'weight':'weight?','eps':float}},
+    'rmsnorm': {'inputs':1,'attrs':{'weight':'weight?','eps':float,'group_size':int}},
     'shuffle': {'inputs':1,'attrs':{'index':'tuple','sign':'tuple'}},
     'select': {'inputs':2,'attrs':{}},
     "avgpool": {"inputs": 1, "attrs": {"kernel": "pair", "stride": "pair", "padding": "pair"}},
@@ -25,7 +26,11 @@ CORE_OPS = {
     # semantic operators are deliberately absent from KERNEL_OPS.
     "cast": {"inputs": 1, "attrs": {"dtype": str}},
     "compare": {"inputs": (1, 2), "attrs": {"predicate": str, "scalar": float, "const": "weight"}},
+    "bitwise_and": {"inputs": (1, 2), "attrs": {"scalar": float, "const": "weight"}},
+    "index": {"inputs": 1, "attrs": {"indices": "tuple"}},
     "where": {"inputs": 3, "attrs": {}},
+    "clamp": {"inputs": 1, "attrs": {"min": float, "max": float}},
+    "cumsum": {"inputs": 1, "attrs": {"axis": int}},
     # Functional view write: return a copy of the first tensor with a static
     # slice replaced by the second. This retains input-dependent mask writes.
     "slice_scatter": {"inputs": 2, "attrs": {"axis": int, "start": int, "end": int, "step": int}},
@@ -43,6 +48,6 @@ CORE_OPS = {
 }
 
 # User's R3 correction: uncomposed adaptive_avgpool needs composition.
-KERNEL_OPS = frozenset({"conv2d", "linear", "add", "sub", "mul", "batchnorm", "act", "avgpool",
-                        "flatten", "reshape", "slice", "pad", "mean", "sum", "concat", "maxpool",
+KERNEL_OPS = frozenset({"conv2d", "conv1d", "linear", "add", "sub", "mul", "batchnorm", "act", "avgpool",
+                        "flatten", "reshape", "slice", "pad", "mean", "sum", "cumsum", "clamp", "concat", "maxpool",
                         'layernorm','rmsnorm','softmax','matmul','shuffle','select'})
