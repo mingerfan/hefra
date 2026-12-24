@@ -534,5 +534,282 @@ class TestP1RecurrentMaskAndMamba2(unittest.TestCase):
             self.assertLess(float(np.max(np.abs(cl_got - np.clip(x_mat, -0.4, 0.4)))), 0.03)
 
 
+class TestP4BExtendedPlaintextIntake(unittest.TestCase):
+    def test_pytorch_mha_and_transformer_encoder_layer_sdpa_end_to_end(self):
+        import torch
+        import torch.nn as nn
+
+        torch.manual_seed(42)
+        layer = nn.TransformerEncoderLayer(d_model=16, nhead=4, dim_feedforward=32,
+                                           dropout=0.0, batch_first=True, norm_first=True).eval().double()
+        x1 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.4
+        x2 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.4
+        x3 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.4
+
+        raw = import_module_aten(layer, (x1,), "torch_enc", validation_inputs=[(x2,), (x3,)])
+        norm = normalize_transformer(raw, strict=True)
+        chk = coverage.check(norm, slots=16384)
+        self.assertTrue(chk["ok"], chk["diags"])
+
+        # Fused in_proj was split into per-role linear projections with no dead fused node left behind.
+        in_shapes = [norm.tensors[n.outputs[0]].shape for n in norm.nodes if n.op == "linear"]
+        self.assertNotIn((1, 4, 48), in_shapes)
+
+        ref = layer(x1).detach().numpy()
+        got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-10)
+
+        cal = analyzer.calibrate(norm, {norm.inputs[0]: np.concatenate([t.numpy() for t in (x1, x2, x3)], axis=0)})
+        src = rule_plan(norm, cal, slots=16384)
+        prog = parse(src)
+        self.assertTrue(typecheck_dsl(prog, {k: v.shape for k, v in norm.weights.items()}).ok)
+        y_approx = transformer_tensor.run(prog, norm.weights, {norm.inputs[0]: x1.numpy()}, act_mode="program")
+        slot_y, packed_in, out_lays = _run_slot_program(prog, norm.weights, [x1.numpy()])
+        np.testing.assert_allclose(slot_y, y_approx, rtol=0, atol=1e-11)
+
+        with TemporaryDirectory() as tmp:
+            bundle = export_ptdsl_program(src, norm.weights, output_dir=Path(tmp) / "enc",
+                                          name="torch_enc", lazy_rescale=True, lazy_rescale_mode="linear_only")
+            audit = single_pass(bundle.module_path.read_text(encoding="utf-8"))
+            self.assertEqual(audit["broken"], 0)
+            sim_outs, _ = evaluate_exported_module(bundle.root, packed_in)
+            sim_y = decode_outputs(sim_outs, out_lays)[0][None]
+            np.testing.assert_allclose(sim_y, y_approx, rtol=0, atol=1e-11)
+
+    def test_fused_gqa_qkv_sdpa_causal_and_fused_gate_up_swiglu(self):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        class PhiStyleBlock(nn.Module):
+            def __init__(self, d=16, h=4, hkv=2, d_ff=24):
+                super().__init__()
+                self.h, self.hkv, self.dh = h, hkv, d // h
+                self.qkv = nn.Linear(d, (h + 2 * hkv) * self.dh, bias=False)
+                self.o = nn.Linear(d, d, bias=False)
+                self.gate_up = nn.Linear(d, 2 * d_ff, bias=False)
+                self.down = nn.Linear(d_ff, d, bias=False)
+
+            def forward(self, x):
+                b, l, _ = x.shape
+                qkv = self.qkv(x)
+                q, k, v = torch.split(qkv, [self.h * self.dh, self.hkv * self.dh, self.hkv * self.dh], dim=-1)
+                q = q.view(b, l, self.h, self.dh).transpose(1, 2)
+                k = k.view(b, l, self.hkv, self.dh).transpose(1, 2).repeat_interleave(self.h // self.hkv, dim=1)
+                v = v.view(b, l, self.hkv, self.dh).transpose(1, 2).repeat_interleave(self.h // self.hkv, dim=1)
+                attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                attn = attn.transpose(1, 2).contiguous().view(b, l, self.h * self.dh)
+                x = x + self.o(attn)
+                gate, up = self.gate_up(x).chunk(2, dim=-1)
+                return x + self.down(F.silu(gate) * up)
+
+        torch.manual_seed(43)
+        mod = PhiStyleBlock().eval().double()
+        x1 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.4
+        x2 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.4
+
+        raw = import_module_aten(mod, (x1,), "phi_fused", validation_inputs=[(x2,)])
+        norm = normalize_transformer(raw, strict=True)
+        chk = coverage.check(norm, slots=16384)
+        self.assertTrue(chk["ok"], chk["diags"])
+        sm = next(n for n in norm.nodes if n.op == "softmax")
+        self.assertEqual(sm.attrs["keep"], "causal")
+        mm = next(n for n in norm.nodes if n.op == "matmul" and n.attrs["transpose_b"])
+        self.assertEqual(mm.attrs["heads"], 4)
+        self.assertIn(mm.attrs["kv_heads"], (2, 4))
+
+        ref = mod(x1).detach().numpy()
+        got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-11)
+
+        cal = analyzer.calibrate(norm, {norm.inputs[0]: np.concatenate([x1.numpy(), x2.numpy()], axis=0)})
+        src = rule_plan(norm, cal, slots=16384)
+        prog = parse(src)
+        self.assertTrue(typecheck_dsl(prog, {k: v.shape for k, v in norm.weights.items()}).ok)
+        y_approx = transformer_tensor.run(prog, norm.weights, {norm.inputs[0]: x1.numpy()}, act_mode="program")
+        slot_y, _, _ = _run_slot_program(prog, norm.weights, [x1.numpy()])
+        np.testing.assert_allclose(slot_y, y_approx, rtol=0, atol=1e-11)
+
+        # Also verify eager fused GQA QKV preserves kv_heads=2 without duplicating KV projections.
+        class EagerFusedGQA(nn.Module):
+            def __init__(self, d=16, h=4, hkv=2):
+                super().__init__()
+                self.h, self.hkv, self.dh = h, hkv, d // h
+                self.qkv = nn.Linear(d, (h + 2 * hkv) * self.dh, bias=False)
+                self.o = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                b, l, _ = x.shape
+                q, k, v = torch.split(self.qkv(x), [self.h * self.dh, self.hkv * self.dh, self.hkv * self.dh], dim=-1)
+                q = q.view(b, l, self.h, self.dh).transpose(1, 2)
+                k = k.view(b, l, self.hkv, self.dh).transpose(1, 2).repeat_interleave(self.h // self.hkv, dim=1)
+                v = v.view(b, l, self.hkv, self.dh).transpose(1, 2).repeat_interleave(self.h // self.hkv, dim=1)
+                scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.dh)
+                probs = torch.softmax(scores, dim=-1)
+                return self.o(torch.matmul(probs, v).transpose(1, 2).contiguous().view(b, l, self.h * self.dh))
+
+        eager_mod = EagerFusedGQA().eval().double()
+        eager_norm = normalize_transformer(import_module_aten(eager_mod, (x1,), "eager_gqa", validation_inputs=[(x2,)]), strict=True)
+        eager_mm = next(n for n in eager_norm.nodes if n.op == "matmul" and n.attrs["transpose_b"])
+        self.assertEqual((eager_mm.attrs["heads"], eager_mm.attrs["kv_heads"]), (4, 2))
+        np.testing.assert_allclose(
+            _as_numpy(graph_forward(eager_norm, {eager_norm.inputs[0]: x1.numpy()})[eager_norm.outputs[0]]),
+            eager_mod(x1).detach().numpy(), rtol=0, atol=1e-11,
+        )
+
+    def test_transformers527_create_causal_mask_index_and_bitwise_in_masks_algebra(self):
+        import torch
+        import torch.nn as nn
+
+        class TF527MaskedAttn(nn.Module):
+            def __init__(self, d=16, h=4):
+                super().__init__()
+                self.h, self.dh = h, d // h
+                self.q = nn.Linear(d, d, bias=False)
+                self.k = nn.Linear(d, d, bias=False)
+                self.v = nn.Linear(d, d, bias=False)
+                self.o = nn.Linear(d, d, bias=False)
+
+            def forward(self, x, attention_mask):
+                b, l, d = x.shape
+                q = self.q(x).view(b, l, self.h, self.dh).transpose(1, 2)
+                k = self.k(x).view(b, l, self.h, self.dh).transpose(1, 2)
+                v = self.v(x).view(b, l, self.h, self.dh).transpose(1, 2)
+                scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.dh)
+                # Transformers 5.27.1 create_causal_mask style: index.Tensor + bitwise_and + bitwise_not + where
+                batch_idx = torch.zeros((1, 1, 1, 1), dtype=torch.long)
+                kv_idx = torch.arange(l, dtype=torch.long).view(1, 1, 1, l)
+                q_idx = torch.arange(l, dtype=torch.long).view(1, 1, l, 1)
+                causal_bool = kv_idx <= q_idx
+                pad_bool = attention_mask.to(dtype=torch.bool)[batch_idx, kv_idx]
+                keep_bool = causal_bool & pad_bool
+                zero = torch.zeros_like(scores[:, :1])
+                add_mask = torch.where(~keep_bool, torch.full_like(zero, -1e9), zero)
+                probs = torch.softmax(scores + add_mask, dim=-1)
+                out = torch.matmul(probs, v).transpose(1, 2).contiguous().view(b, l, d)
+                return self.o(out)
+
+        torch.manual_seed(44)
+        mod = TF527MaskedAttn().eval().double()
+        x1 = torch.randn(1, 6, 16, dtype=torch.float64) * 0.4
+        m1 = torch.tensor([[1.0, 1.0, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float64)
+        x2 = torch.randn(1, 6, 16, dtype=torch.float64) * 0.4
+        m2 = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float64)
+
+        raw = import_module_aten(mod, (x1, m1), "tf527_mask", validation_inputs=[(x2, m2)])
+        norm = normalize_transformer(raw, strict=True)
+        chk = coverage.check(norm, slots=16384)
+        self.assertTrue(chk["ok"], chk["diags"])
+        sm = next(n for n in norm.nodes if n.op == "softmax")
+        self.assertEqual(sm.attrs["keep"], "causal")
+        self.assertEqual(sm.attrs["mask"], norm.inputs[1])
+
+        ref = mod(x1, m1).detach().numpy()
+        got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy(), norm.inputs[1]: m1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-11)
+
+    def test_rmsnorm_variants_and_fp16_bf16_casts(self):
+        import torch
+        import torch.nn as nn
+
+        class RMSVariants(nn.Module):
+            def __init__(self, d=16):
+                super().__init__()
+                self.w1 = nn.Parameter(torch.ones(d) * 1.1)
+                self.w2 = nn.Parameter(torch.ones(d) * 0.9)
+                self.no_affine = nn.RMSNorm(d, eps=1e-6, elementwise_affine=False)
+                self.proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                # 1) x * x manual RMSNorm with float32/bfloat16 cast pattern
+                x_f = x.to(torch.float32)
+                var1 = (x_f * x_f).mean(-1, keepdim=True)
+                y1 = (x_f * torch.rsqrt(var1 + 1e-6)).to(x.dtype) * self.w1
+                # 2) x / sqrt(mean(x**2) + eps) RMSNorm
+                var2 = y1.pow(2).mean(-1, keepdim=True)
+                y2 = (y1 / torch.sqrt(var2 + 1e-6)) * self.w2
+                # 3) Weightless nn.RMSNorm(elementwise_affine=False)
+                y3 = self.no_affine(y2)
+                return self.proj(y3)
+
+        torch.manual_seed(45)
+        mod = RMSVariants().eval().double()
+        x1 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.6 + 0.1
+        x2 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.6 - 0.1
+
+        raw = import_module_aten(mod, (x1,), "rms_variants", validation_inputs=[(x2,)])
+        norm = normalize_transformer(raw, strict=True)
+        chk = coverage.check(norm, slots=16384)
+        self.assertTrue(chk["ok"], chk["diags"])
+        rms_nodes = [n for n in norm.nodes if n.op == "rmsnorm"]
+        self.assertEqual(len(rms_nodes), 3)
+        self.assertIsNone(rms_nodes[2].attrs["weight"])
+
+        ref = mod(x1).detach().numpy()
+        got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-6)
+
+        cal = analyzer.calibrate(norm, {norm.inputs[0]: np.concatenate([x1.numpy(), x2.numpy()], axis=0)})
+        src = rule_plan(norm, cal, slots=16384)
+        prog = parse(src)
+        self.assertTrue(typecheck_dsl(prog, {k: v.shape for k, v in norm.weights.items()}).ok)
+        y_approx = transformer_tensor.run(prog, norm.weights, {norm.inputs[0]: x1.numpy()}, act_mode="program")
+        slot_y, _, _ = _run_slot_program(prog, norm.weights, [x1.numpy()])
+        np.testing.assert_allclose(slot_y, y_approx, rtol=0, atol=1e-11)
+
+    def test_rsub_hardsigmoid_leaky_relu_unbind_repeat_and_positive_act_domain(self):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        class GatedMiscBlock(nn.Module):
+            def __init__(self, d=16):
+                super().__init__()
+                self.proj = nn.Linear(d, 2 * d, bias=True)
+                self.out = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                # unbind + hardsigmoid + 1.0 - gate (rsub) + leaky_relu + ones_like/full_like
+                a, b = self.proj(x).view(1, x.shape[1], 2, x.shape[2]).unbind(dim=2)
+                gate = F.hardsigmoid(a)
+                mixed = gate * F.leaky_relu(b, negative_slope=0.1) + (1.0 - gate) * x
+                # Positive-only shift before silu to verify outward domain expansion in transformer_rule
+                pos = mixed * 0.05 + torch.ones_like(mixed) + torch.full_like(mixed, 0.25)
+                return self.out(F.silu(pos))
+
+        torch.manual_seed(46)
+        mod = GatedMiscBlock().eval().double()
+        x1 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.5
+        x2 = torch.randn(1, 4, 16, dtype=torch.float64) * 0.5
+
+        raw = import_module_aten(mod, (x1,), "gated_misc", validation_inputs=[(x2,)])
+        norm = normalize_transformer(raw, strict=True)
+        chk = coverage.check(norm, slots=16384)
+        self.assertTrue(chk["ok"], chk["diags"])
+
+        ref = mod(x1).detach().numpy()
+        got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-11)
+
+        cal = analyzer.calibrate(norm, {norm.inputs[0]: np.concatenate([x1.numpy(), x2.numpy()], axis=0)})
+        src = rule_plan(norm, cal, slots=16384)
+        self.assertIn('fn="hardsigmoid"', src)
+        self.assertIn('reverse=True', src)
+        prog = parse(src)
+        self.assertTrue(typecheck_dsl(prog, {k: v.shape for k, v in norm.weights.items()}).ok)
+        y_approx = transformer_tensor.run(prog, norm.weights, {norm.inputs[0]: x1.numpy()}, act_mode="program")
+        slot_y, packed_in, out_lays = _run_slot_program(prog, norm.weights, [x1.numpy()])
+        np.testing.assert_allclose(slot_y, y_approx, rtol=0, atol=1e-11)
+
+        with TemporaryDirectory() as tmp:
+            bundle = export_ptdsl_program(src, norm.weights, output_dir=Path(tmp) / "gated",
+                                          name="gated_misc", lazy_rescale=True, lazy_rescale_mode="linear_only")
+            audit = single_pass(bundle.module_path.read_text(encoding="utf-8"))
+            self.assertEqual(audit["broken"], 0)
+            sim_outs, _ = evaluate_exported_module(bundle.root, packed_in)
+            sim_y = decode_outputs(sim_outs, out_lays)[0][None]
+            np.testing.assert_allclose(sim_y, y_approx, rtol=0, atol=1e-11)
+
+
 if __name__ == "__main__":
     unittest.main()

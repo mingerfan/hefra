@@ -52,17 +52,28 @@ def expression(graph, name, mask_inputs):
                     out=v.copy();s=[slice(None)]*v.ndim
                     s[a['axis']]=slice(a['start'],a['end'],a['step']);out[tuple(s)]=vs[1]
                     return out
+                if node.op=='index':
+                    idx=tuple(
+                        slice(None) if item is None
+                        else (np.asarray(graph.weights[item],dtype=bool)
+                              if np.asarray(graph.weights[item]).dtype==bool
+                              else np.asarray(graph.weights[item],dtype=np.int64))
+                        for item in a['indices'])
+                    return v[idx]
+                if node.op=='bitwise_not':return ~np.asarray(v,dtype=bool)
                 y=(vs[1] if len(vs)>1 else graph.weights[a['const']] if 'const' in a else a.get('scalar'))
+                if node.op=='bitwise_and':return np.asarray(v,dtype=bool)&np.asarray(y,dtype=bool)
+                if node.op=='bitwise_or':return np.asarray(v,dtype=bool)|np.asarray(y,dtype=bool)
                 if node.op=='add':return v+y
                 if node.op=='sub':return y-v if a.get('reverse') else v-y
                 if node.op=='mul':return v*y
                 if node.op=='compare':
                     return getattr(np,dict(eq='equal',ne='not_equal',lt='less',le='less_equal',gt='greater',ge='greater_equal')[a['predicate']])(v,y)
-                if node.op=='where':return np.where(v,vs[1],vs[2])
+                if node.op=='where':return np.where(np.asarray(v,dtype=bool),vs[1],vs[2])
                 raise MaskError('暂不支持的掩码形式: '+node.op)
             with np.errstate(over='ignore',invalid='ignore'):
                 zero=function([v.zero for v in args]);one=function([v.one for v in args])
-            if node.op in ('reshape','broadcast','permute','slice','cast','identity'):
+            if node.op in ('reshape','broadcast','permute','slice','cast','identity','index'):
                 # Apply the same shape operation to the symbolic key index.
                 old=x.zero;x.zero=x.key
                 key=function([x.zero])

@@ -394,9 +394,14 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
                 key+'='+repr(a[key]) for key in ('transpose_b','heads','kv_heads','scale'))+')'
         elif kind in ('add','sub','mul'):
             rhs=name(node.inputs[1]) if len(node.inputs)==2 else w(a['const'])
-            expr=f'{kind}({x}, {rhs})'
+            rev=', reverse=True' if a.get('reverse') else ''
+            expr=f'{kind}({x}, {rhs}{rev})'
         elif kind=='act':
-            lo,hi=(float(calibration[node.inputs[0]][v])*1.5 for v in ('min','max'))
+            lo_raw,hi_raw=(float(calibration[node.inputs[0]][v]) for v in ('min','max'))
+            lo=lo_raw*1.5 if lo_raw<0 else (lo_raw/1.5 if lo_raw>0 else -0.5)
+            hi=hi_raw*1.5 if hi_raw>0 else (hi_raw/1.5 if hi_raw<0 else 0.5)
+            if not lo<hi:
+                lo,hi=lo_raw-0.5,hi_raw+0.5
             expr=f'act({x}, fn={json.dumps(a["fn"])}, method="cheb", deg=127, domain={(lo,hi)!r})'
         elif kind=='shuffle':
             expr=f'shuffle({x}, index={tuple(a["index"])!r}, sign={tuple(a["sign"])!r})'

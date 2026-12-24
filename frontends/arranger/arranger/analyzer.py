@@ -63,6 +63,8 @@ def _act(x, fn, *, beta=1.0, threshold=20.0):
         return np.where(bx > threshold, x, np.logaddexp(0.0, bx) / beta)
     if fn == "hardswish":
         return x*np.clip(x+3, 0, 6)/6
+    if fn == "hardsigmoid":
+        return np.clip(x/6.0+0.5, 0.0, 1.0)
     if fn == "tanh":
         return np.tanh(x)
     if fn == "exp":
@@ -171,6 +173,11 @@ def _evaluate(node, values, batch):
     if op == "bitwise_and":
         y = args[1] if len(args) == 2 else (values[attrs["const"]] if "const" in attrs else attrs["scalar"])
         return np.bitwise_and(np.asarray(x, dtype=bool), np.asarray(y, dtype=bool)).astype(x.dtype)
+    if op == "bitwise_or":
+        y = args[1] if len(args) == 2 else (values[attrs["const"]] if "const" in attrs else attrs["scalar"])
+        return np.bitwise_or(np.asarray(x, dtype=bool), np.asarray(y, dtype=bool)).astype(x.dtype)
+    if op == "bitwise_not":
+        return np.logical_not(np.asarray(x, dtype=bool)).astype(x.dtype)
     if op == "index":
         idx = tuple(
             slice(None) if item is None

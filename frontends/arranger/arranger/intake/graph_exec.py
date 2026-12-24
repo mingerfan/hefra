@@ -75,7 +75,7 @@ def forward(graph, inputs, *, keep=False):
         elif op == 'act':
             fn = a['fn']
             functions = dict(relu=F.relu, silu=F.silu, sigmoid=torch.sigmoid, tanh=torch.tanh,
-                             hardswish=F.hardswish, exp=torch.exp, rsqrt=torch.rsqrt,
+                             hardswish=F.hardswish, hardsigmoid=F.hardsigmoid, exp=torch.exp, rsqrt=torch.rsqrt,
                              sqrt=torch.sqrt, reciprocal=torch.reciprocal, erf=torch.erf)
             if fn in functions:
                 result = functions[fn](x)
@@ -135,6 +135,11 @@ def forward(graph, inputs, *, keep=False):
         elif op == 'bitwise_and':
             y = args[1] if len(args) > 1 else w('const') if 'const' in a else a['scalar']
             result = (x.bool() & torch.as_tensor(y).bool()).to(dtype=x.dtype)
+        elif op == 'bitwise_or':
+            y = args[1] if len(args) > 1 else w('const') if 'const' in a else a['scalar']
+            result = (x.bool() | torch.as_tensor(y).bool()).to(dtype=x.dtype)
+        elif op == 'bitwise_not':
+            result = (~x.bool()).to(dtype=x.dtype)
         elif op == 'index':
             idx = tuple(
                 slice(None) if item is None

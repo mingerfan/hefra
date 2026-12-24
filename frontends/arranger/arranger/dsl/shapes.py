@@ -171,8 +171,8 @@ def infer(kind: str, in_shapes: list[tuple], attrs: dict,
         g = a["groups"]
         if g <= 0 or c % g != 0:
             raise ShapeError("conv1d groups must divide input channels")
-        wshape = weights.get(a["w"].name)
-        if wshape is None or len(wshape) != 3 or wshape[1] != c // g or wshape[0] % g != 0:
+        wshape = weight(a["w"])
+        if len(wshape) != 3 or wshape[1] != c // g or wshape[0] % g != 0:
             raise ShapeError(f"conv1d weight {a['w'].name} shape mismatch for input {x} and groups={g}")
         c_out, _, k = wshape
         if a.get("b") is not None:

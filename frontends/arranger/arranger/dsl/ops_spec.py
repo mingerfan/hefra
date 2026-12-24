@@ -252,7 +252,7 @@ OPS = {
     "batchnorm": _spec("batchnorm", 1, "same", dict(bn=AttrSpec("str", True), eps=AttrSpec("float", default=1e-5)),
                        lambda a: None if a["eps"] > 0 else "eps must be positive"),
     "act": _spec("act", 1, "same", dict(
-        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "sigmoid", "softplus", "tanh", "exp", "inv", "rsqrt", "hardswish", "square")),
+        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "sigmoid", "softplus", "tanh", "exp", "inv", "rsqrt", "hardswish", "hardsigmoid", "square")),
         method=AttrSpec("str", True, choices=("minimax_comp", "cheb", "exact", "remez", "composite", "newton")),
         degrees=AttrSpec("int_tuple"), deg=AttrSpec("int"), domain=AttrSpec("float_pair"),
         eps=AttrSpec("float"),deg0=AttrSpec("int"),iters=AttrSpec("int")), _act),

@@ -20,11 +20,24 @@ from .torch_mapping import Mapper, Unsupported, arg, axis, pair
 
 CONTROL_FLOW_REASON = "data-dependent control flow: traced graph differs from module on other inputs"
 _ACTS = {f"aten.{name}.default": name for name in
-         ("relu", "silu", "sigmoid", "softplus", "tanh", "hardswish", "exp", "rsqrt", "sqrt", "reciprocal", "erf")}
+         ("relu", "silu", "sigmoid", "softplus", "tanh", "hardswish", "hardsigmoid", "exp", "rsqrt", "sqrt", "reciprocal", "erf")}
 _IDENTITIES = {f"aten.{name}.default" for name in
                ("clone", "alias", "detach", "contiguous", "lift_fresh_copy")}
 _BINARIES = {"aten.add.Tensor": "add", "aten.add_.Tensor": "add", "aten.add.Scalar": "add",
-             "aten.sub.Tensor": "sub", "aten.mul.Tensor": "mul"}
+             "aten.sub.Tensor": "sub", "aten.sub_.Tensor": "sub", "aten.sub.Scalar": "sub",
+             "aten.mul.Tensor": "mul", "aten.mul_.Tensor": "mul", "aten.mul.Scalar": "mul"}
+
+
+@contextmanager
+def _sdpa_math_guard():
+    """Force MATH SDPA backend during make_fx so fused SDPA decomposes into matmul/softmax."""
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except Exception:
+        yield
+        return
+    with sdpa_kernel(SDPBackend.MATH):
+        yield
 
 
 @contextmanager
@@ -192,6 +205,20 @@ class _AtenMapper(Mapper):
             if threshold != 20.0:
                 attrs["threshold"] = threshold
             self.emit(node, "act", [self.activation(x)], attrs)
+        elif target == "aten.leaky_relu.default":
+            slope = float(arg(node, 1, "negative_slope", 0.01))
+            src = self.activation(x)
+            if slope == 0.0:
+                self.emit(node, "act", [src], dict(fn="relu"))
+            else:
+                shape = self.shape(x)
+                rel = node.name + ".relu"
+                pos = node.name + ".pos"
+                neg = node.name + ".neg"
+                self.emit(node, "act", [src], dict(fn="relu"), names=[rel], shapes=[shape])
+                self.emit(node, "mul", [rel], dict(scalar=1.0 - slope), names=[pos], shapes=[shape])
+                self.emit(node, "mul", [src], dict(scalar=slope), names=[neg], shapes=[shape])
+                self.emit(node, "add", [pos, neg], {})
         elif target in _ACTS or target == "aten.gelu.default":
             fn = _ACTS.get(target, "gelu_tanh" if node.kwargs.get("approximate", "none") == "tanh" else "gelu")
             self.emit(node, "act", [self.activation(x)], dict(fn=fn))
@@ -214,15 +241,25 @@ class _AtenMapper(Mapper):
         elif target == "aten.cumsum.default":
             dim = axis(node.args[1], len(self.shape(x)))
             self.emit(node, "cumsum", [self.activation(x)], dict(axis=dim))
-        elif target == "aten.zeros_like.default":
+        elif target in ("aten.zeros_like.default", "aten.ones_like.default", "aten.full_like.default",
+                        "aten.new_zeros.default", "aten.new_ones.default", "aten.new_full.default"):
             meta = node.meta.get("tensor_meta")
             if meta is None or not hasattr(meta, "shape"):
-                raise Unsupported("zeros_like requires static tensor_meta shape")
+                raise Unsupported(f"{target} requires static tensor_meta shape")
             shape = tuple(int(v) for v in meta.shape)
             dtype = getattr(meta, "dtype", torch.float64)
-            zeros = torch.zeros(shape, dtype=dtype)
-            self.constants[node] = zeros
-            self.aliases[node] = self.constant(node, zeros)
+            if target in ("aten.zeros_like.default", "aten.new_zeros.default"):
+                fill_val = 0.0
+            elif target in ("aten.ones_like.default", "aten.new_ones.default"):
+                fill_val = 1.0
+            else:
+                raw_fill = node.args[1] if target == "aten.full_like.default" else node.args[2]
+                if isinstance(raw_fill, torch.fx.Node):
+                    raise Unsupported(f"{target} requires a static scalar fill value")
+                fill_val = float(raw_fill)
+            filled = torch.full(shape, fill_val, dtype=dtype)
+            self.constants[node] = filled
+            self.aliases[node] = self.constant(node, filled)
         elif target == 'aten.pow.Tensor_Scalar':
             self.emit(node, 'act', [self.activation(x)], dict(fn='pow', exponent=float(node.args[1])))
         elif (target == "aten.add_.Scalar" and str(x.target) == "aten.mean.dim"
@@ -240,7 +277,11 @@ class _AtenMapper(Mapper):
             if arg(node, 2, "alpha", 1) != 1:
                 raise Unsupported("add/sub requires alpha=1")
             self.emit(node, "sub", [self.activation(x)], dict(reverse=True, scalar=float(node.args[1])))
-        elif target == "aten.div.Tensor":
+        elif target == "aten.rsub.Tensor":
+            if arg(node, 2, "alpha", 1) != 1:
+                raise Unsupported("add/sub requires alpha=1")
+            self.binary(node, "sub", node.args[1], x)
+        elif target in ("aten.div.Tensor", "aten.div.Scalar"):
             denominator = node.args[1]
             if isinstance(denominator, torch.fx.Node) and self.ref(denominator) not in self.graph.weights:
                 name = node.name+'.reciprocal'
@@ -273,7 +314,8 @@ class _AtenMapper(Mapper):
                 self.emit(node, "identity", [self.activation(x)], {})
             else:
                 self.emit(node, 'broadcast', [self.activation(x)], dict(shape=tuple(node.meta['tensor_meta'].shape)))
-        elif target in ("aten.view.default", "aten._unsafe_view.default", "aten.reshape.default", 'aten.unsqueeze.default', 'aten.squeeze.dim', 'aten.squeeze.default'):
+        elif target in ("aten.view.default", "aten._unsafe_view.default", "aten.reshape.default",
+                        "aten.unsqueeze.default", "aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default"):
             self.emit(node, "reshape", [self.activation(x)], dict(shape=tuple(int(v) for v in node.meta['tensor_meta'].shape)))
         elif target == 'aten._to_copy.default':
             self.emit(node, 'cast', [self.ref(x)], dict(dtype=str(node.kwargs.get('dtype', torch.float64))))
@@ -350,8 +392,50 @@ class _AtenMapper(Mapper):
                       dict(axis=dim, sizes=tuple(int(meta.shape[dim]) for meta in metas)),
                       names=names, shapes=[tuple(int(v) for v in meta.shape) for meta in metas])
             self.aliases[node] = names
-        elif target == "aten._softmax.default":
-            if node.args[2]:
+        elif target == "aten.unbind.int":
+            dim = axis(arg(node, 1, 'dim', 0), len(self.shape(x)))
+            metas = node.meta['tensor_meta']
+            in_shape = list(self.shape(x))
+            slice_shape = tuple(1 if i == dim else d for i, d in enumerate(in_shape))
+            tmp_names = [f'{node.name}.u{i}' for i in range(len(metas))]
+            self.emit(node, "split", [self.activation(x)],
+                      dict(axis=dim, sizes=(1,) * len(metas)),
+                      names=tmp_names, shapes=[slice_shape] * len(metas))
+            out_names = [next((user.name for user in node.users if user.target is operator.getitem
+                               and user.args[1] == index), f'{node.name}.{index}') for index in range(len(metas))]
+            for tmp, out_name, meta in zip(tmp_names, out_names, metas):
+                target_shape = tuple(int(v) for v in meta.shape)
+                self.emit(node, "reshape", [tmp], dict(shape=target_shape),
+                          names=[out_name], shapes=[target_shape])
+            self.aliases[node] = out_names
+        elif target == "aten.repeat.default":
+            repeats = tuple(int(r) for r in node.args[1])
+            if any(r < 1 for r in repeats):
+                raise Unsupported("repeat requires positive integer repeats")
+            cur = self.activation(x)
+            cur_shape = list(self.shape(x))
+            steps = []
+            if len(repeats) > len(cur_shape):
+                cur_shape = [1] * (len(repeats) - len(cur_shape)) + cur_shape
+                steps.append(("reshape", tuple(cur_shape)))
+            for i, r in enumerate(repeats):
+                if r > 1:
+                    cur_shape = list(cur_shape)
+                    cur_shape[i] *= r
+                    steps.append(("concat", (i, r, tuple(cur_shape))))
+            if not steps:
+                self.emit(node, "identity", [cur], {})
+            else:
+                for idx, (kind, info) in enumerate(steps):
+                    out_name = node.name if idx == len(steps) - 1 else f"{node.name}.rep{idx}"
+                    if kind == "reshape":
+                        self.emit(node, "reshape", [cur], dict(shape=info), names=[out_name], shapes=[info])
+                    else:
+                        ax, r, out_shape = info
+                        self.emit(node, "concat", [cur] * r, dict(axis=ax), names=[out_name], shapes=[out_shape])
+                    cur = out_name
+        elif target in ("aten._softmax.default", "aten._safe_softmax.default"):
+            if target == "aten._softmax.default" and node.args[2]:
                 raise Unsupported("softmax requires half_to_float=False")
             self.emit(node, "softmax", [self.activation(x)], dict(axis=axis(node.args[1], len(self.shape(x)))))
         elif target == "aten.native_layer_norm.default":
@@ -359,11 +443,16 @@ class _AtenMapper(Mapper):
                          bias=self.get_weight(node.args[3]), eps=float(node.args[4]))
             self.tuple_result(node, "layernorm", attrs)
         elif target in ('aten.eq.Scalar', 'aten.ne.Scalar', 'aten.lt.Scalar', 'aten.le.Scalar',
-                        'aten.gt.Scalar', 'aten.ge.Scalar', 'aten.eq.Tensor', 'aten.ne.Tensor'):
+                        'aten.gt.Scalar', 'aten.ge.Scalar', 'aten.eq.Tensor', 'aten.ne.Tensor',
+                        'aten.lt.Tensor', 'aten.le.Tensor', 'aten.gt.Tensor', 'aten.ge.Tensor'):
             self.binary(node, 'compare', x, node.args[1])
             self.graph.nodes[-1].attrs['predicate'] = target.split('.')[1]
-        elif target == 'aten.bitwise_and.Tensor':
+        elif target in ('aten.bitwise_and.Tensor', 'aten.logical_and.Tensor'):
             self.binary(node, 'bitwise_and', x, node.args[1])
+        elif target in ('aten.bitwise_or.Tensor', 'aten.logical_or.Tensor'):
+            self.binary(node, 'bitwise_or', x, node.args[1])
+        elif target in ('aten.bitwise_not.default', 'aten.logical_not.default'):
+            self.emit(node, 'bitwise_not', [self.activation(x)], {})
         elif target == 'aten.index.Tensor':
             idx_list = node.args[1]
             if not isinstance(idx_list, (list, tuple)):
@@ -379,14 +468,15 @@ class _AtenMapper(Mapper):
                 else:
                     raise Unsupported("data-dependent tensor indexing is unsupported")
             self.emit(node, 'index', [self.ref(x)], dict(indices=tuple(resolved_indices)))
-        elif target == 'aten.where.self':
+        elif target in ('aten.where.self', 'aten.where.default'):
             inputs = []
             for value in node.args:
                 inputs.append(self.ref(value) if isinstance(value, torch.fx.Node) else self.constant(node, value))
             self.emit(node, 'where', inputs, {})
-        elif target in ('aten.masked_fill.Scalar', 'aten.masked_fill_.Scalar'):
+        elif target in ('aten.masked_fill.Scalar', 'aten.masked_fill_.Scalar',
+                        'aten.masked_fill.Tensor', 'aten.masked_fill_.Tensor'):
             mask = self.ref(node.args[1])
-            fill = self.constant(node, node.args[2])
+            fill = self.ref(node.args[2]) if isinstance(node.args[2], torch.fx.Node) else self.constant(node, node.args[2])
             self.emit(node, 'where', [mask, fill, self.ref(x)], {})
         elif target in _IDENTITIES:
             self.emit(node, "identity", [self.ref(x)], {})
@@ -430,7 +520,7 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
     stage = "intake.make_fx"
     try:
         with torch.no_grad():
-            with observe(observer, 'intake.make_fx'), _transformers_tracing_guard():
+            with observe(observer, 'intake.make_fx'), _transformers_tracing_guard(), _sdpa_math_guard():
                 gm = make_fx(m, tracing_mode="real")(*inputs)
             # Effect-only writes (e.g. writing a computed value into a view)
             # cannot be discarded just because their returned tensor is dead.
@@ -440,7 +530,7 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
                    and (not node.users or str(node.target) not in _BINARIES)
                    for node in gm.graph.nodes if node.op == 'call_function'):
                 stage = "intake.functionalize"
-                with observe(observer, 'intake.functionalize'), _transformers_tracing_guard():
+                with observe(observer, 'intake.functionalize'), _transformers_tracing_guard(), _sdpa_math_guard():
                     gm = make_fx(torch.func.functionalize(m), tracing_mode='real')(*inputs)
             if probes is None:
                 stage = "intake.legacy_probes"

@@ -27,6 +27,8 @@ CORE_OPS = {
     "cast": {"inputs": 1, "attrs": {"dtype": str}},
     "compare": {"inputs": (1, 2), "attrs": {"predicate": str, "scalar": float, "const": "weight"}},
     "bitwise_and": {"inputs": (1, 2), "attrs": {"scalar": float, "const": "weight"}},
+    "bitwise_or": {"inputs": (1, 2), "attrs": {"scalar": float, "const": "weight"}},
+    "bitwise_not": {"inputs": 1, "attrs": {}},
     "index": {"inputs": 1, "attrs": {"indices": "tuple"}},
     "where": {"inputs": 3, "attrs": {}},
     "clamp": {"inputs": 1, "attrs": {"min": float, "max": float}},
