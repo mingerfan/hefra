@@ -137,6 +137,10 @@ C++ 扩展使用 [`include/hefra/Extension.h`](include/hefra/Extension.h) 的 `H
 构建期自动生成 nanobind 绑定并执行源码与 `nm` 符号隔离检查；脚本仍须显式调用 `register_passes()` 才会注册到全局 `PassRegistry`。
 自动回归检查放在 `tests/`。
 
+[Stage 1 规划入口](docs/stage1-planning.md)允许在内置补全前用原生 Pass 或手写 DSL 独立接管 Scale 和 Bootstrap。可从[同一加权和的三种尺度策略](benchmarks/planning_demo/README.md)开始。
+
+[Stage 2 RNS Pass](docs/stage2-rns-passes.md) 可以改写单设备完整计算图，包括 KeySwitch 内部和展开的 Bootstrap。编译器不证明改写等价；可用[独立结果核对工具](docs/verify-results.md)逐字比较密文，或比较客户端已解密的数值。
+
 ## 手写代码组织
 
 源码在 `python-core/`，安装后仍通过 `import hefra` 使用。CMake 生成组件和扩展注册代码时也使用该项目的 editable 安装，所以手动配置前应先 `uv sync --locked`。

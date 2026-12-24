@@ -97,9 +97,10 @@ def metrics(decoded, poly, relu):
     p.check(z.shape == (p.SLOTS,) and np.isfinite(z).all(), 'invalid decoded result')
     logits = z[:10]
     err = sim.norm(logits-poly)
-    p.check(err < 1.e-3 and sim.norm(z[10:]) < 1.e-3, f'logits or tail mismatch: {err}')
+    tail = sim.norm(z[10:])
+    p.check(err < 1.e-3 and tail < 1.e-3, f'logits or tail mismatch: max_complex={err}, tail={tail}')
     return dict(max_complex=err, max_imag=sim.norm(logits.imag), max_real=sim.norm(logits.real-poly),
-                max_complex_relu=sim.norm(logits-relu), tail=sim.norm(z[10:]),
+                max_complex_relu=sim.norm(logits-relu), tail=tail,
                 top1_actual_poly_relu=[int(np.argmax(v.real)) for v in (logits, poly, relu)],
                 logits_real=logits.real.tolist(), logits_imag=logits.imag.tolist(),
                 poly=poly.tolist(), relu=relu.tolist())
@@ -116,9 +117,11 @@ def prepare(work, root, seed, samples, workers):
         vectors = []
         for i in range(samples):
             x, _, _, rec = full.fixture(i)
+            start = perf_counter()
             cipher = client.encrypt(x, p.Q[:25], p.D, nonce=43+i)
+            encrypt_s = perf_counter()-start
             (root/f'x{i}.bin').write_bytes(cipher)
-            vectors.append(dict(**rec, nonce=43+i, input_sha256=sha256(cipher).hexdigest()))
+            vectors.append(dict(**rec, nonce=43+i, input_sha256=sha256(cipher).hexdigest(), encrypt_s=encrypt_s))
     return dict(seed=seed, stage1_sha256=a.root_digest, provision_s=elapsed, keys=len(ids),
                 evk_bytes=sum(Path(path).stat().st_size for path in mounts.values()), ids=ids, samples=vectors)
 
@@ -173,30 +176,38 @@ def cuda(work, root, info, sm, budget, *, plan_only=False, stage1_sha256=None, c
     # planning-only publication on the second; publish_wire rechecks every
     # extent, content hash and descriptor against its actual HFR0 image.
     publish = not plan_only and not (store/'manifest.json').is_file()
-    bundle = compile_stage2_cuda(work/'model.s1', root/f'sm{sm}.hefra', hw_query=target, residue_format=FMT,
+    options = dict(residue_format=FMT, async_queues=True, pack_slabs=True, parameter_residency='resident',
+                   parameter_budget_bytes=budget, allow_research=True, encode_route='coeff')
+    bundle = compile_stage2_cuda(work/'model.s1', root/f'sm{sm}.hefra', hw_query=target,
                                  evk_content_ids=info['ids'], param_store_dir=store if publish else None,
-                                 async_queues=True, pack_slabs=True, parameter_residency='resident',
-                                 parameter_budget_bytes=budget, allow_research=True, encode_route='coeff',
-                                 expected_stage1_sha256=stage1_sha256, cache_dir=cache_dir)
+                                 expected_stage1_sha256=stage1_sha256, cache_dir=cache_dir, **options)
     elapsed = perf_counter()-start
-    report = dict(compile_s=elapsed, target=TARGET[sm], budget_bytes=budget, published=publish, **vm_report(bundle))
+    report = dict(compile_s=elapsed, target=TARGET[sm], budget_bytes=budget, published=publish,
+                  options=options, **vm_report(bundle))
     print('CUDA compiled', report, flush=True)
     return report
 
 
-def export(root, info, mounts, dest, targets):
+def export(root, info, mounts, dest, targets, *, compiled=None):
     # In-place mode is useful when the EVK and PT stores reside on
     # different filesystems. Include only the files listed in deploy.txt.
     if dest != root:
         dest.mkdir(parents=True, exist_ok=False)
     rows = []
     for sm in targets:
-        row = publish_wire(dest, root/f'sm{sm}.hefra', root/'cuda-params', mounts, FMT, case_dir=dest/f'sm{sm}')
-        plan = load(root/f'sm{sm}.json')
+        bundle, store, plan = (compiled[sm] if compiled is not None else
+                               (root/f'sm{sm}.hefra', root/'cuda-params', load(root/f'sm{sm}.json')))
+        row = publish_wire(dest, bundle, store, mounts, FMT, case_dir=dest/f'sm{sm}')
         p.check(row['bundle_sha256'] == plan['bundle_sha256'], 'wrong CUDA plan')
         row.update(suite='b473', case='resnet20', N=p.N, residue_format=FMT, input_limbs=[25], output_limbs=[2],
                    parameter_residency='resident', pt_bytes=plan['pt_bytes'], evk_bytes=plan['evk_bytes'],
-                   samples=info['samples'])
+                   samples=[{k: x[k] for k in ('nonce', 'input_sha256')} for x in info['samples']])
+        if physical := plan.get('cuda_plan'):
+            p.check(row['ranks'] == len(physical['launches_per_rank']) and
+                    row['transport'] == {None: 0, 'host_staged': 1, 'p2p': 2}[physical['transport']],
+                    'CUDA deployment differs from scheduled ranks or transport')
+            row.update(async_queues=physical['async_queues'], parameter_residency=physical['parameter_residency'],
+                       planned_loads=[sum(physical[k]) for k in ('initialization_parameter_bytes', 'steady_parameter_bytes')])
         rows.append(row)
     files = {'manifest.json', 'verify_gpu.py', 'test_m2_multigpu_golden.py'}
     for i in range(len(info['samples'])):
@@ -212,21 +223,28 @@ def export(root, info, mounts, dest, targets):
     (dest/'deploy.txt').write_text('\n'.join(sorted(files))+'\n')
 
 
-def check_gpu(root, info, result):
+def check_gpu(root, info, result, *, plan=None, check_cpu=True):
     data = load(result/'gpu.json')
-    plan = load(root/f"sm{data['sm']}.json")
+    if plan is None:
+        plan = load(root/f"sm{data['sm']}.json")
     p.check(data['bundle_sha256'] == plan['bundle_sha256'], 'unexpected CUDA image')
     with closing(CkksClient(segments.context(), FMT, seed=info['seed'])) as client:
         for i, (session, sample) in enumerate(zip(data['sessions'], info['samples'], strict=True)):
             y = array('I', (result/f'out{i}.bin').read_bytes())
             p.check(len(y) == 4*p.N and sha256(y).hexdigest() == session['output_sha256'] and
                     sample['input_sha256'] == session['input_sha256'], 'ciphertext identity')
-            if i == 0 and (root/'cpu.json').exists():
+            if check_cpu and i == 0 and (root/'cpu.json').exists():
                 golden = (root/'y0.bin').read_bytes()
                 p.check(sha256(golden).hexdigest() == load(root/'cpu.json')['cpu_sha256'] and
-                        y.tobytes() == golden, 'GPU vs CPU u32 mismatch')
+                        len(golden) == len(y)*4, 'invalid CPU Golden')
+                if y.tobytes() != golden:
+                    first = next(j for j, (a, b) in enumerate(zip(y, array('I', golden))) if a != b)
+                    raise ValueError(f'GPU vs CPU u32 mismatch at word {first}')
                 session['cpu_matched_words'] = len(y)
-            session.update(metrics(client.decrypt(y, p.Q[:2], p.D), *full.fixture(sample['image_seed'])[1:3]))
+            start = perf_counter()
+            decoded = client.decrypt(y, p.Q[:2], p.D)
+            session['decrypt_s'] = perf_counter()-start
+            session.update(metrics(decoded, *full.fixture(sample['image_seed'])[1:3]))
     return data
 
 

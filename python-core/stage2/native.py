@@ -12,24 +12,27 @@ from ._native_fhe import NATIVE, ckks, lower_planned
 from . import _native_wire as wire
 from ._cuda_cache import _static_cuda
 from ._external_cuda import CudaKernel
+from ._kernel_override import KernelOverride, apply_overrides, check_overrides, link_flow_overrides
 from ._native_emit import emit_bundle, emit_cuda_bundle
 from ._native_external import CpuKernel, KernelCall, LinkedCpuEntry, bind_external_calls, link_cpu_sites
 from ._native_fusion import FusionPolicy, resolve_fusions
 from ._native_geometry import CPU_WORKERS_MAX
 from ._native_hal import to_hal
 from ._native_hw import cuda_queue_count, select_target
+from ._value_names import value_names, value_table
 from ._native_kernels import compile_elf
 from ._native_mlir import _block, _host
 from ._native_params import ParamPlanner
 from ._native_simplify import cancel_inverse_pairs, contract_multiply_add_rns, materialize_passthrough, simplify_rns
 from ._native_runtime import CUDA_ASYNC_BUILTINS, MULTIGPU_BUILTINS, run_cpu_bundle, run_cuda_bundle, run_multigpu_bundle
 from ._native_stream import to_stream
+from ._pass_policy import research_passes
 from ._sync_host import LinkedHostEntry, SyncHostFunction
 from ._native_vm import _resolve, build_vm, to_vm
 
 __all__ = ['compile_stage2', 'compile_stage2_cpu', 'compile_stage2_cuda', 'run_cpu_bundle', 'run_cuda_bundle',
            'run_multigpu_bundle', 'CUDA_ASYNC_BUILTINS', 'MULTIGPU_BUILTINS', 'CpuKernel', 'CudaKernel', 'KernelCall',
-           'SyncHostFunction', 'ckks', 'NATIVE']
+           'SyncHostFunction', 'ckks', 'NATIVE', 'KernelOverride', 'flow_signature', 'value_table']
 
 
 def _static_fusions(policy, kernel_dir, width):
@@ -122,7 +125,8 @@ def _link_async_schedule(hal, launches, params, queues, buffer_sites=()):
 
 def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, status, fmt, fuse, kernel_dir, cache_dir,
                  nvcc, async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                 parameter_residency, parameter_budget_bytes, fusion_policy=None):
+                 parameter_residency, parameter_budget_bytes, overrides=None, flow_overrides=None, report=None,
+                 schedule_policy=None, fusion_policy=None, research=False):
     from ._native_residency import auto_slots, check_slots, initialized_slots, rebind
     from ._native_kernels import _info
     from ._native_multigpu import bind_parameters, gather_results, parameter_uses, plan_rank_sites
@@ -142,7 +146,7 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
     # than executing an unspecialized fused kernel against short rank shards.
     fused = fused and ranks == 1
     names = {i: k[0].attributes['hefra.flow_symbol'].value for i, k in enumerate(kernels)
-             if fused and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and
+             if (fused or flow_overrides) and not isinstance(k, LinkedCudaEntry) and not isinstance(k[0], tuple) and
              k[0].name == 'flow.executable' and 'hefra.mac_width' not in k[0].attributes and
              'hefra.ntt_crt' not in k[0].attributes}
     # Logical image slots 0/1 are reserved for static/fused kernels. Compact
@@ -155,12 +159,21 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             _, contracts = provider_images.setdefault(idx, (k.image, {}))
             if contracts.setdefault(k.entry, k.contract) != k.contract:
                 raise ValueError(f'conflicting CUDA ABI for {k.entry} within one image')
+    if flow_overrides:
+        # A Flow binding replaces code generation, not a particular static launch.
+        # Resolve before planning so the allocator sees the actual table and scratch needs.
+        bindings, flow_images = link_flow_overrides(flow_overrides, names, kernels, sm, width, 2 + len(provider_images))
+        provider_images.update(flow_images)
+        names = {i: bindings.get(symbol, symbol) for i, symbol in names.items() if fused or symbol in bindings}
     plain = sum(p['scope'] != 'evk' for p in params.parameters)
+    if report is not None:
+        from collections import Counter
+        report['logical_parameter_scopes'] = dict(Counter(p['scope'] for p in params.parameters))
     use_async = (ranks > 1 or async_queues is True or pack_slabs is True
                  or (async_queues is None and plain > 8))
     plan = None
-    if use_async and externals and not buffers and ranks == 1:
-        raise ValueError('external CUDA kernels currently require a single queue without slab packing')
+    if use_async and ranks == 1 and not buffers and any(isinstance(e, LinkedHostEntry) for e in externals.values()):
+        raise ValueError('host view functions currently require a single queue without slab packing')
     if not use_async:
         plan = plan_cuda_sites(kernels, sites, ctx, width, names, v3=async_queues is None and not externals,
                                external_images=external_indices, evks={i: v[0] for i, v in evks.items()},
@@ -184,7 +197,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
             raise ValueError('arena, workspace and persistent tables exceed GPU memory capacity')
         return remaining if parameter_budget_bytes is None else min(parameter_budget_bytes, remaining)
 
+    packed = False
+    if schedule_policy and not use_async:
+        raise ValueError('schedule_policy requires the async CUDA path')
     if use_async:
+        schedule_report = {} if report is not None or dump_dir is not None else None
         packed = plain > 8 if pack_slabs is None else pack_slabs
         views, mappings, caps = bind_parameters(operands, sites, params, target, num_slots, packed, dedicated=dedicated)
         fn = _block(_host(flow))
@@ -192,7 +209,8 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         groups, initial, workspace, persistent, hcg = plan_rank_sites(
             kernels, sites, ctx, width, ranks, views, [(0, o, n) for o, n in zip(offsets, lengths, strict=True)],
             results, names, evks=evks, tile_mappings=mappings if packed and plain > 32 else None,
-            external_images=external_indices, transport=target.transport)
+            external_images=external_indices, transport=target.transport,
+            schedule_policy=schedule_policy, report=schedule_report)
         if ranks > 1:
             results, roots[0] = gather_results(groups, hcg, ranks, results,
                                                [v.type for v in fn.operations[-1].operands], roots[0], ctx.N, width)
@@ -215,7 +233,11 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         check_slots(caps, num_slots, budget)
         initialized = initialized_slots(groups, mappings, permanent) if permanent else {}
         scheduled, launches, init = scheduled_stream(groups, initial, mappings, target, params.parameters,
-                                                     caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized)
+                                                     caps, copy_queue=param_copy_queue, hcg=hcg, initialized=initialized,
+                                                     schedule_policy=schedule_policy, report=schedule_report,
+                                                     dump_dir=dump_dir)
+        if report is not None:
+            report['schedule'] = schedule_report
         if dump_dir is not None:
             (dump_dir / 'scheduled.stream.mlir').write_text(str(scheduled) + '\n')
         physical_hal, infer, queues = lower_schedule(scheduled, queue_count=cuda_queue_count(target),
@@ -223,6 +245,12 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         if dump_dir is not None:
             (dump_dir / 'scheduled.hal.mlir').write_text(str(physical_hal) + '\n')
         launches = _link_async_schedule(physical_hal, launches, params.parameters, queues, buffers)
+        batch_limit = (schedule_policy or {}).get('batch_limit')
+        if report is not None or batch_limit is not None:
+            from ._schedule_policy import check_ranges
+            ranges = check_ranges(infer, launches, batch_limit)
+            if schedule_report is not None:
+                schedule_report['dispatch_ranges'] = ranges
 
         def shard_size(ty):
             ct = _info(ty)
@@ -268,16 +296,41 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
                     init.append(command)
             else:
                 infer.append(command)
+    if report is not None:
+        from ._schedule_policy import cuda_report
+        report['cuda_plan'] = cuda_report(target, params.parameters, caps, init, infer, use_async=use_async,
+                                          packed=packed, launches=launches, roots=roots,
+                                          workspace=workspace, persistent=persistent)
     vm, output_spans = build_vm(hal, width, results, infer, pipeline, summary, host_views, init_order=init, **vm_options)
+    # Specialize once per image, never per thread. Include P even when
+    # only a short working prefix appears at the model's public ports.
+    bits = max(30, max(ctx.working_prime_universe + ctx.ordered_P).bit_length()) if width == 4 else None
+    static = None
+    if overrides:
+        # Built-in contracts are the reference ABI. Redirect before images are compacted.
+        static = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits, ring_degree=ctx.N)
+        launches, override_images, counts = apply_overrides(launches, overrides, static[1], sm,
+                                                            2 + len(provider_images))
+        provider_images.update(override_images)
+        if report is not None:
+            report['kernel_overrides'] = counts
     used = sorted({row[1].image for row in launches})
+    if flow_overrides:
+        for symbol, binding in bindings.items():
+            if binding.image not in used:
+                raise ValueError(f'flow_overrides: no launch for @{symbol}')
+        if report is not None:
+            counts = Counter(row[1].image for row in launches)
+            report['flow_overrides'] = {symbol: counts[binding.image] for symbol, binding in bindings.items()}
     sources = dict(provider_images)
     if 0 in used:
-        # Specialize once per image, never per thread. Include P even when
-        # only a short working prefix appears at the model's public ports.
-        bits = max(30, max(ctx.working_prime_universe + ctx.ordered_P).bit_length()) if width == 4 else None
-        sources[0] = _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits, ring_degree=ctx.N)
+        sources[0] = static or _static_cuda(sm, kernel_dir, cache_dir, nvcc, bits, ring_degree=ctx.N)
     if 1 in used:
-        entry_names = list(dict.fromkeys(names.values()))
+        # Only unbound regions belong in the NVPTX image.
+        entries = names.values()
+        if flow_overrides:
+            entries = (name for name in entries if isinstance(name, str))
+        entry_names = list(dict.fromkeys(entries))
         image, meta = mlir_mod.compile_flow_pointwise_cubin(flow, sm, width, entry_names=entry_names)
         contracts = {k['entry_name']: k for k in meta}
         if len(contracts) != len(meta) or set(contracts) != set(entry_names):
@@ -298,8 +351,19 @@ def _cuda_bundle(flow, hal, target, params, pipeline, summary, host_views, statu
         launches = [(init_only, replace(site, image=indexes[site.image]), *rest) for init_only, site, *rest in launches]
     return emit_cuda_bundle(vm, images, launches, sm=sm, residue_format=fmt, arena_bytes=roots[0],
                             persistent_bytes=persistent, workspace_bytes=workspace, output_spans=output_spans,
-                            slot_bytes=caps, parameters=params.parameters, numerical_status=status, research=bool(externals),
+                            slot_bytes=caps, parameters=params.parameters,
+                            numerical_status='Unknown' if overrides else status,
+                            research=bool(research or externals or overrides),
                             host_images=_host_images(externals), buffer_sites=buffers, **wire_options)
+
+
+def flow_signature(flow):
+    """The host function's name, argument and result types: what extra passes must keep."""
+    fn = _host(flow)
+    block = _block(fn)
+    ret = block.operations[len(block.operations) - 1]
+    return (fn.attributes['sym_name'].value, tuple(str(a.type) for a in block.arguments),
+            tuple(str(v.type) for v in ret.operands))
 
 
 def _plaintext_count(flow):
@@ -344,7 +408,9 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
                    kernel_dir=None, cache_dir=None, nvcc=None, async_queues=None, pack_slabs=None,
                    kernel_bindings=None, param_copy_queue=None, ir_dump_dir=None,
                    parameter_residency='streaming', parameter_budget_bytes=None, c2s0_only=False,
-                   stage2_fusions=None, expected_stage1_sha256=None):
+                   stage2_fusions=None, expected_stage1_sha256=None,
+                   rns_passes=(), extra_passes=(), kernel_overrides=None, flow_overrides=None, report=None,
+                   schedule_policy=None):
     """Select the target offline; return a standalone HFR0 bundle path.
 
     expected_stage1_sha256 pins an independently approved root. Reopen the
@@ -383,8 +449,67 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     rescale. Multiple L0 call sites are ambiguous and rejected.
     For research imports, kernel_bindings maps (semantic_id, contract_sha256)
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
+
+    ``rns_passes`` is a list or tuple of trusted MLIR pipelines on simplified
+    v1 RNS, before EVK provisioning and built-in fusions. The full single-device
+    CPU or CUDA host, including KeySwitch and expanded bootstrap arithmetic, is
+    editable. External bindings and the isolated C2S timing ABI are excluded.
+    Every nonempty request, even ``cse``, needs
+    ``allow_research=True`` and produces an Unknown research plan. Only the
+    interface and resource boundary are checked, not arithmetic equivalence.
+
+    ``extra_passes`` are MLIR pass pipelines (registered names or full
+    ``builtin.module(...)`` pipelines) run on the flow module after the
+    built-in fusion and before stream lowering. They may rewrite the program
+    but not its interface: the host function's argument and result types are
+    checked afterwards, and stream lowering rejects anything it cannot lower.
+    Neither check sees a changed result. Only plain ``cse`` and ``canonicalize``
+    keep the Stage 1 verdict; any other pipeline needs ``allow_research=True``
+    and yields an ``Unknown`` research plan, which the runtime runs only with
+    its own opt-in. External kernels are already bound at this point, and
+    the isolated C2S measurement ABI does not accept custom passes.
+
+    ``kernel_overrides`` maps static CUDA export names (e.g. ``hefra_ntt_rows_u64``)
+    to KernelOverride author exports with an identical ABI. With or without
+    ``rns_passes``, this redirects every matching static launch in the final
+    plan, not just author-fused sites. No match is an error. Research only:
+    it needs ``allow_research=True`` and yields an ``Unknown`` research plan.
+    ``flow_overrides`` maps a pointwise ``flow.executable`` symbol (without @)
+    after ``extra_passes`` to a KernelOverride. On a single CUDA device, replace
+    every dispatch of that symbol with one author kernel instead of generating
+    NVPTX or expanding its arithmetic. Pass K same-type polynomial inputs, the
+    ordered modulus table, one output, then N. Research only; no silent fallback.
+    ``schedule_policy`` optionally bounds inference prefetch, collective
+    lookahead, paired gathers and per-rank dispatch batches on async CUDA. Omit it
+    for the original scheduler. ``report`` receives physical plan statistics.
     """
+    from ._schedule_policy import validate_policy
+    validate_policy(schedule_policy)
     directory = s1_dir.root if isinstance(s1_dir, VerifiedNativeArtifact) else s1_dir
+    if type(rns_passes) not in (list, tuple):
+        raise ValueError('rns_passes must be a list or tuple of MLIR pass pipeline strings')
+    rns_passes = tuple(rns_passes)
+    if rns_passes:
+        if any(not isinstance(p, str) or not p.strip() for p in rns_passes):
+            raise ValueError('rns_passes must contain nonempty MLIR pass pipeline strings')
+        if allow_research is not True:
+            raise ValueError('rns_passes require research opt-in (allow_research=True)')
+        if kernel_bindings is not None:
+            raise ValueError('rns_passes cannot be combined with kernel_bindings')
+    extra_passes = tuple(extra_passes)
+    if any(not isinstance(p, str) or not p for p in extra_passes):
+        raise ValueError('extra_passes must be MLIR pass pipeline strings')
+    custom_passes = research_passes(extra_passes)
+    if custom_passes and allow_research is not True:
+        raise ValueError(f'extra Stage 2 passes {list(custom_passes)} are not known to preserve the result: '
+                         'they require research opt-in (allow_research=True)')
+    kernel_overrides = check_overrides(kernel_overrides)
+    if kernel_overrides and allow_research is not True:
+        raise ValueError('kernel overrides require research opt-in (allow_research=True)')
+    if flow_overrides is not None:
+        flow_overrides = check_overrides(flow_overrides, flow=True)
+        if flow_overrides and allow_research is not True:
+            raise ValueError('flow_overrides require research opt-in (allow_research=True)')
     with inspect_scope():
         artifact = verify_stage1_artifact(directory, allow_research=allow_research)
         if expected_stage1_sha256 is not None:
@@ -394,8 +519,26 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     if residue_format not in widths:
         raise ValueError('unsupported Stage 2 residue format')
     width, ctx = widths[residue_format], artifact.context
-    target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain)
+
+    def values():  # scans the whole graph, so only for a query that names values
+        with artifact.module.context:
+            return value_names(artifact.module, artifact.manifest)
+    target = select_target(hw_query, ctx, width, backend=backend, device=device, collective_domain=collective_domain,
+                           values=values)
+    if rns_passes:
+        from . import _rns_passes
+        _rns_passes.check_scope(artifact, target, out_hefra_path, ir_dump_dir, c2s0_only=c2s0_only,
+                                host_pipeline=host_pipeline, host_view_contracts=host_view_contracts,
+                                summary=include_host_summary)
+    if report is not None:
+        report.update(device=target.device, devices=list(target.devices), replicas=list(target.replicas))
     cuda = target.backend == 'cuda'
+    if schedule_policy and (not cuda or target.replicas):
+        raise ValueError('schedule_policy requires CUDA without batch replicas')
+    if kernel_overrides and not cuda:
+        raise ValueError('kernel overrides replace static CUDA exports; this plan targets the CPU')
+    if flow_overrides and (not cuda or len(target.devices) != 1 or target.replicas):
+        raise ValueError('flow_overrides require a single CUDA device without batch replicas')
     if parameter_residency not in ('streaming', 'resident', 'auto'):
         raise ValueError('parameter_residency must be streaming, resident or auto')
     if parameter_budget_bytes is not None and (type(parameter_budget_bytes) is not int or parameter_budget_bytes <= 0):
@@ -431,21 +574,31 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             if host_pipeline is not None or artifact.manifest['host_pipeline']:
                 raise ValueError('C2S measurement cannot inherit a host pipeline')
             flow, segments = isolate_c2s(flow, segments)
+        if custom_passes and c2s0_only:
+            raise ValueError('extra Stage 2 passes cannot be combined with c2s0_only')
         direct = lower_planned(artifact, target, kernel_bindings, allow_research)
+        if custom_passes and (direct or artifact.manifest['imports']):
+            raise ValueError(f'extra Stage 2 passes {list(custom_passes)} cannot be combined with external kernels')
         owner = ir.FlatSymbolRefAttr.get(target.device)
         flow.operation.attributes['flow.affinity'] = ir.Attribute.parse(f'#flow.device_affinity<{owner}, [0]>')
         externals, calls = {}, ()
         if artifact.manifest['imports'] or direct:
             externals, calls = bind_external_calls(flow, ctx, target, residue_format, kernel_bindings, direct=direct,
                                                    allow_research=allow_research, single_workgroup=force_single_workgroup)
+            host_views_v1 = any(isinstance(e, LinkedHostEntry) and not e.buffers for e in externals.values())
             if cuda and any(isinstance(e, LinkedHostEntry) and e.buffers for e in externals.values()):
                 if async_queues is False:
                     raise ValueError('borrowed buffer calls require scheduled CUDA execution')
                 async_queues = True
             elif externals and cuda and len(target.devices) == 1:
-                if async_queues or pack_slabs:
-                    raise ValueError('external CUDA kernels currently require a single queue without slab packing')
-                async_queues = pack_slabs = False
+                # Single-device imports default to the single-queue v2 path. For CUDA
+                # kernels, async queues and slab packing are opt-in: the G=1 ranked
+                # planner hands external sites to the same site planner as the v2 path.
+                # The scheduled path has no boundary for v1 host views.
+                if host_views_v1 and (async_queues or pack_slabs):
+                    raise ValueError('host view functions currently require a single queue without slab packing')
+                async_queues = False if async_queues is None else async_queues
+                pack_slabs = False if pack_slabs is None else pack_slabs
         nplain = _plaintext_count(flow) if cuda else 0
         preplan_async = cuda and (len(target.devices) > 1 or async_queues is True or pack_slabs is True)
         can_pack = pack_slabs is True or (pack_slabs is None and nplain > 8 and (preplan_async or async_queues is None))
@@ -456,6 +609,12 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             params.stage_qp_plaintexts()
         with cse_boundary(flow, segments):
             simplify_rns(flow, params)
+        if rns_passes or (custom_passes and segments):
+            params.author_resources()
+        if rns_passes:
+            _rns_passes.run(artifact, rns_passes, dump_dir, params)
+            if report is not None:
+                report['rns_passes'] = list(rns_passes)
         if callable(evk_content_ids):
             from ._native_fhe import requirements
             request = requirements(artifact, target, calls, externals, flow=flow)
@@ -477,6 +636,19 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             outline_mac_trees(flow, fusion_policy, blocked_pt=_slot_plaintexts(flow, params) if may_stream else set())
         passmanager.PassManager.parse('builtin.module(hefra-flow-fuse-pointwise)').run(flow.operation)
         flow.operation.verify()
+        if extra_passes:
+            before = flow_signature(flow)
+            for pipeline in extra_passes:
+                text = pipeline if pipeline.startswith('builtin.module(') else f'builtin.module({pipeline})'
+                passmanager.PassManager.parse(text).run(flow.operation)
+            flow.operation.verify()
+            after = flow_signature(flow)
+            if after != before:
+                raise ValueError(f'extra Stage 2 passes changed the program interface: {before} -> {after}')
+            if report is not None:
+                report['extra_passes'] = list(extra_passes)
+                if custom_passes:
+                    report['research_passes'] = list(custom_passes)
         params.stage_packed_plaintexts(flow)
         # Async assigns physical slots *after* packing; logical siblings in
         # one slab may share one physical slot even in the very same kernel.
@@ -494,12 +666,15 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
         pipeline = artifact.manifest['host_pipeline'] if host_pipeline is None else host_pipeline
         if hasattr(pipeline, 'trace'):
             pipeline = pipeline.trace(flow.context)
-        status = 'Unknown' if direct else artifact.manifest['numerical_status']
+        research = bool(rns_passes or custom_passes or flow_overrides)
+        status = 'Unknown' if direct or research else artifact.manifest['numerical_status']
         if cuda:
             bundle = _cuda_bundle(flow, hal, target, params, pipeline, include_host_summary, host_view_contracts,
                                   status, residue_format, fuse_pointwise_nvptx, kernel_dir, cache_dir, nvcc,
                                   async_queues, pack_slabs, num_slots, externals, param_copy_queue, dump_dir,
-                                  parameter_residency, parameter_budget_bytes, fusion_policy=fusion_policy)
+                                  parameter_residency, parameter_budget_bytes, overrides=kernel_overrides,
+                                  flow_overrides=flow_overrides, report=report, schedule_policy=schedule_policy,
+                                  fusion_policy=fusion_policy, research=research)
         else:
             targets = {'x86_64': 0xf5f1722889ca197a, 'aarch64': 0x23afebea58df38d8}
             if sys.platform != 'linux' or platform.machine() not in targets:
@@ -520,7 +695,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             bundle = emit_bundle(vm, image, sites, residue_format=residue_format, target_hash=target_hash,
                                  arena_bytes=roots[0], workspace_bytes=roots.get(1, 0), slot_bytes=caps,
                                  parameters=params.parameters, loads=loads, numerical_status=status,
-                                 site_images=site_images, output_spans=outputs, research=bool(externals),
+                                 site_images=site_images, output_spans=outputs,
+                                 research=bool(externals or research),
                                  research_images={e.image for e in externals.values() if isinstance(e, LinkedCpuEntry)},
                                  host_images=_host_images(externals), buffer_sites=buffers)
     params.publish()

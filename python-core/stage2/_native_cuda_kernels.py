@@ -5,8 +5,8 @@ plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, evks=N
 ``kernels`` and ``sites`` are exactly the logical kernel and site lists from
 _native_vm._resolve with EVK bindings projected by ``parameter_uses``.
 ``evks`` maps KeySwitch site (not kernel) ordinals to compact layouts. ``fused_names`` optionally maps
-logical kernel ordinal -> compiled NVPTX entry name; omit entries that were
-not compiled. ``external_images`` maps each linked external kernel ordinal
+logical kernel ordinal -> NVPTX entry name or linked author Flow kernel;
+omit entries that should expand to static kernels. ``external_images`` maps each linked external kernel ordinal
 onto its physical CUBIN index. Neither the sites nor their bindings are mutated. CPU
 geometry and a primitive's trailing CPU-only workspace span are replaced, not
 forwarded. The physical ABI is documented in runtime/cuda/rns_dispatch_kernels.cu.
@@ -31,6 +31,7 @@ import re
 
 from . import _hds
 from ._external_cuda import LinkedCudaEntry
+from ._kernel_override import LinkedFlowKernel
 from ._native_geometry import CRT, CRT_LIFTS
 from ._native_kernels import _catalog, _crt_indices, _embed_suffix, _evk_coordinates, _info, _unbox, _unwrap
 from ._native_math import degree, require, root, validate_basis
@@ -484,6 +485,12 @@ class _Planner:
         args, body, result = _flow_body(op, inputs, outputs)
         env = dict(zip(args, reads, strict=True))
         out, = writes
+        if isinstance(fused, LinkedFlowKernel):
+            require(all(inst.name in _ARITH for inst, _, _ in body),
+                    'flow_overrides require pointwise arithmetic without reindexing')
+            qs = self.basis(outputs[0])
+            self.launch(fused.entry, (*reads, self.mods(qs)), (out,), (self.n,), image=fused.image, gy=len(qs))
+            return
         if 'hefra.mac_width' in op.attributes:
             # Recheck the outlined scalar semantics and operand order; don't
             # substitute a kernel merely because an attribute names a width.
@@ -670,8 +677,9 @@ def plan_cuda_sites(kernels, sites, context, word_bytes, fused_names=None, *, v3
     """See the module docstring for the logical input and physical launch ABI."""
     planner = _Planner(context, word_bytes, v3=v3)
     fused = {} if fused_names is None else dict(fused_names)
-    require(all(type(i) is int and 0 <= i < len(kernels) and isinstance(s, str) and
-                re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', s) for i, s in fused.items()),
+    require(all(type(i) is int and 0 <= i < len(kernels) and
+                (isinstance(s, LinkedFlowKernel) or isinstance(s, str) and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,254}', s))
+                for i, s in fused.items()),
             'invalid fused CUDA kernel mapping')
     external = {} if external_images is None else dict(external_images)
     require(all(type(i) is int and type(idx) is int and idx >= 0 for i, idx in external.items()) and

@@ -1,4 +1,4 @@
-"""Standalone trusted-pack verifier: one visible CUDA GPU; no client or compiler."""
+"""Standalone trusted-pack verifier for the declared, ordered CUDA ranks."""
 import argparse
 from array import array
 import ctypes as ct
@@ -11,6 +11,13 @@ import sys
 from uuid import UUID
 
 
+def configure_trace(path):
+    # The Runtime counts calls only while HEFRA_TRACE_FILE is set. Arm it
+    # before the first (warmup) call so that the first steady Invoke is #2.
+    os.environ.update(HEFRA_TRACE_FILE=str(path), HEFRA_TRACE_GPU='1', HEFRA_TRACE_SERIES='0',
+                      HEFRA_TRACE_INVOKE='2', HEFRA_TRACE_EVENTS='4194304')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime-lib', required=True)
@@ -18,28 +25,44 @@ def main():
     parser.add_argument('--repeat', default=5, type=int)
     parser.add_argument('--result', type=Path, help='B4.7.3: new directory for final ciphertexts and statistics')
     parser.add_argument('--primary-only', action='store_true', help='profile just the first input in a separate process')
+    parser.add_argument('--allow-research', action='store_true', help='authorize a trusted B4.7.3 research plan')
+    parser.add_argument('--adaptive', action='store_true')
+    parser.add_argument('--uuids', nargs='+', help='ordered visible CUDA UUIDs for B4.7.3')
+    parser.add_argument('--trace', type=Path)
     args = parser.parse_args()
     if not __debug__ or args.repeat < 1:
         parser.error('enable assertions and supply at least one repeat')
     root = Path(__file__).resolve().parent
     sys.path.insert(0, str(root))
     import test_m2_multigpu_golden as api
+    manifest = json.loads((root/'manifest.json').read_bytes())
+    row, = (r for r in manifest['cases'] if r['target_sm'] == args.sm)
+    assert manifest['version'] == 1 and row['suite'] in ('b472', 'b473')
+    full = row['suite'] == 'b473'
+    assert row['ranks'] == 1 or full and row['ranks'] == 2
     devices = api._gpus(args.sm, 1)
     driver = ct.CDLL('libcuda.so.1')
     visible = ct.c_int()
-    assert driver.cuDeviceGetCount(ct.byref(visible)) == 0 and visible.value == 1
-    uuid = 'GPU-'+str(UUID(bytes=devices[0]))
+    assert driver.cuDeviceGetCount(ct.byref(visible)) == 0
+    if args.uuids:
+        assert full and len(set(args.uuids)) == len(args.uuids) == row['ranks']
+        by_uuid = {'GPU-'+str(UUID(bytes=d)): d for d in api._gpus(args.sm, visible.value)}
+        devices = [by_uuid[u] for u in args.uuids]
+    else:
+        assert visible.value == row['ranks'] == 1
+    uuids = ['GPU-'+str(UUID(bytes=d)) for d in devices]
+    uuid = uuids[0]
     if args.sm == 70:
         assert os.environ['CUDA_VISIBLE_DEVICES'] == uuid
         ctx = ct.c_void_p()
         assert driver.cuCtxCreate_v2(ct.byref(ctx), 0, 0) == 0, 'unhealthy V100'
         assert driver.cuCtxDestroy_v2(ctx) == 0
     lib = api._library(args.runtime_lib)
-    manifest = json.loads((root/'manifest.json').read_bytes())
-    row, = (r for r in manifest['cases'] if r['target_sm'] == args.sm)
-    assert manifest['version'] == 1 and row['suite'] in ('b472', 'b473') and row['ranks'] == 1
     assert row['residue_format'] == api.U32 and row['N'] == 65536
-    full = row['suite'] == 'b473'
+    if args.adaptive or args.trace:
+        assert full and len(row['samples']) == 1 and not (args.adaptive and args.trace)
+    if args.trace:
+        configure_trace(args.trace)
     if full:
         assert args.result and row['input_limbs'] == [25] and row['output_limbs'] == [2]
         args.result.mkdir(parents=True, exist_ok=False)
@@ -62,10 +85,18 @@ def main():
             expected = [y]
         # Without a bundled Golden the session helper compares every repeat
         # to its first complete ciphertext. The client checks it independently.
-        actual, stats = api._run_session(lib, root, row, devices, [x], repeat=args.repeat, expected=expected)
-        assert stats['invocations_completed'] == args.repeat+1
-        assert stats['steady_parameter_bytes'] == 0
-        assert stats['initialization_parameter_bytes'] == row['pt_bytes']+row['evk_bytes']
+        actual, stats = api._run_session(lib, root, row, devices, [x], repeat=args.repeat, expected=expected,
+                                         allow_research=full and args.allow_research,
+                                         adaptive=args.adaptive)
+        assert stats['invocations_completed'] in ((3, 4) if args.adaptive else (args.repeat+1,))
+        if 'planned_loads' in row:
+            assert [stats['initialization_parameter_bytes'], stats['steady_parameter_bytes']] == row['planned_loads']
+        else:
+            assert stats['steady_parameter_bytes'] == 0
+            assert stats['initialization_parameter_bytes'] == row['pt_bytes']+row['evk_bytes']
+        if row.get('parameter_residency', 'resident') == 'resident':
+            assert stats['steady_parameter_bytes'] == 0
+        stats['reserved_vram_bytes_per_rank'] = [sum(row['root_bytes'])] * row['ranks']
         assert stats['live_allocations'] == stats['current_vram_bytes'] == stats['quarantined'] == 0
         assert stats['validation_bytes_read'] == 0
         stats.update(steady_mad_ms=median(abs(t-stats['steady_exec_ms']) for t in stats['steady_samples_ms']),
@@ -78,7 +109,8 @@ def main():
         else:
             stats.update(cpu_sha256=sample['cpu_sha256'], bit_exact=True)
         results.append(stats)
-    report = json.dumps(dict(sm=args.sm, uuid=uuid, job=os.getenv('SLURM_JOB_ID'), case=row['case'],
+    report = json.dumps(dict(sm=args.sm, uuid=uuid, uuids=uuids, job=os.getenv('SLURM_JOB_ID'), case=row['case'],
+                             allow_research=full and args.allow_research,
                              bundle_sha256=row['bundle_sha256'], sessions=results), allow_nan=False)
     if full:
         (args.result/'gpu.json').write_text(report+'\n')

@@ -65,6 +65,8 @@ class _Trace:
     literal_id: int = 0
     region_depth: int = 0
     prepared: dict = field(default_factory=dict)
+    manual: bool = False
+    inferred: set | None = None
 
     @property
     def raw_batch(self):
@@ -252,15 +254,29 @@ def _ordinary(x):
     # planning, without assigning a guessed level or scale.
     if isinstance(x, _Product):
         _value(x)  # Check region isolation even on a memo hit.
+        trace = _current.get()
+        if trace is not None and trace.manual:
+            return x
         if x.normalized is None:
-            x.normalized = fhe.rescale_next(fhe.relin(x))
+            reduced = fhe.relin(x)
+            x.normalized = fhe.rescale_next(reduced)
+            if trace is not None and trace.inferred is not None:
+                trace.inferred.update((reduced.value.owner, x.normalized.value.owner))
         return x.normalized
     return x
 
 
 def _ct2(x):
     x = _ordinary(x)
-    return x if _ct_info(x)['ncomp'] == 2 else fhe.relin(x)
+    if _ct_info(x)['ncomp'] == 2:
+        return x
+    trace = _current.get()
+    if trace is not None and trace.manual:
+        raise ValueError('strict scale: CT2 consumer requires an explicit fhe.relin')
+    result = fhe.relin(x)
+    if trace is not None and trace.inferred is not None:
+        trace.inferred.add(result.value.owner)
+    return result
 
 
 def _literal_array(x):
@@ -723,9 +739,12 @@ class FheFunction:
                     ty = hints[name]
             yield _port(ty, slots)
 
-    def trace(self, context=None, *, stat_index=None, store=None) -> tuple[ir.Module, dict[str, bytes | Path]]:
-        """Trace once in a fresh module. stat_index/store are optional cache objects."""
-        trace = _Trace(self.logN, stat_index, store)
+    def trace(self, context=None, *, stat_index=None, store=None, manual=False,
+              _inferred=None) -> tuple[ir.Module, dict[str, bytes | Path]]:
+        """Trace in a fresh module. manual=True never inserts implicit product management."""
+        if type(manual) is not bool:
+            raise TypeError('manual must be boolean')
+        trace = _Trace(self.logN, stat_index, store, manual=manual, inferred=_inferred)
         ctx = create_context() if context is None else context
         with ctx, ir.Location.unknown():
             if not ctx.is_registered_operation('fhe.add') or not ctx.is_registered_operation('func.func'):

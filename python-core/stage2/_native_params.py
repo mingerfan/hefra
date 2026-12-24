@@ -432,11 +432,13 @@ class ParamPlanner:
         if self._directory is not None and self._directory.resolve().is_relative_to(artifact.root.resolve()):
             raise ValueError('parameter store must be outside the immutable Stage 1 artifact')
         self._prime_ids = {q: i for i, q in enumerate((*self.ctx.working_prime_universe, *self.ctx.ordered_P))}
-        self._evk_storage = {}
+        self._blobs = self._evk_views = None
+        self._evk_refs = {}
         for ref in getattr(artifact, 'manifest', {}).get('evks', ()):
             name, storage = ref['key_name'], ref.get('storage')
             require('storage' not in ref or isinstance(storage, dict), f'{name}: invalid EVK storage metadata')
-            require(self._evk_storage.setdefault(name, storage) == storage, f'{name}: conflicting EVK storage layouts')
+            require(self._evk_refs.setdefault(name, ref).get('storage') == storage,
+                    f'{name}: conflicting EVK storage layouts')
         # Optional per-raw_id overrides; an unlisted constant takes the exact,
         # offline baseline. This also wins auto with no calibrated alternatives.
         self._route = dict(encode_route) if isinstance(encode_route, Mapping) else encode_route
@@ -615,6 +617,35 @@ class ParamPlanner:
             results.close()  # join workers even if the sequential writer failed
         self._qp = staged
 
+    def author_resources(self):
+        """Link author references by identity, not by their former SSA sites."""
+        self._evk_views = {}
+        # The same bytes may have multiple views (e.g. two scales a ULP
+        # apart). Bind the stored rows, not the author's arithmetic scale.
+        self._blobs = {(scope, ref[scope + '_id'], ref['sha256'], ref['byte_len'],
+                        tuple(ref['port']['basis']) if scope == 'pt' else ())
+                       for scope in ('raw', 'pt') for ref in self.artifact.manifest[scope + '_blobs']}
+
+    def resolve_evk(self, op, ty=None):
+        """Resolve a live view before provisioning. Flow may later use another view."""
+        name = op.attributes['key_name'].value
+        views = self._evk_views
+        if views is not None and (name, op.result.type) in views:
+            return views[name, op.result.type]
+        ref = self._evk_refs.get(name)
+        require(ref is not None, f'{name}: missing EVK reference in Stage 1 manifest')
+        if ty is None:
+            ty = inspect_type(op.result.type)
+        if views is not None:
+            fields = ('ctx', 'keyset', 'galois_elt', 'src', 'dst')
+            require(ty['evk_kind'] == ref['kind'] and all(ty[k] == ref[k] for k in fields),
+                    f'{name}: EVK identity mismatch')
+        source = _evk_source(self.ctx, ref.get('storage'))
+        source.check_use(ty['basis'], ty['active_digits'])
+        if views is not None:
+            views[name, op.result.type] = source
+        return source
+
     def bind_evks(self, content_ids):
         if not isinstance(content_ids, Mapping) or self._keyset or self._finalized or self.parameters:
             raise ValueError('expected a content ID mapping before parameter linking')
@@ -660,6 +691,10 @@ class ParamPlanner:
 
     def _reference(self, op, scope):
         key, length = op.attributes['sha256'].value, op.attributes['byte_len'].value
+        if self._blobs is not None:
+            name = op.attributes[scope + '_id'].value
+            rows = tuple(inspect_type(op.result.type)['basis']) if scope == 'pt' else ()
+            require((scope, name, key, length, rows) in self._blobs, f'{name}: unknown Stage 1 {scope} payload')
         source = self._ranges[scope].get(key)
         if source is None:
             source = self._stores[scope].validate(key, length)
@@ -711,10 +746,8 @@ class ParamPlanner:
             return self._add('pt', key, length, descriptor, path)
 
         name = op.attributes['key_name'].value
-        require(name in self._evk_storage, f'{name}: missing EVK reference in Stage 1 manifest')
-        storage = self._evk_storage[name]
-        source = _evk_source(self.ctx, storage)
-        source.check_use(basis, ty['active_digits'])
+        source = self.resolve_evk(op, ty)
+        storage = self._evk_refs[name].get('storage')
         basis, digits = list(source.basis), list(source.digits)
         evk = dict(key_name=name, keyset=ty['keyset'], kind=ty['evk_kind'], galois_elt=ty['galois_elt'],
                    src=ty['src'], dst=ty['dst'], active_digits=digits, basis=basis)

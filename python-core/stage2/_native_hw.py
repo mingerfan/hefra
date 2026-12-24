@@ -24,6 +24,9 @@ class Target:
     transport: str | None = None
     domain_id: str | None = None
     peer_access: frozenset[tuple[int, int]] | None = None  # accessor rank -> peer rank
+    # Batch placement: physical replicas that each run this whole single-device
+    # plan on their own inputs (device is replicas[0]). Not part of the bundle.
+    replicas: tuple[str, ...] = ()
 
 
 def cuda_queue_count(target):
@@ -42,12 +45,42 @@ def _query_and_placement(query):
         # and the snapshot does not carry value-specific placement rules.
         domains = {d['id']: d for d in config['target']['collective_domains']}
         placements = (config['placement'] or {}).get('placements', {})
-        return query.to_native(), placements.values(), domains
+        return query.to_native(), dict(placements), domains
     if query is None:
         query = NativeHwQuery(json.dumps(_DEFAULT))
     if not isinstance(query, NativeHwQuery):
         raise TypeError('expected a target TOML path, HwQuery or NativeHwQuery')
-    return query, (), None
+    return query, {}, None
+
+
+def _batch_replicas(query, domains, placements, values):
+    """Resolve batch shards of interface inputs to the replicas that run the plan.
+
+    Only ``kind = "shard"``, ``axis = "batch"`` on interface inputs, all over one
+    domain with one rank map. Ranks with no batch indices are idle.
+    """
+    batch = {k: p for k, p in placements.items() if p.get('axis') == 'batch'}
+    if not batch:
+        return ()
+    if len(batch) != len(placements):
+        raise ValueError('batch placement cannot be mixed with device, limb or digit placements')
+    if domains is None:
+        raise ValueError('batch placement requires a target TOML with collective domains')
+    maps = set()
+    for name, p in batch.items():
+        if p.get('kind') != 'shard':
+            raise ValueError(f'placements.{name}: batch placement supports kind = "shard" only')
+        if values is not None and values.get(name, {}).get('role') != 'input':
+            raise ValueError(f'placements.{name}: batch placement applies to interface inputs only')
+        maps.add((p['domain'], tuple(tuple(r) for r in p['rank_map'])))
+    if len(maps) != 1:
+        raise ValueError('all batch placements must use the same domain and rank_map')
+    (domain, rank_map), = maps
+    members = query.domain_members(domain)
+    replicas = tuple(m for m, items in zip(members, rank_map, strict=True) if items)
+    if not replicas:
+        raise ValueError('batch placement assigns no batch items to any rank')
+    return replicas
 
 
 def _require_link(query, src, dst):
@@ -76,11 +109,16 @@ def _cuda_domain(query, domains, gpus, domain_id):
     return members, transport, domain_id
 
 
-def select_target(hw_query, context, word_bytes, *, backend=None, device=None, collective_domain=None):
+def select_target(hw_query, context, word_bytes, *, backend=None, device=None, collective_domain=None,
+                  values=None):
     """Select one CPU, one CUDA device, or an ordered homogeneous CUDA domain.
 
     Without an explicit domain, a multi-GPU topology must identify exactly
     one domain covering every GPU. Never use profile costs to grant legality.
+    ``values`` (stage2._value_names, or a function returning it that is called
+    only if the query has placements) resolves placement keys; an unknown key
+    is an error. A batch shard of the interface inputs selects replicas: a
+    single-device plan that every replica runs on its own inputs.
     """
     if backend not in (None, 'cpu', 'cuda'):
         raise ValueError(f'unknown Stage 2 backend: {backend!r}')
@@ -94,6 +132,13 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
         raise ValueError('Stage 2 AOT supports only nested single/dual prime drops, not rational rescale')
 
     query, placements, domains = _query_and_placement(hw_query)
+    if callable(values):
+        values = values() if placements else None
+    if values is not None:
+        unknown = sorted(set(placements) - set(values))
+        if unknown:
+            raise ValueError(f'placement names unknown value(s) {unknown}: use interface input names, '
+                             'v<k>[_<r>] for operation results or out<i> (see the artifact\'s value names)')
     devices = query.devices()
     if len({d.node_id for d in devices}) != 1:
         raise ValueError('Stage 2 AOT requires a single-node topology')
@@ -103,12 +148,19 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     transport = None
     if backend is None:
         backend = 'cuda' if any(d.backend == 'cuda' for d in devices) else 'cpu'
+    replicas = ()
     if backend == 'cuda':
         gpus = {d.id: d for d in devices if d.backend == 'cuda'}
         hosts = [d.id for d in devices if d.backend == 'cpu']
         if not gpus or len(hosts) != 1:
             raise ValueError('CUDA AOT requires at least one GPU and exactly one host CPU; no multi-device or CUDA fallback')
-        if device is not None:
+        replicas = _batch_replicas(query, domains, placements, values)
+        if replicas:
+            if device is not None or collective_domain is not None:
+                raise ValueError('batch placement selects its replicas; do not also select a device or domain')
+            # Every replica must be able to run the same bundle: checked below.
+            members = replicas
+        elif device is not None:
             if collective_domain is not None or device not in gpus:
                 raise ValueError('select an individual GPU or a collective domain, not both')
             members = (device,)
@@ -117,7 +169,9 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
             if any(tuple(b) != tuple(context.working_prime_universe[:len(b)]) for b in levels):
                 raise ValueError('cyclic limb sharding requires prefix working bases')
             if placements:
-                raise ValueError('explicit value placements are not supported by the CUDA domain planner')
+                raise ValueError('per-value device, limb or digit placement is not supported by the CUDA domain '
+                                 'planner (cyclic limb sharding); supported: device on a single-GPU plan, or a '
+                                 'batch shard of the interface inputs (replicas)')
         else:
             members = tuple(gpus)
         selected = gpus[members[0]]
@@ -135,6 +189,8 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
             sm, = archs
         if n > 65536:
             raise ValueError('CUDA AOT supports N <= 65536')
+        if replicas:
+            members = (selected.id,)
     else:
         # Preserve the single-CPU diagnostics, including their order. Unlike
         # legacy integer-sum collectives, P01 CUDA transports use exact mod-add.
@@ -158,7 +214,7 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
         if not query.supports_exec_target(selected.id, 'llvm-cpu'):
             raise ValueError(f'{selected.id}: missing llvm-cpu execution target')
         sm = 0
-    if any(p.get('device') != selected.id for p in placements):
+    if not replicas and any(p.get('device') != selected.id for p in placements.values()):
         raise ValueError('distributed or conflicting placement is not supported by a single-device plan')
     limits = query.device_limits(selected.id)
     if limits.queues < 1:
@@ -169,7 +225,7 @@ def select_target(hw_query, context, word_bytes, *, backend=None, device=None, c
     if transport == 'p2p':
         peers = frozenset((i, j) for i, src in enumerate(members) for j, dst in enumerate(members)
                           if i != j and (link := query.query_link(src, dst)) and link.peer_access)
-    return Target(selected.id, backend, sm, word_bytes, limits, members, transport, collective_domain, peers)
+    return Target(selected.id, backend, sm, word_bytes, limits, members, transport, collective_domain, peers, replicas)
 
 
 def select_cuda_limits(hw_query, context, word_bytes, *, device=None, collective_domain=None):

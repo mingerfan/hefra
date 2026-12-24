@@ -318,6 +318,27 @@ def test_signed_ambiguous_timing_rejected(signed_twice, tmp_path):
         compile_stage2_cpu(signed_twice, tmp_path/'ambiguous.hefra', c2s0_only=True, allow_research=True)
 
 
+def test_author_passes_on_expanded_c2s(signed_twice, tmp_path):
+    """CSE can now share resources across expanded sites, after private simplification."""
+    from hefra.stage2 import compile_stage2_cpu, inspect_bundle
+    calls = []
+
+    def provision(request):
+        calls.append(request)
+        return _ids(request)
+
+    bundle = compile_stage2_cpu(signed_twice, tmp_path/'custom.hefra', rns_passes=('cse',),
+                                extra_passes=('func.func(cse)',), allow_research=True,
+                                evk_content_ids=provision, ir_dump_dir=tmp_path)
+    before, after = [(tmp_path/f'rns.{phase}.mlir').read_text() for phase in ('before', 'after')]
+    assert 'func.call' not in before and 'hefra.c2s_private' not in before
+    assert before.count('rns.pt_ref') > after.count('rns.pt_ref') > 0
+    request, = calls
+    assert len(request['evks']) == after.count('rns.evk_ref') < before.count('rns.evk_ref')
+    plan, = inspect_bundle(bundle)['plans'].values()
+    assert int(plan['metadata']['feature_bits']) & 4 and plan['metadata']['numerical_status'] == 'Unknown'
+
+
 @pytest.mark.parametrize('rows', (54, 53, 52))
 def test_signed_corrupt_qp_payload(signed_twice, tmp_path, rows):
     from hefra.stage1 import Stage1Error, consume_qp_plaintexts, verify_rns_artifact

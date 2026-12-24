@@ -179,6 +179,29 @@ def test_ranked_fanout_fold_needs_identical_waits_and_single_use():
 
 
 @NATIVE
+def test_batch_limit_bounds_each_rank_not_the_joined_range():
+    from hefra.mlir import create_context, ir
+    from hefra.stage2._native_async_hal import lower_schedule
+    from hefra.stage2._native_async_stream import scheduled_stream
+    from hefra.stage2._schedule_policy import check_ranges
+    t = target('p2p')
+    two = [A, U, B, kernel('B2', 1, (0, 0, 32, 1))]  # two dependent-in-order sites on each rank
+    with create_context(), ir.Location.unknown():
+        for ops, limit, ranges, stream in (([A, B], 1, [2], [1, 1]), (two, 2, [4], [2, 2]), (two, 1, None, [1]*4)):
+            report = {}
+            mod, sites, _ = scheduled_stream([ops], [], [{}], t, [], [], hcg=[], report=report,
+                                             schedule_policy=dict(version=1, scope='inference', batch_limit=limit))
+            _, cmds, _ = lower_schedule(mod, queue_count=3, target=t, launches=sites, hcg=[])
+            counts = [c[2] for c in cmds if c[0] == 'hal.dispatch_range_async']
+            assert [row['count'] for row in report['examples']] == stream and sum(counts) == len(ops)
+            assert ranges is None or counts == ranges  # HAL joined both ranks beyond the limit
+            found = check_ranges(cmds, sites, limit)
+            assert report['max_batch_sites'] == found['rank_submission_max_sites'] == limit
+            assert found['vm_range_max_sites'] == max(counts)
+            assert found['vm_ranges'] + found['cross_rank_ranges'] == report['tasks']['dispatch']
+
+
+@NATIVE
 def test_wrong_slot_occupant_and_missing_terminal_are_rejected():
     from hefra.mlir import create_context, ir
     from hefra.stage2._native_async_hal import lower_schedule

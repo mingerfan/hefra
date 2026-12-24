@@ -13,6 +13,7 @@ from ._native_data import (PlanningUnsat, Profile, Stage1Error, catalog_candidat
                            scale_bits, scale_from_bits)
 from ._native_mlir import attr, crypto_attr, ct_type, info, pt_type, unpack
 from ._native_templates import emit_template_call, function_layout
+from ._planning import SEAL
 from .nonlinear import DEFAULT_RECIPES
 
 
@@ -105,7 +106,8 @@ class _Literals:
 
 
 class _Expand:
-    def __init__(self, module, context, recipes, custom_calls, sources):
+    def __init__(self, module, context, recipes, custom_calls, sources, manual, inferred):
+        self.manual, self.inferred = manual, inferred
         self.module = module
         self.recipes = recipes
         self.calls = custom_calls
@@ -120,9 +122,12 @@ class _Expand:
         t = _ct(x, level=None, scale=None, ncomp=3 if product else info(x.type)['ncomp'])
         v = _op('fhe.' + name, (x, *ys), (t,)).result
         if product:
+            require(not self.manual, 'strict scale: polynomial management needs explicit expansion or a planning pass')
             t = _ct(x, level=None, scale=None, ncomp=2)
-            v = _op('fhe.relin', [v], [t]).result
-            v = _op('fhe.rescale_next', [v], [t]).result
+            reduced = _op('fhe.relin', [v], [t]).result
+            v = _op('fhe.rescale_next', [reduced], [t]).result
+            if self.inferred is not None:
+                self.inferred.update((reduced.owner, v.owner))
         return v
 
     def plain(self, name, x, c):
@@ -285,12 +290,13 @@ class _Expand:
 
 
 def fhe_expand_and_inline(module, context, *, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS,
-                          raw_sources=None):
+                          raw_sources=None, _manual=False, _inferred=None):
     """Inline checked regions and expand declarative polynomials on native SSA."""
     context = catalog_candidates(context)[0]  # expansion uses only the common ring degree
     with module.context, ir.Location.unknown():
         module.operation.verify()
-        exp = _Expand(module, context, recipes, custom_calls, {} if raw_sources is None else raw_sources)
+        exp = _Expand(module, context, recipes, custom_calls, {} if raw_sources is None else raw_sources,
+                      _manual, _inferred)
         fn = _function(module)
         b = fn.regions[0].blocks[0]
         *ops, ret = _ops(b)
@@ -347,7 +353,9 @@ def _close(a, b, tol):
 
 class _Plan:
     """Topological SSA rewrite. All scale arithmetic below is node-local RN64."""
-    def __init__(self, ctx, profile, calls, sources, bootstrap_profile=None):
+    def __init__(self, ctx, profile, calls, sources, bootstrap_profile=None, planning=None):
+        self.planning = planning
+        self.strict = planning is not None and planning.scale == 'strict'
         self.ctx, self.p, self.calls = ctx, profile, calls
         self.bootstrap = bootstrap_profile
         self.ladder = ctx.ladder(profile.bottom_scale)
@@ -372,6 +380,9 @@ class _Plan:
             self.level(t['level'])
             positive(t['scale'])
             return ty
+        if self.strict:
+            require(t['scale'] is not None and t['level'] is not None,
+                    'strict scale: specify ciphertext input level and scale')
         default = len(self.ladder)-1 if default_level is None else self.level(default_level)
         l = default if t['level'] is None else self.level(t['level'])
         return ct_type(ctx=t['ctx'], keyset=t['keyset'], ncomp=t['ncomp'], level=l,
@@ -436,31 +447,38 @@ class _Plan:
         return self.encodes[key]
 
     def get(self, v, l=None, s=None):
+        # A downstream PT, whether pre-encoded or deferred, can constrain
+        # the selected exit of an upstream automatic bootstrap.
+        check = feasible if self.planning is not None else require
         if v not in self.pending:
             x = self.values[v]
             if l is not None or s is not None:
                 t = info(x.type)
-                require(t and t['kind'] == 'fhe.pt' and (l is None or t['level'] == l) and (s is None or t['scale'] == s),
-                        'externally encoded PT conflicts with consumer')
+                check(t and t['kind'] == 'fhe.pt' and (l is None or t['level'] == l) and (s is None or t['scale'] == s),
+                      'externally encoded PT conflicts with consumer')
             return x
         raw, ctx, fixed_l, fixed_s = self.pending[v]
-        require((l is None or fixed_l is None or fixed_l == l) and (s is None or fixed_s is None or fixed_s == s),
-                'explicit encode conflicts with its consumer')
+        check((l is None or fixed_l is None or fixed_l == l) and (s is None or fixed_s is None or fixed_s == s),
+              'explicit encode conflicts with its consumer')
         l = fixed_l if l is None else l
         s = fixed_s if s is None else s
         require(l is not None and s is not None, 'encode needs a fixed or consumer-constrained level and scale')
+        if self.strict:
+            # A unique consumer constraint may fill a hole, but automatic
+            # per-use specialization would make another planning decision.
+            self.pending[v] = raw, ctx, l, s
         return self.encode(raw, l, s, ctx)
 
-    def custom_inputs(self, c, vs):
+    def custom_inputs(self, c, vs, op):
         # Select the actual edge before resolving references: a shared product
         # can have both a raw CT3 and a managed CT2 version in this call.
         require(len(vs) == len(c.inputs), 'custom call input count mismatch')
         xs = []
-        for v, kind in zip(vs, c.inputs, strict=True):
+        for i, (v, kind) in enumerate(zip(vs, c.inputs, strict=True)):
             if kind == 'ct3' and v in self.products:
                 xs.append(self.products[v])
             else:
-                xs.append(None if v in self.pending else self.get(v))
+                xs.append(None if v in self.pending else self._operand(op, i, v))
         if all(x is not None for x in xs):
             return xs
 
@@ -550,11 +568,30 @@ class _Plan:
         self.site += 1
         return symbol + '_' if symbol == _field(self.fn, 'sym_name') else symbol
 
+    def _operand(self, op, i, v):
+        if self.planning is not None and (op, i) in self.direct and v in self.products:
+            return self.products[v]
+        return self.get(v)
+
+    def _align_to(self, x, fixed):
+        """Only the non-sealed operand may be changed at this join."""
+        t, goal = info(x.type), info(fixed.type)
+        level, s = goal['level'], goal['scale']
+        feasible(t['level'] >= level, 'cannot raise the other operand to a sealed level')
+        if t['level'] > level and (not self.subset(t['level'], level) or t['scale'] > s or
+                                   not _close(t['scale'], s, self.p.rel_tol)):
+            x = self.repair(self.to_level(x, level + 1), s)
+        else:
+            x = self.to_level(x, level)
+        feasible(info(x.type)['scale'] <= s, 'cannot adjust a sealed scale')
+        return self.tiny(x, fixed)[0]
+
     def visit(self, op, explicit, rescales):
         name = op.name.removeprefix('fhe.')
         require(op.name.startswith('fhe.') and name in _BASIC | {'custom_call', 'bootstrap'},
                 f'unsupported or unexpanded source operation {op.name}')
         vs = list(op.operands)
+        raw_product = None
         if name == 'const_raw':
             self.input(op.result.type)
             ys = [_op(op.name, [], [op.result.type], _attrs(op)).result]
@@ -568,18 +605,22 @@ class _Plan:
             self.pending[op.result] = (self.get(vs[0]), t['ctx'], l, s)
             return
         elif name.endswith('_plain'):
-            x = self.get(vs[0])
+            x = self._operand(op, 0, vs[0])
             t = info(x.type)
             l = t['level']
-            auto = name == 'mul_plain' and op.result not in explicit
-            solve = auto or (name == 'mul_plain' and op.result in rescales and vs[1] in self.pending
-                             and self.pending[vs[1]][3] is None)
+            auto = not self.strict and name == 'mul_plain' and op.result not in explicit
+            free = vs[1] in self.pending and self.pending[vs[1]][3] is None
+            solve = not self.strict and ((auto and (self.planning is None or free)) or
+                                         (name == 'mul_plain' and op.result in rescales and free))
             s = self.solve(x, self.ladder[l-1]) if solve else (None if name == 'mul_plain' else t['scale'])
             v = self.emit(name, [x, self.get(vs[1], l, s)])
+            if self.planning is not None and name == 'mul_plain':
+                self.products[op.result] = raw_product = v
             if auto:
                 v = self.emit('rescale_next', [v])
-                feasible(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
-                         'forward-recomputed mul_plain scale outside rel_tol')
+                if solve:
+                    feasible(_close(info(v.type)['scale'], self.ladder[l-1], self.p.rel_tol),
+                             'forward-recomputed mul_plain scale outside rel_tol')
             ys = [v]
         elif name == 'bootstrap':
             require(set(op.attributes) <= _SOURCE_ATTRS[name], 'unexpected source attributes on fhe.bootstrap')
@@ -587,7 +628,9 @@ class _Plan:
             require(type(project) is bool, 'invalid bootstrap real_projection')
             port = info(op.result.type)
             target = _field(op, 'target_level', port['level'])
-            x = self.get(vs[0])
+            if self.planning is not None and self.planning.boot == 'strict':
+                require(target is not None, 'strict boot: specify target_level for each bootstrap')
+            x = self._operand(op, 0, vs[0])
             if type(self.bootstrap) is BootstrapTrial:
                 v = self.bootstrap.emit(self, x, target, real_projection=project)
             else:
@@ -609,7 +652,7 @@ class _Plan:
             require(len(op.results) == len(c.outputs) and
                     all((info(a.type) or {}).get('kind') == ('fhe.pt' if rule.ncomp == 1 else 'fhe.ct')
                         for a, rule in zip(op.results, c.outputs, strict=True)), 'custom call result kind mismatch')
-            xs = self.custom_inputs(c, vs)
+            xs = self.custom_inputs(c, vs, op)
             types = c.infer(tuple(x.type for x in xs), self.ctx, planning=True)
             if call.route == 'A' and isinstance(call.template, SelfAddTemplate):
                 v, = xs
@@ -626,19 +669,41 @@ class _Plan:
                 ys = list(_op(op.name, xs, types, attrs).results)
         else:
             require(name in _BASIC, f'unsupported or unexpanded source op {op.name}')
-            xs = [self.get(v) for v in vs]
-            if name in ('add', 'sub'):
-                xs = self.align(*xs)
-            elif name == 'mul':
-                l = min(info(x.type)['level'] for x in xs)
-                xs = [self.to_level(x, l) for x in xs]
+            xs = [self._operand(op, i, v) for i, v in enumerate(vs)]
+            if name in ('add', 'sub', 'mul'):
+                locked = self.sealed.get(op, ()) if self.planning is not None else ()
+                if self.strict or len(locked) == 2:
+                    a, b = (info(x.type) for x in xs)
+                    feasible(a['level'] == b['level'] and (name == 'mul' or a['scale'] == b['scale']),
+                             f'fhe.{name}: level or scale_bits mismatch (automatic alignment disabled)')
+                elif locked:
+                    i, = locked
+                    if name == 'mul':
+                        level = info(xs[i].type)['level']
+                        feasible(info(xs[1-i].type)['level'] >= level, 'cannot raise to a sealed level')
+                        xs[1-i] = self.to_level(xs[1-i], level)
+                    else:
+                        xs[1-i] = self._align_to(xs[1-i], xs[i])
+                elif name in ('add', 'sub'):
+                    xs = self.align(*xs)
+                else:
+                    level = min(info(x.type)['level'] for x in xs)
+                    xs = [self.to_level(x, level) for x in xs]
             fields = {k: _field(op, k) for k in ('step', 'target_level', 'target_scale') if k in op.attributes}
             v = self.emit(name, xs, **fields)
+            if name == 'mod_drop' and self.planning is not None:
+                self.origins.pop(v, None)  # align may undo only its own implicit projections
             if name in ('square', 'mul'):
-                self.products[op.result] = v
-                if op.result not in explicit:
+                self.products[op.result] = raw_product = v
+                if not self.strict and op.result not in explicit:
                     v = self.emit('rescale_next', [self.emit('relin', [v])])
             ys = [v]
+        if self.planning is not None and name != 'const_raw':
+            for src, dst in zip(op.results, ys, strict=True):
+                before = info(src.type)
+                after = info((dst if raw_product is None else raw_product).type)
+                feasible(all(before[k] is None or before[k] == after[k] for k in ('level', 'scale')),
+                         f'fhe.{name}: fixed result level or scale conflicts with actual arithmetic')
         for k in (_ENTRY, _EXIT):
             if k in op.attributes:
                 ys[0].owner.attributes[k] = op.attributes[k]
@@ -659,6 +724,54 @@ class _Plan:
         self.values.update(zip(b.arguments, entry.arguments, strict=True))
         *ops, ret = _ops(b)
         require(ret.name == 'func.return', 'expected func.return')
+        self.products = {}
+        if self.planning is not None:
+            explicit, rescales = self._application_edges(ops, ret)
+        else:
+            explicit, rescales = self._default_edges(ops, ret)
+        with ir.InsertionPoint(entry):
+            for op in ops:
+                with op.location:
+                    self.visit(op, explicit, rescales)
+            ys = [self._operand(ret, i, v) for i, v in enumerate(ret.operands)]
+            _op('func.return', ys, [])
+        new.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get(types, [v.type for v in ys]))
+        return new
+
+    def _application_edges(self, ops, ret):
+        # The same producer can feed a delayed reduction, an ordinary use
+        # and a return. Keep the raw product for precisely the former uses.
+        self.direct, self.sealed = set(), {}
+        if self.strict:
+            return set(), set()
+        linear = {'fhe.add', 'fhe.sub', 'fhe.neg', 'fhe.rotate', 'fhe.conjugate'}
+        products = {'fhe.mul_plain', 'fhe.mul', 'fhe.square'}
+        pre, uses, rescales = set(), {}, set()
+        for op in (*ops, ret):
+            if SEAL in op.attributes:
+                indices = unpack(op.attributes[SEAL])
+                del op.attributes[SEAL]
+                require(type(indices) is list and all(type(i) is int and 0 <= i < len(op.operands) for i in indices),
+                        'hefra.seal must list operand indices')
+                self.sealed[op] = set(indices)
+            if op.name in products or op.name == 'fhe.relin' or (op.name in linear and all(v in pre for v in op.operands)):
+                pre.add(op.result)
+            if op.name == 'fhe.rescale_next':
+                rescales.add(op.operands[0])
+            kinds = self.calls.resolve(_callee(op)).contract.inputs if op.name == 'fhe.custom_call' else ()
+            for i, v in enumerate(op.operands):
+                uses.setdefault(v, []).append((op, i))
+                if (i in self.sealed.get(op, ()) or (i < len(kinds) and kinds[i] == 'ct3') or
+                        op.name in ('fhe.relin', 'fhe.rescale_next', 'fhe.mod_drop', 'fhe.reinterpret_scale')):
+                    self.direct.add((op, i))
+        for op in reversed(ops):
+            if op.name in linear and op.result in pre and all(e in self.direct for e in uses.get(op.result, ())):
+                self.direct.update((op, i) for i in range(len(op.operands)))
+                if op.result in rescales:
+                    rescales.update(op.operands)
+        return {v for v, edges in uses.items() if all(e in self.direct for e in edges)}, rescales
+
+    def _default_edges(self, ops, ret):
         rescales = {o.operands[0] for o in ops if o.name == 'fhe.rescale_next'}
         if rescales:
             # A linear reduction of products can share one trailing rescale. Do
@@ -683,29 +796,26 @@ class _Plan:
         # A CT3 input explicitly requests the raw product on that edge. Keep
         # ordinary consumers' automatic C2 path, but never create a dead
         # relin/rescale (and require its EVK) for an exclusively CT3 product.
-        self.products = {}
         raw, other = set(), set()
         for op in (*ops, ret):
             kinds = self.calls.resolve(_callee(op)).contract.inputs if op.name == 'fhe.custom_call' else ()
             for i, v in enumerate(op.operands):
                 (raw if i < len(kinds) and kinds[i] == 'ct3' else other).add(v)
         explicit.update(raw - other)
-        with ir.InsertionPoint(entry):
-            for op in ops:
-                with op.location:
-                    self.visit(op, explicit, rescales)
-            ys = [self.get(v) for v in ret.operands]
-            _op('func.return', ys, [])
-        new.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get(types, [v.type for v in ys]))
-        return new
+        return explicit, rescales
 
 
 def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls=DEFAULT_CUSTOM_CALLS,
                              raw_sources=None, allow_research=False, bootstrap_profile=None):
     """Plan to a fresh native function, publishing only a fully verified candidate."""
+    return _materialize(module, context, profile, custom_calls, raw_sources, allow_research, bootstrap_profile, None)
+
+
+def _materialize(module, context, profile, custom_calls, raw_sources, allow_research, bootstrap_profile, planning):
     contexts = catalog_candidates(context)
     with module.context, ir.Location.unknown():
-        module.operation.verify()
+        if planning is None or not planning.passes:  # otherwise checked at author handoff
+            module.operation.verify()
         fn = _function(module)
         for i, ctx in enumerate(contexts):
             ctx.security_check()
@@ -713,7 +823,7 @@ def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls
             sources = {} if raw_sources is None else dict(raw_sources)
             with ir.InsertionPoint(scratch.body):
                 try:
-                    plan = _Plan(ctx, profile, custom_calls, sources, bootstrap_profile)
+                    plan = _Plan(ctx, profile, custom_calls, sources, bootstrap_profile, planning)
                     plan.function(fn)
                     # Let the planner reject incompatible candidates (including
                     # a missing P for key switching) before parsing the context.

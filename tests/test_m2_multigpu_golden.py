@@ -48,6 +48,9 @@ CUDA_ASYNC_BUILTINS = ('hal.upload_rank', 'hal.download_like_rank', 'hal.downloa
                        'hal.dispatch_async', 'hal.dispatch_range_async')
 _COMMUNICATION = ('hal.collective_async', 'hal.transfer_async')
 MULTIGPU_BUILTINS = (*CUDA_ASYNC_BUILTINS, *_COMMUNICATION)
+CUDA_SYNC_BUILTINS = ('hal.upload', 'hal.download_like', 'hal.download_results', 'hal.copy', 'hal.fill',
+                      'param.load_slot', 'hal.dispatch', 'hal.dispatch_c1', 'hal.dispatch_c2',
+                      'hal.dispatch_c3', 'hal.dispatch_c4', 'hal.dispatch_range')
 
 U, L, I64, H, P = ct.c_uint32, ct.c_uint64, ct.c_int64, ct.c_void_p, ct.POINTER
 B, _Uuid = P(ct.c_uint8), ct.c_uint8 * 16
@@ -220,12 +223,15 @@ def _options(root, row, uuids, digest, allow, mount_paths):
 
 
 @contextmanager
-def _opened(lib, root, row, uuids, mount_paths, fault=None):
+def _opened(lib, root, row, uuids, mount_paths, fault=None, *, allow_research=False):
     """A negative gate changes just ONE input to the actual C open call."""
     data = _pack_path(root, row['bundle']).read_bytes()
     digest = bytes.fromhex(row['bundle_sha256'])
     assert sha256(data).digest() == digest, f"corrupted handoff: {row['bundle']}"
     allow = MULTIGPU_BUILTINS if len(uuids) > 1 else CUDA_ASYNC_BUILTINS
+    if row.get('suite') == 'b473' and not row.get('async_queues', True):
+        assert len(uuids) == 1
+        allow = CUDA_SYNC_BUILTINS
     uuids = list(uuids)
     if fault == 'tamper':
         data = data[:-1] + bytes([data[-1] ^ 1])
@@ -239,6 +245,8 @@ def _opened(lib, root, row, uuids, mount_paths, fault=None):
         denied = 'hal.transfer_async' if fault == 'transfer_allowlist' else 'hal.collective_async'
         allow = tuple(name for name in allow if name != denied)  # deny just one communication primitive
     opts, session = _options(root, row, uuids, digest, allow, mount_paths), H()
+    if allow_research is True:
+        opts.enabled_features |= 1 << 2  # HEFRA_FEATURE_OPAQUE_CALL_RESEARCH, caller opt-in only
     try:
         start = perf_counter_ns()
         st = lib.hefra_session_open(_ptr(data), len(data), ct.byref(opts), ct.byref(session))
@@ -357,14 +365,18 @@ def _output_layouts(row):
 
 
 def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_paths=None, phase_timing=False,
-                 trace_path=None):
-    result, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, trace_path=trace_path)
+                 trace_path=None, allow_research=False, adaptive=False):
+    if adaptive and (repeat != 3 or phase_timing or trace_path):
+        raise ValueError('adaptive screening requires two or three untraced steady invocations')
+    result, stats = _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, trace_path=trace_path,
+                             allow_research=allow_research, adaptive=adaptive)
     if phase_timing:
         # Re-open the SAME artifact. Do not change the normal invocation's
         # overlap or create partial exports that bypass complete-result checks.
         uploads = _phase_prefix(root, row)
         reference = list(result) if isinstance(result, tuple) else [result]
-        _, probe = _measure(lib, root, row, uuids, inputs, repeat, reference, mount_paths, uploads)
+        _, probe = _measure(lib, root, row, uuids, inputs, repeat, reference, mount_paths, uploads,
+                            allow_research=allow_research)
         for key in (*_TRAFFIC, 'steady_bytes', 'dispatch_submissions', 'parameter_loads', 'file_bytes_read'):
             assert stats[key] == probe[key], (row['bundle'], key, stats[key], probe[key])
         for phase in ('upload', 'compute', 'download'):
@@ -373,7 +385,8 @@ def _run_session(lib, root, row, uuids, inputs, *, repeat, expected=None, mount_
     return result, stats
 
 
-def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploads=0, *, trace_path=None):
+def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploads=0, *, trace_path=None,
+             allow_research=False, adaptive=False):
     """Arguments are ciphertext-major; VM uploads are rank-major. Read one view per result."""
     if uploads:
         probe = getattr(lib, 'hefra_test_invoke_phased', None)
@@ -394,7 +407,7 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
     assert len(vectors) <= 64 and max(len(v) * width for v in vectors) <= 64 << 20
     refs, out = (H * len(vectors))(), (H * len(layouts))()
     args = _Args(ref_args=refs, num_ref_args=len(refs), ref_rets=out, num_ref_rets=len(out))
-    with _opened(lib, root, row, uuids, mount_paths or {}) as (session, image, open_ms):
+    with _opened(lib, root, row, uuids, mount_paths or {}, allow_research=allow_research) as (session, image, open_ms):
         _, records = _wire_schedule(image, row)
         planned = _communication_bytes(records, row)
         previous, prev_exec = _inspect(lib, session, row, 0)
@@ -407,7 +420,7 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                 assert refs[i] and view.writable
                 _check_view(view, tag, len(v), width)
                 ct.memmove(view.data, v.buffer_info()[0], view.byte_length)
-            reference, samples, wall_samples = expected, [], []
+            reference, samples, wall_samples, wall_times_ns = expected, [], [], []
             for n in range(1, repeat+2):
                 if uploads:
                     status = probe(session, row['export_ordinal'], ct.byref(args), uploads, ct.byref(upload_ns))
@@ -432,7 +445,11 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                     reference = actual  # CKKS: identical ciphertext on the repeat; decrypt/check below
                 else:
                     for i, (got, want) in enumerate(zip(actual, reference, strict=True)):
-                        assert got == want, (row['bundle'], n, i, 'logical ciphertext mismatch')
+                        if got != want:
+                            first = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b),
+                                         min(len(got), len(want)))
+                            raise AssertionError((row['bundle'], n, i, 'logical ciphertext mismatch', first,
+                                                  sha256(got).hexdigest(), sha256(want).hexdigest()))
                 after, execution = _inspect(lib, session, row, n)
                 exec_ns = execution - prev_exec
                 wall_ns = after.invocation_wall_ns - previous.invocation_wall_ns
@@ -442,9 +459,11 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                 param_bytes = after.file_bytes_read - previous.file_bytes_read
                 input_bytes = sum(len(v) * width for v in vectors[:len(inputs)*row['ranks']])
                 assert traffic['h2d_bytes'] == input_bytes + traffic['collective_h2d_bytes'] + param_bytes
+                if 'planned_loads' in row:
+                    assert [init_bytes, param_bytes] == row['planned_loads'], 'incorrect physical parameter traffic'
                 if row.get('parameter_residency') == 'resident':
                     assert init_loads > 0 and not param_bytes and after.parameter_loads == init_loads
-                elif row.get('parameter_residency') == 'auto':
+                elif row.get('parameter_residency') in ('auto', 'partial'):
                     assert init_loads > 0 and param_bytes > 0 and after.parameter_loads > previous.parameter_loads
                 # Staged communication is charged to both collective and total traffic.
                 assert traffic['d2h_bytes'] - traffic['collective_d2h_bytes'] == sum(v.words for v in layouts) * width
@@ -453,6 +472,7 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                 else:
                     samples.append(exec_ns / 1e6)
                     wall_samples.append(wall_ns / 1e6)
+                    wall_times_ns.append(wall_ns)
                     if uploads:
                         # Three boundaries of ONE diagnostic call: HAL drained
                         # after uploads, compute awaited, terminal result D2H.
@@ -466,12 +486,14 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
                 for key, expected_bytes in planned.items():
                     assert traffic[key] == expected_bytes, (row['bundle'], key, traffic[key], expected_bytes)
                 previous, prev_exec = after, execution
+                if adaptive and len(wall_times_ns) == 2 and _stable_pair(*wall_times_ns):
+                    break
         finally:
             for handle in (*out, *refs):
                 if handle:
                     lib.hefra_vm_ref_release(handle)
         _check(lib.hefra_session_close(session), 'close')
-        closed, execution = _inspect(lib, session, row, repeat+1, closed=True)
+        closed, execution = _inspect(lib, session, row, len(samples)+1, closed=True)
         assert (execution, closed.invocation_wall_ns) == (prev_exec, previous.invocation_wall_ns)
     stats = {k: getattr(closed, k) for k, _ in closed._fields_}
     stats.update(execution_ns=execution, end_to_end_ns=closed.invocation_wall_ns,
@@ -482,9 +504,15 @@ def _measure(lib, root, row, uuids, inputs, repeat, expected, mount_paths, uploa
     # Per-invocation HCG records, not DMA transaction or CUDA kernel counts.
     stats.update(invoke_ms=median(wall_samples), invoke_samples_ms=wall_samples,
                  communication=_communication_breakdown(records, row))
+    if adaptive:
+        stats['steady_end_to_end_samples_ns'] = wall_times_ns
     if uploads:
         stats.update(upload_samples_ms=upload, compute_samples_ms=compute, download_samples_ms=download)
     return (actual[0] if len(actual) == 1 else tuple(actual)), stats
+
+
+def _stable_pair(first_ns, second_ns):
+    return 10 * abs(first_ns - second_ns) <= min(first_ns, second_ns)
 
 
 def _ckks_module(root):
