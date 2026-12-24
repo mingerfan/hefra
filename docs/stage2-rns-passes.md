@@ -39,6 +39,8 @@ compile_stage2_cpu(
 作者看到的是**完整工作图**。例如，可以在不同旋转之间共享分解，也可以在刷新内部改写 `mod_up → ntt` 的使用边。私有 C2S 调用在简化前已经展开；各调用的隔离标记只在内置简化期间有效。下面用现有原生 Pass 提前消除逆变换，保留内置融合处理剩余站点：
 
 ```python
+from hefra.stage2 import compile_stage2_cuda
+
 compile_stage2_cuda(
     s1, out / 'model.hefra', expected_stage1_sha256=approved_root,
     hw_query='targets/1x_a800_pcie.toml', residue_format='canonical_u32_le',
@@ -60,4 +62,6 @@ compile_stage2_cuda(
 
 作者阶段或存活 EVK 解析失败时不调用供给；后续参数链接、降低、镜像等错误不能撤销已发生的回调。失败不发布最终包或参数 `manifest.json`，但可能留下诊断 IR、预编码或派生缓存。请使用新输出目录，遵守[缓存规范](compiler-cache-runbook.md)。
 
-算法正确性在编译之外检查：保位改写用同输入和密钥逐余数比较；改变舍入或近似方法时，在持钥端对照明文参考。若同时换核，增加一组只改 RNS、仍用内置核的对照。对拍与优化是否命中是两个问题；有限样本不改变 `Unknown`。
+可选用[独立 verifier](verify-results.md) 比较已保存的结果。保位改写逐个输出用 `raw`；从两侧的可信记录分别取比较标识，确保涵盖输入密文、密钥、数值约定及输出布局（含分量、域和有序基）。仅标签相同不证明记录真实，裸文件也不携带这些信息。改变舍入或近似方法时，在持钥客户端导出解密值，用 `numeric` 对照同一任务的明文参考。这里比较的是双精度数值，整数逐位核对应使用 `raw`。容差由应用决定。
+
+若同时换核，增加一组只改 RNS、仍用内置核的对照。结果正确与优化是否命中是两个问题；有限样本不改变 `Unknown`。
