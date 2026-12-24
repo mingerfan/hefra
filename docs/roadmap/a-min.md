@@ -12,6 +12,8 @@
 
 ## D1：仅新增 `compile_stage2(..., rns_passes=())`
 
+> 以下为 A-min 初版验收边界，非现行限制。D1 Open 已开放 KeySwitch 和展开的 Bootstrap，现行接口见 [Stage 2 RNS Pass](../stage2-rns-passes.md)。
+
 CPU/CUDA 通过原有 options 传入。仅接受 list/tuple 的非空 MLIR pipeline 字符串。省略、空列表、空元组均沿用默认路径，不扫描、不追加报告字段或 IR，产物及参数字节不变。非空请求必须显式 `allow_research is True`，包括无命中与 `cse`；产物保持 `Unknown` 和研究标志，执行仍需独立授权。单传授权不改变产物。原生代码必须可信，该接口不是沙箱或数学等价证明。
 
 时机：`simplify_rns` 完成 → 本次工作模块依次运行各 pipeline 一次 → `evk_content_ids(request)`（如有）→ 原生消除与融合 → 原 Flow `extra_passes` → 既有发布。两阶段状态取并集。仅请求时报告 `rns_passes`，指定 IR 目录时写 `rns.before.mlir`、`rns.after.mlir`。不改变 Flow 报告。不得手工重跑内置流程或改写制品。出错不调用后续供给，不发布最终包和参数 manifest，不更改输入；不承诺无预编码或缓存。

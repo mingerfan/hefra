@@ -58,8 +58,6 @@ def test_override_validation_still_runs_with_rns_passes():
 
 @pytest.mark.parametrize('manifest,devices,replicas', [
     ({'version': 2}, ('gpu',), ()), ({'imports': [{}]}, ('gpu',), ()),
-    ({'bootstrap': {}}, ('gpu',), ()), ({'regions': {}}, ('gpu',), ()),
-    ({'evks': [{}]}, ('gpu',), ()), ({'keyswitch': {}}, ('gpu',), ()),
     ({}, ('g0', 'g1'), ()), ({}, ('g0',), ('g0',)),
 ])
 def test_scope_rejected_before_author(handoff, manifest, devices, replicas, tmp_path):
@@ -140,33 +138,35 @@ def test_native_parse_execution_and_outlining_rejections(handoff, tmp_path, pipe
     _reject(handoff, tmp_path, (pipeline,), reason)
 
 
-def _reject_mutation(handoff, tmp_path, monkeypatch, mutate, reason):
-    """Inject one MLIR-valid edit. A following cleanup must never get to hide it."""
-    from hefra.stage2 import _rns_passes
-    verified = []
-
-    def run(module):
-        mutate(module)
-        assert module.verify()
-        verified.append(True)
+def _register(monkeypatch, *, flow=False, **passes):
+    """Substitute only the registry lookup; run the edits as MLIR external passes."""
+    from hefra.mlir import passmanager
+    from hefra.stage2 import _rns_passes, native
 
     def parse(text):
-        assert text == 'builtin.module(inject-fault)'
-        return SimpleNamespace(run=run)
+        transform = passes.get(text.removeprefix('builtin.module(').removesuffix(')'))
+        if transform is None:
+            return passmanager.PassManager.parse(text)
+        pm = passmanager.PassManager.parse('builtin.module()')
+        pm.add(lambda module, _: transform(module), name=transform.__name__)
+        return pm
 
-    monkeypatch.setattr(_rns_passes, 'passmanager', SimpleNamespace(PassManager=SimpleNamespace(parse=parse)))
-    _reject(handoff, tmp_path, ('inject-fault', 'cse'), reason)
-    assert verified == [True]
+    monkeypatch.setattr(native if flow else _rns_passes, 'passmanager',
+                        SimpleNamespace(PassManager=SimpleNamespace(parse=parse)))
+
+
+def _reject_mutation(handoff, tmp_path, monkeypatch, mutate, reason):
+    _register(monkeypatch, inject=mutate)
+    _reject(handoff, tmp_path, ('inject',), reason)
 
 
 @pytest.mark.parametrize('fault,reason', [
     ('func.func', 'expected one single-block Stage 1 entry point'),
-    ('func.call', r'rns_passes do not support func\.call'),
-    ('rns.opaque_call', r'rns_passes do not support rns\.opaque_call'),
-    ('rns.evk_ref', r'rns_passes do not support rns\.evk_ref'),
+    ('func.call', r'rns_passes must lower func\.call'),
+    ('rns.opaque_call', r'rns_passes must lower rns\.opaque_call'),
 ])
-def test_author_cannot_add_functions_calls_or_keys(handoff, tmp_path, monkeypatch, fault, reason):
-    from hefra.mlir import dialect_module, inspect_type, ir
+def test_exit_must_be_a_static_rns_host(handoff, tmp_path, monkeypatch, fault, reason):
+    from hefra.mlir import ir
 
     def mutate(module):
         body = module.regions[0].blocks[0]
@@ -189,31 +189,17 @@ def test_author_cannot_add_functions_calls_or_keys(handoff, tmp_path, monkeypatc
             elif fault == 'rns.opaque_call':
                 ir.Operation.create('rns.opaque_call', operands=[arg], results=[arg.type], attributes={
                     'callee': ir.StringAttr.get('external'), 'contract_sha256': ir.StringAttr.get('a' * 64)})
-            else:
-                # Even an unused key reference must be rejected before the next pipeline.
-                ctx = handoff.context
-                q = tuple(inspect_type(arg.type)['basis'])
-                basis = ir.Attribute.parse(f'#rns.basis<ids={list(q + ctx.ordered_P)}>')
-                digits = list(ctx.active_digits(q))
-                evk = ir.Type.parse('!rns.evk<ctx=@ctx0, keyset=@ks0, kind=relin, src="s^2", dst="s", '
-                                    f'basis={basis}, active_digits={digits}>')
-                dialect_module('rns').evk_ref(evk, 'ks0.relin', 'relin', 's^2->s', digits, basis)
 
     _reject_mutation(handoff, tmp_path, monkeypatch, mutate, reason)
 
 
-@pytest.mark.parametrize('fault', ['context', 'affinity', 'symbol', 'port', 'raw', 'duplicate', 'encode',
-                                   'scale', 'binding', 'unpack', 'arithmetic-attribute'])
-def test_each_pipeline_must_preserve_the_boundary(handoff, tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['context', 'affinity', 'symbol', 'port'])
+def test_author_stage_must_preserve_the_interface(handoff, tmp_path, monkeypatch, fault):
     from hefra.mlir import ir
 
     def mutate(module):
         fn = module.regions[0].blocks[0].operations[0].operation
         ops = [v.operation for v in fn.regions[0].blocks[0].operations]
-        raw = [op for op in ops if op.name == 'rns.raw_ref']
-        enc = [op for op in ops if op.name == 'rns.encode_ckks']
-        unpack = [op for op in ops if op.name == 'rns.pt_unpack']
-        assert len(raw) == len(enc) == len(unpack) == 2
         if fault == 'context':
             module.attributes['rns.crypto_context'] = ir.DictAttr.get({})
         elif fault == 'affinity':
@@ -227,51 +213,48 @@ def test_each_pipeline_must_preserve_the_boundary(handoff, tmp_path, monkeypatch
             result.set_type(changed)
             args = [v.type for v in fn.regions[0].blocks[0].arguments]
             fn.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get(args, [changed]))
-        elif fault == 'raw':
-            raw[0].attributes['sha256'] = ir.StringAttr.get('a' * 64)
-        elif fault == 'duplicate':
-            with ir.InsertionPoint(ops[-1]):
-                raw[0].clone()
-        elif fault == 'encode':
-            enc[1].attributes['hefra.unexpected'] = ir.UnitAttr.get()
-        elif fault == 'scale':
-            from hefra.mlir import inspect_type
-            basis = list(inspect_type(enc[0].result.type)['basis'])
-            enc[0].result.set_type(ir.Type.parse(
-                f'!rns.pt<ctx=@ctx0, basis=#rns.basis<ids={basis}>, domain=ntt, scale=1.0:f64>'))
-        elif fault == 'binding':
-            enc[1].operands[0] = enc[0].operands[0]
-        elif fault == 'unpack':
-            unpack[1].operands[0] = unpack[0].operands[0]
-        else:
-            next(op for op in ops if op.name == 'rns.poly_add').attributes['hefra.unexpected'] = ir.UnitAttr.get()
 
-    _reject_mutation(handoff, tmp_path, monkeypatch, mutate, 'rns_passes|unexpected Stage 1 operation')
+    _reject_mutation(handoff, tmp_path, monkeypatch, mutate, 'rns_passes changed')
 
 
-def test_actual_equal_type_swap_and_pt_ref_identity(handoff):
-    from hefra.mlir import inspect_type, ir
-    from hefra.stage1 import verify_rns_artifact
-    from hefra.stage2 import _rns_passes
-    a = verify_rns_artifact(handoff.root)
-    with a.module.context, ir.Location.unknown():
-        a.module.operation.attributes['flow.affinity'] = ir.Attribute.parse('#flow.device_affinity<@cpu, [0]>')
-        ops = [v.operation for v in a.module.body.operations[0].regions[0].blocks[0].operations]
-        left, right = (op for op in ops if op.name == 'rns.encode_ckks')
+def test_author_can_rebind_and_use_temporary_ir(handoff, tmp_path, monkeypatch):
+    from hefra.mlir import ir
+    from hefra.stage2 import compile_stage2_cpu
+
+    def introduce(module):
+        fn = module.regions[0].blocks[0].operations[0].operation
+        block = fn.regions[0].blocks[0]
+        left, right = (v.operation for v in block.operations if v.operation.name == 'rns.encode_ckks')
         x, y = left.operands[0], right.operands[0]
-        assert x != y and x.type == y.type and left.result.type == right.result.type
+        assert x != y and x.type == y.type
         y.owner.operation.move_before(left)
-        ty = left.result.type
-        size = 8 * a.context.N * len(inspect_type(ty)['basis'])
-        with ir.InsertionPoint(ops[-1]):
-            ref = ir.Operation.create('rns.pt_ref', results=[ty], attributes={
-                'pt_id': ir.StringAttr.get('unused'), 'sha256': ir.StringAttr.get('a' * 64),
-                'byte_len': ir.IntegerAttr.get(ir.IntegerType.get_signless(64), size)})
-        baseline = _rns_passes._check(a)
         left.operands[0], right.operands[0] = y, x
-        with pytest.raises(ValueError, match='parameter'):
-            _rns_passes._check(a, baseline)
-        left.operands[0], right.operands[0] = x, y
-        ref.attributes['pt_id'] = ir.StringAttr.get('other')
-        with pytest.raises(ValueError, match='parameter'):
-            _rns_passes._check(a, baseline)
+        with ir.InsertionPoint(block.operations[-1]):
+            ir.Operation.create('builtin.unrealized_conversion_cast', operands=[x],
+                                results=[ir.IntegerType.get_signless(19)])
+
+    def finish(module):
+        fn = module.regions[0].blocks[0].operations[0].operation
+        temp = fn.regions[0].blocks[0].operations[-2].operation
+        assert str(temp.result.type) == 'i19'
+        temp.erase()
+
+    _register(monkeypatch, introduce=introduce, finish=finish)
+    compile_stage2_cpu(handoff, tmp_path/'ok', rns_passes=('introduce', 'finish'), allow_research=True,
+                       ir_dump_dir=tmp_path)
+    assert (tmp_path/'rns.before.mlir').read_bytes() != (tmp_path/'rns.after.mlir').read_bytes()
+
+
+def test_missing_raw_payload_is_a_link_error(handoff, tmp_path, monkeypatch):
+    from hefra.mlir import ir
+    from hefra.stage2 import compile_stage2_cpu
+
+    def mutate(module):
+        fn = module.regions[0].blocks[0].operations[0].operation
+        raw = next(v for v in fn.regions[0].blocks[0].operations if v.operation.name == 'rns.raw_ref')
+        raw.attributes['sha256'] = ir.StringAttr.get('a' * 64)
+
+    _register(monkeypatch, bad=mutate)
+    with pytest.raises(ValueError, match='unknown Stage 1 raw payload'):
+        compile_stage2_cpu(handoff, tmp_path/'bad', rns_passes=('bad',), allow_research=True)
+    assert not (tmp_path/'bad').exists()

@@ -451,9 +451,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     to trusted (KernelCall, target) -> CpuKernel, CudaKernel or SyncHostFunction selectors for this compilation.
 
     ``rns_passes`` is a list or tuple of trusted MLIR pipelines on simplified
-    v1 RNS, before EVK provisioning and built-in fusions. Only ordinary CPU or
-    single-device CUDA programs without external bindings, bootstrap or keys
-    are supported. Every nonempty request, even ``cse``, needs
+    v1 RNS, before EVK provisioning and built-in fusions. The full single-device
+    CPU or CUDA host, including KeySwitch and expanded bootstrap arithmetic, is
+    editable. External bindings and the isolated C2S timing ABI are excluded.
+    Every nonempty request, even ``cse``, needs
     ``allow_research=True`` and produces an Unknown research plan. Only the
     interface and resource boundary are checked, not arithmetic equivalence.
 
@@ -465,8 +466,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
     Neither check sees a changed result. Only plain ``cse`` and ``canonicalize``
     keep the Stage 1 verdict; any other pipeline needs ``allow_research=True``
     and yields an ``Unknown`` research plan, which the runtime runs only with
-    its own opt-in. It cannot be combined with external kernels or C2S regions:
-    their call sites are bound before the passes run.
+    its own opt-in. External kernels are already bound at this point, and
+    the isolated C2S measurement ABI does not accept custom passes.
 
     ``kernel_overrides`` maps static CUDA export names (e.g. ``hefra_ntt_rows_u64``)
     to KernelOverride author exports with an identical ABI. With or without
@@ -573,8 +574,8 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             if host_pipeline is not None or artifact.manifest['host_pipeline']:
                 raise ValueError('C2S measurement cannot inherit a host pipeline')
             flow, segments = isolate_c2s(flow, segments)
-        if custom_passes and segments:
-            raise ValueError(f'extra Stage 2 passes {list(custom_passes)} cannot be combined with C2S regions')
+        if custom_passes and c2s0_only:
+            raise ValueError('extra Stage 2 passes cannot be combined with c2s0_only')
         direct = lower_planned(artifact, target, kernel_bindings, allow_research)
         if custom_passes and (direct or artifact.manifest['imports']):
             raise ValueError(f'extra Stage 2 passes {list(custom_passes)} cannot be combined with external kernels')
@@ -608,8 +609,10 @@ def compile_stage2(s1_dir, out_hefra_path, *, hw_query=None, residue_format='can
             params.stage_qp_plaintexts()
         with cse_boundary(flow, segments):
             simplify_rns(flow, params)
+        if rns_passes or (custom_passes and segments):
+            params.author_resources()
         if rns_passes:
-            _rns_passes.run(artifact, rns_passes, dump_dir)
+            _rns_passes.run(artifact, rns_passes, dump_dir, params)
             if report is not None:
                 report['rns_passes'] = list(rns_passes)
         if callable(evk_content_ids):

@@ -62,8 +62,10 @@ so only plain `cse` and `canonicalize` (also inside `builtin.module(...)`, witho
 options) keep Stage 1's numerical status. Any other pipeline is an author rewrite:
 it needs `allow_research=True` to compile, yields a research plan (`Unknown`
 numerical status, research feature bit) and needs the runtime's own opt-in to run.
-It is rejected together with external kernels or C2S regions, whose call sites are
-bound before the passes. Compare its output words with the plan without it.
+It is rejected together with external kernels or the isolated `c2s0_only` timing ABI.
+The full host may contain expanded C2S arithmetic. EVK provisioning has already
+run; use [the RNS hook](stage2-rns-passes.md) to change requirements before it.
+Compare the resulting program with an independent reference.
 A C++ pass from `arthas/<name>/`
 must be registered in the compiling process (built with
 `--extra-ext arthas/<name>`, then `hefra.arthas.<name>.register_passes()`).

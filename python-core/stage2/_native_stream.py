@@ -327,6 +327,10 @@ def _python_to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw, force
             raise ValueError(f'unsupported CPU instruction {op.name}')
         ins, outs = _types(args), _types(outputs)
         attrs = _attrs(impl)
+        # Reader counts and file coordinates describe this physical plan, not
+        # the logical program (which may have been rewritten by author passes).
+        if op.name == 'rns.pt_unpack':
+            attrs.pop('hefra.pt_readers', None)
         if op.name == 'rns.pt_unpack' and pt_view != 'off' and params.word_bytes == width:
             source = aliases.get(args[0], args[0])
             count = _pt_readers(source, op.result, ctx, width)
@@ -351,6 +355,7 @@ def _python_to_stream(flow, ctx, width, params, num_slots, slot_bytes, hw, force
             # Carry the resolved single-device cap on the outlined primitive.
             # Both v2 and the G=1 rank planner consume the same HAL clone.
             attrs.pop('hefra.ks_digits', None)
+            attrs.pop('hefra.evk_source', None)
             if reusable_slots and fusion_policy is not None and fusion_policy.ks_width > 1:
                 attrs['hefra.ks_digits'] = _integer(fusion_policy.ks_width, 32)
             # Bind before outlining: the cloned primitive sees only an entry

@@ -223,14 +223,7 @@ def test_requires_explicit_boolean_true(experiment, tmp_path, case, passes, perm
     # This real native pass outlines both early adds, creating executable
     # definitions, casts and Flow dispatches outside the supported subset.
     ('early', ('hefra-flow-fuse-pointwise',), r'^expected one single-block Stage 1 entry point$'),
-    # Native adapter reporting writes hefra.c3_counts to the module or host.
-    # These are refusal probes only: even without arithmetic matches, reject
-    # the first pipeline's attribute change *before* the failing second one.
-    ('late', ('hefra-flow-outline-mac{width=4 report=true}', 'convert-fhe-to-rns'),
-     r'(?is)^(?!.*fhe\.crypto_context).*(rns|module|attribute|c3_counts)'),
-    ('late', ('func.func(hefra-rns-cancel-inverse{mode=auto report=true})', 'convert-fhe-to-rns'),
-     r'(?is)^(?!.*fhe\.crypto_context).*(rns|host|function|attribute|c3_counts)'),
-], ids=['unknown', 'outline', 'module-attribute', 'host-attribute'])
+], ids=['unknown', 'outline'])
 def test_real_pipeline_refusals(experiment, tmp_path, backend, case, pipelines, reason):
     from hefra.mlir import ir
     from test_stage2_cuda import TARGET
@@ -240,8 +233,19 @@ def test_real_pipeline_refusals(experiment, tmp_path, backend, case, pipelines, 
             errors=(ValueError, RuntimeError, ir.MLIRError), match=reason)
 
 
-@pytest.mark.parametrize('kind', ['planned', 'evk', 'boot', 'region', 'imports', 'binding',
-                                  'mesh', 'batch', 'cpu-override'])
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_native_author_reports_are_not_part_of_the_abi(experiment, tmp_path, backend):
+    from hefra.stage2 import compile_stage2_cpu, compile_stage2_cuda
+    from test_stage2_cuda import TARGET
+    compile_plan = compile_stage2_cuda if backend == 'sm80' else compile_stage2_cpu
+    options = dict(hw_query=TARGET[80]) if backend == 'sm80' else {}
+    compile_plan(experiment.artifacts['late'], tmp_path/'out', allow_research=True, ir_dump_dir=tmp_path,
+                 rns_passes=('hefra-flow-outline-mac{width=4 report=true}',
+                             'func.func(hefra-rns-cancel-inverse{mode=auto report=true})'), **options)
+    assert (tmp_path/'rns.after.mlir').read_text().count('hefra.c3_counts') == 2
+
+
+@pytest.mark.parametrize('kind', ['planned', 'imports', 'binding', 'mesh', 'batch', 'cpu-override'])
 def test_unsupported_before_authors_and_supply(experiment, tmp_path, kind):
     from hefra.stage1 import compile_stage1, verify_stage1_artifact
     from hefra.stage2.native import KernelOverride
@@ -259,19 +263,6 @@ def test_unsupported_before_authors_and_supply(experiment, tmp_path, kind):
 
         source = compile_stage1(graph, path, context=source.context, preserve_fhe=True)
         assert source.manifest['version'] == 2 and not source.manifest['evks']
-    elif kind == 'evk':
-        from test_stage1_planned import _graph
-        source = compile_stage1(_graph(), path, context=source.context)
-        assert source.manifest['evks'] and ops(block(source.module), 'rns.key_switch_inner')
-    elif kind == 'boot':
-        from test_bootstrap_native import _compile, toy_context
-        source = _compile(path, toy_context(8, remaining=2))
-        assert source.manifest['bootstrap']
-    elif kind == 'region':
-        from test_region_c2s_lowering import _compile
-        with pytest.warns(UserWarning, match='Unknown'):
-            source = _compile(path)
-        assert source.manifest['regions']['definitions']
     elif kind in ('imports', 'binding'):
         def forbidden(*args):
             pytest.fail('selector invoked before rejecting unsupported combination')

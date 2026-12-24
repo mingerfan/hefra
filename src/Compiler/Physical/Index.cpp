@@ -430,6 +430,9 @@ BatchResult logical(const BatchInput &input, Reader in) {
       args = args.drop_front(7);
     }
     NamedAttrList attrs(impl->getAttrs());
+    // Physical reader counts and EVK coordinates belong to this plan only.
+    if (name == "rns.pt_unpack")
+      attrs.erase("hefra.pt_readers");
     if (name == "rns.pt_unpack" && cfg.view) {
       auto def = definitions.lookup(args.front());
       if (!def.source)
@@ -453,6 +456,7 @@ BatchResult logical(const BatchInput &input, Reader in) {
       if (!def.external || idx.parameters[def.id].scope != "evk")
         return invalid("missing logical EVK reference");
       attrs.erase("hefra.ks_digits");
+      attrs.erase("hefra.evk_source");
       if (cfg.ks > 1)
         attrs.set("hefra.ks_digits", b.getI32IntegerAttr(cfg.ks));
       if (auto source = idx.parameters[def.id].source)

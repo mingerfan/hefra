@@ -34,16 +34,30 @@ compile_stage2_cpu(
 
 `report['kernel_overrides']` 记录各导出的重定向次数，不是作者 Pass 命中次数。见[双站点示例](../benchmarks/rns_fusion_demo/README.md#在内置融合前改写并替换-cuda-核)。镜像、目标 SM、sidecar 与同 ABI 检查沿用原路径；它们发生在供给回调和调度之后，失败不会发布包或参数清单，但不能撤销已发生的回调。运行前还须独立审查新 CUBIN、部署包及参数，不能沿用旧包批准。
 
-## 适用边界
+## 改写 KeySwitch 和 Bootstrap
 
-只支持普通 v1 RNS、CPU 或单张 CUDA。不得有 batch 副本、Bootstrap、私有 Region、EVK/KeySwitch、导入或外部 host 调用。不要传 `kernel_bindings` 或 `host_view_contracts`（即便是空映射），也不支持动态 host trace 或 host summary。`kernel_overrides`、`flow_overrides` 为空相当于未请求替换；非空仅限 CUDA。所有输出须放在不可变 `.s1` 之外。没有 RNS 请求时不加这些限制。
+作者看到的是**完整工作图**。例如，可以在不同旋转之间共享分解，也可以在刷新内部改写 `mod_up → ntt` 的使用边。私有 C2S 调用在简化前已经展开；各调用的隔离标记只在内置简化期间有效。下面用现有原生 Pass 提前消除逆变换，保留内置融合处理剩余站点：
 
-每项 pipeline 前后均检查同一个边界；相邻项共用中间检查点，后项不能修补前项的越界。检查包括：
+```python
+compile_stage2_cuda(
+    s1, out / 'model.hefra', expected_stage1_sha256=approved_root,
+    hw_query='targets/1x_a800_pcie.toml', residue_format='canonical_u32_le',
+    rns_passes=('func.func(hefra-rns-cancel-inverse{mode=auto})',),
+    evk_content_ids=provide_evks, param_store_dir=out / 'params',
+    allow_research=True,
+)
+```
 
-1. MLIR verify、单一顶层 host 函数和单块、静态返回；模块及函数全部属性（含上下文、交接摘要、设备归属、符号和函数类型），以及实参和返回操作数的精确 MLIR 类型保持不变。
-2. `raw_ref`、`pt_ref`、`encode_ckks` 和 `pt_unpack` 按出现次序保留全部属性、精确类型与重数。对每个编码和解包沿真实 SSA 回溯到参数定义或相应的 host 输入；编码必须直接来自 `raw_ref`。两个同型来源互换也会被拒绝。
-3. 允许原生多项式算术、NTT/INTT、降基和 Rescale、自动同构、模约减及 CT 装拆，不允许新增 SSA 类型、函数、调用、嵌套区域、Flow 操作或未支持的属性。复用 Gate 1B 派生检查（含 `hefra-verify-rns-artifact`）检查类型、基序和转换合法性。编译器添加的 `flow.affinity` 在每个检查点单独比对，仅在复用可移植检查时临时移除并恢复。此检查不重新签发 Stage 1 数值结论。
+所有作者 pipeline 合起来是一次变换。可以引入临时表示、增加中间类型、重排或删除参数使用、替换整个密钥计算。交回时须通过 MLIR 验证，仍是具有原符号、签名、上下文和目标的单块静态 host，返回密文，只留下后端能降低的原生 RNS。不会重放 Stage 1 的规划、要求保留原始 SSA 来源或冻结算法。**交换同型 KeySwitch 输出可以编译，但结果可能错误。** 原生代码必须可信，接口检查不是沙箱。
 
-RNS pipeline 的参数、解析、执行或上述检查失败即停止，不调用后面的供给回调，不发布最终包和参数 `manifest.json`；不改写调用方的模块或磁盘输入。简化阶段可能已经预编码、写入派生缓存，诊断 IR 也可能留下。请使用新输出目录，遵守[缓存规范](compiler-cache-runbook.md)；不要只按 `.s1` 摘要复用外层整包计划。
+- 交回时先清理无用的纯 RNS 计算链，再解析剩余 EVK 视图。可以换用另一条真实的资源绑定，不能借一个名字虚报另一种密钥或越出存储范围。Full 包含完整目录，Compact 按冻结的实际文件覆盖解析；文件可能比当前使用范围大。
+- 如传回调，仍在内置融合之前调用一次，即使 `request['evks']` 为空。`evks` 表示当前引用；有 `evk_sources` 时它描述对应的已验证来源，不能按使用次数分配密钥文件。后续 Flow `extra_passes` 只能使用能解析且已获供给的资源，不会触发第二次回调。需要新权重或新密钥存储时，应重新生成和审核上游输入。
+- Raw/PT 使用已存在的载荷和对应的存储行；编码仍需直接引用 `raw_ref`。C2S 的 QP 载荷沿用已校验的暂存，不按路径重新读取。
 
-**原生 Pass 必须可信。** 检查点不是沙箱，也不检查一项复合 pipeline 内的瞬时状态。即使接口和参数不变，算术仍可能错误；作者须用独立参考和真实输入对拍。见 [A-min 契约](roadmap/a-min.md)。
+## 执行范围与对拍
+
+支持 v1 RNS、CPU 或单张 CUDA，不支持 batch 副本、隔离测量入口 `c2s0_only`、导入、外部 host 调用、动态 host trace 或 host summary。不要传 `kernel_bindings` 或 `host_view_contracts`（即便是空映射）。所有输出放在不可变 `.s1` 之外。没有 RNS 请求时不加这些限制。
+
+作者阶段或存活 EVK 解析失败时不调用供给；后续参数链接、降低、镜像等错误不能撤销已发生的回调。失败不发布最终包或参数 `manifest.json`，但可能留下诊断 IR、预编码或派生缓存。请使用新输出目录，遵守[缓存规范](compiler-cache-runbook.md)。
+
+算法正确性在编译之外检查：保位改写用同输入和密钥逐余数比较；改变舍入或近似方法时，在持钥端对照明文参考。若同时换核，增加一组只改 RNS、仍用内置核的对照。对拍与优化是否命中是两个问题；有限样本不改变 `Unknown`。
