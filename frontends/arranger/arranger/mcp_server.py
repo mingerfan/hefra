@@ -244,12 +244,18 @@ def _load_weights(weights_npz: str | None, weight_shapes: dict | None) -> dict[s
     return {}
 
 
+def _require_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool (True or False), got {type(value).__name__}: {value!r}")
+    return value
+
+
 class ArrangerMCPServer:
     """Stateful-free JSON-RPC 2.0 handler for Arranger FHE-DSL MCP tools."""
 
     def __init__(self, *, allowed_roots: list[Path] | None = None, allow_research_crypto: bool = False):
         self.allowed_roots = [Path(p).resolve() for p in (allowed_roots or [])]
-        self.allow_research_crypto = allow_research_crypto
+        self.allow_research_crypto = _require_bool(allow_research_crypto, "allow_research_crypto")
 
     def _check_path(self, raw_path: str | None) -> Path | None:
         if not raw_path:
@@ -328,7 +334,10 @@ class ArrangerMCPServer:
             else:
                 raw_shapes = args.get("weight_shapes") or {}
                 wshapes = {k: tuple(int(d) for d in v) for k, v in raw_shapes.items()}
-            allow_research = bool(args.get("allow_research_crypto", self.allow_research_crypto))
+            allow_research = _require_bool(
+                args.get("allow_research_crypto", self.allow_research_crypto),
+                "allow_research_crypto",
+            )
             try:
                 prog = parse(source)
             except PTDSLError as exc:
@@ -361,7 +370,7 @@ class ArrangerMCPServer:
             source = args["program"]
             weights_npz = self._check_path(args.get("weights_npz"))
             weights = _load_weights(str(weights_npz) if weights_npz else None, args.get("weight_shapes"))
-            require_128bit = bool(args.get("require_128bit", True))
+            require_128bit = _require_bool(args.get("require_128bit", True), "require_128bit")
             max_vram = args.get("max_vram_gib")
             candidates = args.get("candidates")
             return search_crypto_params(
@@ -408,7 +417,10 @@ class ArrangerMCPServer:
             weights_npz = self._check_path(args["weights_npz"])
             out_dir = self._check_path(args["output_dir"])
             bundle_name = args["name"]
-            allow_research = bool(args.get("allow_research_crypto", self.allow_research_crypto))
+            allow_research = _require_bool(
+                args.get("allow_research_crypto", self.allow_research_crypto),
+                "allow_research_crypto",
+            )
             weights = _load_weights(str(weights_npz), None)
             prog = parse(source)
             checked = check(

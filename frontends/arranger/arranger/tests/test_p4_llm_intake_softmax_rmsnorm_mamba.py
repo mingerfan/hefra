@@ -1043,6 +1043,122 @@ class TestPR4ReviewRegressions(unittest.TestCase):
         non_strict = normalize_transformer(raw, strict=False)
         self.assertFalse(coverage.check(non_strict, slots=1024)["ok"])
 
+    def test_pr4_r3_p1_01_score_view_transpose_and_negation(self):
+        import torch
+        import torch.nn as nn
+
+        x1 = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64)
+        x2 = torch.tensor([[[0.5], [-1.0]]], dtype=torch.float64)
+
+        # 1) Transposed scores before softmax, transposed softmax before V, and transposed direct score output MUST be rejected.
+        class TransposedPreSoftmax(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.k = nn.Linear(1, 1, bias=False)
+                with torch.no_grad():
+                    self.k.weight.fill_(1.5)
+
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                k = self.k(x).unsqueeze(1)
+                s = (q @ k.transpose(-2, -1)).transpose(-2, -1)
+                return (torch.softmax(s, dim=-1) @ q).transpose(1, 2).reshape(x.shape)
+
+        class TransposedPostSoftmax(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                p = torch.softmax(q @ q.transpose(-2, -1), dim=-1).transpose(-2, -1)
+                return (p @ q).transpose(1, 2).reshape(x.shape)
+
+        class TransposedDirectScore(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                return (q @ q.transpose(-2, -1)).transpose(-2, -1)
+
+        for tag, mod_cls in (
+            ("transposed_pre_sm", TransposedPreSoftmax),
+            ("transposed_post_sm", TransposedPostSoftmax),
+            ("transposed_direct", TransposedDirectScore),
+        ):
+            with self.subTest(case=tag):
+                mod = mod_cls().eval().double()
+                raw = import_module_aten(mod, (x1,), tag, validation_inputs=[(x2,)])
+                np.testing.assert_allclose(
+                    _as_numpy(graph_forward(raw, {raw.inputs[0]: x1.numpy()})[raw.outputs[0]]),
+                    mod(x1).detach().numpy(), rtol=0, atol=1e-12,
+                )
+                with self.assertRaises(ValueError):
+                    normalize_transformer(raw, strict=True)
+                self.assertFalse(coverage.check(normalize_transformer(raw, strict=False), slots=1024)["ok"])
+
+        # 2) Negated scores & negated softmax MUST preserve exact minus sign (not silently drop sign).
+        class NegPreSoftmax(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                s = q @ q.transpose(-2, -1)
+                return (torch.softmax(-s, dim=-1) @ q).transpose(1, 2).reshape(x.shape)
+
+        class NegPostSoftmax(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                s = q @ q.transpose(-2, -1)
+                return ((-torch.softmax(s, dim=-1)) @ q).transpose(1, 2).reshape(x.shape)
+
+        class NegDirectScore(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                return -(q @ q.transpose(-2, -1))
+
+        class NegScorePlusOne(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                return (-(q @ q.transpose(-2, -1))) + 1.0
+
+        for tag, mod_cls in (
+            ("neg_pre_sm", NegPreSoftmax),
+            ("neg_post_sm", NegPostSoftmax),
+            ("neg_direct", NegDirectScore),
+            ("neg_plus_one", NegScorePlusOne),
+        ):
+            with self.subTest(case=tag):
+                mod = mod_cls().eval().double()
+                ref = mod(x1).detach().numpy()
+                raw = import_module_aten(mod, (x1,), tag, validation_inputs=[(x2,)])
+                norm = normalize_transformer(raw, strict=True)
+                self.assertTrue(coverage.check(norm, slots=1024)["ok"])
+                got = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+                np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12)
+
+    def test_pr4_r3_p2_01_gqa_scalar_mul_fast_path_rejects_nonfinite(self):
+        import torch
+        import torch.nn as nn
+
+        for bad_val, tag in ((float("inf"), "gqa_inf"), (float("nan"), "gqa_nan")):
+            with self.subTest(scalar=tag):
+                class GqaBadScalar(nn.Module):
+                    def __init__(self, scale):
+                        super().__init__()
+                        self.scale = scale
+                        self.q = nn.Linear(16, 16, bias=False)
+                        self.k = nn.Linear(16, 8, bias=False)
+                        self.v = nn.Linear(16, 8, bias=False)
+
+                    def forward(self, x):
+                        b, l, _ = x.shape
+                        q = self.q(x).view(b, l, 4, 4).transpose(1, 2)
+                        k = self.k(x).view(b, l, 2, 4).transpose(1, 2).repeat_interleave(2, dim=1)
+                        k = k * self.scale
+                        v = self.v(x).view(b, l, 2, 4).transpose(1, 2).repeat_interleave(2, dim=1)
+                        s = torch.matmul(q, k.transpose(-1, -2))
+                        return (torch.softmax(s, dim=-1) @ v).transpose(1, 2).contiguous().view(b, l, 16)
+
+                mod = GqaBadScalar(bad_val).eval().double()
+                x1 = torch.randn(1, 4, 16, dtype=torch.float64)
+                raw = import_module_aten(mod, (x1,), tag, validation_inputs=[(x1,)])
+                with self.assertRaises(ValueError):
+                    normalize_transformer(raw, strict=True)
+                self.assertFalse(coverage.check(normalize_transformer(raw, strict=False), slots=16384)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

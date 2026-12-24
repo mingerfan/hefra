@@ -1,6 +1,6 @@
 # Arranger 前端与 Hefra 后端对齐需求清单（基于历次需求与 `hefra@8c7c62f` 实测）
 
-> **更新日期**：2026-12-21  
+> **更新日期**：2026-12-21
 > **历史需求基线**：2026-12-10 首批 5 项需求（[integration-spec.md §4](file:///Users/lhohy/Projects/hefra/frontends/arranger/docs/integration-spec.md#L69-L77)） + 2026-12-14 上周周报 5 项需求（带自举整网、跨函数密文串联、非线性近似、跨层模板、搜索与验收）。
 
 ---

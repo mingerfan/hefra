@@ -49,6 +49,19 @@ class Normalizer:
         self._uid+=1
         return f'{prefix}_{self._uid}'
 
+    def _require_canonical_score(self, view):
+        if not view.score:
+            raise Unsupported('暂不支持 non-score view')
+        root_shape=self.graph.tensors[view.root].shape
+        if (len(root_shape)!=4 or view.index.ndim<3
+                or view.index.shape[-2:]!=root_shape[-2:]
+                or math.prod(view.index.shape[:-2])!=root_shape[1]
+                or view.index.size!=math.prod(root_shape)
+                or not np.array_equal(view.index.reshape(-1),np.arange(view.index.size))
+                or not np.all(view.sign==1)):
+            raise Unsupported('暂不支持 non-canonical score view (transpose/slice/sign/broadcast on attention scores)')
+        return view.root,root_shape
+
     def view(self, name, L, D, shape, *, index=None, sign=None, score=False):
         index=np.arange(math.prod(shape)).reshape(shape) if index is None else index
         return View(name,L,D,index,np.ones(index.shape,dtype=np.int8) if sign is None else sign,score)
@@ -315,13 +328,23 @@ class Normalizer:
             result=View(x.root,x.L,x.D,index,sign,x.score)
         elif node.op=='concat':
             parts=[self.get(v) for v in node.inputs]
+            if any(v.score for v in parts):
+                raise Unsupported('暂不支持 concatenating score views')
             if len({v.root for v in parts})!=1:
                 raise Unsupported('暂不支持 nonstatic/cross-token concatenation')
             x=parts[0]
             result=View(x.root,x.L,x.D,np.concatenate([v.index for v in parts],axis=a['axis']),
                         np.concatenate([v.sign for v in parts],axis=a['axis']))
         elif node.op=='mul' and a.get('scalar')==-1:
-            x=self.get(node.inputs[0]);result=View(x.root,x.L,x.D,x.index,-x.sign,x.score)
+            x=self.get(node.inputs[0])
+            if x.score:
+                root,s=self._require_canonical_score(x)
+                key='u4.public.'+node.id
+                self.graph.weights[key]=np.full(s,-1.0,dtype=np.float64)
+                out=self.emit(node,'mul',[root],dict(const=key),s)
+                result=self.view(out,x.L,x.D,shape,score=True)
+            else:
+                result=View(x.root,x.L,x.D,x.index,-x.sign,False)
         elif node.op=='linear':
             x=self.get(node.inputs[0]);root,L,D=self.materialize(x,node)
             O=self.original.weights[a['weight']].shape[0]
@@ -341,14 +364,19 @@ class Normalizer:
             if (node.op=='mul' and len(node.inputs)==1 and not x.score and 'scalar' in a
                     and not self._token_map_candidates(x, allow_subset=False)
                     and not self._token_map_candidates(x, allow_subset=True)):
+                scalar_val=float(a['scalar'])
+                if not math.isfinite(scalar_val):
+                    raise Unsupported('暂不支持 non-finite public constant')
                 # Uniform scalar multiplication commutes with broadcast/repeat/transpose views (e.g. GQA SDPA scaling).
                 key='u4.public.'+node.id
-                self.graph.weights[key]=np.full((1,x.L,x.D),float(a['scalar']),dtype=np.float64)
+                self.graph.weights[key]=np.full((1,x.L,x.D),scalar_val,dtype=np.float64)
                 out=self.emit(node,'mul',[x.root],dict(const=key),(1,x.L,x.D))
                 result=View(out,x.L,x.D,x.index.copy(),x.sign.copy(),False)
                 self.cache[name]=result
                 return result
-            if x.score:root,L,D=x.root,x.L,x.D
+            if x.score:
+                self._require_canonical_score(x)
+                root,L,D=x.root,x.L,x.D
             else:root,L,D=self.materialize(x,node)
             attrs=dict(a)
             inputs=[root]
@@ -376,7 +404,8 @@ class Normalizer:
         elif node.op=='matmul':
             left,right=[self.get(v) for v in node.inputs]
             if left.score:
-                s=self.graph.tensors[left.root].shape;H,L,K=s[1:]
+                _,s=self._require_canonical_score(left)
+                H,L,K=s[1:]
                 vshape=self.shape(node.inputs[1]);dh=vshape[-1]
                 Hkv=right.D//dh
                 need_v_slice=(not Hkv or H%Hkv or right.D!=Hkv*dh or right.L!=K)
@@ -438,7 +467,7 @@ class Normalizer:
                 cval=np.asarray(self.original.weights[add.attrs['const']],dtype=np.float64)
                 x_cand=self.get(add.inputs[0])
                 if x_cand.score:
-                    s=self.graph.tensors[x_cand.root].shape
+                    _,s=self._require_canonical_score(x_cand)
                     L_q,L_k=s[-2],s[-1]
                     bcast=np.broadcast_to(cval,s)
                     tri_keep=np.arange(L_k)[None,:]<=np.arange(L_q)[:,None]
@@ -452,11 +481,11 @@ class Normalizer:
                         raise Unsupported('暂不支持 static softmax mask with all-masked rows or unsupported keep pattern')
             x=self.get(source)
             if not x.score:raise Unsupported('暂不支持 non-attention frontend softmax')
-            s=self.graph.tensors[x.root].shape
+            root,s=self._require_canonical_score(x)
             sm_attrs=dict(axis=-1,keep=keep,mask=mask)
             if a.get('safe'):
                 sm_attrs['safe']=True
-            out=self.emit(node,'softmax',[x.root]+([mask] if mask else []),sm_attrs,s)
+            out=self.emit(node,'softmax',[root]+([mask] if mask else []),sm_attrs,s)
             result=self.view(out,x.L,x.D,shape,index=x.index.copy(),score=True)
         else:
             raise Unsupported('暂不支持 '+node.op)
@@ -467,7 +496,11 @@ class Normalizer:
         for name in self.original.outputs:
             view=self.get(name)
             node=self.original.producer(name)
-            root,L,D=self.materialize(view,node) if not view.score else (view.root,view.L,view.D)
+            if view.score:
+                self._require_canonical_score(view)
+                root,L,D=view.root,view.L,view.D
+            else:
+                root,L,D=self.materialize(view,node)
             shape=self.shape(name)
             if len(shape)==2 and L==1:
                 root=self.emit(node,'flatten',[root],dict(start_dim=1,end_dim=2),(1,D),name=name+'.flat')

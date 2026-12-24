@@ -357,6 +357,86 @@ class R31McpClusterHoistTests(unittest.TestCase):
             max_diff = max(float(np.max(np.abs(a - b))) for a, b in zip(out_u, out_h))
             self.assertEqual(max_diff, 0.0)
 
+    def test_t1b_mcp_allow_research_crypto_rejects_non_bool(self):
+        with self.assertRaises(TypeError):
+            ArrangerMCPServer(allow_research_crypto="false")  # type: ignore[arg-type]
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = ArrangerMCPServer(allowed_roots=[root])
+            weights_path = root / "w.npz"
+            rng = np.random.default_rng(7)
+            np.savez(weights_path, w=rng.normal(0, 0.2, (8, 16)), b=np.zeros(8))
+            research_src = (
+                '@fhe.program(slots=32768, refresh="compiler", placement="depth-dp", '
+                'crypto_profile="poseidon_q50_p25_research")\n'
+                'def m(x: Cipher[1, 16]):\n'
+                '    x = pack(x, layout="flat")\n'
+                '    y = linear(x, w=W["w"], b=W["b"], algo="diag")\n'
+                '    return y\n'
+            )
+
+            # Non-bool values must return isError=True (never truthy-coerced to bypass 128-bit gate).
+            for bad in ("false", "true", 1, 0, None):
+                with self.subTest(allow_research_crypto=bad):
+                    tc_bad = server.handle_request({
+                        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                        "params": {
+                            "name": "arranger_typecheck_dsl",
+                            "arguments": {
+                                "program": research_src,
+                                "weight_shapes": {"w": [8, 16], "b": [8]},
+                                "allow_research_crypto": bad,
+                            },
+                        },
+                    })
+                    self.assertTrue(tc_bad["result"]["isError"])
+
+                    fe_bad = server.handle_request({
+                        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                        "params": {
+                            "name": "arranger_freeze_and_export",
+                            "arguments": {
+                                "program": research_src,
+                                "weights_npz": str(weights_path),
+                                "output_dir": str(root / "out_bad"),
+                                "name": "bad",
+                                "export_hefra": False,
+                                "allow_research_crypto": bad,
+                            },
+                        },
+                    })
+                    self.assertTrue(fe_bad["result"]["isError"])
+
+            # Explicit False rejects with E_SECURITY_BUDGET; explicit True passes typecheck.
+            tc_false = server.handle_request({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "arranger_typecheck_dsl",
+                    "arguments": {
+                        "program": research_src,
+                        "weight_shapes": {"w": [8, 16], "b": [8]},
+                        "allow_research_crypto": False,
+                    },
+                },
+            })
+            self.assertFalse(tc_false["result"]["isError"])
+            self.assertFalse(tc_false["result"]["structuredContent"]["ok"])
+
+            tc_true = server.handle_request({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {
+                    "name": "arranger_typecheck_dsl",
+                    "arguments": {
+                        "program": research_src,
+                        "weight_shapes": {"w": [8, 16], "b": [8]},
+                        "allow_research_crypto": True,
+                    },
+                },
+            })
+            self.assertFalse(tc_true["result"]["isError"])
+            self.assertTrue(tc_true["result"]["structuredContent"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
