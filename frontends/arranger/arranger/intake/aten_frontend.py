@@ -220,7 +220,13 @@ class _AtenMapper(Mapper):
                 self.emit(node, "mul", [src], dict(scalar=slope), names=[neg], shapes=[shape])
                 self.emit(node, "add", [pos, neg], {})
         elif target in _ACTS or target == "aten.gelu.default":
-            fn = _ACTS.get(target, "gelu_tanh" if node.kwargs.get("approximate", "none") == "tanh" else "gelu")
+            if target == "aten.gelu.default":
+                mode = arg(node, 1, "approximate", "none")
+                if mode not in ("none", "tanh"):
+                    raise Unsupported(f"unknown GELU approximation {mode!r}")
+                fn = "gelu_tanh" if mode == "tanh" else "gelu"
+            else:
+                fn = _ACTS[target]
             self.emit(node, "act", [self.activation(x)], dict(fn=fn))
         elif target in ("aten.clamp.default", "aten.clamp_min.default", "aten.clamp_max.default"):
             if target == "aten.clamp_min.default":
@@ -442,8 +448,11 @@ class _AtenMapper(Mapper):
                 attrs["safe"] = True
             self.emit(node, "softmax", [self.activation(x)], attrs)
         elif target == "aten.native_layer_norm.default":
-            attrs = dict(normalized_shape=tuple(node.args[1]), weight=self.get_weight(node.args[2]),
-                         bias=self.get_weight(node.args[3]), eps=float(node.args[4]))
+            attrs = dict(normalized_shape=tuple(node.args[1]), eps=float(arg(node, 4, "eps", 1e-5)))
+            for i, key in ((2, "weight"), (3, "bias")):
+                value = arg(node, i, key, None)
+                if value is not None:
+                    attrs[key] = self.get_weight(value)
             self.tuple_result(node, "layernorm", attrs)
         elif target in ('aten.eq.Scalar', 'aten.ne.Scalar', 'aten.lt.Scalar', 'aten.le.Scalar',
                         'aten.gt.Scalar', 'aten.ge.Scalar', 'aten.eq.Tensor', 'aten.ne.Tensor',
@@ -504,6 +513,62 @@ class _AtenMapper(Mapper):
             raise Unsupported("aten op not in mapping table")
 
 
+def _explain_unmapped(module, inputs, errors, *, functional):
+    """Obtain source scopes only on failure, without slowing normal model imports."""
+    def traced(*args):
+        return module(*args)
+    # PyTorch's module stack tracer takes the original scope from this wrapper.
+    fn = torch.func.functionalize(traced) if functional else traced
+    fn._orig_mod = module
+    try:
+        with torch.no_grad(), _transformers_tracing_guard(), _sdpa_math_guard():
+            traced_graph = make_fx(fn, tracing_mode="real", record_module_stack=True)(*inputs)
+    except Exception:
+        return  # Keep the original ATen name and tensor metadata on older torch versions.
+    nodes = {n.name: n for n in traced_graph.graph.nodes}
+    for item in errors:
+        n = nodes.get(item["fx_node"])
+        if n is not None and str(n.target) == item["target"]:
+            scope = n.meta.get("nn_module_stack")
+            if scope:
+                path, source = list(scope.values())[-1]
+                item.update(module_path=path or "<root>", module_type=str(source))
+
+
+def _fold_quick_gelu(graph):
+    """Recognize exactly x * sigmoid(1.702 * x), preserving unrelated consumers."""
+    by_output = {name: n for n in graph.nodes for name in n.outputs}
+    uses = Counter(v for n in graph.nodes for v in n.inputs)
+    uses.update(graph.outputs)
+    removed = set()
+    for n in graph.nodes:
+        if n.op != "mul" or len(n.inputs) != 2:
+            continue
+        for x, gate in (n.inputs, n.inputs[::-1]):
+            sig = by_output.get(gate)
+            if not sig or sig.op != "act" or sig.attrs.get("fn") != "sigmoid":
+                continue
+            scale = by_output.get(sig.inputs[0])
+            if (not scale or scale.op != "mul" or scale.inputs != [x]
+                    or scale.attrs.get("scalar") != 1.702):
+                continue
+            n.op, n.inputs, n.attrs = "act", [x], dict(fn="quick_gelu")
+            uses[gate] -= 1
+            if not uses[gate]:
+                removed.add(sig.id)
+                uses[sig.inputs[0]] -= 1
+                if not uses[sig.inputs[0]]:
+                    removed.add(scale.id)
+            break
+    if removed:
+        for node in graph.nodes:
+            if node.id in removed:
+                for name in node.outputs:
+                    graph.tensors.pop(name, None)
+        graph.nodes = [n for n in graph.nodes if n.id not in removed]
+    return graph
+
+
 def import_module_aten(module, example_inputs: tuple, name: str, *,
                        validation_inputs=None, observer=None) -> Graph:
     probes = None
@@ -520,6 +585,7 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
     with observe(observer, 'intake.deepcopy'):
         m = copy.deepcopy(module).eval().double()
         inputs = tuple(value.to(dtype=torch.float64) for value in example_inputs)
+    functional = False
     stage = "intake.make_fx"
     try:
         with torch.no_grad():
@@ -532,6 +598,7 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
             if any(getattr(getattr(node.target, '_schema', None), 'is_mutable', False)
                    and (not node.users or str(node.target) not in _BINARIES)
                    for node in gm.graph.nodes if node.op == 'call_function'):
+                functional = True
                 stage = "intake.functionalize"
                 with observe(observer, 'intake.functionalize'), _transformers_tracing_guard(), _sdpa_math_guard():
                     gm = make_fx(torch.func.functionalize(m), tracing_mode='real')(*inputs)
@@ -582,8 +649,13 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
                 try:
                     mapper.map(node)
                 except Unsupported as exc:
-                    errors.append(dict(fx_node=node.name, op=node.op, target=str(node.target), reason=str(exc)))
+                    shapes = [tuple(v.meta['tensor_meta'].shape) for v in node.all_input_nodes
+                              if hasattr(v.meta.get('tensor_meta'), 'shape')]
+                    errors.append(dict(fx_node=node.name, op=node.op, target=str(node.target), reason=str(exc),
+                                       aten_op=str(node.target), module_path="<root>", module_type=type(m).__name__,
+                                       input_shapes=shapes, output_shape=tuple(meta.shape) if hasattr(meta, 'shape') else None))
         if errors:
+            _explain_unmapped(m, inputs, errors, functional=functional)
             raise IntakeError(errors)
 
         def outputs(value):
@@ -596,7 +668,7 @@ def import_module_aten(module, example_inputs: tuple, name: str, *,
                                     reason='output must contain tensors')])
 
         graph.outputs = outputs(output.args[0])
-        graph = decompose.run(_fold_flat_rmsnorm(graph))
+        graph = _fold_quick_gelu(decompose.run(_fold_flat_rmsnorm(graph)))
         graph.intake_stats = dict(original_nodes=sum(node.op == 'call_function' for node in gm.graph.nodes),
                                  folded_nodes=sum(node.op == 'call_function' and node in mapper.constants
                                                   for node in gm.graph.nodes),

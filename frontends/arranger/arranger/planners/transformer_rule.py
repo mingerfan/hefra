@@ -166,7 +166,57 @@ def _select_approximation(fn,domain,target,exp_ladder,reject_degenerate=False):
                 candidates=candidates,grid_note='endpoints, real stationary points and uniform/geometric diagnostic samples')
 
 
+@lru_cache(maxsize=128)
+def _stable_rsqrt(domain, target):
+    """Screen low-degree Newton seeds over a 20% extension, independent of samples."""
+    import numpy as np
+    from ..kernels import approx
+    from .approximation_failures import NUMERICAL_ERRORS
+    from ..backends import CountBackend
+    lo, hi = domain
+    if not 0 < lo < hi or not math.isfinite(hi):
+        raise ValueError("rsqrt needs a positive finite increasing domain")
+    guard = (0.8 * lo, 1.2 * hi)
+    # An initializer valid just on the calibration interval may leave the
+    # Newton basin at the padded endpoints. Check the actual emitted arithmetic.
+    grid = np.unique(np.r_[np.linspace(*guard, 8193), np.geomspace(*guard, 8193), lo, hi])
+    candidates = []
+    for degree in (7, 15):
+        try:
+            coeff = approx.remez('rsqrt', degree, guard, fit='relative')
+        except NUMERICAL_ERRORS as exc:
+            candidates.append(dict(method='newton', deg0=degree, feasible=False, reason=str(exc)))
+            continue
+        y = approx.evaluate(None, grid, 'rsqrt', 'remez', guard, coeff)
+        counter = CountBackend(8)
+        depth = approx.evaluate(counter, counter.input(0), 'rsqrt', 'remez', guard, coeff).depth
+        z = y * np.sqrt(grid)
+        stable = bool(np.all((z > 0) & (z < math.sqrt(3))))
+        for iteration in range(1, EXTENDED_MAX_NEWTON_ITERS + 1):
+            with np.errstate(over='ignore', invalid='ignore'):
+                y = y * (1.5 - (grid * 0.5) * (y * y))
+                err = np.abs(1 - np.sqrt(grid) * y)
+            worst = float(err.max())
+            feasible = stable and math.isfinite(worst) and worst <= target
+            candidates.append(dict(method='newton', deg0=degree, iters=iteration, fit='relative',
+                depth=depth + 3 * iteration, feasible=feasible,
+                relative_error=worst if math.isfinite(worst) else None, stable=stable,
+                witness=float(grid[np.argmax(err)])))
+            if feasible or not stable:
+                break
+    best = min((c for c in candidates if c['feasible']),
+               key=lambda c: (c['depth'], c['relative_error']), default=None)
+    return dict(fn='rsqrt', domain=domain, domain_ratio=hi/lo, target=target, fit_domain=guard,
+                selected=None if best is None else {k:best[k] for k in ('method','deg0','iters','fit')},
+                status='infeasible' if best is None else 'selected', candidates=candidates,
+                selected_depth=None if best is None else best['depth'],
+                extended_newton=bool(best and best['iters'] > MAX_NEWTON_ITERS),
+                guard_points=len(grid), grid_note='20% extended linear and geometric grids')
+
+
 def select_approximation(fn,domain,*,target=RELATIVE_TARGET,exp_ladder=False,context=None):
+    if fn == 'rsqrt':
+        return _stable_rsqrt(tuple(map(float, domain)), target)
     if context is None:
         return _select_approximation(fn,tuple(map(float,domain)),target,exp_ladder)
     import copy
@@ -294,30 +344,73 @@ def select_softmax_budget(exp_calibration, input_shape, *, keep='all', mask_shap
 
 
 def _can_use_multi_token(graph, shape, slots):
+    """Check the actual lane layout used by pack, including grouped sequences."""
+    from ..kernels.layout import multi_token_layout, MultiScoreLayout, KernelError
     if len(shape) != 3 or shape[0] != 1 or shape[1] <= 1:
         return False
-    stride = 1 << (max(1, shape[2]) - 1).bit_length()
-    if stride > slots:
+    try:
+        layout = multi_token_layout(slots, *shape[1:])
+        stride = layout.stride
+        for v in graph.inputs:
+            dims = graph.tensors[v].shape
+            if len(dims) == 3 and (dims[:2] != shape[:2]
+                                    or multi_token_layout(slots, *dims[1:]).stride != stride):
+                return False
+    except KernelError:
         return False
     for node in graph.nodes:
+        a = node.attrs
+        dims = graph.tensors[node.inputs[0]].shape
         if node.op == 'slice':
-            a = node.attrs
             if a.get('axis') != 1 or a.get('step', 1) != 1:
                 return False
-            s_shape = graph.tensors[node.inputs[0]].shape
-            start, stop, _ = slice(a.get('start'), a.get('end'), a.get('step', 1)).indices(s_shape[1])
-            if stop - start != 1:
+            start, stop, _ = slice(a.get('start'), a.get('end'), 1).indices(dims[1])
+            if stop - start != 1 or (dims[-1] > stride and stride != slots):
                 return False
-        elif node.op == 'rmsnorm' and node.attrs.get('group_size') is not None:
-            gs = int(node.attrs['group_size'])
-            if gs <= 0 or (gs & (gs - 1)) != 0 or stride % gs != 0:
+        elif node.op == 'rmsnorm' and a.get('group_size') is not None:
+            gs = int(a['group_size'])
+            if gs <= 0 or gs & (gs - 1) or stride % gs:
+                return False
+        elif node.op in ('shuffle', 'select'):
+            if dims[-1] > stride or (node.op == 'select' and max(dims[1:]) > slots // 2):
+                return False
+        elif node.op == 'softmax':
+            # A rank-three feature softmax uses TokenLayout, not MultiScoreLayout.
+            if len(dims) != 4 or a.get('keep', 'all') not in ('all', 'causal'):
+                return False
+            if a.get('mask') and (dims[-1] > slots // 2
+                                  or graph.tensors[a['mask']].shape != (1, dims[-1])):
+                return False
+        elif node.op == 'matmul':
+            right = graph.tensors[node.inputs[1]].shape
+            heads, kv = a['heads'], a['kv_heads']
+            if (len(right) != 3 or right[1] != layout.L or min(heads, kv) <= 0
+                    or heads % kv or right[-1] % kv):
+                return False
+            dh = right[-1] // kv
+            if not dh or dh & (dh - 1) or (a['transpose_b'] and dims[-1] != heads * dh):
+                return False
+            # The chunked attention kernel consumes exactly one full ring.
+            if heads * dh > stride:
+                if (layout.L * stride != slots or heads != kv or dh > stride
+                        or heads % (stride // dh) or layout.L > stride):
+                    return False
+            elif layout.token_groups == 1 and 2 * layout.L * stride > slots:
+                return False
+            ring = layout.tokens_per_ct * layout.token_groups
+            try:
+                score = MultiScoreLayout(slots, layout.L, heads, layout.L, stride,
+                                         max(dh, 1 << (ring - 1).bit_length()))
+                if heads * dh <= stride and score.head_chunks != 1:
+                    return False  # Regular matmul emits one score vector per group.
+            except KernelError:
                 return False
     return True
 
 
 def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budget=False,
          profile='qwen48', softmax_reports=None, center_softmax=None,
-         token_layout='auto', norm_margin=1.5, act_margin=1.5):
+         token_layout='auto', norm_margin=None, act_margin=None):
     if token_layout not in ('auto', 'token', 'multi_token'):
         raise ValueError(f'token_layout must be auto, token, or multi_token, got {token_layout!r}')
     names={};used=set(graph.inputs);issues=[]
@@ -333,12 +426,15 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
         if domain is None:
             lo,hi=(float(calibration[key][v]) for v in ('min','max'))
             if lo<=0 or hi<=lo:raise ValueError(f'{key}: positive nondegenerate calibration is required')
+            if margin is None:
+                # Wide variance ranges require room for upstream approximation errors.
+                margin = 3.0 if hi / lo >= 64 else 1.5
             domain=(lo/margin,hi*margin)
         report=select_approximation(fn or role,domain,target=target,exp_ladder=exp_ladder)
         if report['selected'] is None:
             issues.append(dict(key=key,report=report))
             return f'{role}_domain={domain!r}'
-        fields=dict(report['selected'],domain=domain)
+        fields=dict(report['selected'],domain=report.get('fit_domain',domain))
         if fields.get('fit')=='absolute':fields.pop('fit')
         return ', '.join(f'{role}_{field}={json.dumps(value) if isinstance(value,str) else repr(value)}'
                          for field,value in fields.items())
@@ -350,15 +446,23 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
            f'def {graph.name}({", ".join(params)}):']
     for v in graph.inputs:
         shape=graph.tensors[v].shape
+        stem = next((n for n in graph.consumers(v) if n.op == 'patchify'), None)
+        target, extra = v, ''
+        if stem is not None:
+            if len(graph.consumers(v)) != 1:
+                raise ValueError('patch packing requires a single image stem')
+            target = stem.outputs[0]
+            shape = graph.tensors[target].shape
+            extra = f", patch={tuple(stem.attrs['patch'])!r}"
         if len(shape)==3:
-            if token_layout == 'auto':
-                layout = 'multi_token' if _can_use_multi_token(graph, shape, slots) else 'token'
-            else:
-                layout = token_layout
+            layout = ('multi_token' if token_layout != 'token' and _can_use_multi_token(graph, shape, slots)
+                      else 'token')
         else:
             layout='flat'
-        lines.append(f'    {name(v)} = pack({v}, layout="{layout}")')
+        lines.append(f'    {name(target)} = pack({v}, layout="{layout}"{extra})')
     for node in graph.nodes:
+        if node.op == 'patchify':
+            continue
         a=node.attrs;out=node.outputs[0];x=name(node.inputs[0]);kind=node.op
         if kind=='linear':
             expr=f'linear({x}, w={w(a["weight"])}, algo="bsgs"'
@@ -429,11 +533,19 @@ def plan(graph, calibration, *, slots=16384, placement='depth-dp', softmax_budge
             expr=f'{kind}({x}, {rhs}{rev})'
         elif kind=='act':
             lo_raw,hi_raw=(float(calibration[node.inputs[0]][v]) for v in ('min','max'))
-            lo=lo_raw*act_margin if lo_raw<0 else (lo_raw/act_margin if lo_raw>0 else -0.5)
-            hi=hi_raw*act_margin if hi_raw>0 else (hi_raw/act_margin if hi_raw<0 else 0.5)
+            margin = act_margin if act_margin is not None else (2.2 if max(abs(lo_raw),abs(hi_raw)) >= 8 else 1.5)
+            lo=lo_raw*margin if lo_raw<0 else (lo_raw/margin if lo_raw>0 else -0.5)
+            hi=hi_raw*margin if hi_raw>0 else (hi_raw/margin if hi_raw<0 else 0.5)
             if not lo<hi:
                 lo,hi=lo_raw-0.5,hi_raw+0.5
-            expr=f'act({x}, fn={json.dumps(a["fn"])}, method="cheb", deg=127, domain={(lo,hi)!r})'
+            from ..kernels.poly import SMOOTH_GATES, smooth_degrees
+            bound=max(abs(lo),abs(hi))
+            if a['fn'] in SMOOTH_GATES and bound >= 8:
+                degrees=smooth_degrees(a['fn'],bound)
+                expr=(f'act({x}, fn={json.dumps(a["fn"])}, method="composite", '
+                      f'degrees={degrees!r}, domain={(-bound,bound)!r})')
+            else:
+                expr=f'act({x}, fn={json.dumps(a["fn"])}, method="cheb", deg=127, domain={(lo,hi)!r})'
         elif kind=='shuffle':
             expr=f'shuffle({x}, index={tuple(a["index"])!r}, sign={tuple(a["sign"])!r})'
         elif kind=='select':expr=f'select({x}, {name(node.inputs[1])})'

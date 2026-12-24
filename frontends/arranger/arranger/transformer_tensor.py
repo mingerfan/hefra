@@ -52,7 +52,10 @@ def run(program, weights, arrays, *, observer=None, act_mode='program',
     for op in program.ops:
         a=op.attrs; x=env[op.inputs[0]]
         w=lambda key: None if a.get(key) is None else weights[a[key].name]
-        if op.kind in ('pack','relayout','refresh'):
+        if op.kind == 'pack' and a.get('patch') is not None:
+            from .kernels.layout import patch_tokens
+            value = patch_tokens(x, a['patch'])
+        elif op.kind in ('pack','relayout','refresh'):
             value=x
         elif op.kind == 'linear':
             value=(np.einsum("bi,oi->bo", x, w("w"), optimize=False) if x.ndim == 2 else x@w('w').T)

@@ -430,6 +430,16 @@ MULTI_SEQUENCE_LAYOUTS = (MultiTokenLayout, MultiScoreLayout)
 SEQUENCE_LAYOUTS = (TokenLayout, ScoreLayout, *MULTI_SEQUENCE_LAYOUTS)
 
 
+def patch_tokens(images, patch):
+    """Reshape NCHW to zero prefix + raster tiles in convolution weight order."""
+    n, c, h, w = images.shape
+    ph, pw = patch
+    if min(ph, pw) < 1 or h % ph or w % pw:
+        raise KernelError("patch size must tile the input image")
+    tiles = images.reshape(n, c, h//ph, ph, w//pw, pw).transpose(0, 2, 4, 1, 3, 5)
+    return np.pad(tiles.reshape(n, -1, c*ph*pw), ((0, 0), (1, 0), (0, 0)))
+
+
 def pack_sequence(value, layout):
     value = np.asarray(value, dtype=np.float64)
     if isinstance(layout, MULTI_SEQUENCE_LAYOUTS):

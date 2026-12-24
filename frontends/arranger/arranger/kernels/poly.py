@@ -48,6 +48,7 @@ EXACT = {
     "relu": lambda x: np.maximum(x, 0),
     "silu": lambda x: x/(1+np.exp(-x)),
     "gelu": _gelu,
+    "quick_gelu": lambda x: x / (1 + np.exp(-1.702*x)),
     "gelu_tanh": lambda x: 0.5*x*(1.0+np.tanh(math.sqrt(2.0/math.pi)*(x+0.044715*x**3))),
     "hardswish": lambda x: x*np.clip(x+3.0, 0.0, 6.0)/6.0,
     "hardsigmoid": lambda x: np.clip(x/6.0+0.5, 0.0, 1.0),
@@ -56,6 +57,43 @@ EXACT = {
     "tanh": np.tanh,
     "exp": np.exp,
 }
+
+
+SMOOTH_GATES = frozenset(("gelu", "gelu_tanh", "quick_gelu", "silu"))
+
+
+def smooth_degrees(fn, bound):
+    """Resolve the transition near zero without a long polynomial on the entire domain."""
+    gain = 0.30 if fn != "silu" else 0.17
+    stages = max(1, math.floor(math.log(bound * gain, 1.5)))
+    return (3,) * stages + (31,)
+
+
+@lru_cache(maxsize=128)
+def smooth_coefficients(fn, degrees, bound):
+    """Fit the final odd gate after repeated S(t) = (3t - t^3)/2.
+
+    S maps [-1,1] to itself, with zero derivative at both endpoints.
+    Its inverse on that interval is 2 sin(arcsin(t)/3). Only fitting uses
+    this inverse. Evaluation uses the cubic stages and the fitted gate.
+    """
+    if fn not in SMOOTH_GATES or not bound > 0 or any(d != 3 for d in degrees[:-1]):
+        raise KernelError("invalid smooth activation composition")
+
+    def gate(u):
+        for _ in degrees[:-1]:
+            u = 2 * np.sin(np.arcsin(u) / 3)
+        x = bound * u
+        return EXACT[fn](x) / x - 0.5
+
+    # An odd degree uses an even number of interpolation nodes (none at zero).
+    if degrees[-1] % 2 == 0:
+        raise KernelError("expected odd final gate degree")
+    c = np.polynomial.chebyshev.chebinterpolate(gate, degrees[-1])
+    c[::2] = 0.
+    c.flags.writeable = False
+    stage = (0., 1.125, 0., -0.125)  # Chebyshev representation of S
+    return (stage,) * (len(degrees) - 1) + (c,)
 
 
 def cheb_fit(fn: str, deg: int, lo: float, hi: float) -> np.ndarray:

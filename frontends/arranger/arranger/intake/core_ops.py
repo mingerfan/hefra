@@ -1,6 +1,7 @@
 """The R3 core vocabulary and the separately defined kernel coverage set."""
 
 CORE_OPS = {
+    "patchify": {"inputs": 1, "attrs": {"patch": "pair"}},
     "conv2d": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?", "stride": "pair", "padding": "pair", "dilation": "pair", "groups": int}},
     "conv1d": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?", "stride": int, "padding": int, "dilation": int, "groups": int}},
     "linear": {"inputs": 1, "attrs": {"weight": "weight", "bias": "weight?"}},
@@ -50,6 +51,6 @@ CORE_OPS = {
 }
 
 # User's R3 correction: uncomposed adaptive_avgpool needs composition.
-KERNEL_OPS = frozenset({"conv2d", "conv1d", "linear", "add", "sub", "mul", "batchnorm", "act", "avgpool",
+KERNEL_OPS = frozenset({"patchify", "conv2d", "conv1d", "linear", "add", "sub", "mul", "batchnorm", "act", "avgpool",
                         "flatten", "reshape", "slice", "pad", "mean", "sum", "cumsum", "clamp", "concat", "maxpool",
                         'layernorm','rmsnorm','softmax','matmul','shuffle','select'})

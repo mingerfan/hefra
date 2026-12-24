@@ -28,6 +28,9 @@ def forward(graph, inputs, *, keep=False):
         op = node.op
         if op == 'conv2d':
             result = F.conv2d(x.to(torch.float64), w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
+        elif op == 'patchify':
+            patches = F.unfold(x, kernel_size=a['patch'], stride=a['patch']).transpose(1, 2)
+            result = F.pad(patches, (0, 0, 1, 0))
         elif op == 'conv1d':
             result = F.conv1d(x.to(torch.float64), w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
         elif op == 'linear':
@@ -81,6 +84,8 @@ def forward(graph, inputs, *, keep=False):
                              sqrt=torch.sqrt, reciprocal=torch.reciprocal, erf=torch.erf)
             if fn in functions:
                 result = functions[fn](x)
+            elif fn == 'quick_gelu':
+                result = x * torch.sigmoid(1.702 * x)
             elif fn == 'softplus':
                 result = F.softplus(x, beta=a.get('beta', 1.0), threshold=a.get('threshold', 20.0))
             elif fn in ('gelu', 'gelu_tanh'):

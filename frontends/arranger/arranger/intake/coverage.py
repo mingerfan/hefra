@@ -80,6 +80,8 @@ def check(graph, *, slots=16384):
         if len(shape) == 4 and shape[0] == 1 and shape[2]*shape[3] > slots:
             index, node = next(((i, node) for i, node in enumerate(graph.nodes) if name in node.inputs),
                                (0, None))
+            if node is not None and node.op == 'patchify':
+                continue  # Tiled during client packing, before forming a ciphertext.
             diags.append(dict(op_id=node.id if node is not None else name, lineno=index+1,
                               source=node.src if node is not None else name,
                               reason='spatial tiling not supported: k²·H·W > n', severity='error'))

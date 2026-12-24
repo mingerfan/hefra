@@ -6,13 +6,42 @@ import re
 from ..intake import Graph
 
 
-def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.4,
+def _input_conv_peak(graph, tensor, calibration):
+    """Interval envelope of a direct input convolution, including any folded BN."""
+    import numpy as np
+    from ..kernels.conv import fold_bn
+    producer = graph.producer(tensor)
+    bn = producer if producer and producer.op == "batchnorm" else None
+    conv = graph.producer(bn.inputs[0]) if bn else producer
+    if not conv or conv.op != "conv2d" or conv.inputs[0] not in graph.inputs:
+        return 0.
+    limits = calibration.get(conv.inputs[0])
+    if limits is None:
+        return 0.
+    # Include zero padding in the range even for strictly positive inputs.
+    lo, hi = min(0., float(limits["min"])), max(0., float(limits["max"]))
+    weights = graph.weights
+    w = np.asarray(weights[conv.attrs["weight"]], dtype=np.float64)
+    bias = weights.get(conv.attrs.get("bias"))
+    if bn:
+        scale, bias = fold_bn(*(weights[bn.attrs[k]] for k in ("weight", "bias", "mean", "var")),
+                              bn.attrs["eps"], bias)
+        w = w * scale[:, None, None, None]
+    center = w.sum((1, 2, 3)) * ((hi + lo) / 2) + (0. if bias is None else bias)
+    radius = np.abs(w).sum((1, 2, 3)) * ((hi - lo) / 2)
+    return float((np.abs(center) + radius).max())
+
+
+def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float | None = None,
          slots: int = 16384, placement: str = "depth-dp", refresh: str = "compiler",
          act_method: str = "cheb") -> str:
-    if getattr(graph,'intake_stats',{}).get('transformer_normalized'):
+    if (getattr(graph, 'intake_stats', {}).get('transformer_normalized')
+            or any(node.op == "patchify" for node in graph.nodes)):
         from .transformer_rule import plan as token_plan
         if refresh!='compiler':raise ValueError('token rule uses compiler refresh')
         return token_plan(graph,calibration,slots=slots,placement=placement)
+    if margin is None:
+        margin = 1.7 if act_method == "composite" else 1.4
     if margin < 1.1:
         raise ValueError("rule planner requires margin >= 1.1")
     if refresh not in ("compiler", "agent"):
@@ -68,13 +97,23 @@ def plan(graph: Graph, calibration: dict, *, deg: int = 63, margin: float = 1.4,
             args.extend(("stride="+repr(tuple(a["stride"])), "pad="+repr(tuple(a["padding"])), 'algo="mpcb"'))
             expression = "conv2d("+", ".join(args)+")"
         elif node.op == "act":
-            if act_method == "minimax_comp" and a["fn"] == "relu":
-                limits = calibration[node.inputs[0]]
-                bound = margin*max(abs(float(limits["min"])), abs(float(limits["max"])))
+            from ..kernels.poly import SMOOTH_GATES, smooth_degrees
+            limits = calibration[node.inputs[0]]
+            peak = max(abs(float(limits["min"])), abs(float(limits["max"])))
+            if act_method == "composite" and a["fn"] in SMOOTH_GATES and margin * peak >= 8:
+                bound = margin * peak
+                degrees = smooth_degrees(a["fn"], bound)
+                expression = (f'act({prev}, fn={json.dumps(a["fn"])}, method="composite", '
+                              f'degrees={degrees!r}, domain={(-bound, bound)!r})')
+            elif act_method == "composite" and a["fn"] == "relu":
+                bound = max(margin * peak, 1.2 * _input_conv_peak(graph, node.inputs[0], calibration)) or 1.
+                expression = (f'act({prev}, fn="relu", method="composite", '
+                              f'degrees=(15, 15), eps=0.015, domain={(-bound, bound)!r})')
+            elif act_method == "minimax_comp" and a["fn"] == "relu":
+                bound = margin * peak
                 expression = (f'act({prev}, fn="relu", method="minimax_comp", '
                               f'degrees=(15, 15, 27), domain={(-bound, bound)!r})')
             else:
-                limits = calibration[node.inputs[0]]
                 domain = (min(0., float(limits["min"]))*margin,
                           max(0., float(limits["max"]))*margin)
                 if domain == (0., 0.):

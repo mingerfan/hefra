@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 from typing import Callable
 
-from ..kernels.poly import MINIMAX_SETS
+from ..kernels.poly import MINIMAX_SETS, SMOOTH_GATES
 
 
 ATTR_TYPES = ("int", "float", "str", "bool", "weight", "int_or_pair", "int_tuple",
@@ -34,6 +34,8 @@ def _pow2(value, minimum=1):
 
 
 def _layout(a):
+    if a.get("patch") is not None and (min(a["patch"]) < 1 or a["layout"] not in ("token", "multi_token")):
+        return "patch requires positive dimensions and token or multi_token layout"
     if not _pow2(a["gap"]):
         return "gap must be a positive power of two"
     if a["layout"] not in ("mux", "multi_token", "multi_feature") and a["gap"] != 1:
@@ -86,6 +88,12 @@ def new_approx_error(a):
             if deg is None or deg < 1 or degrees is not None or any(v is not None for v in extras):
                 return 'remez requires positive deg, domain, and degrees=eps=deg0=iters=None'
         elif method == 'composite':
+            if fn in SMOOTH_GATES:
+                if (not degrees or len(degrees) < 2 or any(d != 3 for d in degrees[:-1])
+                        or not 1 <= degrees[-1] <= 255 or degrees[-1] % 2 == 0
+                        or domain[0] != -domain[1] or deg is not None or any(v is not None for v in extras)):
+                    return 'smooth composite requires cubic stages, an odd final degree and domain=(-B,B)'
+                return None
             if (fn != 'relu' or not degrees or any(d < 1 or d % 2 == 0 for d in degrees)
                     or deg is not None or a.get('eps') is None or not 0 < a['eps'] < 1
                     or a.get('deg0') is not None or a.get('iters') is not None
@@ -220,7 +228,7 @@ _LAYOUT = dict(layout=AttrSpec("str", True, choices=("flat", "mux", "rep", "toke
                gap=AttrSpec("int", default=1), period=AttrSpec("int"), copies=AttrSpec("int"))
 _REDUCE = dict(axis=AttrSpec("axis", True), keepdim=AttrSpec("bool", default=False))
 OPS = {
-    "pack": _spec("pack", 1, "pack", dict(_LAYOUT), _layout),
+    "pack": _spec("pack", 1, "pack", dict(_LAYOUT, patch=AttrSpec("int_or_pair")), _layout),
     "relayout": _spec("relayout", 1, "relayout", dict(_LAYOUT), _layout),
     "conv2d": _spec("conv2d", 1, "same", dict(
         w=AttrSpec("weight", True), b=AttrSpec("weight"), bn=AttrSpec("str"),
@@ -252,7 +260,7 @@ OPS = {
     "batchnorm": _spec("batchnorm", 1, "same", dict(bn=AttrSpec("str", True), eps=AttrSpec("float", default=1e-5)),
                        lambda a: None if a["eps"] > 0 else "eps must be positive"),
     "act": _spec("act", 1, "same", dict(
-        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "sigmoid", "softplus", "tanh", "exp", "inv", "rsqrt", "hardswish", "hardsigmoid", "square")),
+        fn=AttrSpec("str", True, choices=("relu", "silu", "gelu", "gelu_tanh", "quick_gelu", "sigmoid", "softplus", "tanh", "exp", "inv", "rsqrt", "hardswish", "hardsigmoid", "square")),
         method=AttrSpec("str", True, choices=("minimax_comp", "cheb", "exact", "remez", "composite", "newton")),
         degrees=AttrSpec("int_tuple"), deg=AttrSpec("int"), domain=AttrSpec("float_pair"),
         eps=AttrSpec("float"),deg0=AttrSpec("int"),iters=AttrSpec("int")), _act),

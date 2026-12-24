@@ -36,6 +36,8 @@ Q43_BOTTOM_SCALE = float(2**40)
 Q43_POST_SCALE_1 = float(2**26)
 Q43_B_MIN = 25.0
 Q43_DRIFT_BAND = 12.0
+Q43_HIGH_SCALE = float(2**38)
+Q43_SCALE_MODES = {"ladder32": Q43_DRIFT_BAND, "high_prec40": 2.0}
 Q43_REL_TOL = 8.0 * 2.0**-52
 
 
@@ -196,7 +198,7 @@ def _find_explicit_and_rescales(ops: tuple[HefraOp, ...], output_vids: list[str]
     return explicit, rescales
 
 
-def _first_segment_depth(fn, output_vids: list[str]) -> int:
+def _first_segment_depth(fn, output_vids: list[str], cc_levels=1) -> int:
     """Maximum multiplicative depth reachable from function inputs before any bootstrap."""
     depths: dict[str, int] = {f"x{i}": 0 for i in fn.input_indices}
     pre_boot: set[str] = set(depths)
@@ -208,7 +210,8 @@ def _first_segment_depth(fn, output_vids: list[str]) -> int:
                 peak = max(peak, depths[ct_args[0]])
             depths[op.result] = 0
             continue
-        d = max(depths[a] for a in ct_args) + int(op.op in ("mul", "square", "mul_plain"))
+        d = max(depths[a] for a in ct_args) + (
+            cc_levels if op.op in ("mul", "square") else int(op.op == "mul_plain"))
         depths[op.result] = d
         if all(a in pre_boot for a in ct_args):
             pre_boot.add(op.result)
@@ -229,24 +232,74 @@ def _parse_input_type(spec: str) -> tuple[int, float]:
     return int(m_lvl.group(1)), float(m_sc.group(1))
 
 
+def _high_precision_product(op, state, deferred, scalar_const):
+    """Emit a steady 2^38 product or a deferred diagonal on the 32-bit prime block."""
+    vid = op.result
+    plain = op.op == "mul_plain"
+    args = op.args[:1] if plain else op.args
+    level = min(state[a][0] for a in args)
+    drop = 1 if plain else 2
+    if level - drop < Q43_ALIGN_LEVEL or level > Q43_WORK_LEVEL:
+        raise BackendError(f"high_prec40 {vid} needs {drop} level(s) at L{level}, reserve L4 for refresh")
+    if any(not _close(state[a][1], Q43_HIGH_SCALE) for a in args):
+        raise BackendError(f"high_prec40 {vid} needs steady operands at 2^38")
+
+    div = Q43_DIVISORS[level]
+    if plain:
+        if op.pt_scale is not None and op.pt_scale != div:
+            raise BackendError(f"high_prec40 {vid} requires plaintext scale divisor({level})")
+        scale = state[args[0]][1] * div
+        if deferred:
+            return [replace(op, pt_scale=div)], (level, scale)
+        raw = vid + "_raw"
+        return [replace(op, result=raw, pt_scale=div),
+                HefraOp(vid, "rescale_next", (raw,))], (level - 1, scale / div)
+
+    # At S=2^40, two ~32-bit primes would leave <25 bits for the unit.
+    # S=2^38 fits the tight 2-bit drift band and leaves ~26 bits.
+    div2 = Q43_DIVISORS[level - 1]
+    raw_scale = state[args[0]][1] * state[args[-1]][1]
+    lift = (div * div2) / (raw_scale / Q43_HIGH_SCALE)
+    if math.log2(lift) < Q43_B_MIN:
+        raise BackendError(f"high_prec40 {vid} unit scale below b_min")
+    raw, rel, unit, mid = (vid + suffix for suffix in ("_raw", "_rel", "_unit", "_mid"))
+    ops = [replace(op, result=raw), HefraOp(rel, "relin", (raw,)),
+           HefraOp(unit, "mul_plain", (rel, scalar_const(1.)), pt_scale=lift),
+           HefraOp(mid, "rescale_next", (unit,)), HefraOp(vid, "rescale_next", (mid,))]
+    # Mirror the two IEEE binary64 quotients checked by Stage 1.
+    steady = ((raw_scale * lift) / div) / div2
+    if not _close(steady, Q43_HIGH_SCALE):
+        raise BackendError(f"high_prec40 {vid} unit lift failed to recover the working scale")
+    return ops, (level - 2, steady)
+
+
 def apply_q43_bootstrap_alignment(
     fn,
     output_vids: list[str],
     backend: HefraBackend,
     *,
     boot_scales: Sequence[float] | None = None,
+    q43_scale_mode: str = "ladder32",
     input_types: list[str] | dict[str, str] | None = None,
 ) -> tuple[object, list[str] | dict[str, str], dict]:
     """Rewrite bootstrap sites in ``fn`` for Q43/P11 real-projection Stage 1 compatibility.
 
+    ``ladder32`` consumes one level per product. ``high_prec40`` keeps a
+    38-bit work scale, with a unit lift and two rescales for each CT product.
+    Both use the 40-bit bootstrap interface and reserve L4 for attenuation.
+
     Pre-bootstrap (l_in -> 4 -> 3):
         Drops to level 4 (when l_in > 4) and multiplies by ``fhe.encode(1/B_i, scale=S_align)``
         so Stage 1 auto-rescales into level 3 (Q6) at exact 2^40 scale and |x| <= 1.0.
-    Post-bootstrap (21 -> 20 -> 19 -> 18):
+    Post-bootstrap (ladder32: 21 -> 20 -> 19 -> 18):
         Restores ``* B_i`` at scale 2^26 (L21 -> L20), aligns onto ``Q43_LADDER[18]`` (L20 -> L19),
         and drops the remaining 28-bit prime Q22 (L19 -> L18), providing 14 uniform 32-bit levels
-        (L18..L4) before the next refresh.
+        (L18..L4) before the next refresh. In high_prec40 the restore directly
+        targets 2^38 at L20, followed by mod_drop to L18.
     """
+    if q43_scale_mode not in Q43_SCALE_MODES:
+        raise ValueError(f"unknown q43_scale_mode={q43_scale_mode!r}")
+    high = q43_scale_mode == "high_prec40"
     boot_total = sum(1 for op in fn.ops if op.op == "bootstrap")
     if boot_total == 0:
         raise BackendError("Q43 bootstrap alignment requested on a function with zero bootstrap ops")
@@ -263,11 +316,13 @@ def apply_q43_bootstrap_alignment(
             if not math.isfinite(s) or s < 1.0:
                 raise ValueError(f"bootstrap_scales[{idx}] must be finite and >= 1.0, got {s!r}")
 
-    first_depth = _first_segment_depth(fn, output_vids)
+    first_depth = _first_segment_depth(fn, output_vids, 2 if high else 1)
     resolved_input_types: list[str] | dict[str, str]
     if input_types is None:
         if first_depth <= Q43_USABLE_DEPTH:
             in_level = Q43_WORK_LEVEL
+        elif high:
+            raise BackendError(f"high_prec40 initial depth {first_depth} exceeds {Q43_USABLE_DEPTH} levels")
         elif first_depth <= Q43_HIGH_INPUT_LEVEL - Q43_ALIGN_LEVEL:
             in_level = Q43_HIGH_INPUT_LEVEL
         else:
@@ -275,10 +330,11 @@ def apply_q43_bootstrap_alignment(
                 f"Initial segment depth {first_depth} exceeds Q43 max input depth "
                 f"{Q43_HIGH_INPUT_LEVEL - Q43_ALIGN_LEVEL}"
             )
-        port_str = q43_port_type(in_level)
+        work_scale = Q43_HIGH_SCALE if high else Q43_LADDER[in_level]
+        port_str = q43_port_type(in_level, work_scale)
         resolved_input_types = {f"x{i}": port_str for i in fn.input_indices}
         state: dict[str, tuple[int, float]] = {
-            f"x{i}": (in_level, Q43_LADDER[in_level]) for i in fn.input_indices
+            f"x{i}": (in_level, work_scale) for i in fn.input_indices
         }
     else:
         resolved_input_types = input_types
@@ -288,6 +344,8 @@ def apply_q43_bootstrap_alignment(
             state[f"x{i}"] = _parse_input_type(spec)
         in_level = state[f"x{fn.input_indices[0]}"][0]
 
+    if high and any(lv != Q43_WORK_LEVEL or s != Q43_HIGH_SCALE for lv, s in state.values()):
+        raise BackendError("high_prec40 requires L18 inputs at 2^38")
     explicit, rescales = _find_explicit_and_rescales(fn.ops, output_vids)
     # Track SSA values that may carry a raw unrescaled product in Stage 1 (_Plan.products).
     # Passing such a value directly to fhe.mod_drop selects the raw product via _Plan.direct;
@@ -431,6 +489,13 @@ def apply_q43_bootstrap_alignment(
             k_restore = _scalar_const(scale_factor)
             post1_raw = f"{op.result}_q43_p1_raw"
             post1_vid = f"{op.result}_q43_p1"
+            if high:
+                pt = div21 * Q43_HIGH_SCALE / Q43_BOOT_SCALE
+                new_ops.extend([HefraOp(post1_raw, "mul_plain", (boot_vid, k_restore), pt_scale=pt),
+                                HefraOp(post1_vid, "rescale_next", (post1_raw,)),
+                                HefraOp(op.result, "mod_drop", (post1_vid,), target_level=Q43_WORK_LEVEL)])
+                state[op.result] = (Q43_WORK_LEVEL, (Q43_BOOT_SCALE * pt) / div21)
+                continue
             new_ops.append(HefraOp(post1_raw, "mul_plain", (boot_vid, k_restore), pt_scale=Q43_POST_SCALE_1))
             new_ops.append(HefraOp(post1_vid, "rescale_next", (post1_raw,)))
             s_post1 = (Q43_BOOT_SCALE * Q43_POST_SCALE_1) / div21
@@ -456,6 +521,12 @@ def apply_q43_bootstrap_alignment(
             continue
 
         cur_op = replace(op, args=mapped_args) if mapped_args != op.args else op
+        if high and cur_op.op in ("mul_plain", "mul", "square"):
+            emitted, dest = _high_precision_product(cur_op, state, cur_op.result in rescales, _scalar_const)
+            new_ops.extend(emitted)
+            state[cur_op.result] = dest
+            min_work_level = min(min_work_level, dest[0])
+            continue
         new_ops.append(cur_op)
 
         if cur_op.op in ("mul", "square", "mul_plain"):
@@ -541,7 +612,10 @@ def apply_q43_bootstrap_alignment(
         "work_level": Q43_WORK_LEVEL,
         "entry_level": Q43_ENTRY_LEVEL,
         "exit_level": Q43_EXIT_LEVEL,
-        "drift_band": Q43_DRIFT_BAND,
+        "q43_scale_mode": q43_scale_mode,
+        "drift_band": Q43_SCALE_MODES[q43_scale_mode],
+        "working_scale_log2": math.log2(Q43_HIGH_SCALE if high else Q43_LADDER[Q43_WORK_LEVEL]),
+        "min_encode_bits": min(math.log2(op.pt_scale) for op in new_ops if op.pt_scale is not None),
         "first_segment_depth": first_depth,
         "min_work_level": min_work_level,
         "boot_count": boot_total,

@@ -78,6 +78,7 @@ class HefraBackend(Backend):
         self.ops: list[HefraOp] = []
         self.consts: dict[str, HefraConst] = {}
         self._const_by_digest: dict[str, str] = {}
+        self.statement_starts = {}
         self._next_vid = 0
         self._counters = _Counters()
         self._signed_rot_steps: set[int] = set()
@@ -109,6 +110,8 @@ class HefraBackend(Backend):
     def _emit(self, op: str, args: tuple[str, ...], *, depth: int, mul_cc_depth: int,
               step: int | None = None, target_level: int | None = None,
               real_projection: bool = False) -> HefraCipher:
+        if self.op_context is not None:
+            self.statement_starts.setdefault(self.op_context, self._next_vid)
         vid = self._new_vid()
         self.ops.append(HefraOp(
             result=vid, op=op, args=args, step=step,

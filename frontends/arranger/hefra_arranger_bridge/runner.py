@@ -16,6 +16,8 @@ from time import perf_counter
 
 import numpy as np
 
+from .input_contract import actual_interval, endpoints, input_contracts, validate_slots
+
 
 DEFAULT_CUDA_AUTO_DRIVER_RESERVE_BYTES = 12 << 30
 
@@ -64,25 +66,53 @@ def _load_exported_module(export_dir: Path):
 
 
 def _validate_input_bound(inputs: list[np.ndarray], indices, declared_bounds) -> list[float]:
-    actual_max = []
-    for idx, bound in zip(indices, declared_bounds, strict=True):
-        val = float(np.max(np.abs(inputs[idx]))) if inputs[idx].size else 0.0
-        actual_max.append(val)
-        if bound is not None and val > float(bound):
-            raise ValueError(
-                f"Input x{idx} max_abs={val:g} exceeds declared input bound {float(bound):g}"
-            )
-    return actual_max
+    return [validate_slots(f"x{idx}", inputs[idx], bound)
+            for idx, bound in zip(indices, declared_bounds, strict=True)]
 
 
-def _load_inputs(export_dir, slots, total_inputs, seed, *, input_bound: float | None = None):
-    if input_bound is not None and (not np.isfinite(input_bound) or float(input_bound) <= 0.0):
-        raise ValueError(f"input_bound must be positive and finite, got {input_bound!r}")
+def _checked_input_report(inputs, indices, manifest, interface):
+    """Intersect the export contract with Stage 1's position-indexed bound records."""
+    ports = interface["inputs"]
+    # Native artifacts keep input_bounds alongside inputs. Older ports may
+    # expose max_abs_bound directly on the input record.
+    records = interface.get("input_bounds", [{} for _ in ports])
+    bounds = manifest.get("input_bounds") or {}
+    effective = []
+    for idx, port, record in zip(indices, ports, records, strict=True):
+        declared = bounds.get(f"x{idx}", manifest.get("input_bound"))
+        limits = [v for v in (declared, port.get("max_abs_bound"), port.get("real_interval"),
+                              record.get("max_abs_bound"), record.get("real_interval")) if v is not None]
+        if any(isinstance(v, (tuple, list)) for v in limits):
+            ranges = [endpoints(v) for v in limits]
+            lo, hi = max(a for a, _ in ranges), min(b for _, b in ranges)
+            if lo > hi:
+                raise ValueError(f"Input x{idx} has disjoint export and Stage 1 intervals")
+            effective.append([lo, hi])
+        else:
+            effective.append(min(limits, default=None))
+    return {
+        "input_max_abs": _validate_input_bound(inputs, indices, effective),
+        "input_actual_intervals": [actual_interval(inputs[i]) for i in indices],
+        "declared_input_bounds": effective,
+        "input_bounds_pass": True,
+    }
+
+
+def _load_inputs(export_dir, slots, total_inputs, seed, *, input_bound: float | None = None,
+                 input_intervals=None, input_bounds=None):
+    contracts = input_contracts(total_inputs, input_bound, input_intervals=input_intervals, input_bounds=input_bounds)
     path = Path(export_dir) / "inputs.npz"
     if not path.exists():
         rng = np.random.default_rng(seed)
-        limit = 0.5 if input_bound is None else min(0.5, float(input_bound))
-        return [rng.uniform(-limit, limit, size=slots) for _ in range(total_inputs)]
+        inputs = []
+        for bound in contracts.values():
+            if isinstance(bound, list):
+                lo, hi = bound
+            else:
+                limit = 0.5 if bound is None else min(0.5, bound)
+                lo, hi = -limit, limit
+            inputs.append(rng.uniform(lo, hi, size=slots))
+        return inputs
 
     keys = [f"x{i}" for i in range(total_inputs)]
     with np.load(path, allow_pickle=False) as fixture:
@@ -92,10 +122,7 @@ def _load_inputs(export_dir, slots, total_inputs, seed, *, input_bound: float | 
     for key, vec in zip(keys, inputs, strict=True):
         if vec.shape != (slots,) or vec.dtype != np.float64 or not np.isfinite(vec).all():
             raise ValueError(f"{path}: {key} must be a finite float64 vector of shape ({slots},)")
-        if input_bound is not None and vec.size and float(np.max(np.abs(vec))) > float(input_bound):
-            raise ValueError(
-                f"{path}: {key} max_abs={float(np.max(np.abs(vec))):g} exceeds declared input_bound={float(input_bound):g}"
-            )
+        validate_slots(f"{path}: {key}", vec, contracts[key], label="input_bound")
     return inputs
 
 
@@ -247,7 +274,13 @@ def _resolve_stage1_context_and_options(
             raise ValueError(f"Unsupported bootstrap_mode={eff_boot_mode!r}")
         if fn_rec.get("q43_bootstrap_aligned"):
             q_info = fn_rec.get("q43_alignment") or {}
-            drift = float(q_info.get("drift_band", 12.0))
+            from .q43_align import Q43_SCALE_MODES
+            mode = q_info.get("q43_scale_mode", "ladder32")
+            if mode not in Q43_SCALE_MODES:
+                raise ValueError(f"unknown q43_scale_mode={mode!r}")
+            drift = Q43_SCALE_MODES[mode]
+            if float(q_info.get("drift_band", drift)) != drift:
+                raise ValueError(f"{mode} requires drift_band={drift}")
             profile = Profile(bottom_scale=float(2**40), drift_band=drift, E_max=1e-8)
         else:
             profile = Profile(E_max=1e-8)
@@ -324,6 +357,8 @@ def compile_exported_stage1(
             "security_profile": security_profile,
             "formal_security": _formal_security(security_profile, eff_research),
             "bootstrap_mode": eff_boot_mode,
+            "q43_scale_mode": (fn_rec.get("q43_alignment") or {}).get("q43_scale_mode"),
+            "q43_drift_band": (fn_rec.get("q43_alignment") or {}).get("drift_band"),
             "bootstrap_template": _reported_bootstrap_template(artifact, selected_template),
             "allow_research": eff_research,
             "evk_storage": s1_opts.get("evk_storage"),
@@ -632,7 +667,9 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     N = manifest["ring_degree"]
     fmt = FORMATS[catalog]
     manifest_bound = manifest.get("input_bound")
-    inputs = _load_inputs(root, manifest["slots"], manifest["total_inputs"], seed + 17, input_bound=manifest_bound)
+    bounds = manifest.get("input_bounds")
+    inputs = _load_inputs(root, manifest["slots"], manifest["total_inputs"], seed + 17,
+                          input_bound=manifest_bound, input_bounds=bounds)
     if len(manifest["functions"]) == 1 and manifest["functions"][0]["op_count"] >= 8192:
         from .audit import load_liveness_simulator
         from .exporter import ExportBundle
@@ -665,6 +702,8 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         t0 = perf_counter()
         artifact = compile_stage1(getattr(mod, name), s1_dir, context=ctx, profile=profile, **s1_opts)
         stage1_s = perf_counter() - t0
+        interface = artifact.manifest["interface"]
+        input_report = _checked_input_report(inputs, fn_rec["input_indices"], manifest, interface)
         # Each CKKS rescale lowers to one RNS operation per ciphertext component.
         rescale_components = None
         if getattr(artifact, "module", None) is not None:
@@ -701,13 +740,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         compile_stage2(s1_dir, bundle_path, **s2_opts)
         stage2_s = perf_counter() - t0
 
-        interface = artifact.manifest["interface"]
         in_ports, out_ports = interface["inputs"], interface["outputs"]
-        port_bounds = []
-        for port in in_ports:
-            candidates = [b for b in (port.get("max_abs_bound"), manifest_bound) if b is not None]
-            port_bounds.append(min(candidates) if candidates else None)
-        input_max_abs = _validate_input_bound(inputs, fn_rec["input_indices"], port_bounds)
         ct_inputs = [
             client.encrypt(inputs[idx], tuple(port["basis"]), scale_from_bits(port["scale_bits"]), nonce=nonce)
             for nonce, (idx, port) in enumerate(zip(fn_rec["input_indices"], in_ports, strict=True))
@@ -735,6 +768,8 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
             "lazy_rescale": fn_rec.get("lazy_rescale"), "rns_rescale_components": rescale_components,
             "bootstrap_count": fn_rec.get("bootstrap_count", 0),
             "bootstrap_mode": eff_boot_mode,
+            "q43_scale_mode": (fn_rec.get("q43_alignment") or {}).get("q43_scale_mode"),
+            "q43_drift_band": (fn_rec.get("q43_alignment") or {}).get("drift_band"),
             "bootstrap_template": _reported_bootstrap_template(artifact, selected_template),
             "allow_research": eff_research,
             "evk_storage": s1_opts.get("evk_storage"),
@@ -745,9 +780,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
             "async_queues": async_queues if backend == "cuda" else None,
             "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
             "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
-            "input_max_abs": input_max_abs,
-            "declared_input_bounds": port_bounds,
-            "input_bounds_pass": True,
+            **input_report,
             **timing,
             **_check_measured_runs(client, fn_rec["output_indices"], out_ports, runs_words, ref_outputs, decoded_runs),
         }
@@ -761,6 +794,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         "catalog": catalog, "security_profile": security_profile, "functions": results,
         "encode_route": encode_route, "extra_depth": extra_depth, "seed": seed,
         "bootstrap_mode": bootstrap_mode, "allow_research": any_research,
+        "input_actual_intervals": {f"x{i}": actual_interval(v) for i, v in enumerate(inputs)},
         "verification_scope": "all_measured_runs",
         "runs_verified": measured_count,
         "all_original_ckks_tol_pass": all(item["original_ckks_tol_pass"] for item in results.values()),

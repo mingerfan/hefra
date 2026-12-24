@@ -11,7 +11,7 @@ from .runner import _load_inputs
 from .sim_hefra import evaluate_exported_module
 
 
-def single_pass(source):
+def single_pass(source, *, unit_check=None):
     """Check emitted SSA in source order, then propagate each rescale once.
 
     The Stage 1 eligibility rule is strengthened here to closed, single-use
@@ -22,6 +22,7 @@ def single_pass(source):
     linear = {"add", "sub", "neg", "rotate", "conjugate"}
     depth = {a.arg: 0 for a in fn.args.args}
     ops, uses, eligible, explicit_pt_scale, roots, explicit_rescales = {}, Counter(), set(), set(), [], []
+    pairs, malformed, encoded, inline = {}, set(), {}, set()
     for stmt in fn.body:
         if isinstance(stmt, ast.Return):
             outputs = [n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name)]
@@ -30,6 +31,8 @@ def single_pass(source):
         v = stmt.targets[0].id
         kind = stmt.value.func.attr
         if kind == "const_raw":
+            if any(kw.arg == "data" for kw in stmt.value.keywords):
+                inline.add(v)
             continue
         args = tuple(a.id for a in stmt.value.args if isinstance(a, ast.Name) and a.id in depth)
         ops[v] = kind, args
@@ -37,7 +40,25 @@ def single_pass(source):
         depth[v] = (0 if kind == "bootstrap" else
                     max(depth[a] for a in args) + int(kind in ("mul", "square", "mul_plain")))
         if kind == "rescale_next":
-            if args and args[0] in explicit_pt_scale:
+            if args and ops.get(args[0], (None,))[0] == "rescale_next":
+                # The intermediate quotient is legal only inside a closed
+                # CT3 -> relin -> encoded unit lift -> RS -> RS sequence.
+                mid = args[0]
+                lift, = ops[mid][1]
+                unit = encoded.get(lift)
+                if unit not in inline or (unit_check is not None and not unit_check(unit)):
+                    malformed.add(v)
+                    continue
+                rel, = ops[lift][1]
+                if ops.get(rel, (None,))[0] != "relin":
+                    malformed.add(v)
+                    continue
+                prod, = ops[rel][1]
+                if ops.get(prod, (None,))[0] not in ("square", "mul"):
+                    malformed.add(v)
+                    continue
+                pairs[v] = (mid, lift, rel, prod)
+            elif args and args[0] in explicit_pt_scale:
                 explicit_rescales.append(args[0])
             else:
                 roots.append(args[0])
@@ -50,14 +71,18 @@ def single_pass(source):
             )
             if is_explicit_encode:
                 explicit_pt_scale.add(v)
-            else:
-                eligible.add(v)
+                raw = stmt.value.args[1].args[0]
+                if isinstance(raw, ast.Name):
+                    encoded[v] = raw.id
+            eligible.add(v)
         elif kind in linear and eligible.issuperset(args):
             eligible.add(v)
 
     owner = {v: v for v in roots}
     levels, bases, leaves = defaultdict(set), defaultdict(set), Counter()
-    broken = set()
+    broken = malformed
+    for chain in pairs.values():
+        broken.update(v for v in chain if uses[v] != 1)
     for v in explicit_rescales:
         if uses[v] != 1:
             broken.add(v)
@@ -78,7 +103,7 @@ def single_pass(source):
             levels[root].add(depth[base])
             while base in ops and ops[base][0] in ("rotate", "neg", "conjugate"):
                 base = ops[base][1][0]
-            bases[root].add(base)
+            bases[root].add(pairs[base][-1] if base in pairs else base)
             leaves[root] += 1
     for root in roots:
         mixed_poly = len(bases[root]) > 1 and any(
@@ -86,6 +111,7 @@ def single_pass(source):
         if leaves[root] < 2 or len(levels[root]) != 1 or mixed_poly:
             broken.add(root)
     return dict(roots=len(roots), deferred=sum(leaves.values()), broken=len(broken),
+                closed_rescale_pairs=len(pairs),
                 max_depth=max(depth[v] for v in outputs),
                 ops=dict(Counter(kind for kind, _ in ops.values())))
 
@@ -94,7 +120,22 @@ def audit_linear_only(bundle):
     """Require one closed, linear-only rescale forest for this export."""
     fn, = bundle.manifest["functions"]
     lazy = fn["lazy_rescale"]
-    audit = single_pass(bundle.module_path.read_text(encoding="utf-8"))
+    units = {}
+
+    def unit_check(name):
+        if name not in units:
+            slots = np.fromfile(bundle.weights_dir / f"{name}.f64", dtype="<f8")
+            units[name] = slots.size == bundle.manifest["slots"] and np.all(slots == 1.)
+        return units[name]
+
+    audit = single_pass(bundle.module_path.read_text(encoding="utf-8"), unit_check=unit_check)
+    alignment = fn.get("q43_alignment", {})
+    if alignment.get("q43_scale_mode") == "high_prec40":
+        ops = audit["ops"]
+        cc = ops.get("square", 0) + ops.get("mul", 0)
+        if (audit["closed_rescale_pairs"] != cc or alignment.get("drift_band") != 2.
+                or alignment.get("min_encode_bits", 0) < 25 or bundle.manifest.get("const_source_mode") != "data"):
+            raise ValueError("invalid high_prec40 double rescale contract")
     if (not lazy["enabled"] or lazy["mode"] != "linear_only" or audit["broken"]
             or audit["roots"] != lazy["rescale_roots"] or audit["deferred"] != lazy["deferred_mul_plain_count"]
             or audit["max_depth"] != fn["max_depth"]):
@@ -144,7 +185,8 @@ def replay_export(bundle):
     # Require the actual archive. The runner otherwise synthesizes random inputs.
     if not (bundle.root / "inputs.npz").is_file():
         raise ValueError(f"{name} is missing inputs.npz")
-    inputs = _load_inputs(bundle.root, slots, manifest["total_inputs"], seed=0)
+    inputs = _load_inputs(bundle.root, slots, manifest["total_inputs"], seed=0,
+                          input_bound=manifest["input_bound"], input_bounds=manifest.get("input_bounds"))
     if fn["op_count"] >= 8192:
         outputs, traces = load_liveness_simulator(bundle).evaluate(inputs)
     else:
