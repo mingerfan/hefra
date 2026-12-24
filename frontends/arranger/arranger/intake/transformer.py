@@ -43,6 +43,11 @@ class Normalizer:
                 self.masks.add(name)
                 self.graph.tensors[name]=TensorInfo(name,t.shape,'mask')
         self.active=None
+        self._uid=0
+
+    def _fresh(self, prefix):
+        self._uid+=1
+        return f'{prefix}_{self._uid}'
 
     def view(self, name, L, D, shape, *, index=None, sign=None, score=False):
         index=np.arange(math.prod(shape)).reshape(shape) if index is None else index
@@ -95,6 +100,7 @@ class Normalizer:
         return candidates[0]
 
     def _emit_sliced_linear(self, prod, rows, view_L, sel, sgn, node, suffix):
+        uid=self._fresh(suffix)
         src=prod.inputs[0]
         L_sub=len(rows)
         if not np.array_equal(rows,np.arange(view_L)):
@@ -102,21 +108,21 @@ class Normalizer:
                 raise Unsupported('暂不支持 noncontiguous token view')
             src_D=self.graph.tensors[src].shape[-1]
             src=self.emit(node,'slice',[src],dict(axis=1,start=int(rows[0]),end=int(rows[-1])+1,step=1),
-                          (1,L_sub,src_D),name=f'{node.outputs[0]}.{suffix}.tokens')
+                          (1,L_sub,src_D),name=f'{node.outputs[0]}.{uid}.tokens')
         w_orig=self.graph.weights[prod.attrs['weight']]
         sgn_f=np.asarray(sgn,dtype=np.float64)
-        w_key=f'u4.split.{prod.id}.{node.id}.{suffix}.weight'
+        w_key=f'u4.split.{prod.id}.{node.id}.{uid}.weight'
         self.graph.weights[w_key]=np.array(w_orig[sel]*sgn_f[:,None],dtype=np.float64)
         attrs=dict(weight=w_key)
         if prod.attrs.get('bias') is not None:
             b_orig=self.graph.weights[prod.attrs['bias']]
-            b_key=f'u4.split.{prod.id}.{node.id}.{suffix}.bias'
+            b_key=f'u4.split.{prod.id}.{node.id}.{uid}.bias'
             self.graph.weights[b_key]=np.array(b_orig[sel]*sgn_f,dtype=np.float64)
             attrs['bias']=b_key
         else:
             attrs['bias']=None
         D_sub=len(sel)
-        out=self.emit(node,'linear',[src],attrs,(1,L_sub,D_sub),name=f'{node.outputs[0]}.{suffix}')
+        out=self.emit(node,'linear',[src],attrs,(1,L_sub,D_sub),name=f'{node.outputs[0]}.{uid}')
         return out,L_sub,D_sub
 
     def materialize(self, view, node):
@@ -129,13 +135,13 @@ class Normalizer:
                 if not len(rows) or not np.array_equal(rows,np.arange(rows[0],rows[0]+len(rows))):
                     raise Unsupported('暂不支持 noncontiguous token view')
                 root=self.emit(node,'slice',[root],dict(axis=1,start=int(rows[0]),end=int(rows[-1])+1,step=1),
-                               (1,L,view.D),name=node.outputs[0]+'.tokens')
+                               (1,L,view.D),name=self._fresh(node.outputs[0]+'.tokens'))
             local=index%view.D
             if not np.all(local==local[:1]) or not np.all(sign==sign[:1]):
                 raise Unsupported('暂不支持 token-dependent static reorder')
             if not np.array_equal(local[0],np.arange(view.D)) or not np.all(sign==1):
                 root=self.emit(node,'shuffle',[root],dict(index=tuple(map(int,local[0])),sign=tuple(map(int,sign[0]))),
-                               (1,L,view.D),name=node.outputs[0]+'.shuffle')
+                               (1,L,view.D),name=self._fresh(node.outputs[0]+'.shuffle'))
             return root,L,view.D
         subset=self._token_map_candidates(view,allow_subset=True)
         prod=self.graph.producer(view.root)
@@ -332,6 +338,16 @@ class Normalizer:
             result=self.materialized_view(out,x,L,D,shape)
         elif node.op in ('add','sub','mul'):
             x=self.get(node.inputs[0])
+            if (node.op=='mul' and len(node.inputs)==1 and not x.score and 'scalar' in a
+                    and not self._token_map_candidates(x, allow_subset=False)
+                    and not self._token_map_candidates(x, allow_subset=True)):
+                # Uniform scalar multiplication commutes with broadcast/repeat/transpose views (e.g. GQA SDPA scaling).
+                key='u4.public.'+node.id
+                self.graph.weights[key]=np.full((1,x.L,x.D),float(a['scalar']),dtype=np.float64)
+                out=self.emit(node,'mul',[x.root],dict(const=key),(1,x.L,x.D))
+                result=View(out,x.L,x.D,x.index.copy(),x.sign.copy(),False)
+                self.cache[name]=result
+                return result
             if x.score:root,L,D=x.root,x.L,x.D
             else:root,L,D=self.materialize(x,node)
             attrs=dict(a)
@@ -343,6 +359,8 @@ class Normalizer:
                 inputs.append(otherroot)
             else:
                 value=self.original.weights[a['const']] if 'const' in a else np.asarray(a['scalar'])
+                if not np.all(np.isfinite(value)):
+                    raise Unsupported('暂不支持 non-finite public constant')
                 value=self.pointwise_constant(node,x,value,D=D)
                 key='u4.public.'+node.id
                 self.graph.weights[key]=np.array(value,dtype=np.float64)
@@ -405,6 +423,9 @@ class Normalizer:
                               (1,H,L,K))
                 result=self.view(out,L,H*K,shape,score=True)
         elif node.op=='softmax':
+            in_rank=len(self.shape(node.inputs[0]))
+            if a['axis']%in_rank!=in_rank-1:
+                raise Unsupported(f'暂不支持 non-last-axis softmax (axis={a["axis"]}, rank={in_rank})')
             source=self.strip_cast(node.inputs[0]);add=self.original.producer(source)
             mask=None;keep='all'
             if add is not None and add.op=='add' and len(add.inputs)==2:
@@ -421,13 +442,21 @@ class Normalizer:
                     L_q,L_k=s[-2],s[-1]
                     bcast=np.broadcast_to(cval,s)
                     tri_keep=np.arange(L_k)[None,:]<=np.arange(L_q)[:,None]
-                    if np.all(bcast[...,tri_keep]==0.0) and np.all(bcast[...,~tri_keep]<=-1e4):
+                    if np.all(bcast==0.0):
+                        source=add.inputs[0]
+                        keep='all'
+                    elif np.all(bcast[...,tri_keep]==0.0) and np.all(bcast[...,~tri_keep]<=-1e4):
                         source=add.inputs[0]
                         keep='causal'
+                    elif np.any(~np.isfinite(bcast)) or np.any(bcast<=-1e4):
+                        raise Unsupported('暂不支持 static softmax mask with all-masked rows or unsupported keep pattern')
             x=self.get(source)
             if not x.score:raise Unsupported('暂不支持 non-attention frontend softmax')
             s=self.graph.tensors[x.root].shape
-            out=self.emit(node,'softmax',[x.root]+([mask] if mask else []),dict(axis=-1,keep=keep,mask=mask),s)
+            sm_attrs=dict(axis=-1,keep=keep,mask=mask)
+            if a.get('safe'):
+                sm_attrs['safe']=True
+            out=self.emit(node,'softmax',[x.root]+([mask] if mask else []),sm_attrs,s)
             result=self.view(out,x.L,x.D,shape,index=x.index.copy(),score=True)
         else:
             raise Unsupported('暂不支持 '+node.op)
@@ -444,28 +473,32 @@ class Normalizer:
                 root=self.emit(node,'flatten',[root],dict(start_dim=1,end_dim=2),(1,D),name=name+'.flat')
             self.graph.outputs.append(root)
         # Scalar score multiplications fold into a Q projection whenever its
-        # normalized input is that projection. Keep shared/public shifts.
+        # normalized input is that projection and neither the matmul nor Q is shared.
         removed=set()
+        def total_uses(tensor_name):
+            return (sum(v==tensor_name for n in self.graph.nodes if n.id not in removed for v in n.inputs)
+                    + sum(v==tensor_name for v in self.graph.outputs))
         for node in self.graph.nodes:
             if node.op!='mul' or 'const' not in node.attrs:continue
             producer=self.graph.producer(node.inputs[0])
             c=self.graph.weights[node.attrs['const']]
             if producer is None or producer.op!='matmul' or not producer.attrs['transpose_b'] or not np.all(c==c.flat[0]):continue
+            if total_uses(producer.outputs[0])!=1:continue
+            scale_val=float(c.flat[0])
             q=self.graph.producer(producer.inputs[0])
-            if q is not None and q.op=='linear' and len(self.graph.consumers(q.outputs[0]))==1:
+            if q is not None and q.op=='linear' and total_uses(q.outputs[0])==1:
                 for field in ('weight','bias'):
                     if q.attrs.get(field) is not None:
                         key='u4.scaled.'+q.id+'.'+field
-                        self.graph.weights[key]=self.graph.weights[q.attrs[field]]*float(c.flat[0])
+                        self.graph.weights[key]=self.graph.weights[q.attrs[field]]*scale_val
                         q.attrs[field]=key
-                for following in self.graph.nodes:
-                    following.inputs=[producer.outputs[0] if v==node.outputs[0] else v for v in following.inputs]
-                removed.add(node.id)
             else:
-                producer.attrs['scale']=float(c.flat[0])
-                for following in self.graph.nodes:
-                    following.inputs=[producer.outputs[0] if v==node.outputs[0] else v for v in following.inputs]
-                removed.add(node.id)
+                prev_scale=producer.attrs.get('scale')
+                producer.attrs['scale']=scale_val if prev_scale is None else prev_scale*scale_val
+            for following in self.graph.nodes:
+                following.inputs=[producer.outputs[0] if v==node.outputs[0] else v for v in following.inputs]
+            self.graph.outputs=[producer.outputs[0] if v==node.outputs[0] else v for v in self.graph.outputs]
+            removed.add(node.id)
         self.graph.nodes=[n for n in self.graph.nodes if n.id not in removed]
         if last_position:
             out=self.graph.outputs[0];head=self.graph.producer(out)

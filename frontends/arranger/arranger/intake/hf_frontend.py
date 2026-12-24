@@ -71,10 +71,12 @@ def load_local(model_path, *, attn_implementation=None, observer=None) -> LocalH
             if (not isinstance(state, dict) or not state
                     or not all(isinstance(key, str) and torch.is_tensor(value) for key, value in state.items())):
                 raise ValueError('HF .bin must contain only a tensor state_dict')
-            # With state_dict supplied, pinned transformers skips checkpoint reads
-            # and handles saved nonpersistent buffers using its ordinary load rules.
-            module = factory.from_pretrained(str(path), config=config, state_dict=state,
-                                             use_safetensors=False, **attention, **LOCAL_ONLY)
+            # With state_dict supplied, call the concrete model class with None so
+            # both transformers 4.x and 5.x skip checkpoint reads and apply standard
+            # state_dict compatibility rules (tied weights, legacy LayerNorm keys, buffers).
+            model_cls = factory._model_mapping[type(config)]
+            module = model_cls.from_pretrained(None, config=config, state_dict=state,
+                                               use_safetensors=False, **attention, **LOCAL_ONLY)
     with observe(observer, 'intake.float64'):
         module = module.double().eval()
     with observe(observer, 'intake.tokenizer'):

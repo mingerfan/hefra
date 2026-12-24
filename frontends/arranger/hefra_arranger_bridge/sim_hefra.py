@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import linecache
 from operator import index
 from pathlib import Path
 import re
@@ -333,6 +334,31 @@ def _patched_hefra_native():
                 sys.modules[k] = v
 
 
+def load_source_module(module_name: str, module_path: str | Path) -> types.ModuleType:
+    """Compile and execute an exported .py file directly from its current source text.
+
+    Avoids Python's timestamp/size-based .pyc cache and stale linecache entries when
+    an export directory is overwritten with same-size source within the same second.
+    """
+    path = Path(module_path).resolve()
+    source_text = path.read_text(encoding="utf-8")
+    file_path = str(path)
+    linecache.cache.pop(str(module_path), None)
+    linecache.cache[file_path] = (
+        len(source_text),
+        None,
+        source_text.splitlines(keepends=True),
+        file_path,
+    )
+    mod = types.ModuleType(module_name)
+    mod.__file__ = file_path
+    mod.__package__ = ""
+    mod.__loader__ = None
+    code = compile(source_text, file_path, "exec")
+    exec(code, mod.__dict__)
+    return mod
+
+
 def evaluate_exported_module(
     export_dir: str | Path,
     input_arrays: list[np.ndarray],
@@ -342,9 +368,5 @@ def evaluate_exported_module(
     manifest = json.loads((root / "layout_manifest.json").read_text(encoding="utf-8"))
     module_path = root / manifest["module_file"]
     with _patched_hefra_native():
-        spec = importlib.util.spec_from_file_location("_hefra_arranger_bridge_exported", module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load exported module: {module_path}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = load_source_module("_hefra_arranger_bridge_exported", module_path)
         return SimFheModule(mod, manifest).evaluate(input_arrays)

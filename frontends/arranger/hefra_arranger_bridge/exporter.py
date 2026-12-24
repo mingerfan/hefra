@@ -559,12 +559,13 @@ def export_ptdsl_program(
     if errors:
         raise ValueError(f"ptdsl typecheck failed: {errors}")
 
-    param_shapes = {p.name: p.shape for p in program.params}
-    in_lays = [
-        _pack_layout(op, param_shapes[op.inputs[0]], program.header.slots)
-        for op in program.ops
-        if op.kind == "pack" and op.inputs[0] in param_shapes
-    ]
+    in_lays = []
+    for param in program.params:
+        packs = [op for op in program.ops if op.kind == "pack" and op.inputs == (param.name,)]
+        if len(packs) == 1:
+            in_lays.append(_pack_layout(packs[0], param.shape, program.header.slots))
+        elif len(packs) > 1:
+            raise ValueError(f"parameter {param.name!r} has multiple pack statements")
 
     backend = HefraBackend(
         program.header.slots,

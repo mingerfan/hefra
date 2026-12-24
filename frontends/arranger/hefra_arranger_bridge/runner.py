@@ -46,22 +46,43 @@ def effective_parameter_budget_bytes(backend, parameter_residency, parameter_bud
     return available
 
 
+def _require_bool_allow_research(allow_research) -> bool:
+    if type(allow_research) is not bool:
+        raise TypeError(
+            f"allow_research must be a bool (True or False), got {type(allow_research).__name__}: {allow_research!r}"
+        )
+    return allow_research
+
+
 def _load_exported_module(export_dir: Path):
+    from .sim_hefra import load_source_module
+
     manifest = json.loads((export_dir / "layout_manifest.json").read_text(encoding="utf-8"))
     module_path = export_dir / manifest["module_file"]
-    spec = importlib.util.spec_from_file_location("_hefra_exported_module", module_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Failed to load exported module {module_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_source_module("_hefra_exported_module", module_path)
     return mod, manifest
 
 
-def _load_inputs(export_dir, slots, total_inputs, seed):
+def _validate_input_bound(inputs: list[np.ndarray], indices, declared_bounds) -> list[float]:
+    actual_max = []
+    for idx, bound in zip(indices, declared_bounds, strict=True):
+        val = float(np.max(np.abs(inputs[idx]))) if inputs[idx].size else 0.0
+        actual_max.append(val)
+        if bound is not None and val > float(bound):
+            raise ValueError(
+                f"Input x{idx} max_abs={val:g} exceeds declared input bound {float(bound):g}"
+            )
+    return actual_max
+
+
+def _load_inputs(export_dir, slots, total_inputs, seed, *, input_bound: float | None = None):
+    if input_bound is not None and (not np.isfinite(input_bound) or float(input_bound) <= 0.0):
+        raise ValueError(f"input_bound must be positive and finite, got {input_bound!r}")
     path = Path(export_dir) / "inputs.npz"
     if not path.exists():
         rng = np.random.default_rng(seed)
-        return [rng.uniform(-0.5, 0.5, size=slots) for _ in range(total_inputs)]
+        limit = 0.5 if input_bound is None else min(0.5, float(input_bound))
+        return [rng.uniform(-limit, limit, size=slots) for _ in range(total_inputs)]
 
     keys = [f"x{i}" for i in range(total_inputs)]
     with np.load(path, allow_pickle=False) as fixture:
@@ -71,6 +92,10 @@ def _load_inputs(export_dir, slots, total_inputs, seed):
     for key, vec in zip(keys, inputs, strict=True):
         if vec.shape != (slots,) or vec.dtype != np.float64 or not np.isfinite(vec).all():
             raise ValueError(f"{path}: {key} must be a finite float64 vector of shape ({slots},)")
+        if input_bound is not None and vec.size and float(np.max(np.abs(vec))) > float(input_bound):
+            raise ValueError(
+                f"{path}: {key} max_abs={float(np.max(np.abs(vec))):g} exceeds declared input_bound={float(input_bound):g}"
+            )
     return inputs
 
 
@@ -152,16 +177,17 @@ def _resolve_stage1_context_and_options(
     """Build Stage 1 CryptoContext, Profile, and compile_stage1 keyword options."""
     from benchmarks._native_dsl_engine import make_benchmark_context
 
+    allow_research = _require_bool_allow_research(allow_research)
     has_boot = bool(fn_rec.get("bootstrap_count", 0) > 0)
     eff_boot_mode = bootstrap_mode
     if eff_boot_mode is None and has_boot:
         eff_boot_mode = "q43_real_k17"
-    if eff_boot_mode is not None and not allow_research:
+    if eff_boot_mode is not None and allow_research is not True:
         raise ValueError(
             f"Bootstrap mode {eff_boot_mode!r} uses research Q43 parameters and requires explicit "
             "allow_research=True (or --allow-research on the CLI)."
         )
-    eff_research = bool(allow_research)
+    eff_research = allow_research is True
     s1_opts: dict = {}
     if stage1_cache_dir is not None:
         s1_opts["cache_dir"] = Path(stage1_cache_dir)
@@ -258,6 +284,7 @@ def compile_exported_stage1(
     stage1_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile every @fhe_func in export_dir via real hefra.stage1.native.compile_stage1."""
+    _require_bool_allow_research(allow_research)
     if sys.platform != "linux":
         raise RuntimeError(
             "Real hefra Stage 1/2 native binaries target Linux (ELF / libHefraPythonCAPI.so); "
@@ -514,6 +541,7 @@ def run_exported_stage2_cpu(
     stage1_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile Stage 1 + Stage 2 CPU ELF and run real CKKS encrypt/execute/decrypt parity vs sim_hefra."""
+    _require_bool_allow_research(allow_research)
     if sys.platform != "linux":
         raise RuntimeError("Real hefra Stage 2 CPU ELF requires Linux x86_64/aarch64.")
 
@@ -553,6 +581,7 @@ def run_exported_stage2_cuda(
     stage2_cache_dir: str | Path | None = None,
 ) -> dict:
     """Compile CUDA plans and compare decrypted single-card outputs with their slot references."""
+    _require_bool_allow_research(allow_research)
     if session_mode not in ("reopen", "persistent"):
         raise ValueError("session_mode must be 'reopen' or 'persistent'")
     if parameter_residency not in ("streaming", "resident", "auto"):
@@ -585,6 +614,7 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     from hefra.stage2.native import compile_stage2
     from .sim_hefra import evaluate_exported_module
 
+    allow_research = _require_bool_allow_research(allow_research)
     query = None
     parameter_budget_bytes = effective_parameter_budget_bytes(
         backend, parameter_residency, parameter_budget_bytes, target_toml)
@@ -596,7 +626,8 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
     mod, manifest = _load_exported_module(root)
     N = manifest["ring_degree"]
     fmt = FORMATS[catalog]
-    inputs = _load_inputs(root, manifest["slots"], manifest["total_inputs"], seed + 17)
+    manifest_bound = manifest.get("input_bound")
+    inputs = _load_inputs(root, manifest["slots"], manifest["total_inputs"], seed + 17, input_bound=manifest_bound)
     if len(manifest["functions"]) == 1 and manifest["functions"][0]["op_count"] >= 8192:
         from .audit import load_liveness_simulator
         from .exporter import ExportBundle
@@ -667,6 +698,11 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
 
         interface = artifact.manifest["interface"]
         in_ports, out_ports = interface["inputs"], interface["outputs"]
+        port_bounds = []
+        for port in in_ports:
+            candidates = [b for b in (port.get("max_abs_bound"), manifest_bound) if b is not None]
+            port_bounds.append(min(candidates) if candidates else None)
+        input_max_abs = _validate_input_bound(inputs, fn_rec["input_indices"], port_bounds)
         ct_inputs = [
             client.encrypt(inputs[idx], tuple(port["basis"]), scale_from_bits(port["scale_bits"]), nonce=nonce)
             for nonce, (idx, port) in enumerate(zip(fn_rec["input_indices"], in_ports, strict=True))
@@ -704,6 +740,9 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
             "async_queues": async_queues if backend == "cuda" else None,
             "source_ops": fn_rec["op_count"], "live_allocations": info.live_allocations,
             "current_vram_bytes": info.current_vram_bytes, "validation_bytes_read": info.validation_bytes_read,
+            "input_max_abs": input_max_abs,
+            "declared_input_bounds": port_bounds,
+            "input_bounds_pass": True,
             **timing,
             **_check_measured_runs(client, fn_rec["output_indices"], out_ports, runs_words, ref_outputs, decoded_runs),
         }
@@ -770,9 +809,11 @@ def _run_stage2(export_dir, artifact_root, catalog, security_profile, extra_dept
         model_checks_pass = all(v["original_ckks_tol_pass"] for v in merged.values())
     summary["tensor_check_pass"] = tensor_check_pass
     summary["model_checks_pass"] = model_checks_pass
+    summary["input_bounds_pass"] = all(item.get("input_bounds_pass", False) for item in results.values())
     summary["overall_acceptance_pass"] = bool(
         summary["all_original_ckks_tol_pass"]
         and summary["zero_leaks_pass"]
+        and summary["input_bounds_pass"]
         and (tensor_check_pass is not False)
         and (model_checks_pass is not False)
     )

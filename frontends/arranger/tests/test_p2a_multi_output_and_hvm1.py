@@ -60,7 +60,7 @@ class P2ATests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.run_exported_stage2_cuda("in", "out", target_toml="gpu", session_mode="bad")
 
-        bundle = export_callable(lambda b, x: (-(-x), -x), slots=8, n_inputs=1, name="pair", output_dir=self.root)
+        bundle = export_callable(lambda b, x: (-(-x), -x), slots=8, n_inputs=1, name="pair", output_dir=self.root, input_bound=8.0)
         x = np.arange(8, dtype=float)
         np.savez(self.root / "inputs.npz", x0=x)
         np.savez(self.root / "reference_tensor.npz", tensor_shape=[2, 8], slot_indices=[np.arange(8)[None]] * 2,

@@ -27,11 +27,11 @@ def forward(graph, inputs, *, keep=False):
         w = lambda key: values[a[key]] if a.get(key) is not None else None
         op = node.op
         if op == 'conv2d':
-            result = F.conv2d(x, w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
+            result = F.conv2d(x.to(torch.float64), w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
         elif op == 'conv1d':
-            result = F.conv1d(x, w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
+            result = F.conv1d(x.to(torch.float64), w('weight'), w('bias'), a['stride'], a['padding'], a['dilation'], a['groups'])
         elif op == 'linear':
-            result = F.linear(x, w('weight'), w('bias'))
+            result = F.linear(x.to(torch.float64), w('weight'), w('bias'))
         elif op == 'matmul':
             if a.get('transpose_b') is not None:
                 h,kv=a['heads'],a['kv_heads'];y=args[1]
@@ -45,7 +45,9 @@ def forward(graph, inputs, *, keep=False):
                     n,h,l,k=x.shape;dh=y.shape[-1]//kv
                     v=y.reshape(n,k,kv,dh).transpose(1,2).repeat_interleave(h//kv,dim=1)
                     result=(x@v).transpose(1,2).reshape(n,l,h*dh)
-            else:result = torch.matmul(x, args[1])
+            else:
+                dt = torch.result_type(x, args[1])
+                result = torch.matmul(x.to(dt), args[1].to(dt))
         elif op in ('add', 'sub', 'mul'):
             y = args[1] if len(args) > 1 else w('const') if 'const' in a else a['scalar']
             result = x+y if op == 'add' else x*y if op == 'mul' else y-x if a.get('reverse') else x-y
@@ -88,6 +90,7 @@ def forward(graph, inputs, *, keep=False):
             else:
                 raise ValueError(f'{node.id}: unknown act function {fn}')
         elif op == 'softmax':
+            safe = bool(a.get('safe', False))
             if 'keep' in a:
                 keep_mask=torch.ones_like(x,dtype=torch.bool)
                 if a['keep']=='causal':
@@ -95,7 +98,14 @@ def forward(graph, inputs, *, keep=False):
                 if len(args)>1:
                     keep_mask &= args[1].reshape((len(args[1]),)+(1,)*(x.ndim-2)+(x.shape[-1],)).bool()
                 result=torch.softmax(x.masked_fill(~keep_mask,float('-inf')),dim=-1)
-            else:result = torch.softmax(x, dim=a['axis'])
+                if safe:
+                    all_masked = ~keep_mask.any(dim=-1, keepdim=True)
+                    result = torch.where(all_masked, torch.zeros_like(result), result)
+            else:
+                result = torch.softmax(x, dim=a['axis'])
+                if safe:
+                    all_neg_inf = torch.isneginf(x).all(dim=a['axis'], keepdim=True)
+                    result = torch.where(all_neg_inf, torch.zeros_like(result), result)
         elif op == 'maxpool_indices':
             result = F.max_pool2d(x, a['kernel'], a['stride'], a['padding'], a['dilation'], a['ceil_mode'], return_indices=True)[1]
         elif op == 'maxpool':

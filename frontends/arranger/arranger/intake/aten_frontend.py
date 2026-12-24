@@ -381,7 +381,7 @@ class _AtenMapper(Mapper):
                            keepdim=bool(arg(node, 2, 'keepdim', False))))
         elif target == "aten.cat.default":
             tensors = node.args[0]
-            self.emit(node, "concat", [self.activation(tensor) for tensor in tensors],
+            self.emit(node, "concat", [self.ref(tensor) for tensor in tensors],
                       dict(axis=axis(arg(node, 1, 'dim', 0), len(self.shape(tensors[0])))))
         elif target in ("aten.split.Tensor", "aten.split_with_sizes.default"):
             dim = axis(arg(node, 2, 'dim', 0), len(self.shape(x)))
@@ -437,7 +437,10 @@ class _AtenMapper(Mapper):
         elif target in ("aten._softmax.default", "aten._safe_softmax.default"):
             if target == "aten._softmax.default" and node.args[2]:
                 raise Unsupported("softmax requires half_to_float=False")
-            self.emit(node, "softmax", [self.activation(x)], dict(axis=axis(node.args[1], len(self.shape(x)))))
+            attrs = dict(axis=axis(node.args[1], len(self.shape(x))))
+            if target == "aten._safe_softmax.default":
+                attrs["safe"] = True
+            self.emit(node, "softmax", [self.activation(x)], attrs)
         elif target == "aten.native_layer_norm.default":
             attrs = dict(normalized_shape=tuple(node.args[1]), weight=self.get_weight(node.args[2]),
                          bias=self.get_weight(node.args[3]), eps=float(node.args[4]))

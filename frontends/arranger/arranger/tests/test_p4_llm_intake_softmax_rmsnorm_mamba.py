@@ -810,6 +810,239 @@ class TestP4BExtendedPlaintextIntake(unittest.TestCase):
             sim_y = decode_outputs(sim_outs, out_lays)[0][None]
             np.testing.assert_allclose(sim_y, y_approx, rtol=0, atol=1e-11)
 
+    def test_real_transformers_qwen25_qwen3_nemotron_and_cached_bert(self):
+        try:
+            import torch
+            import transformers
+            from transformers import (
+                NemotronHConfig,
+                NemotronHForCausalLM,
+                Qwen2Config,
+                Qwen2ForCausalLM,
+                Qwen3Config,
+                Qwen3ForCausalLM,
+            )
+        except Exception as exc:
+            self.skipTest(f"transformers 5.x models unavailable: {exc}")
+
+        class CausalWrap(torch.nn.Module):
+            def __init__(self, m):
+                super().__init__()
+                self.m = m
+
+            def forward(self, inputs_embeds, attention_mask):
+                return self.m(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
+                              use_cache=False, return_dict=False)[0]
+
+        torch.manual_seed(101)
+        L, D = 8, 32
+        x1 = torch.randn(1, L, D, dtype=torch.float64) * 0.3
+        m1 = torch.tensor([[1.0] * 6 + [0.0, 0.0]], dtype=torch.float64)
+        x2 = torch.randn(1, L, D, dtype=torch.float64) * 0.3
+        m2 = torch.tensor([[1.0] * L], dtype=torch.float64)
+        sel1 = np.zeros((1, L)); sel1[0, 5] = 1.0
+        sel2 = np.zeros((1, L)); sel2[0, 7] = 1.0
+
+        # Qwen2.5 (eager & sdpa) and Qwen3 (eager & sdpa)
+        for attn in ("eager", "sdpa"):
+            c2 = Qwen2Config(vocab_size=64, hidden_size=D, intermediate_size=64,
+                             num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+            c2._attn_implementation = attn
+            w2 = CausalWrap(Qwen2ForCausalLM(c2)).eval().double()
+            norm2 = normalize_transformer(
+                import_module_aten(w2, (x1, m1), f"q2_{attn}", validation_inputs=[(x2, m2)]),
+                last_position=True, strict=True,
+            )
+            self.assertTrue(coverage.check(norm2, slots=16384)["ok"])
+            mm2 = next(n for n in norm2.nodes if n.op == "matmul" and n.attrs["transpose_b"])
+            self.assertEqual((mm2.attrs["heads"], mm2.attrs["kv_heads"]), (4, 2))
+            got2 = _as_numpy(graph_forward(norm2, {norm2.inputs[0]: x1.numpy(), norm2.inputs[1]: m1.numpy(), "sel": sel1})[norm2.outputs[0]])
+            np.testing.assert_allclose(got2, w2(x1, m1).detach().numpy()[:, 5:6, :], rtol=0, atol=1e-6)
+
+            c3 = Qwen3Config(vocab_size=64, hidden_size=D, intermediate_size=64,
+                             num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2, head_dim=16)
+            c3._attn_implementation = attn
+            w3 = CausalWrap(Qwen3ForCausalLM(c3)).eval().double()
+            norm3 = normalize_transformer(
+                import_module_aten(w3, (x1, m1), f"q3_{attn}", validation_inputs=[(x2, m2)]),
+                last_position=True, strict=True,
+            )
+            self.assertTrue(coverage.check(norm3, slots=16384)["ok"])
+            got3 = _as_numpy(graph_forward(norm3, {norm3.inputs[0]: x1.numpy(), norm3.inputs[1]: m1.numpy(), "sel": sel1})[norm3.outputs[0]])
+            np.testing.assert_allclose(got3, w3(x1, m1).detach().numpy()[:, 5:6, :], rtol=0, atol=1e-6)
+
+        # Nemotron-H full hybrid ('M-*': Mamba-2 + MLP + Attention + create_recurrent_attention_mask)
+        c_full = NemotronHConfig(
+            vocab_size=64, hidden_size=D, intermediate_size=64, num_hidden_layers=3,
+            hybrid_override_pattern="M-*", num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+            mamba_num_heads=4, mamba_head_dim=8, ssm_state_size=8, n_groups=2,
+            conv_kernel=4, chunk_size=4, use_cache=False,
+        )
+        c_full._attn_implementation = "eager"
+        w_full = CausalWrap(NemotronHForCausalLM(c_full)).eval().double()
+        raw_full = import_module_aten(w_full, (x1, m1), "nem_full", validation_inputs=[(x2, m2)])
+        got_full = _as_numpy(graph_forward(raw_full, {raw_full.inputs[0]: x1.numpy(), raw_full.inputs[1]: m1.numpy()})[raw_full.outputs[0]])
+        np.testing.assert_allclose(got_full, w_full(x1, m1).detach().numpy(), rtol=0, atol=1e-10)
+
+
+class TestPR4ReviewRegressions(unittest.TestCase):
+    def test_pr4_p1_02_fused_linear_binary_slices_do_not_overwrite(self):
+        import torch
+        import torch.nn as nn
+
+        class SplitMul(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc = nn.Linear(1, 2, bias=False)
+                with torch.no_grad():
+                    self.fc.weight.copy_(torch.tensor([[1.0], [2.0]]))
+
+            def forward(self, x):
+                a, b = self.fc(x).chunk(2, dim=-1)
+                return a * b
+
+        mod = SplitMul().eval().double()
+        x1 = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64)
+        x2 = torch.tensor([[[3.0], [-1.0]]], dtype=torch.float64)
+        ref = mod(x1).detach().numpy()
+        np.testing.assert_allclose(ref.reshape(-1), [2.0, 8.0], rtol=0, atol=1e-12)
+
+        raw = import_module_aten(mod, (x1,), "split_mul", validation_inputs=[(x2,)])
+        got_raw = _as_numpy(graph_forward(raw, {raw.inputs[0]: x1.numpy()})[raw.outputs[0]])
+        np.testing.assert_allclose(got_raw, ref, rtol=0, atol=1e-12)
+
+        norm = normalize_transformer(raw, strict=True)
+        self.assertTrue(coverage.check(norm, slots=1024)["ok"])
+        got_norm = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got_norm, ref, rtol=0, atol=1e-12)
+
+        cal = analyzer.calibrate(norm, {norm.inputs[0]: np.concatenate([x1.numpy(), x2.numpy()], axis=0)})
+        src = rule_plan(norm, cal, slots=1024)
+        prog = parse(src)
+        self.assertTrue(typecheck_dsl(prog, {k: v.shape for k, v in norm.weights.items()}).ok)
+        slot_y, packed_in, out_lays = _run_slot_program(prog, norm.weights, [x1.numpy()])
+        np.testing.assert_allclose(slot_y, ref, rtol=0, atol=1e-12)
+        with TemporaryDirectory() as tmp:
+            bundle = export_ptdsl_program(src, norm.weights, output_dir=Path(tmp) / "sm",
+                                          name="split_mul", lazy_rescale=True, lazy_rescale_mode="linear_only")
+            sim_outs, _ = evaluate_exported_module(bundle.root, packed_in)
+            sim_y = decode_outputs(sim_outs, out_lays)[0][None]
+            np.testing.assert_allclose(sim_y, ref, rtol=0, atol=1e-12)
+
+    def test_pr4_p1_03_attention_scale_fold_preserves_shared_branch_and_outputs(self):
+        import torch
+        import torch.nn as nn
+
+        class SharedScoreScale(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                s = q @ q.transpose(-2, -1)
+                a = torch.softmax(s, dim=-1) @ q
+                b = torch.softmax(s * 0.5, dim=-1) @ q
+                return (a + b).transpose(1, 2).reshape(x.shape)
+
+        mod = SharedScoreScale().eval().double()
+        x1 = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64)
+        x2 = torch.tensor([[[0.5], [-1.0]]], dtype=torch.float64)
+        ref = mod(x1).detach().numpy()
+
+        raw = import_module_aten(mod, (x1,), "shared_scale", validation_inputs=[(x2,)])
+        got_raw = _as_numpy(graph_forward(raw, {raw.inputs[0]: x1.numpy()})[raw.outputs[0]])
+        np.testing.assert_allclose(got_raw, ref, rtol=0, atol=1e-12)
+
+        norm = normalize_transformer(raw, strict=True)
+        self.assertTrue(coverage.check(norm, slots=1024)["ok"])
+        got_norm = _as_numpy(graph_forward(norm, {norm.inputs[0]: x1.numpy()})[norm.outputs[0]])
+        np.testing.assert_allclose(got_norm, ref, rtol=0, atol=1e-12)
+
+        # Also verify direct scaled-score output updates graph.outputs cleanly when folded.
+        class DirectScaledScore(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                return (q @ q.transpose(-2, -1)) * 0.5
+
+        mod_dir = DirectScaledScore().eval().double()
+        raw_dir = import_module_aten(mod_dir, (x1,), "direct_scale", validation_inputs=[(x2,)])
+        norm_dir = normalize_transformer(raw_dir, strict=True)
+        got_dir = _as_numpy(graph_forward(norm_dir, {norm_dir.inputs[0]: x1.numpy()})[norm_dir.outputs[0]])
+        np.testing.assert_allclose(got_dir, mod_dir(x1).detach().numpy(), rtol=0, atol=1e-12)
+
+    def test_pr4_p1_04_softmax_rejects_non_last_axis_and_all_masked_safe_rows(self):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        x1 = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64)
+        x2 = torch.tensor([[[0.5], [-1.0]]], dtype=torch.float64)
+
+        # 1) Non-last-axis softmax (dim=-2) must keep axis=2 in raw graph and be rejected by normalizer.
+        class NonLastAxisSoftmax(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                return (torch.softmax(q @ q.transpose(-2, -1), dim=-2) @ q).transpose(1, 2).reshape(x.shape)
+
+        mod_ax = NonLastAxisSoftmax().eval().double()
+        raw_ax = import_module_aten(mod_ax, (x1,), "non_last_axis", validation_inputs=[(x2,)])
+        got_raw_ax = _as_numpy(graph_forward(raw_ax, {raw_ax.inputs[0]: x1.numpy()})[raw_ax.outputs[0]])
+        np.testing.assert_allclose(got_raw_ax, mod_ax(x1).detach().numpy(), rtol=0, atol=1e-12)
+        with self.assertRaises(ValueError):
+            normalize_transformer(raw_ax, strict=True)
+        non_strict_ax = normalize_transformer(raw_ax, strict=False)
+        self.assertFalse(coverage.check(non_strict_ax, slots=1024)["ok"])
+
+        # 2) All-masked safe softmax (all -inf bias in SDPA): raw PT-Graph matches PyTorch [0, 0],
+        #    and normalizer rejects instead of silently dropping safe semantics into NaN.
+        class AllMaskedSDPA(nn.Module):
+            def forward(self, x):
+                q = x.unsqueeze(1)
+                bias = torch.full((1, 1, x.shape[1], x.shape[1]), float("-inf"), dtype=x.dtype)
+                return F.scaled_dot_product_attention(q, q, q, attn_mask=bias).transpose(1, 2).reshape(x.shape)
+
+        mod_safe = AllMaskedSDPA().eval().double()
+        ref_safe = mod_safe(x1).detach().numpy()
+        np.testing.assert_allclose(ref_safe.reshape(-1), [0.0, 0.0], rtol=0, atol=1e-12)
+        raw_safe = import_module_aten(mod_safe, (x1,), "all_masked_sdpa", validation_inputs=[(x2,)])
+        got_raw_safe = _as_numpy(graph_forward(raw_safe, {raw_safe.inputs[0]: x1.numpy()})[raw_safe.outputs[0]])
+        np.testing.assert_allclose(got_raw_safe, ref_safe, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            analyzer.reference_forward(raw_safe, {raw_safe.inputs[0]: x1.numpy()})[raw_safe.outputs[0]],
+            ref_safe, rtol=0, atol=1e-12,
+        )
+        with self.assertRaises(ValueError):
+            normalize_transformer(raw_safe, strict=True)
+        non_strict_safe = normalize_transformer(raw_safe, strict=False)
+        self.assertFalse(coverage.check(non_strict_safe, slots=1024)["ok"])
+
+    def test_pr4_p2_03_mask_recognition_rejects_reopening_upper_triangle(self):
+        import torch
+        import torch.nn as nn
+
+        class XnorMaskAttn(nn.Module):
+            def forward(self, x, m):
+                q = x.unsqueeze(1)
+                s = q @ q.transpose(-2, -1)
+                c = torch.tril(torch.ones((2, 2), dtype=torch.bool))
+                keep = (m.bool().view(1, 1, 1, 2) == c.view(1, 1, 2, 2))
+                bias = torch.where(keep, torch.zeros_like(s), torch.full_like(s, -1e9))
+                return (torch.softmax(s + bias, dim=-1) @ q).transpose(1, 2).reshape(x.shape)
+
+        mod = XnorMaskAttn().eval().double()
+        x1 = torch.tensor([[[0.0], [2.0]]], dtype=torch.float64)
+        m1 = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+        x2 = torch.tensor([[[1.0], [3.0]]], dtype=torch.float64)
+        m2 = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+        ref = mod(x1, m1).detach().numpy()
+        np.testing.assert_allclose(ref.reshape(-1), [1.0, 0.0], rtol=0, atol=1e-12)
+
+        raw = import_module_aten(mod, (x1, m1), "xnor_mask", validation_inputs=[(x2, m2)])
+        got_raw = _as_numpy(graph_forward(raw, {raw.inputs[0]: x1.numpy(), raw.inputs[1]: m1.numpy()})[raw.outputs[0]])
+        np.testing.assert_allclose(got_raw, ref, rtol=0, atol=1e-12)
+
+        with self.assertRaises(ValueError):
+            normalize_transformer(raw, strict=True)
+        non_strict = normalize_transformer(raw, strict=False)
+        self.assertFalse(coverage.check(non_strict, slots=1024)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -119,8 +119,16 @@ def _evaluate(node, values, batch):
     if op == "act":
         return _act(x, attrs["fn"], beta=attrs.get("beta", 1.0), threshold=attrs.get("threshold", 20.0))
     if op == "softmax":
-        result = np.exp(x-np.max(x, axis=attrs["axis"], keepdims=True))
-        return result/np.sum(result, axis=attrs["axis"], keepdims=True)
+        ax = attrs["axis"]
+        max_v = np.max(x, axis=ax, keepdims=True)
+        if attrs.get("safe"):
+            all_neg_inf = np.isneginf(x).all(axis=ax, keepdims=True)
+            safe_max = np.where(all_neg_inf, 0.0, max_v)
+            ex = np.exp(x - safe_max)
+            denom = np.sum(ex, axis=ax, keepdims=True)
+            return np.where(all_neg_inf, 0.0, ex / np.where(all_neg_inf, 1.0, denom))
+        result = np.exp(x - max_v)
+        return result/np.sum(result, axis=ax, keepdims=True)
     if op == 'maxpool':
         import torch
         from torch.nn import functional as F
@@ -344,6 +352,8 @@ def calibrate(graph: Graph, inputs: dict[str, np.ndarray], batch: int = 100) -> 
                     row_div = float(x.shape[-1])
                 if mask is not None:
                     keep &= mask.reshape((len(x),)+(1,)*(x.ndim-2)+(x.shape[-1],)).astype(bool)
+                if not keep.any(axis=-1).all():
+                    raise ValueError('Softmax calibration encountered an all-masked row')
                 # Row-mean centered calibration scores (public divisor per row, zero extra inverse).
                 row_mean = (x * keep).sum(-1, keepdims=True) / row_div
                 x_centered = x - row_mean

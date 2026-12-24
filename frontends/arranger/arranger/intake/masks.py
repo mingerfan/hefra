@@ -114,7 +114,7 @@ def recognize(graph, name, mask_inputs, *, length, keys):
     else:raise MaskError('暂不支持的掩码形式: static keep must be all or causal')
     if expr.source is not None:
         expected=np.broadcast_to(np.arange(keys),shape)
-        if np.any(keep & ((zero>-1e4)|(key!=expected))):
+        if np.any(zero>-1e4) or np.any(keep & (key!=expected)):
             raise MaskError('暂不支持的掩码形式: expected keep_static[i,j] * m[j]')
     elif not np.array_equal(zero,one):
         raise MaskError('暂不支持的掩码形式: nonstatic mask')
