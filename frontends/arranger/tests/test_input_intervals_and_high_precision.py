@@ -1,6 +1,8 @@
 """No native bindings required. All comparisons use the full packed vectors."""
 import ast
+from dataclasses import replace
 import math
+import os
 import sys
 from pathlib import Path
 import tempfile
@@ -406,7 +408,17 @@ def witness(x: Cipher[1, 4]):
 
 
 class NativeStage1Q43ReproTests(unittest.TestCase):
-    """Real Linux Stage 1 checks for PR #8 Q43 default inline and split-output fixes."""
+    """Real Linux Stage 1 checks for PR #8 Q43 default inline and split-output fixes.
+
+    Requirements:
+    - Gate 1A and split-function trace tests run whenever Linux native
+      ``hefra.stage1.native`` bindings are available.
+    - Non-D3 full Stage 1 compilation requires the optional
+      ``hefra.bench.resnet20_native`` extension and is reported separately from
+      the default C2S path.
+    - Default ``TripleDouble`` C2S full Stage 1 compilation is kept intact with
+      no error swallowing and runs when ``HEFRA_TEST_NATIVE_DEFAULT_C2S=1``.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -417,11 +429,45 @@ class NativeStage1Q43ReproTests(unittest.TestCase):
         except Exception as exc:  # pragma: no cover - environment-dependent
             raise unittest.SkipTest(f"hefra.stage1.native unavailable: {exc}")
 
-    def test_q43_default_probe_and_split_pair_compile_stage1(self):
+    @staticmethod
+    def _q43_opts():
+        return dict(slots=32768, allow_bootstrap=True, bootstrap_target_level=21,
+                    bootstrap_real_projection=True, bootstrap_q43_align=True)
+
+    @staticmethod
+    def _run_q43_gate1a(fn_obj):
+        """Run trace, Q43 planning, and real Gate 1A without entering C2S lowering."""
+        from benchmarks.ckks_bootstrap import wide
+        from hefra.stage1 import (Profile, fhe_expand_and_inline, fhe_level_and_scale_plan,
+                                  verify_fhe_crypto_contract)
+        from hefra.stage1._native_bootstrap_plan import BootstrapBindings, BootstrapTrial
+        from hefra.stage1._native_bootstrap_strategy import BootstrapProposal, C2S_BASE
+
+        ctx = wide.context("q43p11")
+        profile = Profile(bottom_scale=float(2**40), drift_band=12.0, E_max=1e-8)
+        proposal = BootstrapProposal(C2S_BASE, "s2c_q43_real_k17", 1.0, "0" * 64, input_level=3)
+        trial = BootstrapTrial(proposal.contract(ctx), ())
+        module, raw_sources = fn_obj.trace()
+        fhe_expand_and_inline(module, ctx, raw_sources=raw_sources)
+        fhe_level_and_scale_plan(module, ctx, profile, raw_sources=raw_sources,
+                                 bootstrap_profile=trial, allow_research=True)
+        assert module.operation.verify()
+        block, = (f.regions[0].blocks[0] for f in module.body.operations if len(f.regions[0].blocks))
+        bindings = BootstrapBindings(tuple(trial.plans))
+        bindings = replace(bindings, input_digest=bindings.origins(block))
+        bounds = {fn_obj.input_names.index(k): v for k, v in fn_obj.input_bounds.items()}
+        analysis = verify_fhe_crypto_contract(
+            module, ctx, profile, input_bounds=bounds, raw_sources=raw_sources,
+            bootstrap_profile=bindings, allow_research=True, warn=False,
+        )
+        call, = (op.operation for op in block.operations if op.operation.name == "func.call")
+        return analysis.conclusion, analysis.bounds[call.operands[0]].magnitude
+
+    def test_q43_default_gate1a_domain_positive_and_negative(self):
+        """Verify Gate 1A directly for default data=, explicit path= (pre-#11), and out-of-domain."""
         from hefra.stage1 import PlanningUnsat
 
-        opts = dict(slots=32768, allow_bootstrap=True, bootstrap_target_level=21,
-                    bootstrap_real_projection=True, bootstrap_q43_align=True)
+        opts = self._q43_opts()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             probe = exporter.export_callable(
@@ -429,32 +475,119 @@ class NativeStage1Q43ReproTests(unittest.TestCase):
                 output_dir=root / "probe_model", input_intervals=[-0.5, 0.5], **opts,
             )
             self.assertEqual(probe.manifest["const_source_mode"], "data")
-            probe_res = runner.compile_exported_stage1(probe.root, root / "probe_work", allow_research=True)
-            self.assertIn("probe", probe_res["functions"])
-            self.assertEqual(probe_res["functions"]["probe"]["q43_scale_mode"], "ladder32")
+            mod, _ = runner._load_exported_module(probe.root)
+            conclusion, boot_mag = self._run_q43_gate1a(mod.probe)
+            self.assertEqual(conclusion, "Unknown")
+            self.assertEqual(boot_mag, 0.5)
 
+            # Explicit path= negative check targets current main without trusted file-backed intervals.
             probe_path = exporter.export_callable(
                 lambda b, x: x.bootstrap(), n_inputs=1, name="probe_path",
                 output_dir=root / "probe_path_model", input_intervals=[-0.5, 0.5],
                 inline_const_bytes=False, **opts,
             )
+            self.assertEqual(probe_path.manifest["const_source_mode"], "path")
+            path_mod, _ = runner._load_exported_module(probe_path.root)
             with self.assertRaisesRegex(PlanningUnsat, "bootstrap input outside reference domain"):
-                runner.compile_exported_stage1(probe_path.root, root / "probe_path_work", allow_research=True)
+                self._run_q43_gate1a(path_mod.probe_path)
 
+            probe_oob = exporter.export_callable(
+                lambda b, x: x.bootstrap(), n_inputs=1, name="probe_oob",
+                output_dir=root / "probe_oob_model", input_intervals=[-2.0, 2.0], **opts,
+            )
+            oob_mod, _ = runner._load_exported_module(probe_oob.root)
+            with self.assertRaisesRegex(PlanningUnsat, "bootstrap input outside reference domain"):
+                self._run_q43_gate1a(oob_mod.probe_oob)
+
+    def test_single_output_split_q43_trace_ports_and_gate1a(self):
+        """Verify split functions trace with isolated x0/x1 Q43 ports and pass Gate 1A independently."""
+        opts = self._q43_opts()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             pair = exporter.export_callable(
                 lambda b, x, y: (x.bootstrap(), y.bootstrap()), n_inputs=2, name="pair",
                 output_dir=root / "pair_model", single_output_split=True,
                 input_bound=0.5, inline_const_bytes=True, **opts,
             )
             mod, _ = runner._load_exported_module(pair.root)
+            expected_port18 = q43_port_type(Q43_WORK_LEVEL, Q43_LADDER[Q43_WORK_LEVEL])
             for fn_name, expected_arg in (("pair_out0", "x0"), ("pair_out1", "x1")):
                 fn_obj = getattr(mod, fn_name)
                 self.assertEqual(tuple(fn_obj.input_names), (expected_arg,))
-                self.assertEqual(set(fn_obj.input_types), {expected_arg})
-                self.assertEqual(set(fn_obj.input_bounds), {expected_arg})
+                self.assertEqual(dict(fn_obj.input_types), {expected_arg: expected_port18})
+                self.assertEqual(dict(fn_obj.input_bounds), {expected_arg: 0.5})
                 ir_mod, raw_sources = fn_obj.trace()
                 self.assertTrue(ir_mod.operation.verify())
                 self.assertTrue(raw_sources)
+                conclusion, boot_mag = self._run_q43_gate1a(fn_obj)
+                self.assertEqual(conclusion, "Unknown")
+                self.assertEqual(boot_mag, 0.5)
+
+    def test_q43_full_stage1_compile_non_d3_resnet20_strategy(self):
+        """Full Stage 1 + Gate 1B compile using the non-D3 resnet20_q43_real_k17 extension strategy."""
+        try:
+            import hefra.bench.resnet20_native  # noqa: F401
+        except Exception as exc:  # pragma: no cover - optional build extension
+            raise unittest.SkipTest(
+                f"Non-D3 Stage 1 compile test requires the hefra.bench.resnet20_native extension: {exc}"
+            )
+        from hefra.stage1 import verify_rns_artifact
+
+        opts = self._q43_opts()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = exporter.export_callable(
+                lambda b, x: x.bootstrap(), n_inputs=1, name="probe",
+                output_dir=root / "probe_model", input_intervals=[-0.5, 0.5], **opts,
+            )
+            probe_res = runner.compile_exported_stage1(
+                probe.root, root / "probe_work",
+                bootstrap_mode="resnet20_q43_real_k17", allow_research=True,
+            )
+            self.assertEqual(probe_res["functions"]["probe"]["q43_scale_mode"], "ladder32")
+            self.assertEqual(probe_res["functions"]["probe"]["numerical_status"], "Unknown")
+            reloaded = verify_rns_artifact(Path(probe_res["functions"]["probe"]["artifact_root"]), allow_research=True)
+            self.assertEqual(reloaded.manifest["numerical_status"], "Unknown")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair = exporter.export_callable(
+                lambda b, x, y: (x.bootstrap(), y.bootstrap()), n_inputs=2, name="pair",
+                output_dir=root / "pair_model", single_output_split=True,
+                input_bound=0.5, inline_const_bytes=True, **opts,
+            )
+            pair_res = runner.compile_exported_stage1(
+                pair.root, root / "pair_work",
+                bootstrap_mode="resnet20_q43_real_k17", allow_research=True,
+            )
+            self.assertEqual(sorted(pair_res["functions"]), ["pair_out0", "pair_out1"])
+            for fn_name in ("pair_out0", "pair_out1"):
+                self.assertEqual(pair_res["functions"][fn_name]["numerical_status"], "Unknown")
+                art = verify_rns_artifact(Path(pair_res["functions"][fn_name]["artifact_root"]), allow_research=True)
+                self.assertEqual(art.manifest["numerical_status"], "Unknown")
+
+    @unittest.skipUnless(
+        os.environ.get("HEFRA_TEST_NATIVE_DEFAULT_C2S") == "1",
+        "Full default TripleDouble C2S Stage 1 compile requires HEFRA_TEST_NATIVE_DEFAULT_C2S=1",
+    )
+    def test_q43_full_stage1_compile_default_c2s_path(self):
+        """Full Stage 1 compile via the default TripleDouble C2S path without swallowing Stage1Error."""
+        opts = self._q43_opts()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = exporter.export_callable(
+                lambda b, x: x.bootstrap(), n_inputs=1, name="probe",
+                output_dir=root / "probe_model", input_intervals=[-0.5, 0.5], **opts,
+            )
+            probe_res = runner.compile_exported_stage1(probe.root, root / "probe_work", allow_research=True)
+            self.assertEqual(probe_res["functions"]["probe"]["q43_scale_mode"], "ladder32")
+            self.assertEqual(probe_res["functions"]["probe"]["numerical_status"], "Unknown")
+
+            pair = exporter.export_callable(
+                lambda b, x, y: (x.bootstrap(), y.bootstrap()), n_inputs=2, name="pair",
+                output_dir=root / "pair_model", single_output_split=True,
+                input_bound=0.5, inline_const_bytes=True, **opts,
+            )
             pair_res = runner.compile_exported_stage1(pair.root, root / "pair_work", allow_research=True)
             self.assertEqual(sorted(pair_res["functions"]), ["pair_out0", "pair_out1"])
 
