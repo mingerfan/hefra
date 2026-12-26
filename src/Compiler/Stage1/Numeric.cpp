@@ -194,11 +194,29 @@ Bound mul(const Bound &a, const Bound &b, bool square) {
   return out;
 }
 
+// Charge file snapshots to the same live budget as the slot vectors. Reclaim
+// idle vectors before refusing a literal, and return its bytes at last use.
+std::shared_ptr<uint8_t[]> VectorPool::literal(size_t bytes) {
+  while (remaining < bytes && !free.empty()) {
+    free.pop_back();
+    --allocated;
+    remaining += vectorBytes();
+  }
+  if (remaining < bytes)
+    throw std::bad_alloc();
+  remaining -= bytes;
+  return {new uint8_t[bytes], [this, bytes](uint8_t *data) {
+            delete[] data;
+            remaining += bytes;
+          }};
+}
+
 Vector VectorPool::get(bool real) {
   std::unique_ptr<Slots> v;
   if (free.empty()) {
-    if (allocated >= maxBuffers)
+    if (remaining < vectorBytes())
       throw std::bad_alloc();
+    remaining -= vectorBytes();
     v = std::make_unique<Slots>();
     ++allocated;
     // Never allocate while returning storage from a shared_ptr destructor.

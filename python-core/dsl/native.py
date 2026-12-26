@@ -136,7 +136,10 @@ def _file_digest(path, size, trace):
 def _snapshot_raw(path, size, store):
     # No persistent index: one pass on one regular-file descriptor. Do not
     # pair a digest from one observation with the size of a different file.
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if store is not None:
+        flags |= os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags), 'rb') as f:
         before = os.fstat(f.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != size:
             raise ValueError('raw source must be a regular file matching the declared byte length')

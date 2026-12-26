@@ -987,7 +987,10 @@ class StatIndex:
         blob or index entry is published for that observation.
         """
         canonical = str(Path(path).resolve(strict=True))
-        with os.fdopen(os.open(canonical, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        # A standalone index may canonicalize aliases. When ingesting a
+        # witness, check the actual supplied leaf without following a link.
+        source = canonical if store is None else path
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
             fd = stream.fileno()
             scope = _mount_scope(fd)
             entries = self._load().get(scope) if scope is not None else None

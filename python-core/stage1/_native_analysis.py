@@ -27,6 +27,7 @@ from ._native_keyswitch_plan import plan_keyswitches, primitive
 from ._native_mlir import info, unpack
 from ._native_plan import _close, _contract_attr, resolve_recipe_anchors
 from ._native_templates import function_layout
+from ._raw_store import file_witness, read_literal, read_store
 from .nonlinear import DEFAULT_RECIPES
 
 
@@ -335,9 +336,9 @@ _PRIMITIVES = {'fhe.' + s for s in ('add', 'sub', 'neg', 'square', 'mul', 'mul_p
                                       'conjugate', 'encode', 'const_raw', 'reinterpret_scale', 'custom_call')}
 
 
-def _closed_rescale_pair(rs1, types, context, profile, raw_sources):
+def _closed_rescale_pair(rs1, types, context, profile, raw_sources=None, raw_store=None, refs=None):
     """Only the internal quotient of a closed, unit-lifted CT product may drift."""
-    if raw_sources is None:
+    if raw_sources is None and raw_store is None:
         return False
     mid = rs1.result
     uses = list(mid.uses)
@@ -379,7 +380,7 @@ def _closed_rescale_pair(rs1, types, context, profile, raw_sources):
     slots = context.N//2
     if not defined_by(raw, 'fhe.const_raw') or types[raw]['count'] != slots:
         return False
-    return _inline_bytes(raw.owner, slots, raw_sources) == struct.pack('<d', 1.) * slots
+    return _literal_bytes(raw.owner, slots, raw_sources, read_store(raw_store), refs) == struct.pack('<d', 1.) * slots
 
 
 def _begin_gate(module, context):
@@ -397,7 +398,8 @@ def _begin_gate(module, context):
     require(spec and CryptoContext.from_dict(spec['spec']) == context, 'Gate 1A context mismatch')
 
 
-def _hard_gate_python(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources):
+def _hard_gate_python(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources,
+                      raw_store=None):
     fn, declarations = function_layout(module, custom_calls, bootstrap_profile)
     block = fn.regions[0].blocks[0]
     if type(bootstrap_profile) is BootstrapBindings:
@@ -408,6 +410,7 @@ def _hard_gate_python(module, context, profile, custom_calls, allow_research, re
     returns = tuple(ops[-1].operands)
     types = {v: _type(v.type, context) for v in args}
     calls = {}
+    units = {} if raw_store is not None else None
     for op in ops[:-1]:
         require((op.name in _PRIMITIVES or op.name == 'func.call') and not op.regions,
                 f'Gate 1A: unsupported operation {op.name}')
@@ -421,7 +424,7 @@ def _hard_gate_python(module, context, profile, custom_calls, allow_research, re
                 _steady(outs[0], profile)
             except PlanningUnsat:
                 # The second quotient cannot match: it consumes rs1, not a lift.
-                if not _closed_rescale_pair(op, types, context, profile, raw_sources):
+                if not _closed_rescale_pair(op, types, context, profile, raw_sources, raw_store, units):
                     raise
         elif op.name == 'fhe.reinterpret_scale':
             require(ins[0]['scale'] < outs[0]['scale'] and _close(ins[0]['scale'], outs[0]['scale'], profile.rel_tol),
@@ -435,10 +438,11 @@ def _hard_gate_python(module, context, profile, custom_calls, allow_research, re
 
 
 def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile=None,
-               raw_sources=None, *, validate_only=False):
+               raw_sources=None, *, raw_store=None, validate_only=False):
     from . import _cpp_stage1 as cpp
     _begin_gate(module, context)
-    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources
+    raw_store = read_store(raw_store)
+    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources, raw_store
 
     def native():
         block = cpp.analyze(*args, hard=True)
@@ -460,25 +464,27 @@ def _hard_gate(module, context, profile, custom_calls, allow_research, recipes, 
                         lambda a, b: validate_only or a == b, 'Gate 1A')
 
 
-def _inline_bytes(op, count, raw_sources):
-    # Bind all trusted bytes to the content ID on this exact SSA edge. Paths,
-    # external content-store entries and absent sources supply *no* interval.
+def _literal_bytes(op, count, raw_sources, raw_store, refs=None):
+    # A supplied source table also defines visibility (notably for v2 replay).
+    # No file name in it is ever opened by the verifier.
     digest = unpack(op.attributes['sha256'])
     raw_id = unpack(op.attributes['raw_id'])
-    source = raw_sources.get(raw_id)
-    if type(source) is not bytes:
-        return None
-    require(len(source) == 8*count and sha256(source).hexdigest() == digest, 'constant content mismatch')
-    return source
+    source = None if raw_sources is None else raw_sources.get(raw_id)
+    if type(source) is bytes:
+        require(len(source) == 8*count and sha256(source).hexdigest() == digest, 'constant content mismatch')
+        return source
+    if raw_store is not None and file_witness(raw_sources, raw_id, digest, 8*count, refs):
+        return read_literal(raw_store, digest, 8*count)
+    return None
 
 
-def _inline_values(op, count, raw_sources):
-    source = _inline_bytes(op, count, raw_sources)
-    if source is None:
-        return None
-    values = np.frombuffer(source, dtype='<f8')
-    require(np.all(np.isfinite(values)), 'nonfinite inline raw value')
-    return values
+def _literal_values(data):
+    values = np.frombuffer(data, dtype='<f8')
+    # Both reductions propagate NaN. Checking both extrema also catches
+    # either infinity without allocating a separate per-slot boolean array.
+    lo, hi = float(values.min()), float(values.max())
+    require(math.isfinite(lo) and math.isfinite(hi), 'nonfinite inline raw value')
+    return values, Bound(lo, hi, 0.)
 
 
 def _first_unbounded(value, env):
@@ -534,9 +540,11 @@ def _bootstrap_domain_error(op, env, calls):
     return message + 'floating-point overflow during interval propagation.'
 
 
-def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed):
+def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed,
+          raw_store=None):
     env = _bounds_for_args(args, context, profile, input_bounds)
     literals, pending = {}, {}
+    files = {} if raw_store is not None else None
     slots = context.N//2
     # Missing entries use their scalar Bound, broadcast only when mixed with
     # a nonuniform edge. Never retain slot vectors in Analysis.bounds.
@@ -625,10 +633,14 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
         t = types[out]
         name = op.name.removeprefix('fhe.')
         if name == 'const_raw':
-            values = _inline_values(op, t['count'], raw_sources)
-            env[out] = _UNBOUNDED if values is None else Bound(float(values.min()), float(values.max()), 0.)
-            if values is not None and remaining[out]:
-                literals[out] = values
+            data = _literal_bytes(op, t['count'], raw_sources, raw_store, files)
+            if data is None:
+                env[out] = _UNBOUNDED
+            else:
+                values, env[out] = _literal_values(data)
+                if remaining[out]:
+                    literals[out] = values
+                del values, data
             continue
         x = env[vs[0]]
         src = types[vs[0]]
@@ -644,6 +656,7 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
                 if src['count'] < slots:
                     values = np.pad(values, (0, slots-src['count']))
                 sb = _SlotBound(values, values)
+            del values
         elif name in ('add', 'add_plain', 'sub', 'sub_plain'):
             sub = name.startswith('sub')
             # Distinct Python wrappers may refer to the same native value.
@@ -746,10 +759,16 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
 def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_bounds=None,
                                custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
                                recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None,
-                               keyswitches=None) -> Analysis:
-    """Reject structural errors and deterministic wrap; warn once on a failed proof."""
+                               keyswitches=None, raw_store=None) -> Analysis:
+    """Reject structural errors and deterministic wrap; warn once on a failed proof.
+
+    raw_store is a ContentStore or sealed PackWriter. Resolve by SSA digest,
+    never by path. With raw_sources, only listed IDs are visible and inline
+    bytes take precedence. Without a store only immutable bytes are visible.
+    """
     from . import _cpp_stage1 as cpp
-    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources
+    raw_store = read_store(raw_store)
+    args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources, raw_store
 
     def oracle():
         graph = _hard_gate_python(*args)
@@ -763,7 +782,7 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
                 ops = (op for op in graph[1] if primitive(op, context))
                 changed = {op for op, p in zip(ops, sites, strict=True) if keyswitches.width(p)}
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
-                     {} if raw_sources is None else raw_sources, False, changed)
+                     raw_sources, False, changed, raw_store)
 
     with module.context, ir.Location.unknown():
         _begin_gate(module, context)

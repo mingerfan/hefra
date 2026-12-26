@@ -16,10 +16,13 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/SHA256.h"
 #include <atomic>
+#include <cerrno>
 #include <cfenv>
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace mlir;
 namespace hefra::compiler {
@@ -93,9 +96,8 @@ struct Site {
   bool project;
 };
 struct Literal {
-  const uint8_t *data;
-  size_t size;
-  std::array<uint8_t, 32> sha;
+  const uint8_t *data = nullptr;
+  std::shared_ptr<uint8_t[]> snapshot; // only for file inputs
   double at(size_t i) const {
     return llvm::bit_cast<double>(endian::read64le(data + i * 8));
   }
@@ -103,7 +105,7 @@ struct Literal {
 struct ValueState {
   Port port;
   size_t uses = 0;
-  const Literal *literal = nullptr;
+  Literal literal;
   Bound bound;
   Vector slots;
 };
@@ -117,13 +119,16 @@ struct Anchor {
 
 // Only independent immutable byte spans run in the pool. The graph and the
 // diagnostics stay on this thread, in SSA order, even on malformed input.
-void hashInputs(std::vector<Literal> &sources, CompileLimits limits) {
+using Digest = std::array<uint8_t, 32>;
+void hashInputs(llvm::ArrayRef<HefraCompilerBufferV1> sources,
+                std::vector<Digest> &hashes, CompileLimits limits) {
   if (sources.empty())
     return;
   limits.jobs = std::min<size_t>(limits.jobs, sources.size());
   size_t total = 0;
   for (const auto &s : sources)
-    total += s.size;
+    if (s.kind == HEFRA_COMPILER_BYTES)
+      total += s.size;
   auto pool = total >= (1u << 20) ? makeThreadPool(limits) : nullptr;
   std::atomic<size_t> next{0};
   auto worker = [&] {
@@ -131,8 +136,10 @@ void hashInputs(std::vector<Literal> &sources, CompileLimits limits) {
       size_t i = next.fetch_add(1, std::memory_order_relaxed);
       if (i >= sources.size())
         return;
-      auto &s = sources[i];
-      s.sha = llvm::SHA256::hash({s.data, s.size});
+      const auto &s = sources[i];
+      if (s.kind == HEFRA_COMPILER_BYTES)
+        hashes[i] = llvm::SHA256::hash(
+            {static_cast<const uint8_t *>(s.data), size_t(s.size)});
     }
   };
   if (!pool)
@@ -155,7 +162,7 @@ class Analysis {
   std::vector<Anchor> anchors;
   llvm::DenseMap<Value, SmallVector<Anchor *, 1>> entries;
   llvm::DenseMap<Value, Anchor *> exits;
-  std::vector<Literal> sources;
+  std::vector<Digest> hashes;
   llvm::StringMap<unsigned> byName;
   std::vector<bool> changed;
   llvm::DenseMap<Type, Port> ports;
@@ -215,12 +222,12 @@ class Analysis {
     const json::Array empty;
     const auto &names = hasRawTable ? array(control, "raw") : empty;
     valid(names.size() == input.inputs.size());
+    hashes.resize(names.size());
     for (auto [i, name] : llvm::enumerate(names)) {
       const auto &b = input.inputs[i];
-      valid(name.getAsString().has_value() && b.kind == HEFRA_COMPILER_BYTES &&
+      valid(name.getAsString().has_value() &&
+            (b.kind == HEFRA_COMPILER_BYTES || b.kind == HEFRA_COMPILER_READ_FD) &&
             byName.try_emplace(*name.getAsString(), i).second);
-      sources.push_back(
-          {static_cast<const uint8_t *>(b.data), size_t(b.size), {}});
     }
     for (auto &item : array(control, "sites")) {
       auto *a = item.getAsArray();
@@ -300,19 +307,40 @@ class Analysis {
     auto &s = states.emplace_back();
     s.port = port(v.getType());
   }
-  const Literal *literal(fhe::ConstRawOp op) {
+  Literal literal(fhe::ConstRawOp op) {
     auto it = byName.find(op.getRawId());
     if (it == byName.end())
-      return nullptr;
-    auto &s = sources[it->second];
-    // A structural-only pass needs bytes solely for a candidate drift
-    // exemption, not for every application literal in the source table.
-    if (hardOnly)
-      s.sha = llvm::SHA256::hash({s.data, s.size});
-    check(s.size == 8 * state(op.getResult()).port.count &&
-              llvm::toHex(s.sha, true) == op.getSha256(),
-          "constant content mismatch");
-    return &s;
+      return {};
+    const auto &s = input.inputs[it->second];
+    constexpr auto mismatch = "constant content mismatch";
+    size_t size = 8 * state(op.getResult()).port.count;
+    check(s.size == size, mismatch);
+    Literal value{static_cast<const uint8_t *>(s.data), {}};
+    if (s.kind == HEFRA_COMPILER_READ_FD) {
+      // The driver checked offset + size for overflow. Never seek or close
+      // the borrowed fd. Hash and decode the very same private snapshot.
+      struct stat st;
+      check(!fstat(s.fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                s.offset + size <= uint64_t(st.st_size),
+            mismatch);
+      value.snapshot = pool->literal(size);
+      value.data = value.snapshot.get();
+      for (size_t pos = 0; pos < size;) {
+        auto count = pread(s.fd, value.snapshot.get() + pos, size - pos,
+                           s.offset + pos);
+        if (count < 0 && errno == EINTR)
+          continue;
+        check(count > 0, mismatch);
+        pos += count;
+      }
+    }
+    // Structural-only requests read just the unit in a candidate drift
+    // exemption. Inline bytes in a full walk were hashed by the worker pool.
+    auto &sha = hashes[it->second];
+    if (hardOnly || value.snapshot)
+      sha = llvm::SHA256::hash({value.data, size});
+    check(llvm::toHex(sha, true) == op.getSha256(), mismatch);
+    return value;
   }
   bool steady(const Port &p) const {
     return std::abs(std::log2(p.scale) - std::log2(profile.bottom)) <=
@@ -364,11 +392,11 @@ class Analysis {
     auto raw = unit->getOperand(0).getDefiningOp<fhe::ConstRawOp>();
     if (!raw || state(raw.getResult()).port.count != n / 2)
       return false;
-    auto *s = literal(raw);
-    if (!s)
+    auto s = literal(raw);
+    if (!s.data)
       return false;
     for (size_t i = 0; i < n / 2; ++i)
-      if (endian::read64le(s->data + 8 * i) != 0x3ff0000000000000ULL)
+      if (endian::read64le(s.data + 8 * i) != 0x3ff0000000000000ULL)
         return false;
     return true;
   }
@@ -566,7 +594,7 @@ class Analysis {
     double extra =
         std::max(profile.enc,
                  (Rational::integer(n / 2) / Rational(out.port.scale)).round());
-    if (src.literal) {
+    if (src.literal.data) {
       if (y.real() && y.lo == y.hi) {
         Rational product = Rational(y.lo) * Rational(out.port.scale);
         y.coeff = product.nearestInteger();
@@ -577,7 +605,7 @@ class Analysis {
       if (out.uses && (count < n / 2 || src.bound.lo != src.bound.hi)) {
         auto &v = out.slots = pool->get(true);
         for (size_t i = 0; i < n / 2; ++i)
-          v->lo[i] = v->hi[i] = i < count ? src.literal->at(i) : 0.;
+          v->lo[i] = v->hi[i] = i < count ? src.literal.at(i) : 0.;
       }
     }
     y.scaleError(Rational(1.), extra);
@@ -604,10 +632,10 @@ class Analysis {
       auto &out = state(v);
       auto &y = out.bound;
       if (auto raw = dyn_cast<fhe::ConstRawOp>(op)) {
-        if (auto *s = literal(raw)) {
+        if (auto s = literal(raw); s.data) {
           double lo = INFINITY, hi = -INFINITY;
           for (size_t i = 0; i < out.port.count; ++i) {
-            double z = s->at(i);
+            double z = s.at(i);
             check(std::isfinite(z), "nonfinite inline raw value");
             if (z <= lo)
               lo = z;
@@ -617,13 +645,13 @@ class Analysis {
           if (lo == 0. || hi == 0.) {
             double extreme = lo == 0. ? lo : hi;
             for (size_t i = 0; i < out.port.count; ++i)
-              if (s->at(i) == 0. &&
-                  std::signbit(s->at(i)) != std::signbit(extreme))
+              if (s.at(i) == 0. &&
+                  std::signbit(s.at(i)) != std::signbit(extreme))
                 unsupported();
           }
           y = {lo, hi, 0., {}};
           if (out.uses)
-            out.literal = s;
+            out.literal = std::move(s);
         }
         continue;
       }
@@ -739,7 +767,7 @@ class Analysis {
         auto &s = state(operand);
         if (!--s.uses) {
           s.slots.reset();
-          s.literal = nullptr;
+          s.literal = {};
         }
       }
       capture(v, y);
@@ -825,7 +853,7 @@ public:
     states.reserve(values);
     ids.reserve(values);
     if (!hardOnly)
-      hashInputs(sources, input.limits);
+      hashInputs(input.inputs, hashes, input.limits);
     hardGate();
     if (!hardOnly)
       walk();

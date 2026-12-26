@@ -40,6 +40,7 @@ from ._native_planned import serialize_planned_artifact, verify_planned_artifact
 from ._native_plan import _function, _materialize, fhe_expand_and_inline, fhe_level_and_scale_plan
 from ._planning import AuthorPipeline, Planning
 from ._native_templates import finish_templates
+from ._raw_store import StoredRaw, read_literal
 
 
 def _run(module, pipeline):
@@ -80,7 +81,7 @@ def convert_fhe_to_rns(module, context, analysis=None, *, custom_calls=DEFAULT_C
                                 profile=profile, raw_sources=raw_sources, staged=staged)
 
 
-def _publish(artifact, root, allow_research, hit):
+def _publish(artifact, root, allow_research, hit, *, stored_constants):
     # Layout is not in the cache key. Honor an explicit change even on a
     # hit, without modifying the cached artifact or its shared CAS.
     repack = 'HEFRA_PACK_THRESHOLD' in os.environ and any(
@@ -100,10 +101,23 @@ def _publish(artifact, root, allow_research, hit):
                     continue
                 (dest/path.name).mkdir()
                 for blob in path.iterdir():
-                    os.link(blob, dest/path.name/blob.name)
+                    os.link(blob, dest/path.name/blob.name, follow_symlinks=False)
             else:
                 shutil.copyfile(path, dest/path.name)
         verified = verify_stage1_artifact(dest, allow_research=allow_research)
+        # Gate 1B is metadata-only. Authenticate the file witnesses on the
+        # actual links about to be published, including a concurrent hit.
+        if stored_constants and verified.manifest['version'] == 1:
+            store = ContentStore(dest/'raw')
+            checked = set()
+            for ref in verified.manifest['raw_blobs']:
+                witness = stored_constants.get(ref['raw_id'])
+                if witness is None:
+                    continue
+                require(witness == (ref['sha256'], ref['byte_len']), 'constant content mismatch')
+                if witness not in checked:
+                    read_literal(store, *witness)
+                    checked.add(witness)
         dest.rename(root)
         return replace(verified, root=root, cache_hit=hit)
 
@@ -154,7 +168,7 @@ def _input_records(arguments, ctx, profile, bounds):
 
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
                  ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None,
-                 planning=None, author=None):
+                 planning=None, author=None, raw_store=None):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if (len(contexts) > 1 or len(candidates) > 1 or len(region_candidates) > 1 or
@@ -196,7 +210,8 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                         if not trial:
                             # Drift and other port constraints are candidate-specific,
                             # including when v2 defers all physical switch choices.
-                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes, raw_sources=sources)
+                            _hard_gate(scratch, ctx, profile, calls, allow_research, recipes, raw_sources=sources,
+                                       raw_store=raw_store)
                         if preserve_fhe:
                             # V2 freezes the logical FHE graph. Only after target
                             # selection is the set of native KS sites known.
@@ -220,7 +235,8 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                             with _gate_reuse.gate(reuse, scratch, capture=True):
                                 verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
                                                            raw_sources=sources, allow_research=allow_research, recipes=recipes,
-                                                           bootstrap_profile=bindings, keyswitches=switches, warn=False)
+                                                           bootstrap_profile=bindings, keyswitches=switches, warn=False,
+                                                           raw_store=raw_store)
                             if region is not None:
                                 from ._native_c2s_plan import implement
                                 bindings, switches = implement(scratch, bindings, ctx, switches, region)
@@ -359,7 +375,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             names = source.input_names if is_dsl else tuple(f'arg{i}' for i in range(len(block.arguments)))
             bounds = (source.input_bounds if is_dsl else {}) | (input_bounds or {})
             bounds = {names.index(k) if type(k) is str and k in names else k: v for k,v in bounds.items()}
-            weights, callees, inline_constants = [], set(), []
+            weights, callees, inline_constants, stored_constants = [], set(), [], {}
             boot_count = 0
             for op in block.operations:
                 name = op.operation.name
@@ -378,14 +394,24 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                             actual = (_snapshot_raw(raw[key], shape[0]*8, store) if private else
                                       index.digest(raw[key], store=store, expected_size=shape[0]*8))
                             require(actual == digest, 'raw source changed since trace')
-                    if isinstance(raw[key], bytes):
-                        inline_constants.append(key)  # analysis knows the inline interval, not a file's range
+                    if type(raw[key]) is bytes:
+                        inline_constants.append(key)
+                    else:
+                        stored_constants[key] = StoredRaw(digest, shape[0]*8)
                     weights.append(dict(sha256=digest, shape=shape, dtype='f64'))
                 elif name == 'fhe.custom_call':
                     callees.add(ir.FlatSymbolRefAttr(op.attributes['callee']).value)
                 elif name == 'fhe.bootstrap':
                     boot_count += 1
             inferred = None  # release trace-only handles before author rewrites
+            # No author path is needed after staging. A sealed pack may still
+            # be linked directly when planning adds no further literals.
+            raw.update(stored_constants)
+            raw_store = None
+            if stored_constants and not preserve_fhe:
+                if isinstance(store, PackWriter):
+                    store.close()
+                raw_store = store
             # A placement pass may create the first site. Only prepare templates
             # when supplied, not for every graph with a planning pipeline.
             need_boot = boot_count or (author is not None and (bootstrap_profile is not None or bool(bootstrap_passes)))
@@ -414,7 +440,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                                                 ks_passes, implementation, preserve_fhe,
                                                                 has_opaque=any(c.route == 'B' for c in calls),
                                                                 region_candidates=region_candidates or (None,), reuse=reuse,
-                                                                planning=planning, author=author)
+                                                                planning=planning, author=author, raw_store=raw_store)
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -456,8 +482,12 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 if switches is not None:
                     passes.append(dict(name='keyswitch-search-v2', options=dict(candidates=ks_passes, storage=storage,
                                                                                plan=switch_plan)))
-                key = stage1_key(source_ir=normalized, raw_weights=weights,
-                                 input_contract=dict(names=names, bounds=records, inline_constants=inline_constants),
+                inputs = dict(names=names, bounds=records, inline_constants=inline_constants)
+                if raw_store is not None:
+                    # Separate these witnesses from historical opaque files,
+                    # v2 inline-only replay and in-memory E1 evidence.
+                    inputs['stored_constants'] = list(stored_constants)
+                key = stage1_key(source_ir=normalized, raw_weights=weights, input_contract=inputs,
                                  output_budget=profile.manifest(), orchestration_contract=host,
                                  parameter_catalog=dict(ordered_candidates=[c.to_dict() for c in contexts], selected=ctx.context_id),
                                  basis_at_level=ctx.basis_at_level, security_policy=ctx.security_profile,
@@ -469,11 +499,11 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 if dest.exists():
                     cached = verify(dest, allow_research=allow_research)
                     _check_cached(cached, key, storage, switch_plan, plans, regions)
-                    return _publish(cached, root, allow_research, hit=True)
+                    return _publish(cached, root, allow_research, hit=True, stored_constants=stored_constants)
             with _gate_reuse.gate(reuse, module):
                 analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                       raw_sources=raw, allow_research=allow_research, recipes=recipes,
-                                                      bootstrap_profile=bindings, keyswitches=switches)
+                                                      bootstrap_profile=bindings, keyswitches=switches, raw_store=raw_store)
             if preserve_fhe:
                 serialize = serialize_planned_artifact
                 options = dict(prelower_neg=prelower_neg)
@@ -505,4 +535,4 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 verify_qp_store(result)  # a concurrent publisher supplied these files
             else:
                 result = replace(result, root=dest)
-        return _publish(result, root, allow_research, hit=False)
+        return _publish(result, root, allow_research, hit=False, stored_constants=stored_constants)

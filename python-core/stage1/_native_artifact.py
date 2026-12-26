@@ -17,7 +17,7 @@ import re
 import stat
 import tempfile
 
-from ..cache import ContentStore, PackWriter, canonical_json, stage1_root_digest
+from ..cache import ContentStore, PackWriter, _open_regular, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir, passmanager
 from ._native_bootstrap import BOOTSTRAP_RECIPES, S2C_RECIPES
 from ._native_bootstrap_plan import PLAN_BINDING
@@ -33,6 +33,7 @@ from ._native_keyswitch_plan import KS_BINDING
 from ._native_keyswitch_scheme import KeySwitchScheme, variant
 from ._native_keyswitch_verify import inner_sources, verify_keyswitches, verify_switch_events
 from ._native_mlir import attr, info, unpack
+from ._raw_store import StoredRaw, read_literal
 
 
 __all__ = ['serialize_stage1_artifact', 'verify_rns_artifact', 'VerifiedNativeArtifact']
@@ -1237,7 +1238,7 @@ def _collect(directory, m, sources, staged, staged_pt=None):
         unique = {r['sha256']: r for r in refs}
         pack = _use_pack(subdir, unique)
         if isinstance(pool, PackWriter):
-            if pack and pool.entries.keys() <= unique.keys():
+            if pack and pool.entries.keys() <= unique.keys() and (not pool._closed or len(pool.entries) == len(unique)):
                 # Planning may introduce literals after the DSL trace. Append
                 # those before sealing; never export dead or host-only weights.
                 for h, ref in unique.items():
@@ -1257,9 +1258,13 @@ def _collect(directory, m, sources, staged, staged_pt=None):
                 if pool is not None and h in pool:
                     src = pool.validate(h, size)
                     if not pack and isinstance(src, Path):
-                        os.link(src, store.path(h))
+                        os.link(src, store.path(h), follow_symlinks=False)
+                        if subdir == 'raw' and type(sources.get(ref[id_key])) is StoredRaw:
+                            # Unlike a sealed private pack, a loose CAS has
+                            # no publication stamp. Check the actual link.
+                            read_literal(store, h, size)
                     else:
-                        with src.open('rb') as f:
+                        with _open_regular(src, size) if isinstance(src, Path) else src.open('rb') as f:
                             store.put(f, expected_sha256=h, expected_size=size)
                 else:
                     _ingest(store, sources[ref[id_key]], h, size)
@@ -1267,6 +1272,7 @@ def _collect(directory, m, sources, staged, staged_pt=None):
 
 
 def _ingest(store, source, digest, size):
+    require(type(source) is not StoredRaw, 'constant content mismatch')
     if isinstance(source, bytes):
         store.put_bytes(source, expected_sha256=digest, expected_size=size)
     else:

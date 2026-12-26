@@ -5,14 +5,13 @@ including the original inline-literal witnesses, so it checks blob contents.
 Neither a manifest digest nor a private symbol is a numerical proof.
 """
 from dataclasses import replace
-from hashlib import file_digest
 from pathlib import Path
 import stat
 import tempfile
 
 from ..cache import ContentStore, canonical_json, stage1_root_digest
 from ..mlir import create_context, ir
-from ._native_analysis import _PRIMITIVES, verify_fhe_crypto_contract
+from ._native_analysis import _PRIMITIVES, _literal_values, verify_fhe_crypto_contract
 from ._native_artifact import (VerifiedNativeArtifact, _BINDING, _INDEX, _MANIFEST, _RESEARCH,
                                _check_files, _check_inputs, _check_metadata, _collect, _contracts, _control,
                                _digest, _function, _index, _json, _port, _same, _sha, verify_rns_artifact)
@@ -22,6 +21,7 @@ from ._native_island import has_island, make_neg_island, recover_neg
 from ._native_mlir import attr, crypto_attr, info, unpack
 from ._native_plan import _SOURCE_ATTRS
 from ._native_templates import _logical_evk
+from ._raw_store import StoredRaw, read_literal
 
 
 _PROGRAM = 'program.mlirbc'
@@ -43,7 +43,7 @@ def _planned_port(ty, ctx):
     return port
 
 
-def _scan(module, ctx, names, bounds, contracts, analysis, raw_sources):
+def _scan(module, ctx, names, bounds, contracts, analysis, inline_ids):
     """Only called on the actual Gate 1A graph (a proven island is recovered first)."""
     a = module.operation.attributes
     require(set(a) <= {_CONTEXT, _BINDING, _RESEARCH} and a[_CONTEXT] == crypto_attr(ctx),
@@ -83,7 +83,7 @@ def _scan(module, ctx, names, bounds, contracts, analysis, raw_sources):
             shape = list(attrs['shape'])
             require(logical_id(key) and _digest(digest) and shape == outs[0]['shape'], 'invalid planned raw reference')
             rec = dict(raw_id=key, sha256=digest, shape=shape, dtype='f64', byte_len=shape[0]*8,
-                       inline=type(raw_sources.get(key)) is bytes)
+                       inline=key in inline_ids)
             require(raw_ids.setdefault(key, rec) == rec, 'conflicting raw_id references')
             raw.append(rec)
         elif op.name in _KEYS:
@@ -118,22 +118,18 @@ def _route_b(records, allow_research):
     return contracts
 
 
-def _raw_sources(root, refs):
-    # Reproduce the compiler's distinction between inline constants and files:
-    # a digest for a file does not establish an input interval for Gate 1A.
-    store = ContentStore(root/'raw')
+def _raw_sources(store, refs, slots):
+    # V2 freezes the set of visible witnesses. Replay those from the artifact
+    # store without retaining their bytes. Authenticate opaque blobs too, but
+    # never promote them to witnesses when reloading an old artifact.
     sources = {}
     for rec in refs:
-        key, digest = rec['raw_id'], rec['sha256']
-        path = store.validate(digest, rec['byte_len'])
         if rec['inline'] is True:
-            data = path.read_bytes()
-            actual = _sha(data)
-            sources[key] = data
+            sources[rec['raw_id']] = StoredRaw(rec['sha256'], rec['byte_len'])
         else:
-            with path.open('rb') as stream:
-                actual = file_digest(stream, 'sha256').hexdigest()
-        require(actual == digest, 'planned raw blob digest mismatch')
+            size = rec['byte_len']
+            require(0 < size <= 8*slots and size % 8 == 0, 'invalid planned raw length')
+            _literal_values(read_literal(store, rec['sha256'], size))
     return sources
 
 
@@ -154,7 +150,8 @@ def verify_planned_artifact(root, *, allow_research=False):
         contracts = _route_b(m['custom_contracts'], allow_research)
         registry = CustomRegistry(CustomCall(c, 'B') for c in contracts.values())
         _check_files(root, m, program=_PROGRAM)
-        sources = _raw_sources(root, m['raw_blobs'])
+        store = ContentStore(root/'raw')
+        sources = _raw_sources(store, m['raw_blobs'], ctx.N//2)
         with create_context(), ir.Location.unknown():
             module = ir.Module.parse(program)
             module.operation.verify()
@@ -172,7 +169,8 @@ def verify_planned_artifact(root, *, allow_research=False):
             names, bounds = face['input_names'], face['input_bounds']
             analysis = verify_fhe_crypto_contract(planned, ctx, Profile.from_manifest(m['profile']),
                                                   input_bounds=dict(enumerate(bounds)), custom_calls=registry,
-                                                  raw_sources=sources, allow_research=allow_research, warn=False)
+                                                  raw_sources=sources, raw_store=store if sources else None,
+                                                  allow_research=allow_research, warn=False)
             derived = _scan(planned, ctx, names, bounds, contracts, analysis, sources)
             require(all(_same(m[k], v) for k, v in derived.items()), 'planned manifest/program metadata mismatch')
             for op in m['host_pipeline']['ops'] if m['host_pipeline'] else ():
@@ -183,6 +181,8 @@ def verify_planned_artifact(root, *, allow_research=False):
             dict(sha256=r['sha256'], shape=r['shape'], dtype=r['dtype'], size=r['byte_len']) for r in m['raw_blobs']])
         return VerifiedNativeArtifact(module, root, ctx, manifest, digest, custom_calls=registry)
     except Exception as exc:
+        if isinstance(exc, Stage1Error) and str(exc) == 'constant content mismatch':
+            raise Stage1Error('planned Gate 1A: planned raw blob digest mismatch') from exc
         raise Stage1Error(f'planned Gate 1A: {exc}') from exc
 
 
@@ -218,7 +218,8 @@ def serialize_planned_artifact(module, root, *, context, profile, analysis, raw_
                 v.set_location(loc)
             for op in block.operations:
                 op.operation.location = loc
-            derived = _scan(module, context, list(input_names), list(input_records), contracts, analysis, raw_sources)
+            inline_ids = {k for k, v in raw_sources.items() if type(v) is bytes}
+            derived = _scan(module, context, list(input_names), list(input_records), contracts, analysis, inline_ids)
             islands = make_neg_island(module) if prelower_neg else []
             index = canonical_json(_index(derived['raw_blobs']))
             m = dict(version=2, cache_key=cache_key, context_id=context.context_id, crypto_context=context.to_dict(),
