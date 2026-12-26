@@ -19,6 +19,7 @@ from .._native.inspect_cache import active_scope
 from ..cache import ContentStore, canonical_json
 from ..mlir import _registration, ir
 from ._native_data import PlanningUnsat, Stage1Error, require, scale_bits
+from ._raw_store import borrow_literals, file_witness
 
 
 def backend():
@@ -134,7 +135,28 @@ def _layout(module, context, profile, custom_calls, bootstrap):
     return block, sites
 
 
-def analyze(module, context, profile, custom_calls, allow_research, recipes, bootstrap, raw_sources,
+def _file_refs(block, sources, hard):
+    """Gather only metadata. In hard-only mode avoid opening ordinary weights."""
+    refs = {}
+    for view in block.operations:
+        op = view.operation
+        if hard:
+            # Only the unit of a possible double rescale needs a witness.
+            # All structural and numerical decisions stay in closedPair.
+            for name, index in (('fhe.rescale_next', 0), ('fhe.rescale_next', 0),
+                                ('fhe.mul_plain', 1), ('fhe.encode', 0)):
+                if op.name != name or not isinstance(op.operands[index], ir.OpResult):
+                    op = None
+                    break
+                op = op.operands[index].owner.operation
+        if op is None or op.name != 'fhe.const_raw':
+            continue
+        key = op.attributes['raw_id'].value
+        file_witness(sources, key, op.attributes['sha256'].value, 8 * op.attributes['shape'][0], refs)
+    return refs
+
+
+def analyze(module, context, profile, custom_calls, allow_research, recipes, bootstrap, raw_sources, raw_store=None,
             *, hard=False, input_bounds=None, keyswitches=None):
     from ._native_analysis import _bounds_for_args
     from ._native_keyswitch_plan import plan_keyswitches
@@ -151,6 +173,7 @@ def analyze(module, context, profile, custom_calls, allow_research, recipes, boo
     if type(sources) is not dict or not all(type(k) is str for k in sources):
         return None
     inline = {k: v for k, v in sources.items() if type(v) is bytes}
+    files = {} if raw_store is None else _file_refs(block, raw_sources, hard)
     changes = None
     if keyswitches is not None:
         require(keyswitches == plan_keyswitches(module, context, custom_calls, bootstrap, profile,
@@ -163,12 +186,15 @@ def analyze(module, context, profile, custom_calls, allow_research, recipes, boo
     if not hard:
         inputs = _bounds_for_args(block.arguments, context, profile, {} if input_bounds is None else input_bounds)
         args = [[_bits(b.lo), _bits(b.hi), _bits(b.error)] for b in inputs.values()]
+    names = None if raw_sources is None and raw_store is None else [*inline, *files]
     control = dict(profile=list(map(_bits, fields)), args=args, hard=hard,
-                   raw=None if raw_sources is None else list(inline), sites=sites, anchors=anchors, changes=changes)
+                   raw=names, sites=sites, anchors=anchors, changes=changes)
     request = b'HFA1' + canonical_json(control)
     data = tuple(inline.values())
     capture = cached = None
-    if sites and not hard and len(inline) == len(sources):  # no external or mutable raw sources
+    # A borrowed descriptor is not immutable evidence. Re-read and authenticate
+    # file literals at the final gate even if their descriptor numbers recur.
+    if sites and not hard and raw_store is None and len(inline) == len(sources):
         from . import _gate_reuse
         capture, cached = _gate_reuse.prepare(module, block, context, profile, allow_research, bootstrap, keyswitches,
                                              request, data, input_bounds, custom_calls, recipes)
@@ -177,7 +203,11 @@ def analyze(module, context, profile, custom_calls, allow_research, recipes, boo
         # request with freshly replayed sites, anchors, switches and arguments.
         # Keep hardGate and the FP environment checks, skip only the numeric walk.
         request = b'HFA1' + canonical_json(control | {'hard': True})
-    report = run('analyze', module, request, data)
+    if files:
+        with borrow_literals(raw_store, files) as borrowed:
+            report = run('analyze', module, request, data + tuple(borrowed.values()))
+    else:
+        report = run('analyze', module, request, data)
     if report is None:
         return None
     if cached is not None:

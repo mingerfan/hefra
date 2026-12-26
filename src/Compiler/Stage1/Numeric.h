@@ -60,13 +60,14 @@ struct Slots {
 };
 using Vector = std::shared_ptr<Slots>;
 class VectorPool {
-  size_t count, maxBuffers, allocated = 0;
+  size_t count, allocated = 0;
+  uint64_t remaining;
   std::vector<std::unique_ptr<Slots>> free;
+  size_t vectorBytes() const { return 2 * sizeof(double) * count + sizeof(Slots); }
 
 public:
-  VectorPool(size_t count, uint64_t budget)
-      : count(count),
-        maxBuffers(budget / (2 * sizeof(double) * count + sizeof(Slots))) {}
+  VectorPool(size_t count, uint64_t budget) : count(count), remaining(budget) {}
+  std::shared_ptr<uint8_t[]> literal(size_t bytes);
   Vector get(bool real);
   Vector binary(const Bound &a, const Vector &av, const Bound &b,
                 const Vector &bv, Bound &out, bool add, bool subtract,
