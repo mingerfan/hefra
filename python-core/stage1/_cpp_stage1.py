@@ -157,7 +157,7 @@ def _file_refs(block, sources, hard):
 
 
 def analyze(module, context, profile, custom_calls, allow_research, recipes, bootstrap, raw_sources, raw_store=None,
-            *, hard=False, input_bounds=None, keyswitches=None):
+            *, hard=False, input_bounds=None, keyswitches=None, range_refinements=()):
     from ._native_analysis import _bounds_for_args
     from ._native_keyswitch_plan import plan_keyswitches
     layout = _layout(module, context, profile, custom_calls, bootstrap)
@@ -189,6 +189,9 @@ def analyze(module, context, profile, custom_calls, allow_research, recipes, boo
     names = None if raw_sources is None and raw_store is None else [*inline, *files]
     control = dict(profile=list(map(_bits, fields)), args=args, hard=hard,
                    raw=names, sites=sites, anchors=anchors, changes=changes)
+    if range_refinements:
+        from . import _range_refinement as ranges
+        control['ranges'] = ranges.control(block, range_refinements)
     request = b'HFA1' + canonical_json(control)
     data = tuple(inline.values())
     capture = cached = None

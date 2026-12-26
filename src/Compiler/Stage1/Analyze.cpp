@@ -15,6 +15,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/SHA256.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cfenv>
@@ -117,6 +118,86 @@ struct Anchor {
   const Bound *captured = nullptr;
 };
 
+struct Partition {
+  Value input;
+  size_t pieces;
+  const json::Array *splits;
+};
+using Refinements = llvm::DenseMap<Value, SmallVector<Partition, 1>>;
+
+// Ideal real endpoints only. FE_TONEAREST, gradual underflow and disabled
+// contraction are the same prerequisites as for the ordinary numeric walk.
+struct Interval {
+  double lo, hi;
+  static Interval outward(double rounded, double residual) {
+    return {residual < 0 ? std::nextafter(rounded, -INFINITY) : rounded,
+            residual > 0 ? std::nextafter(rounded, INFINITY) : rounded};
+  }
+  static Interval sum(double a, double b) {
+    if (std::abs(a) < std::abs(b))
+      std::swap(a, b);
+    double s = a + b;
+    if (!std::isfinite(s))
+      return {s, s};
+    // FastTwoSum gives the exact residual, including subnormal sums.
+    return outward(s == 0. ? 0. : s, b - (s - a));
+  }
+  static Interval product(double a, double b) {
+    if (a == 0. || b == 0.)
+      return {0., 0.};
+    double p = a * b;
+    if (!std::isfinite(p))
+      return {p, p};
+    // At most 106 significant product bits. Below this cutoff even a
+    // nonzero FMA residual can round to zero. Use Numeric's exact path.
+    if (std::abs(p) < 0x1p-968) {
+      auto exact = Rational(a) * Rational(b);
+      return {exact.round(-1), exact.round()};
+    }
+    return outward(p, std::fma(a, b, -p));
+  }
+  Interval times(Interval b) const {
+    // Start at exact +0 when it belongs to the product. This also handles
+    // ties with a negative subnormal rounded upward to -0.
+    bool zero = (lo <= 0. && hi >= 0.) || (b.lo <= 0. && b.hi >= 0.);
+    Interval result = zero ? Interval{0., 0.} : Interval{INFINITY, -INFINITY};
+    for (double x : {lo, hi})
+      for (double y : {b.lo, b.hi}) {
+        auto p = product(x, y);
+        result.lo = std::min(result.lo, p.lo);
+        result.hi = std::max(result.hi, p.hi);
+      }
+    return result;
+  }
+};
+
+// Translate each verified cone once. Neither MLIR handles, slot vectors nor
+// coefficient witnesses participate in the per-piece loop.
+struct Step {
+  enum Kind { Add, Sub, Zero, Neg, Mul, Square } kind;
+  size_t dst, lhs, rhs;
+  Interval eval(Interval a, Interval b) const {
+    switch (kind) {
+    case Add:
+      return {Interval::sum(a.lo, b.lo).lo, Interval::sum(a.hi, b.hi).hi};
+    case Sub:
+      return {Interval::sum(a.lo, -b.hi).lo, Interval::sum(a.hi, -b.lo).hi};
+    case Zero:
+      return {0., 0.};
+    case Neg:
+      return {-a.hi, -a.lo};
+    case Mul:
+      return a.times(b);
+    case Square: {
+      double near = std::max({0., a.lo, -a.hi});
+      double far = std::max(-a.lo, a.hi);
+      return {Interval::product(near, near).lo, Interval::product(far, far).hi};
+    }
+    }
+    llvm_unreachable("unclassified range transfer");
+  }
+};
+
 // Only independent immutable byte spans run in the pool. The graph and the
 // diagnostics stay on this thread, in SSA order, even on malformed input.
 using Digest = std::array<uint8_t, 32>;
@@ -214,7 +295,8 @@ class Analysis {
   }
 
   void parseControl() {
-    valid(control.size() == 7 && control.getBoolean("hard").has_value());
+    valid(control.size() == (control.get("ranges") ? 8 : 7) &&
+          control.getBoolean("hard").has_value());
     hardOnly = *control.getBoolean("hard");
     auto *raw = control.get("raw");
     valid(raw != nullptr);
@@ -611,7 +693,164 @@ class Analysis {
     y.scaleError(Rational(1.), extra);
   }
 
-  void walk() {
+  Refinements partitions() {
+    Refinements groups;
+    std::vector<Value> values(states.size());
+    for (auto &it : ids)
+      values[it.second] = it.first;
+    size_t remaining = 524288;
+    for (const auto &row : array(control, "ranges")) {
+      auto *a = row.getAsArray();
+      valid(a && a->size() == 4);
+      auto out = (*a)[0].getAsInteger(), in = (*a)[1].getAsInteger();
+      auto k = (*a)[2].getAsUINT64();
+      auto *points = (*a)[3].getAsArray();
+      valid(out && in && k && points);
+      valid((*k >= 2 && *k <= 262144 && points->empty()) ||
+            (!*k && points->size() >= 2 && points->size() <= 262145));
+      size_t count = *k ? *k : points->size() - 1;
+      valid(count <= remaining);
+      remaining -= count;
+      double prev = -INFINITY;
+      for (const auto &point : *points) {
+        double p = number(point);
+        valid(prev < p);
+        prev = p;
+      }
+      // A stale, foreign or reversed cut cannot change a bound.
+      if (*in < 0 || *out <= *in || size_t(*out) >= values.size() ||
+          !states[*in].port.ncomp || !states[*out].port.ncomp)
+        continue;
+      Value v = values[*out];
+      if (!exits.count(v))
+        groups[v].push_back({values[*in], count, *k ? nullptr : points});
+    }
+    // Reuse the existing exit lookup. A real recipe exit always takes
+    // precedence; nullptr denotes a range-only edge.
+    for (auto &it : groups)
+      exits.try_emplace(it.first, nullptr);
+    return groups;
+  }
+
+  std::optional<Interval> envelope(Value output, const Partition &hint) {
+    const auto &x = state(hint.input).bound;
+    if (!x.real() || !std::isfinite(x.magnitude()) || x.lo > x.hi)
+      return {};
+    auto *points = hint.splits;
+    if (points && (number((*points)[0]) > x.lo ||
+                   number((*points)[hint.pieces]) < x.hi))
+      return {};
+
+    SmallVector<Value> pending{output}, cone;
+    llvm::DenseSet<Value> seen;
+    while (!pending.empty()) {
+      Value v = pending.pop_back_val();
+      if (!seen.insert(v).second || v == hint.input)
+        continue;
+      Operation *op = v.getDefiningOp();
+      if (!op || op->hasAttr("hefra.recipe_entry") || op->hasAttr("hefra.recipe_exit"))
+        return {};
+      cone.push_back(v);
+      for (Value operand : op->getOperands())
+        pending.push_back(operand);
+    }
+    if (!seen.count(hint.input))
+      return {};
+    llvm::sort(cone, [&](Value a, Value b) { return ids.lookup(a) < ids.lookup(b); });
+    llvm::DenseMap<Value, size_t> pos;
+    pos[hint.input] = 0;
+    SmallVector<Interval> vals(1);
+    SmallVector<Step> steps;
+    for (Value v : cone) {
+      auto *op = v.getDefiningOp();
+      if (isa<fhe::ConstRawOp, fhe::EncodeOp>(op)) {
+        // The ordinary transfer authenticated the literal and included
+        // compact padding at encode. Never read the source a second time.
+        const auto &c = state(v).bound;
+        if (!c.real() || !std::isfinite(c.magnitude()))
+          return {};
+        pos[v] = vals.size();
+        vals.push_back({c.lo, c.hi});
+        continue;
+      }
+      if (isa<fhe::ModDropOp, fhe::RelinOp, fhe::RescaleNextOp,
+              fhe::ReinterpretScaleOp>(op)) {
+        pos[v] = pos.lookup(op->getOperand(0));
+        continue;
+      }
+      Step::Kind kind;
+      if (isa<fhe::AddOp, fhe::AddPlainOp>(op))
+        kind = Step::Add;
+      else if (isa<fhe::SubOp, fhe::SubPlainOp>(op))
+        kind = op->getOperand(0) == op->getOperand(1) ? Step::Zero : Step::Sub;
+      else if (isa<fhe::SquareOp>(op))
+        kind = Step::Square;
+      else if (isa<fhe::MulOp, fhe::MulPlainOp>(op))
+        kind = Step::Mul;
+      else if (isa<fhe::NegOp>(op))
+        kind = Step::Neg;
+      else
+        return {};
+      pos[v] = vals.size();
+      steps.push_back({kind, vals.size(), pos.lookup(op->getOperand(0)),
+                       pos.lookup(op->getOperand(op->getNumOperands() - 1))});
+      vals.emplace_back();
+    }
+    size_t result = pos.lookup(output);
+    Interval hull{INFINITY, -INFINITY};
+    double prev = points ? number((*points)[0]) : x.lo;
+    for (size_t i = 1; i <= hint.pieces; ++i) {
+      double next = x.hi;
+      if (points)
+        next = number((*points)[i]);
+      else if (i < hint.pieces) {
+        double t = double(i) / double(hint.pieces);
+        double p = x.lo < 0. && x.hi > 0. ? x.lo * (1. - t) + x.hi * t
+                                          : x.lo + (x.hi - x.lo) * t;
+        next = std::max(prev, std::min(x.hi, p));
+      }
+      vals[0] = {std::max(x.lo, prev), std::min(x.hi, next)};
+      prev = next;
+      if (vals[0].lo > vals[0].hi)
+        continue;
+      for (const auto &s : steps) {
+        Interval z = s.eval(vals[s.lhs], vals[s.rhs]);
+        if (!std::isfinite(z.lo) || !std::isfinite(z.hi))
+          return {};
+        vals[s.dst] = z;
+      }
+      hull.lo = std::min(hull.lo, vals[result].lo);
+      hull.hi = std::max(hull.hi, vals[result].hi);
+    }
+    return hull;
+  }
+
+  void tighten(Value v, ValueState &out, const Partition &hint) {
+    auto &y = out.bound;
+    if (!y.real())
+      return;
+    auto ref = envelope(v, hint);
+    if (!ref)
+      return;
+    double lo = std::max(y.lo, ref->lo), hi = std::min(y.hi, ref->hi);
+    if (lo > hi || (lo == y.lo && hi == y.hi))
+      return;
+    if (auto &sb = out.slots) {
+      // A management operation can share a live sibling's vector.
+      auto clipped = pool->get(true);
+      for (size_t i = 0; i < n / 2; ++i) {
+        clipped->lo[i] = std::max(sb->lo[i], lo);
+        clipped->hi[i] = std::min(sb->hi[i], hi);
+        if (clipped->lo[i] > clipped->hi[i])
+          return;
+      }
+      sb = std::move(clipped);
+    }
+    y.lo = lo;
+    y.hi = hi;
+  }
+
+  void walk(const Refinements *ranges = nullptr) {
     const auto &args = array(control, "args");
     valid(args.size() == block->getNumArguments());
     for (auto [i, v] : llvm::enumerate(block->getArguments())) {
@@ -755,12 +994,17 @@ class Analysis {
         } else if (!isa<fhe::ModDropOp>(op))
           unsupported();
       }
-      capacity(v, y);
-      if (auto *exit = exits.lookup(v)) {
-        y = recipeExit(*exit, y);
-        sb.reset();
-        capacity(v, y);
+      if (auto it = exits.find(v); it != exits.end()) {
+        if (auto *exit = it->second) {
+          capacity(v, y);
+          y = recipeExit(*exit, y);
+          sb.reset();
+        } else {
+          for (const auto &hint : ranges->find(v)->second)
+            tighten(v, out, hint);
+        }
       }
+      capacity(v, y);
       if (!out.uses)
         sb.reset();
       for (Value operand : op.getOperands()) {
@@ -855,7 +1099,11 @@ public:
     if (!hardOnly)
       hashInputs(input.inputs, hashes, input.limits);
     hardGate();
-    if (!hardOnly)
+    if (control.get("ranges")) {
+      auto ranges = partitions();
+      if (!hardOnly)
+        walk(&ranges);
+    } else if (!hardOnly)
       walk();
     return report();
   }

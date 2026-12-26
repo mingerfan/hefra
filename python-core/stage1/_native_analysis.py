@@ -28,6 +28,7 @@ from ._native_mlir import info, unpack
 from ._native_plan import _close, _contract_attr, resolve_recipe_anchors
 from ._native_templates import function_layout
 from ._raw_store import file_witness, read_literal, read_store
+from . import _range_refinement as ranges
 from .nonlinear import DEFAULT_RECIPES
 
 
@@ -541,7 +542,7 @@ def _bootstrap_domain_error(op, env, calls):
 
 
 def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed,
-          raw_store=None):
+          raw_store=None, range_refinements=()):
     env = _bounds_for_args(args, context, profile, input_bounds)
     literals, pending = {}, {}
     files = {} if raw_store is not None else None
@@ -614,6 +615,8 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
         require(a.out not in exits, 'conflicting nonlinear exit anchor')
         entries.setdefault(a.inp, []).append(a)
         exits[a.out] = a.recipe
+    if range_refinements:
+        order, groups = ranges.register(range_refinements, types, exits)
 
     def capture(v):
         for a in entries.get(v, ()):
@@ -733,13 +736,16 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             continue
         else:
             raise Stage1Error(f'unsupported Gate 1A transfer for {op.name}')
-        capacity(out, y)
         if out in exits:
-            require(out in captured, 'nonlinear anchor must start before its exit')
             r = exits[out]
-            y = _recipe_exit(y, captured.pop(out), r.fn, r.approx_error)
-            sb = None  # The polynomial's slots no longer describe the reference function.
-            capacity(out, y)
+            if r is None:
+                y, sb = ranges.tighten(groups[out], order, y, sb, env)
+            else:
+                capacity(out, y)
+                require(out in captured, 'nonlinear anchor must start before its exit')
+                y = _recipe_exit(y, captured.pop(out), r.fn, r.approx_error)
+                sb = None  # The polynomial's slots no longer describe the reference function.
+        capacity(out, y)
         if sb is not None and remaining[out]:
             slot_env[out] = sb
         consume(vs)
@@ -759,14 +765,17 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
 def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_bounds=None,
                                custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False,
                                recipes=DEFAULT_RECIPES, raw_sources=None, warn=True, bootstrap_profile=None,
-                               keyswitches=None, raw_store=None) -> Analysis:
+                               keyswitches=None, raw_store=None, range_refinements=None) -> Analysis:
     """Reject structural errors and deterministic wrap; warn once on a failed proof.
 
     raw_store is a ContentStore or sealed PackWriter. Resolve by SSA digest,
     never by path. With raw_sources, only listed IDs are visible and inline
     bytes take precedence. Without a store only immutable bytes are visible.
+    RangeRefinement candidates use SSA values from this planned module.
+    Ineligible cones or incomplete partitions leave ordinary bounds intact.
     """
     from . import _cpp_stage1 as cpp
+    hints = ranges.checked(range_refinements)
     raw_store = read_store(raw_store)
     args = module, context, profile, custom_calls, allow_research, recipes, bootstrap_profile, raw_sources, raw_store
 
@@ -782,13 +791,22 @@ def verify_fhe_crypto_contract(module, context, profile=Profile(), *, input_boun
                 ops = (op for op in graph[1] if primitive(op, context))
                 changed = {op for op, p in zip(ops, sites, strict=True) if keyswitches.width(p)}
         return _walk(*graph, context, profile, {} if input_bounds is None else input_bounds,
-                     raw_sources, False, changed, raw_store)
+                     raw_sources, False, changed, raw_store, hints)
+
+    def native():
+        nonlocal hints
+        result = cpp.analyze(*args, input_bounds=input_bounds, keyswitches=keyswitches, range_refinements=hints)
+        if result is None and hints:
+            # Some legacy graphs require the oracle for the entire phase.
+            # Never grant an oracle-only refinement on a native request.
+            hints = ()
+            warnings.warn('Native Gate 1A unavailable for this graph. Checking ordinary bounds in Python '
+                          'without range refinements', RuntimeWarning, stacklevel=3)
+        return result
 
     with module.context, ir.Location.unknown():
         _begin_gate(module, context)
-        result = cpp.dispatch(cpp.backend(), lambda: cpp.analyze(*args, input_bounds=input_bounds,
-                                                                keyswitches=keyswitches),
-                              oracle, cpp.same_analysis, 'Gate 1A')
+        result = cpp.dispatch(cpp.backend(), native, oracle, cpp.same_analysis, 'Gate 1A')
         if warn and result.diagnostic is not None:
             warnings.warn('Unknown: ' + result.diagnostic, NumericWarning, stacklevel=2)
         return result
