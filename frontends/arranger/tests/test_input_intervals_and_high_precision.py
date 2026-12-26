@@ -18,7 +18,14 @@ from arranger.plan import plan_program
 from hefra_arranger_bridge import audit, exporter, runner
 from hefra_arranger_bridge.input_contract import actual_interval, input_contracts
 from hefra_arranger_bridge.intervals import diagnose
-from hefra_arranger_bridge.q43_align import Q43_DIVISORS, Q43_HIGH_SCALE
+from hefra_arranger_bridge.q43_align import (
+    Q43_DIVISORS,
+    Q43_HIGH_INPUT_LEVEL,
+    Q43_HIGH_SCALE,
+    Q43_LADDER,
+    Q43_WORK_LEVEL,
+    q43_port_type,
+)
 from hefra_arranger_bridge.sim_hefra import evaluate_exported_module
 
 
@@ -279,6 +286,177 @@ def witness(x: Cipher[1, 4]):
         with self.assertRaises(ValueError):
             self.export(_poly, "typo", allow_bootstrap=True, bootstrap_target_level=21, bootstrap_q43_align=True,
                         q43_scale_mode="unknown")
+
+    def test_q43_default_inline_const_policy_and_explicit_path_limitation(self):
+        opts = dict(allow_bootstrap=True, bootstrap_target_level=21,
+                    bootstrap_real_projection=True, bootstrap_q43_align=True)
+        # Default Q43 ladder32 export emits inline data= so Gate 1A sees the 1/B alignment constant.
+        q43_default = self.export(lambda b, x: x.bootstrap(), "probe_default",
+                                  input_intervals=[-0.5, 0.5], **opts)
+        src = q43_default.module_path.read_text(encoding="utf-8")
+        self.assertEqual(q43_default.manifest["const_source_mode"], "data")
+        self.assertNotIn("const_source_limitation", q43_default.manifest)
+        self.assertIn("data=", src)
+        self.assertNotIn("path=", src)
+        self.assertEqual(audit.audit_linear_only(q43_default)["broken"], 0)
+        rep = diagnose(q43_default.root)
+        boot, = rep["bootstraps"]
+        self.assertTrue(boot["in_domain"])
+        self.assertEqual(boot["upper_abs"], 0.5)
+        x = np.linspace(-0.5, 0.5, SLOTS)
+        (actual,), _ = evaluate_exported_module(q43_default.root, [x])
+        np.testing.assert_array_equal(actual, x)
+
+        # Non-Q43 export continues to default to path= constants.
+        plain = self.export(lambda b, x: x * 0.5, "plain_default")
+        self.assertEqual(plain.manifest["const_source_mode"], "path")
+        self.assertIn("path=", plain.module_path.read_text(encoding="utf-8"))
+
+        # Explicit inline_const_bytes=False on ladder32 stays opt-in with a documented limitation.
+        q43_path = self.export(lambda b, x: x.bootstrap(), "probe_path",
+                               input_intervals=[-0.5, 0.5], inline_const_bytes=False, **opts)
+        self.assertEqual(q43_path.manifest["const_source_mode"], "path")
+        self.assertIn("path=", q43_path.module_path.read_text(encoding="utf-8"))
+        self.assertIn("const_source_limitation", q43_path.manifest)
+        self.assertIn("inline_const_bytes=True", q43_path.manifest["const_source_limitation"])
+        path_boot, = diagnose(q43_path.root)["bootstraps"]
+        self.assertFalse(path_boot["in_domain"])
+        self.assertIsNone(path_boot["upper_abs"])
+
+        # Explicit inline_const_bytes=False is rejected for high_prec40, and non-bool values fail fast.
+        with self.assertRaisesRegex(ValueError, "high_prec40"):
+            self.export(lambda b, x: x.bootstrap(), "hp_path",
+                        q43_scale_mode="high_prec40", inline_const_bytes=False, **opts)
+        with self.assertRaisesRegex(ValueError, "boolean or None"):
+            self.export(lambda b, x: x * 0.5, "bad_inline", inline_const_bytes=1)
+
+    def test_single_output_split_q43_isolates_per_function_input_types(self):
+        opts = dict(allow_bootstrap=True, bootstrap_target_level=21,
+                    bootstrap_real_projection=True, bootstrap_q43_align=True)
+        bundle = exporter.export_callable(
+            lambda b, x, y: (x.bootstrap(), y.bootstrap()),
+            slots=SLOTS, n_inputs=2, name="pair", output_dir=self.root / "pair",
+            single_output_split=True, input_bound=0.5, **opts,
+        )
+        self.assertEqual(bundle.manifest["const_source_mode"], "data")
+        self.assertEqual([f["name"] for f in bundle.manifest["functions"]], ["pair_out0", "pair_out1"])
+        self.assertEqual([f["input_indices"] for f in bundle.manifest["functions"]], [[0], [1]])
+        tree = ast.parse(bundle.module_path.read_text(encoding="utf-8"))
+        defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        expected_port18 = q43_port_type(Q43_WORK_LEVEL, Q43_LADDER[Q43_WORK_LEVEL])
+        for fn_name, expected_arg in (("pair_out0", "x0"), ("pair_out1", "x1")):
+            node = defs[fn_name]
+            self.assertEqual([a.arg for a in node.args.args], [expected_arg])
+            dec = node.decorator_list[0]
+            kw = {k.arg: ast.literal_eval(k.value) for k in dec.keywords if k.arg in ("input_types", "input_bounds")}
+            self.assertEqual(kw["input_types"], {expected_arg: expected_port18})
+            self.assertEqual(kw["input_bounds"], {expected_arg: 0.5})
+        for fn_name in ("pair_out0", "pair_out1"):
+            rep = diagnose(bundle.root, function=fn_name)
+            boot, = rep["bootstraps"]
+            self.assertTrue(boot["in_domain"])
+            self.assertEqual(boot["upper_abs"], 0.5)
+        x = np.linspace(-0.5, 0.5, SLOTS)
+        y = np.linspace(0.5, -0.5, SLOTS)
+        outs, _ = evaluate_exported_module(bundle.root, [x, y])
+        np.testing.assert_array_equal(outs[0], x)
+        np.testing.assert_array_equal(outs[1], y)
+
+        # Split functions with different first-segment depths keep distinct Q43 input port levels.
+        def mixed_depth(b, x, y):
+            z = y
+            for _ in range(15):
+                z = z * 0.9
+            return (x.bootstrap(), z.bootstrap())
+
+        mixed = exporter.export_callable(
+            mixed_depth, slots=SLOTS, n_inputs=2, name="mixed", output_dir=self.root / "mixed",
+            single_output_split=True, input_intervals={"x0": [-0.5, 0.5], "x1": [-0.25, 0.25]}, **opts,
+        )
+        m_defs = {n.name: n for n in ast.parse(mixed.module_path.read_text(encoding="utf-8")).body
+                  if isinstance(n, ast.FunctionDef)}
+        expected_port20 = q43_port_type(Q43_HIGH_INPUT_LEVEL, Q43_LADDER[Q43_HIGH_INPUT_LEVEL])
+        kw0 = {k.arg: ast.literal_eval(k.value) for k in m_defs["mixed_out0"].decorator_list[0].keywords
+               if k.arg in ("input_types", "input_bounds")}
+        kw1 = {k.arg: ast.literal_eval(k.value) for k in m_defs["mixed_out1"].decorator_list[0].keywords
+               if k.arg in ("input_types", "input_bounds")}
+        self.assertEqual(kw0["input_types"], {"x0": expected_port18})
+        self.assertEqual(kw0["input_bounds"], {"x0": [-0.5, 0.5]})
+        self.assertEqual(kw1["input_types"], {"x1": expected_port20})
+        self.assertEqual(kw1["input_bounds"], {"x1": [-0.25, 0.25]})
+
+        # Explicit caller dict/list input_types are preserved cleanly across split functions.
+        for label, explicit_types in (
+            ("dict", {"x0": expected_port18, "x1": expected_port18}),
+            ("list", [expected_port18, expected_port18]),
+        ):
+            b_exp = exporter.export_callable(
+                lambda b, x, y: (x.bootstrap(), y.bootstrap()),
+                slots=SLOTS, n_inputs=2, name=f"pair_{label}", output_dir=self.root / f"pair_{label}",
+                single_output_split=True, input_bound=0.5, input_types=explicit_types, **opts,
+            )
+            e_defs = {n.name: n for n in ast.parse(b_exp.module_path.read_text(encoding="utf-8")).body
+                      if isinstance(n, ast.FunctionDef)}
+            for idx, expected_arg in ((0, "x0"), (1, "x1")):
+                kw = {k.arg: ast.literal_eval(k.value)
+                      for k in e_defs[f"pair_{label}_out{idx}"].decorator_list[0].keywords
+                      if k.arg in ("input_types", "input_bounds")}
+                expected_it = {expected_arg: expected_port18} if label == "dict" else [expected_port18]
+                self.assertEqual(kw["input_types"], expected_it)
+
+
+class NativeStage1Q43ReproTests(unittest.TestCase):
+    """Real Linux Stage 1 checks for PR #8 Q43 default inline and split-output fixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        if sys.platform != "linux":
+            raise unittest.SkipTest("Real Hefra Stage 1 native bindings require Linux")
+        try:
+            import hefra.stage1.native  # noqa: F401
+        except Exception as exc:  # pragma: no cover - environment-dependent
+            raise unittest.SkipTest(f"hefra.stage1.native unavailable: {exc}")
+
+    def test_q43_default_probe_and_split_pair_compile_stage1(self):
+        from hefra.stage1 import PlanningUnsat
+
+        opts = dict(slots=32768, allow_bootstrap=True, bootstrap_target_level=21,
+                    bootstrap_real_projection=True, bootstrap_q43_align=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = exporter.export_callable(
+                lambda b, x: x.bootstrap(), n_inputs=1, name="probe",
+                output_dir=root / "probe_model", input_intervals=[-0.5, 0.5], **opts,
+            )
+            self.assertEqual(probe.manifest["const_source_mode"], "data")
+            probe_res = runner.compile_exported_stage1(probe.root, root / "probe_work", allow_research=True)
+            self.assertIn("probe", probe_res["functions"])
+            self.assertEqual(probe_res["functions"]["probe"]["q43_scale_mode"], "ladder32")
+
+            probe_path = exporter.export_callable(
+                lambda b, x: x.bootstrap(), n_inputs=1, name="probe_path",
+                output_dir=root / "probe_path_model", input_intervals=[-0.5, 0.5],
+                inline_const_bytes=False, **opts,
+            )
+            with self.assertRaisesRegex(PlanningUnsat, "bootstrap input outside reference domain"):
+                runner.compile_exported_stage1(probe_path.root, root / "probe_path_work", allow_research=True)
+
+            pair = exporter.export_callable(
+                lambda b, x, y: (x.bootstrap(), y.bootstrap()), n_inputs=2, name="pair",
+                output_dir=root / "pair_model", single_output_split=True,
+                input_bound=0.5, inline_const_bytes=True, **opts,
+            )
+            mod, _ = runner._load_exported_module(pair.root)
+            for fn_name, expected_arg in (("pair_out0", "x0"), ("pair_out1", "x1")):
+                fn_obj = getattr(mod, fn_name)
+                self.assertEqual(tuple(fn_obj.input_names), (expected_arg,))
+                self.assertEqual(set(fn_obj.input_types), {expected_arg})
+                self.assertEqual(set(fn_obj.input_bounds), {expected_arg})
+                ir_mod, raw_sources = fn_obj.trace()
+                self.assertTrue(ir_mod.operation.verify())
+                self.assertTrue(raw_sources)
+            pair_res = runner.compile_exported_stage1(pair.root, root / "pair_work", allow_research=True)
+            self.assertEqual(sorted(pair_res["functions"]), ["pair_out0", "pair_out1"])
 
 
 if __name__ == "__main__":
