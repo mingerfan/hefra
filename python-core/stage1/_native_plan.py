@@ -106,8 +106,9 @@ class _Literals:
 
 
 class _Expand:
-    def __init__(self, module, context, recipes, custom_calls, sources, manual, inferred):
+    def __init__(self, module, context, recipes, custom_calls, sources, manual, inferred, range_edges):
         self.manual, self.inferred = manual, inferred
+        self.range_edges = range_edges
         self.module = module
         self.recipes = recipes
         self.calls = custom_calls
@@ -234,6 +235,13 @@ class _Expand:
         op.erase()
         return v
 
+    def replace(self, old, new):
+        if self.range_edges:
+            for key, edge in self.range_edges.items():
+                if edge == old:
+                    self.range_edges[key] = new
+        old.replace_all_uses_with(new)
+
     def visit(self, op, depth=0):
         name = op.name.removeprefix('fhe.')
         require(op.name.startswith('fhe.'), f'illegal Stage 1 source operation {op.name}')
@@ -247,7 +255,7 @@ class _Expand:
             require(depth < 128, 'excessive region nesting')
             body = op.regions[0].blocks[0]
             for formal, actual in zip(body.arguments, op.operands, strict=True):
-                formal.replace_all_uses_with(actual)
+                self.replace(formal, actual)
             *inner, term = _ops(body)
             for nested in inner:
                 nested.move_before(op)
@@ -285,18 +293,18 @@ class _Expand:
                     f'unverified or unsupported Stage 1 source operation {op.name}')
             return
         for old, new in zip(op.results, outputs, strict=True):
-            old.replace_all_uses_with(new)
+            self.replace(old, new)
         op.erase()
 
 
 def fhe_expand_and_inline(module, context, *, recipes=DEFAULT_RECIPES, custom_calls=DEFAULT_CUSTOM_CALLS,
-                          raw_sources=None, _manual=False, _inferred=None):
+                          raw_sources=None, _manual=False, _inferred=None, _range_edges=None):
     """Inline checked regions and expand declarative polynomials on native SSA."""
     context = catalog_candidates(context)[0]  # expansion uses only the common ring degree
     with module.context, ir.Location.unknown():
         module.operation.verify()
         exp = _Expand(module, context, recipes, custom_calls, {} if raw_sources is None else raw_sources,
-                      _manual, _inferred)
+                      _manual, _inferred, _range_edges)
         fn = _function(module)
         b = fn.regions[0].blocks[0]
         *ops, ret = _ops(b)
@@ -811,7 +819,8 @@ def fhe_level_and_scale_plan(module, context, profile=Profile(), *, custom_calls
     return _materialize(module, context, profile, custom_calls, raw_sources, allow_research, bootstrap_profile, None)
 
 
-def _materialize(module, context, profile, custom_calls, raw_sources, allow_research, bootstrap_profile, planning):
+def _materialize(module, context, profile, custom_calls, raw_sources, allow_research, bootstrap_profile, planning,
+                 range_edges=None):
     contexts = catalog_candidates(context)
     with module.context, ir.Location.unknown():
         if planning is None or not planning.passes:  # otherwise checked at author handoff
@@ -838,6 +847,11 @@ def _materialize(module, context, profile, custom_calls, raw_sources, allow_rese
             # Route A and bootstrap declarations referenced by the definition.
             for view in list(scratch.body.operations):
                 view.operation.move_before(fn)
+            if range_edges:
+                # Resolve to the actual result after implicit relin/rescale and
+                # other management. No analysis tag enters the planned graph.
+                for key, edge in range_edges.items():
+                    range_edges[key] = plan.values.get(edge)
             fn.erase()
             module.operation.attributes['fhe.crypto_context'] = crypto
             if allow_research and plan.has_opaque:

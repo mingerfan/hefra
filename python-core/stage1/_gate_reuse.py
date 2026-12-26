@@ -108,6 +108,8 @@ def prepare(module, block, context, profile, allow_research, bootstrap, switches
     block.owner.operation.write_bytecode(body)
     functions = tuple((op.operation, tuple((k, v) for k, v in op.attributes.items() if k != _PROFILE))
                       for op in module.body.operations)
+    # Full HFA1 control includes the planned range endpoint IDs and every
+    # partition. Keep it verbatim even when the final hard gate reuses HAB1.
     evidence = (control, sources, bindings,
                 canonical_json([context.to_dict(), profile.manifest(), allow_research, sorted(input_bounds.items())]),
                 body.getvalue(), tuple(module.operation.attributes.items()), functions,

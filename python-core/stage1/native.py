@@ -19,7 +19,8 @@ from ..cache import ContentStore, PackWriter, StatIndex, canonical_json, stage1_
 from ..dsl.native import FheFunction, _snapshot_raw
 from ..mlir import inspect_scope, ir, passmanager
 from . import __all__ as __all__
-from . import _gate_reuse
+from . import _gate_reuse, _range_refinement as ranges
+from ._range_refinement import RangeRefinement
 from .nonlinear import DEFAULT_RECIPES, Recipe, RecipeRegistry, RecipeStep
 from ._native_analysis import _bounds_for_args, _hard_gate, verify_fhe_crypto_contract
 from ._native_artifact import (VerifiedNativeArtifact, _collect, _pack_threshold, _pack_writer, _stores,
@@ -168,7 +169,7 @@ def _input_records(arguments, ctx, profile, bounds):
 
 def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, calls, allow_research,
                  ks_passes, implementation, preserve_fhe, *, has_opaque=False, region_candidates=(None,), reuse=None,
-                 planning=None, author=None, raw_store=None):
+                 planning=None, author=None, raw_store=None, hints=(), range_edges=None):
     """Try entire graphs. Even a late KeySwitch failure must discard this trial's SSA and constants."""
     snapshot = None
     if (len(contexts) > 1 or len(candidates) > 1 or len(region_candidates) > 1 or
@@ -202,7 +203,10 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                     sources = dict(raw)
                     trial = BootstrapTrial(contract, choices) if contract else None
                     try:
-                        if planning is None:
+                        if hints:
+                            edges = ranges.unpin(_function(scratch).regions[0].blocks[0], range_edges)
+                            _materialize(scratch, ctx, profile, calls, sources, allow_research, trial, planning, edges)
+                        elif planning is None:
                             fhe_level_and_scale_plan(scratch, ctx, profile, custom_calls=calls, raw_sources=sources,
                                                      allow_research=allow_research, bootstrap_profile=trial)
                         else:
@@ -236,10 +240,15 @@ def _select_plan(module, raw, contexts, candidates, profile, bounds, recipes, ca
                                 verify_fhe_crypto_contract(scratch, ctx, profile, input_bounds=bounds, custom_calls=calls,
                                                            raw_sources=sources, allow_research=allow_research, recipes=recipes,
                                                            bootstrap_profile=bindings, keyswitches=switches, warn=False,
-                                                           raw_store=raw_store)
+                                                           raw_store=raw_store,
+                                                           range_refinements=ranges.rebind(hints, edges) if hints else None)
                             if region is not None:
                                 from ._native_c2s_plan import implement
                                 bindings, switches = implement(scratch, bindings, ctx, switches, region)
+                        if hints:
+                            # Only the winning trial can publish live SSA handles.
+                            range_edges.clear()
+                            range_edges.update(edges)
                         return ctx, scratch, sources, bindings, switches
                     except PlanningUnsat:
                         reuse = None  # candidate fallback takes the full final path
@@ -261,7 +270,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                    custom_calls=DEFAULT_CUSTOM_CALLS, allow_research=False, extra_passes=(), cache_dir=None,
                    host_pipeline=None, racy_window_ns=2_000_000_000, bootstrap_profile=None, bootstrap_passes=None,
                    keyswitch_passes=None, evk_storage=None, preserve_fhe=False, prelower_neg=False,
-                   region_candidates=None, planning=None):
+                   region_candidates=None, planning=None, range_refinements=None):
     """Compile a DSL function, native module, or (module, raw_sources) trace.
 
     planning=Planning(...) runs registered application-planning pipelines
@@ -294,10 +303,18 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
     preserve_fhe=True freezes v2 planned FHE before target selection. It
     supports prelower_neg=True for a verified negation island, but not Route A,
     nonlinear recipes, native bootstrap or preselected KeySwitch schemes.
+
+    range_refinements is an optional sequence of RangeRefinement declarations.
+    Use parameter and fhe.range_anchor names for a DSL function, or source
+    SSA values for a module. Only the planned edges are checked at Gate 1A.
     """
+    is_dsl = isinstance(source, FheFunction)
+    hints = ranges.checked(range_refinements, dsl=is_dsl)
+    range_edges = {} if hints else None
     require(type(preserve_fhe) is bool and type(prelower_neg) is bool and (preserve_fhe or not prelower_neg),
             'preserve_fhe and prelower_neg must be boolean; prelower_neg requires preserve_fhe=True')
     if preserve_fhe:
+        require(not hints, 'planned artifacts do not support range refinements')
         require(bootstrap_profile is None and bootstrap_passes is None and keyswitch_passes is None
                 and evk_storage in (None, 'full'),
                 'planned artifacts do not support bootstrap, KeySwitch passes or compact EVKs')
@@ -334,14 +351,16 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             return ContentStore(work / scope, durable=not private)
 
         store, pt_store = staging('raw'), staging('pt')
-        is_dsl = isinstance(source, FheFunction)
         if is_dsl:
             require(1 << source.logN == first.N, 'source ring degree and catalog must agree')
             from ._native_offline import _limits
             # Only this trace owns a persistent source table. Host functions
             # and all later planning/collection use the ordinary writer.
             with store._stage_raw(_limits()) if isinstance(store, PackWriter) else nullcontext():
-                if planning is None:
+                if hints:
+                    module, raw = source.trace(stat_index=index, store=store, manual=planning is not None and planning.manual,
+                                               _inferred=inferred, _range_edges=range_edges)
+                elif planning is None:
                     module, raw = source.trace(stat_index=index, store=store)
                 else:
                     module, raw = source.trace(stat_index=index, store=store, manual=planning.manual, _inferred=inferred)
@@ -353,7 +372,13 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 snapshot = BytesIO()
                 original.operation.write_bytecode(snapshot)
                 module = ir.Module.parse(snapshot.getvalue())
+                if hints:
+                    before = _function(original).regions[0].blocks[0]
+                    after = _function(module).regions[0].blocks[0]
+                    range_edges.update(zip(ranges.values(before), ranges.values(after), strict=True))
             raw = dict(raw)
+        if hints:
+            range_edges = {k: range_edges[k] for h in hints for k in (h.input, h.output) if k in range_edges}
         if is_dsl and host_pipeline is None:
             host_pipeline = source.metadata.get('host_pipeline')
         host = host_pipeline if isinstance(host_pipeline, dict) else ([] if host_pipeline is None else
@@ -366,7 +391,7 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     bootstrap_profile is None and not extra_passes and len(contexts) == 1,
                     'C2S requires research opt-in, one context and no extra_passes or planned artifacts')
         fhe_expand_and_inline(module, first, recipes=recipes, custom_calls=custom_calls, raw_sources=raw,
-                              _manual=planning is not None and planning.manual, _inferred=inferred)
+                              _manual=planning is not None and planning.manual, _inferred=inferred, _range_edges=range_edges)
         with module.context, ir.Location.unknown():
             fn = _function(module)
             block = fn.regions[0].blocks[0]
@@ -426,6 +451,10 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                 build, extensions = _native_identity()
             if cache_dir is not None:
                 normalized = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
+                if hints:
+                    source_ranges = ranges.control(block, hints, range_edges)
+            if hints:
+                range_edges = ranges.pin(block, range_edges)
             implementation = sha256(canonical_json([build, extensions])).hexdigest() if need_boot or ks_passes else None
             if region_candidates is not None:
                 require(boot_count and not calls, 'C2S requires refreshes and no custom calls')
@@ -440,7 +469,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                                                                 ks_passes, implementation, preserve_fhe,
                                                                 has_opaque=any(c.route == 'B' for c in calls),
                                                                 region_candidates=region_candidates or (None,), reuse=reuse,
-                                                                planning=planning, author=author, raw_store=raw_store)
+                                                                planning=planning, author=author, raw_store=raw_store,
+                                                                hints=hints, range_edges=range_edges)
             if bindings and any(p.contract.lift for p in bindings.plans):
                 require(evk_storage != 'full', 'SSE requires compact EVK storage')
                 storage = 'compact'
@@ -461,13 +491,19 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             if extra_passes:
                 if switches is not None:
                     anchors = source_anchors(block, ctx)
+                if hints:
+                    pins = ranges.pin(block, range_edges)
                 for pipeline in extra_passes:
                     _run(module, pipeline)
+                if hints:
+                    block = _function(module, custom_calls, bindings).regions[0].blocks[0]
+                    range_edges = ranges.unpin(block, pins)
                 if switches is not None:
                     block = _function(module, custom_calls, bindings).regions[0].blocks[0]
                     require(anchors == source_anchors(block, ctx), 'KeySwitch or private call input SSA changed')
                     switches = switches.renumber(plan_keyswitches(module, ctx, custom_calls, bindings, profile,
                                                                   replay=switches, allow_research=allow_research))
+            refinements = ranges.rebind(hints, range_edges) if hints else None
             key = None
             if cache_dir is not None:
                 if planning is not None:
@@ -483,6 +519,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
                     passes.append(dict(name='keyswitch-search-v2', options=dict(candidates=ks_passes, storage=storage,
                                                                                plan=switch_plan)))
                 inputs = dict(names=names, bounds=records, inline_constants=inline_constants)
+                if hints:
+                    inputs['range_refinements'] = [source_ranges, ranges.control(block, refinements)]
                 if raw_store is not None:
                     # Separate these witnesses from historical opaque files,
                     # v2 inline-only replay and in-memory E1 evidence.
@@ -503,7 +541,8 @@ def compile_stage1(source, root, *, context, profile=Profile(), input_bounds=Non
             with _gate_reuse.gate(reuse, module):
                 analysis = verify_fhe_crypto_contract(module, ctx, profile, input_bounds=bounds, custom_calls=custom_calls,
                                                       raw_sources=raw, allow_research=allow_research, recipes=recipes,
-                                                      bootstrap_profile=bindings, keyswitches=switches, raw_store=raw_store)
+                                                      bootstrap_profile=bindings, keyswitches=switches, raw_store=raw_store,
+                                                      range_refinements=refinements)
             if preserve_fhe:
                 serialize = serialize_planned_artifact
                 options = dict(prelower_neg=prelower_neg)

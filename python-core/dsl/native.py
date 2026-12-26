@@ -67,6 +67,7 @@ class _Trace:
     prepared: dict = field(default_factory=dict)
     manual: bool = False
     inferred: set | None = None
+    range_edges: dict | None = None
 
     @property
     def raw_batch(self):
@@ -499,6 +500,19 @@ class _Fhe:
         return Plaintext(_op('encode', [_value(raw)], [ty], attrs).result)
 
     @staticmethod
+    def range_anchor(x, name):
+        """Name a ciphertext for a compile_stage1 range hint without emitting an op."""
+        _ct_info(x)
+        if type(name) is not str or not name:
+            raise ValueError('expected a nonempty range anchor name')
+        edges = _trace().range_edges
+        if edges is not None:
+            if name in edges:
+                raise ValueError(f'duplicate range anchor {name!r}')
+            edges[name] = _value(x)
+        return x
+
+    @staticmethod
     def add(lhs, rhs): return _binary('add', lhs, rhs)
 
     @staticmethod
@@ -743,11 +757,11 @@ class FheFunction:
             yield _port(ty, slots)
 
     def trace(self, context=None, *, stat_index=None, store=None, manual=False,
-              _inferred=None) -> tuple[ir.Module, dict[str, bytes | Path]]:
+              _inferred=None, _range_edges=None) -> tuple[ir.Module, dict[str, bytes | Path]]:
         """Trace in a fresh module. manual=True never inserts implicit product management."""
         if type(manual) is not bool:
             raise TypeError('manual must be boolean')
-        trace = _Trace(self.logN, stat_index, store, manual=manual, inferred=_inferred)
+        trace = _Trace(self.logN, stat_index, store, manual=manual, inferred=_inferred, range_edges=_range_edges)
         ctx = create_context() if context is None else context
         with ctx, ir.Location.unknown():
             if not ctx.is_registered_operation('fhe.add') or not ctx.is_registered_operation('func.func'):
@@ -758,6 +772,8 @@ class FheFunction:
             with ir.InsertionPoint(module.body):
                 fn = func.FuncOp(self.__name__, (types, []))
                 block = fn.add_entry_block()
+            if _range_edges is not None:
+                _range_edges.update(zip(self.input_names, block.arguments, strict=True))
             token, scope = _current.set(trace), _scope.set(block)
             try:
                 with ir.InsertionPoint(block):
