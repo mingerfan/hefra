@@ -9,6 +9,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Endian.h"
@@ -16,6 +17,7 @@
 #include "llvm/Support/SHA256.h"
 #include <atomic>
 #include <cfenv>
+#include <charconv>
 #include <cmath>
 #include <limits>
 
@@ -25,6 +27,14 @@ namespace {
 using namespace stage1;
 namespace json = llvm::json;
 namespace endian = llvm::support::endian;
+
+// Match Python's .17g, independent of the process locale and the sign of zero.
+std::string domainNumber(double x) {
+  char text[32]; // 17 significant digits, sign, decimal point and exponent.
+  auto end = std::to_chars(text, text + sizeof(text), x == 0. ? 0. : x,
+                           std::chars_format::general, 17);
+  return {text, end.ptr};
+}
 
 [[noreturn]] void unsupported() {
   throw BatchResult::failure(HEFRA_COMPILER_UNSUPPORTED,
@@ -453,6 +463,48 @@ class Analysis {
     v.printAsOperand(os, names);
     return text;
   }
+  Value firstUnbounded(Value input) {
+    // IDs follow argument and definition order. The earliest value reached
+    // cannot itself have an unbounded operand: that would precede it.
+    Value first = input;
+    SmallVector<Value> work{input};
+    llvm::DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (ids.lookup(v) < ids.lookup(first))
+        first = v;
+      if (auto *op = v.getDefiningOp())
+        for (Value operand : op->getOperands())
+          if (!std::isfinite(state(operand).bound.magnitude()))
+            work.push_back(operand);
+    }
+    return first;
+  }
+  std::string bootstrapDomainError(size_t index, Value input) {
+    const auto &b = state(input).bound;
+    std::string message = "UNSAT: bootstrap input outside reference domain at site " +
+                          std::to_string(index) + ", input " + name(input) + ": ";
+    std::string limit = ". Required max_abs <= " + domainNumber(sites[index].limit) +
+                        " (max_abs_input). ";
+    if (std::isfinite(b.magnitude())) {
+      if (b.real())
+        message += "interval=[" + domainNumber(b.lo) + ", " + domainNumber(b.hi) + "], ";
+      return message + "max_abs=" + domainNumber(b.magnitude()) + limit +
+             "A conservative upper bound above the limit does not prove an actual input is out of domain.";
+    }
+    Value root = firstUnbounded(input);
+    message += "max_abs=unknown/unbounded" + limit +
+               "First loss of a finite bound at " + name(root);
+    auto *op = root.getDefiningOp();
+    if (!op)
+      return message + " (block argument): input bound undeclared or unbounded.";
+    message += " (" + op->getName().getStringRef().str() + "): ";
+    if (isa<fhe::ConstRawOp>(op))
+      return message + "no inline data (path=, external or missing source).";
+    return message + "floating-point overflow during interval propagation.";
+  }
   void note(Value v, StringRef reason) {
     if (diagnostic.empty())
       diagnostic = name(v) + ": " + reason.str();
@@ -657,8 +709,8 @@ class Analysis {
             y.coeff = (*x.coeff / divisor).nearestInteger();
         } else if (isa<func::CallOp>(op)) {
           auto &site = sites[callIndex++];
-          check(x.magnitude() <= site.limit,
-                "UNSAT: bootstrap input outside reference domain");
+          if (!(x.magnitude() <= site.limit))
+            check(false, bootstrapDomainError(callIndex - 1, op.getOperand(0)));
           if (site.project && !x.real()) {
             y.lo = -x.magnitude();
             if (sb) {

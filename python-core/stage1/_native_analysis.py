@@ -481,6 +481,59 @@ def _inline_values(op, count, raw_sources):
     return values
 
 
+def _first_unbounded(value, env):
+    """Earliest definition in the nonfinite cone, independent of operand order."""
+    first = value
+    work, seen = [value], set()
+    while work:
+        v = work.pop()
+        if v in seen:
+            continue
+        seen.add(v)
+        if isinstance(v, ir.BlockArgument):
+            if isinstance(first, ir.OpResult) or v.arg_number < first.arg_number:
+                first = v
+            continue
+        op = v.owner.operation
+        # An unbounded operand always precedes its user, so the earliest
+        # visited value necessarily has no unbounded operands of its own.
+        work.extend(x for x in op.operands if not math.isfinite(env[x].magnitude))
+        if isinstance(first, ir.OpResult):
+            other = first.owner.operation
+            if op.is_before_in_block(other) or (op == other and v.result_number < first.result_number):
+                first = v
+    return first
+
+
+def _bootstrap_domain_error(op, env, calls):
+    # _hard_gate_python records calls in body order, including non-bootstrap calls.
+    index = [o for o, call in calls.items() if isinstance(call, BootstrapSite)].index(op)
+    value = op.operands[0]
+    b = env[value]
+
+    def number(x):
+        return format(0. if x == 0. else x, '.17g')
+
+    message = f'UNSAT: bootstrap input outside reference domain at site {index}, input {value.get_name()}: '
+    limit = f'. Required max_abs <= {number(calls[op].profile.max_abs_input)} (max_abs_input). '
+    if math.isfinite(b.magnitude):
+        if b.lo is not None:
+            message += f'interval=[{number(b.lo)}, {number(b.hi)}], '
+        return (message + f'max_abs={number(b.magnitude)}' + limit +
+                'A conservative upper bound above the limit does not prove an actual input is out of domain.')
+    root = _first_unbounded(value, env)
+    message += 'max_abs=unknown/unbounded' + limit + f'First loss of a finite bound at {root.get_name()}'
+    if isinstance(root, ir.BlockArgument):
+        return message + ' (block argument): input bound undeclared or unbounded.'
+    source = root.owner.operation
+    message += f' ({source.name}): '
+    if source.name == 'fhe.const_raw':
+        return message + 'no inline data (path=, external or missing source).'
+    if source in calls and calls[source].contract.numerical_transfer is None:
+        return message + 'custom call lacks a certified numerical transfer.'
+    return message + 'floating-point overflow during interval propagation.'
+
+
 def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bounds, raw_sources, warn, changed):
     env = _bounds_for_args(args, context, profile, input_bounds)
     literals, pending = {}, {}
@@ -630,7 +683,8 @@ def _walk(args, ops, returns, types, calls, anchors, context, profile, input_bou
             y = _scale_error(x, ratio, e)
             y = replace(y, coeffs=None if x.coeffs is None else tuple(round(c/divisor) for c in x.coeffs))
         elif isinstance(calls.get(op), BootstrapSite):
-            feasible(x.magnitude <= calls[op].profile.max_abs_input, 'bootstrap input outside reference domain')
+            if not x.magnitude <= calls[op].profile.max_abs_input:
+                raise PlanningUnsat(_bootstrap_domain_error(op, env, calls))
             # Project only the ideal domain, never the uncertified HE error.
             site = calls[op]
             if site.plan and site.plan.contract.real_projection and x.lo is None:
