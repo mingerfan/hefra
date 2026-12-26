@@ -50,6 +50,8 @@ def _conv1d(x, weight, bias, stride, padding, dilation, groups):
 def _act(x, fn, *, beta=1.0, threshold=20.0):
     if fn == "relu":
         return np.maximum(x, 0)
+    if fn == "quick_gelu":
+        return x/(1 + np.exp(-1.702*x))
     if fn == "gelu":
         return 0.5*x*(1+np.vectorize(math.erf, otypes=[np.float64])(x/math.sqrt(2)))
     if fn == "gelu_tanh":
@@ -203,7 +205,8 @@ def _evaluate(node, values, batch):
 
 
 def reference_forward(graph: Graph, inputs: dict[str, np.ndarray], *, keep: bool = False) -> dict[str, np.ndarray]:
-    if getattr(graph, 'intake_stats', {}).get('transformer_normalized'):
+    if (getattr(graph, 'intake_stats', {}).get('transformer_normalized')
+            or any(node.op == "patchify" for node in graph.nodes)):
         from .intake.graph_exec import forward
         result=forward(graph,inputs,keep=keep)
         return {name: value.detach().cpu().numpy() if hasattr(value,'detach') else value

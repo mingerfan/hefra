@@ -17,6 +17,8 @@ import types
 
 import numpy as np
 
+from .input_contract import validate_slots
+
 # Exact regexes from hefra/python-core/dsl/native.py
 LOGICAL_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.@-]*\Z")
 PHYSICAL_KEY_RE = re.compile(
@@ -254,6 +256,10 @@ class SimFheFunction:
     def eval_slots(self, *input_arrays: np.ndarray) -> tuple[list[np.ndarray], dict]:
         if len(input_arrays) != len(self.input_names):
             raise ValueError(f"{self.__name__} expects {len(self.input_names)} inputs, got {len(input_arrays)}")
+        for name, vec in zip(self.input_names, input_arrays, strict=True):
+            bound = self.input_bounds.get(name)
+            if isinstance(bound, (list, tuple, dict)):
+                validate_slots(name, np.asarray(vec), bound)
         cts = [Ciphertext(np.asarray(a, dtype=np.float64)) for a in input_arrays]
         for c in cts:
             if c.slots.shape != (self.slots,):

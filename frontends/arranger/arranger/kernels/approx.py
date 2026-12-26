@@ -9,7 +9,7 @@ from functools import lru_cache
 import numpy as np
 
 from .layout import KernelError
-from .poly import EXACT, cheb_eval
+from .poly import EXACT, SMOOTH_GATES, cheb_eval, smooth_coefficients
 
 
 MAX_ITERATIONS = 50
@@ -19,7 +19,7 @@ REMEZ_FUNCTIONS = dict(EXACT, inv=lambda x: 1.0/x, rsqrt=lambda x: 1.0/np.sqrt(x
                        hardswish=lambda x: x*np.minimum(np.maximum(x+3.0, 0.0), 6.0)/6.0,
                        square=lambda x: x*x)
 NEWTON_FUNCTIONS = frozenset(('inv', 'rsqrt'))
-COMPOSITE_FUNCTIONS = frozenset(('relu',))
+COMPOSITE_FUNCTIONS = SMOOTH_GATES | {'relu'}
 
 
 def tolerance(amplitude, maximum_target):
@@ -383,6 +383,8 @@ def fitted_coefficients(attrs):
     if method == 'remez':
         return remez(fn,attrs['deg'],domain,fit=attrs.get('fit') or 'absolute')
     if method == 'composite':
+        if fn in SMOOTH_GATES:
+            return smooth_coefficients(fn, tuple(attrs['degrees']), domain[1])
         return composite_coeffs(tuple(attrs['degrees']),attrs['eps'])
     if method == 'newton':
         return remez(fn,attrs['deg0'],domain,fit=attrs.get('fit') or 'absolute')

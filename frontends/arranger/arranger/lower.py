@@ -20,7 +20,7 @@ from .kernels.poly import act_minimax
 from .kernels.slots import sum_slots
 from .kernels.layout import (MultiMuxLayout, MultiFlatLayout, SEQUENCE_LAYOUTS, layout_blocks, multi_mux_layout,
                              multi_flat_layout, pack_multi, unpack_multi, TokenLayout, ScoreLayout,
-                             multi_token_layout, multi_score_layout, pack_sequence, unpack_sequence)
+                             multi_token_layout, multi_score_layout, pack_sequence, unpack_sequence, patch_tokens)
 from .kernels import multi, cnn, approx
 
 
@@ -43,6 +43,12 @@ class RawLayout:
 
 
 def _pack_layout(op, shape, slots):
+    if op.attrs.get('patch') is not None:
+        from .dsl.shapes import patch_shape, ShapeError
+        try:
+            shape = patch_shape(shape, op.attrs['patch'])
+        except ShapeError as exc:
+            raise KernelError(str(exc)) from exc
     if op.attrs['layout'] == 'token' and len(shape) == 3 and shape[0] == 1:
         return TokenLayout(slots, *shape[1:])
     if op.attrs['layout'] == 'score' and len(shape) == 4 and shape[0] == 1:
@@ -465,6 +471,8 @@ def pack_inputs(program: Program, arrays: list[np.ndarray]) -> list[np.ndarray]:
             if param.kind == 'mask' and not np.isin(array, (0, 1)).all():
                 raise KernelError('Mask input values must be 0 or 1')
             if isinstance(layout, SEQUENCE_LAYOUTS):
+                if op.attrs.get('patch') is not None:
+                    array = patch_tokens(array, op.attrs['patch'])
                 blocks = [pack_sequence(sample, layout) for sample in array]
                 packed.extend(np.stack([sample[i] for sample in blocks]) for i in range(len(layout.blocks)))
             elif isinstance(layout, multi.MULTI):

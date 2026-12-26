@@ -37,11 +37,12 @@ class HefraOp:
     """Single SSA instruction in hefra.dsl.native vocabulary."""
 
     result: str
-    op: str  # add, sub, neg, mul, square, add_plain, sub_plain, mul_plain, rotate, bootstrap
+    op: str  # add, sub, neg, mul, square, add_plain, sub_plain, mul_plain, rotate, mod_drop, bootstrap
     args: tuple[str, ...]
     step: int | None = None
     target_level: int | None = None
     real_projection: bool = False
+    pt_scale: float | None = None
 
 
 @dataclass(frozen=True)
@@ -64,15 +65,20 @@ class HefraBackend(Backend):
         allow_bootstrap: bool = False,
         bootstrap_target_level: int | None = None,
         bootstrap_real_projection: bool = False,
+        bootstrap_input_level: int | None = None,
     ):
         super().__init__(slots)
         self.logN = int(math.log2(2 * slots))
         self.allow_bootstrap = bool(allow_bootstrap)
         self.bootstrap_target_level = bootstrap_target_level
         self.bootstrap_real_projection = bool(bootstrap_real_projection)
+        if bootstrap_input_level is not None and (type(bootstrap_input_level) is not int or bootstrap_input_level < 0):
+            raise BackendError("bootstrap_input_level must be a nonnegative integer")
+        self.bootstrap_input_level = bootstrap_input_level
         self.ops: list[HefraOp] = []
         self.consts: dict[str, HefraConst] = {}
         self._const_by_digest: dict[str, str] = {}
+        self.statement_starts = {}
         self._next_vid = 0
         self._counters = _Counters()
         self._signed_rot_steps: set[int] = set()
@@ -104,6 +110,8 @@ class HefraBackend(Backend):
     def _emit(self, op: str, args: tuple[str, ...], *, depth: int, mul_cc_depth: int,
               step: int | None = None, target_level: int | None = None,
               real_projection: bool = False) -> HefraCipher:
+        if self.op_context is not None:
+            self.statement_starts.setdefault(self.op_context, self._next_vid)
         vid = self._new_vid()
         self.ops.append(HefraOp(
             result=vid, op=op, args=args, step=step,
@@ -134,6 +142,9 @@ class HefraBackend(Backend):
                 )
             if self.bootstrap_target_level is None and not self.bootstrap_real_projection:
                 raise BackendError("bootstrap_target_level must be set when allow_bootstrap=True")
+            if self.bootstrap_input_level is not None:
+                left = self._emit("mod_drop", (left.vid,), depth=left.depth, mul_cc_depth=left.mul_cc_depth,
+                                  target_level=self.bootstrap_input_level)
             self._counters.record("boot")
             return self._emit(
                 "bootstrap",

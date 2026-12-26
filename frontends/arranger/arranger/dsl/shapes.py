@@ -28,6 +28,15 @@ def _pair(value):
     return (value, value) if type(value) is int else value
 
 
+def patch_shape(shape, patch):
+    """A CLS placeholder followed by raster-ordered, non-overlapping tiles."""
+    ph, pw = _pair(patch)
+    if (len(shape) != 4 or shape[0] != 1 or min(ph, pw) < 1
+            or shape[2] % ph or shape[3] % pw):
+        raise ShapeError("patch packing requires [1,C,H,W] divisible by the patch shape")
+    return 1, 1 + (shape[2] // ph) * (shape[3] // pw), shape[1] * ph * pw
+
+
 def infer(kind: str, in_shapes: list[tuple], attrs: dict,
           wshape: Callable[[str], tuple]) -> list[tuple]:
     a = {key: attrs.get(key, field.default) for key, field in OPS[kind].attrs.items()}
@@ -49,6 +58,8 @@ def infer(kind: str, in_shapes: list[tuple], attrs: dict,
             if actual != (channels,):
                 raise WeightError("E_WEIGHT_SHAPE", f"{name}: expected {(channels,)}, got {actual}")
 
+    if kind == "pack" and a.get("patch") is not None:
+        return [patch_shape(x, a["patch"])]
     if kind in ("pack", "relayout", "act", "poly", "scale", "refresh"):
         return [x]
     if kind == "softmax":

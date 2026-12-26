@@ -38,6 +38,8 @@ POSEIDON_GPU32768_S2C_Q50P25_LADDER_PROFILE = 'poseidon_gpu32768_s2c_q50p25_ladd
 POSEIDON_GPU32768_S2C_Q43DNUM4_PROFILE = 'poseidon_gpu32768_s2c_q43dnum4'
 POSEIDON_GPU32768_S2C_Q43DNUM4_REAL_PROFILE = 'poseidon_gpu32768_s2c_q43dnum4_real'
 HEFRA_A800_Q43_P11_BOOT_PROFILE = 'hefra_a800_q43_p11_boot'
+HEFRA_A800_Q43_P11_ALIGNED_BOOT_PROFILE = 'hefra_a800_q43_p11_aligned_boot'
+HEFRA_A800_Q43_P11_HIGHPREC_BOOT_PROFILE = 'hefra_a800_q43_p11_highprec_boot'
 _gpu_spec = json.loads((PROFILES_DIR / POSEIDON_GPU_PROFILE / 'operator-spec.json').read_text())
 _gpu_boot, = _gpu_spec['boot_profiles']
 _gpu_context = _gpu_spec['context']
@@ -118,6 +120,17 @@ PROFILES[HEFRA_A800_Q43_P11_BOOT_PROFILE] = dict(
     boot_input_bound=1.0,
     boot_abs_error=None,
 )
+# Aligned to q43_align.py: Q21 (L18) -> Q7 (L4) uniform 32-bit prime block (14 max, 13 planned with 1-level cushion).
+PROFILES[HEFRA_A800_Q43_P11_ALIGNED_BOOT_PROFILE] = dict(
+    PROFILES[HEFRA_A800_Q43_P11_BOOT_PROFILE],
+    input_level=18,
+    boot_in_level=5,
+    boot_out_level=18,
+)
+PROFILES[HEFRA_A800_Q43_P11_HIGHPREC_BOOT_PROFILE] = dict(
+    PROFILES[HEFRA_A800_Q43_P11_ALIGNED_BOOT_PROFILE],
+    mul_levels=2, mul_cp_levels=1, default_scale_log2=38, q43_scale_mode='high_prec40',
+)
 
 
 def _hefra_q43_p11_latency_table() -> dict:
@@ -158,7 +171,8 @@ def release_estimate_caches(*, skip_if_empty=False):
 
 
 def load_latency(profile: str) -> dict:
-    if profile == HEFRA_A800_Q43_P11_BOOT_PROFILE:
+    if profile in (HEFRA_A800_Q43_P11_BOOT_PROFILE, HEFRA_A800_Q43_P11_ALIGNED_BOOT_PROFILE,
+                   HEFRA_A800_Q43_P11_HIGHPREC_BOOT_PROFILE):
         return _hefra_q43_p11_latency_table()
     specs = {POSEIDON_GPU_PROFILE: _gpu_spec, POSEIDON_GPU_NATIVE_PROFILE: _gpu_spec,
              POSEIDON_GPU32768_S2C_PROFILE: _s2c_spec, POSEIDON_GPU32768_S2C_Q50P25_PROFILE: _q50_spec,

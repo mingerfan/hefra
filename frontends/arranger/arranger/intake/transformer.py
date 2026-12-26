@@ -29,6 +29,23 @@ class View:
 _FLOAT_DTYPES = ('torch.float16', 'torch.bfloat16', 'torch.float32', 'torch.float64')
 
 
+def _patch_stem(graph, cat):
+    """Match a single image projection and its static prefix token."""
+    if (cat.op != 'concat' or cat.attrs.get('axis') != 1 or len(cat.inputs) != 2
+            or cat.inputs[0] not in graph.weights):
+        return None
+    trans = graph.producer(cat.inputs[1])
+    if not trans or trans.op != 'permute' or tuple(trans.attrs['dims']) != (0, 2, 1):
+        return None
+    flat = graph.producer(trans.inputs[0])
+    if not flat or flat.op not in ('reshape', 'flatten'):
+        return None
+    conv = graph.producer(flat.inputs[0])
+    if not conv or conv.op != 'conv2d' or conv.inputs[0] not in graph.inputs:
+        return None
+    return conv
+
+
 class Normalizer:
     def __init__(self, graph):
         self.original=graph
@@ -276,6 +293,37 @@ class Normalizer:
                 return source,None,eps,group_size
         return None
 
+    def patch_stem(self, cat, conv):
+        # A zero prefix is packed before encryption. The public projection
+        # adds the real CLS at that position and the conv bias everywhere else.
+        a = conv.attrs
+        source, = conv.inputs
+        kernel = self.original.weights[a['weight']]
+        width, channels, ph, pw = kernel.shape
+        n, c, h, w = self.shape(source)
+        if (n != 1 or c != channels or a['groups'] != 1 or tuple(a['stride']) != (ph, pw)
+                or tuple(a['padding']) != (0, 0) or tuple(a['dilation']) != (1, 1)
+                or h % ph or w % pw):
+            raise Unsupported('ViT patch projection requires non-overlapping unpadded image tiles')
+        length = 1 + (h // ph) * (w // pw)
+        shape = (1, length, width)
+        cls = self.original.weights[cat.inputs[0]]
+        if cls.shape != (1, 1, width) or self.shape(cat.outputs[0]) != shape:
+            raise Unsupported('ViT patch sequence must have exactly one static CLS prefix')
+        tag = self._fresh('vit')
+        tokens = self.emit(conv, 'patchify', [source], dict(patch=(ph, pw)),
+                           (1, length, channels * ph * pw), name=tag + '_tokens')
+        self.graph.weights[tag + '.weight'] = kernel.reshape(width, -1)
+        projected = self.emit(conv, 'linear', [tokens], dict(weight=tag + '.weight'),
+                              shape, name=tag + '_projection')
+        bias = np.zeros(shape, dtype=np.float64)
+        bias[:, :1] = cls
+        if a.get('bias') is not None:
+            bias[:, 1:] = self.original.weights[a['bias']]
+        self.graph.weights[tag + '.bias'] = bias
+        out = self.emit(cat, 'add', [projected], dict(const=tag + '.bias'), shape)
+        return self.view(out, length, width, shape)
+
     def get(self, name):
         if name in self.cache:return self.cache[name]
         node=self.original.producer(name)
@@ -326,6 +374,8 @@ class Normalizer:
             elif node.op=='cast' and a['dtype'] not in _FLOAT_DTYPES:
                 raise Unsupported('暂不支持 non-floating cast')
             result=View(x.root,x.L,x.D,index,sign,x.score)
+        elif node.op == 'concat' and (conv := _patch_stem(self.original, node)) is not None:
+            result = self.patch_stem(node, conv)
         elif node.op=='concat':
             parts=[self.get(v) for v in node.inputs]
             if any(v.score for v in parts):
@@ -561,7 +611,9 @@ class Normalizer:
 
 
 def normalize(graph, *, last_position=False, strict=True):
-    if not any(len(graph.tensors[name].shape)==3 for name in graph.inputs):return graph
+    if (not any(len(graph.tensors[name].shape)==3 for name in graph.inputs)
+            and not any(_patch_stem(graph, node) for node in graph.nodes)):
+        return graph
     worker=Normalizer(graph)
     try:
         return worker.finish(last_position=last_position)
